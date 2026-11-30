@@ -117,6 +117,8 @@ static uint32_t cdump_id(uint32_t id, uint32_t from)
 	return g_cd.nids - 1 - from;
 }
 
+static void cdump_resources(uint32_t nmesh);
+
 static void cdump_write(void)
 {
 	uint32_t nmesh, nib, ntex, ib0, tex0, n, fmt, w, h, bytes;
@@ -185,8 +187,44 @@ static void cdump_write(void)
 	fwrite(g_cd.bones, 64, g_cd.nbones, f);
 	fwrite(g_cd.item, sizeof(*g_cd.item), g_cd.nitem, f);
 	fclose(f);
+	cdump_resources(nmesh);
 	rt_log("[recomp] character dump: %s: %u items, %u meshes, %u index buffers, %u textures, %u bones\n",
 	       path, g_cd.nitem, nmesh, nib, ntex, g_cd.nbones);
+}
+
+/* hex of n guest bytes from a, a line */
+static void cdump_hex(FILE *f, const char *what, uint32_t a, uint32_t n)
+{
+	fprintf(f, "%s %08x", what, a);
+	for (uint32_t i = 0; i < n; ++i)
+		fprintf(f, "%s%02x", i % 16 ? "" : " ", rd8(a + i));
+	fputc('\n', f);
+}
+
+/*
+ * Beside the dump, each mesh's resource as the game holds it (the bytes
+ * around it and its first source vertices), to find it in the game's
+ * files (tools/xidat.py).
+ */
+static void cdump_resources(uint32_t nmesh)
+{
+	char path[600];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/chars_%08x.res", g_cd.dir, g_frame_no);
+	f = fopen(path, "w");
+	if (!f)
+		return;
+	for (uint32_t i = 0; i < nmesh; ++i) {
+		const Mesh *m = &g_meshes[g_cd.ids[i] - 1];
+		uint32_t counts = rd32(m->res + 0x42);
+
+		fprintf(f, "mesh %u res %08x src %08x rigid %u weighted %u\n",
+			i, m->res, m->src, rd16(counts), rd16(counts + 2));
+		cdump_hex(f, "head", m->res - 0x40, 0x100);
+		cdump_hex(f, "src", m->src, 0x40);
+	}
+	fclose(f);
 }
 
 /* once a frame, before its character draws */
