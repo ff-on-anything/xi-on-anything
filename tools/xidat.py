@@ -34,6 +34,23 @@ def chunks(data):
     return out
 
 
+def img_info(data, at):
+    """An img chunk's flag, name, width, height, FourCC and data size.
+
+    Its data starts with a flag byte, a 16-character name (as the meshes'
+    texture records name it, 'tim     ' and the texture's own name), then
+    a BITMAPINFOHEADER. A compressed one (DXT) has its FourCC stored
+    backwards after the header, then the size of its texels.
+    """
+    base = at + 16
+    flag = data[base]
+    name = data[base + 1:base + 17].decode('latin-1')
+    w, h, _, bits = struct.unpack_from('<IIHH', data, base + 0x15)
+    fourcc = data[base + 0x39:base + 0x3d][::-1].decode('latin-1')
+    size = struct.unpack_from('<I', data, base + 0x3d)[0]
+    return flag, name, w, h, bits, fourcc, size
+
+
 def os2_section(data, base, at):
     """An os2 header's (offset, length) pair at `at`, in bytes from base."""
     off, words = struct.unpack_from('<IH', data, base + at)
@@ -87,6 +104,70 @@ def read_os2(data, at):
             'nr': nr, 'nw': nw, 'cmd': data[cmd:cmd + cmd_len]}
 
 
+def os2_draws(cmd, nverts, interleaved):
+    """The command stream's draws: (texture name, triangles), a triangle
+    three (vertex, u, v) corners; None if it doesn't parse.
+
+    A list (0x54) has n triangles of 30 bytes: three vertices, then
+    three (u, v) pairs. A strip (0x5453) has n triangles: the first is
+    as a list's, then each of n - 1 corners of 10 bytes (a vertex, u, v)
+    makes a triangle with the two before it. `interleaved` reads a
+    list's triangle as three such corners instead, to test the layout.
+    """
+    draws, tex, at = [], None, 0
+    while at + 2 <= len(cmd):
+        op = struct.unpack_from('<H', cmd, at)[0]
+        if op == 0xffff:
+            return draws
+        if op & 0x8000:
+            kind = (op >> 4) & 15
+            if kind == 0:
+                tex = cmd[at + 2:at + 18].split(b'\0')[0].decode('latin-1')
+                at += 0x12
+            elif kind == 1:
+                at += 0x2e
+            else:
+                return None
+            continue
+        n = struct.unpack_from('<H', cmd, at + 2)[0]
+        tris = []
+        if op == 0x54:
+            for t in range(n):
+                p = at + 4 + 30 * t
+                if interleaved:
+                    c = [struct.unpack_from('<Hff', cmd, p + 10 * k)
+                         for k in range(3)]
+                else:
+                    i = struct.unpack_from('<3H', cmd, p)
+                    uv = struct.unpack_from('<6f', cmd, p + 6)
+                    c = [(i[k], uv[2 * k], uv[2 * k + 1]) for k in range(3)]
+                tris.append(c)
+            at += 4 + 30 * n
+        elif op == 0x5453:
+            i = struct.unpack_from('<3H', cmd, at + 4)
+            uv = struct.unpack_from('<6f', cmd, at + 10)
+            c = [(i[k], uv[2 * k], uv[2 * k + 1]) for k in range(3)]
+            tris.append(list(c))
+            for t in range(1, n):
+                c.append(struct.unpack_from('<Hff', cmd,
+                                            at + 34 + 10 * (t - 1)))
+                tris.append(c[-3:] if t % 2 == 0 else
+                            [c[-2], c[-3], c[-1]])
+            at += 0x18 + 10 * n
+        elif op == 0x43:
+            at += 4 + 10 * n
+            continue
+        elif op == 0x4353:
+            at += 0xc + 2 * n
+            continue
+        else:
+            return None
+        if any(v >= nverts for t in tris for v, _, _ in t):
+            return None
+        draws.append((tex, tris))
+    return draws
+
+
 def compare(found, want):
     """Vertices whose position, weights, normal or bones differ, and
     whose positions alone differ."""
@@ -104,48 +185,110 @@ def compare(found, want):
     return diff, moved
 
 
-def check(dump_path, res_path, game):
-    """Each dumped mesh against the os2 chunks holding its first vertices.
+def corner_key(a, b, u, v):
+    """A corner as positions and texture coordinates, rounded."""
+    return tuple(round(x, 4) for x in (*a, *b, u, v))
 
-    The best of them is the one it came from: several files can hold the
-    same vertices.
+
+def tri_key(corners):
+    """A triangle whatever corner it starts at or which way it winds."""
+    return tuple(sorted(corners))
+
+
+def game_tris(mesh, uv, ib, items):
+    """The game's triangles of one mesh, from the dump's index buffer."""
+    out = set()
+    for _, _, first, count, prim, _, _, mirror, _ in items:
+        if mirror:
+            continue
+        idx = ib[first:first + (3 * count if prim == 4 else count + 2)]
+        for t in range(count):
+            tri = idx[3 * t:3 * t + 3] if prim == 4 else idx[t:t + 3]
+            out.add(tri_key([corner_key(mesh[i][0:4], mesh[i][4:8], *uv[i])
+                             for i in tri]))
+    return out
+
+
+def file_tris(found):
+    """The same, from an os2 chunk's command stream."""
+    out = set()
+    draws = os2_draws(found['cmd'], found['nr'] + found['nw'], False) or []
+    for _, tris in draws:
+        for t in tris:
+            out.add(tri_key([corner_key(found['verts'][i][0],
+                                        found['verts'][i][1], u, v)
+                             for i, u, v in t]))
+    return out
+
+
+def check(dump_path, res_path, game):
+    """Each dumped mesh against the os2 chunks holding its first vertices
+    and its first triangle record (chars_*.res): equipment variants share
+    their vertices, not their texture coordinates.
     """
     import re  # pylint: disable=import-outside-toplevel
     import chars3ds  # pylint: disable=import-outside-toplevel
     with open(dump_path, 'rb') as f:
-        meshes = chars3ds.read_dump(f.read())[3]
+        dump = chars3ds.read_dump(f.read())
+    meshes, ibs, items = dump[3], dump[4], dump[6]
     with open(res_path, encoding='utf-8') as f:
-        srcs = re.findall(r'^src \w+ (.*)$', f.read(), re.M)
+        text = f.read()
+    srcs = re.findall(r'^src \w+ (.*)$', text, re.M)
+    firsts = re.findall(r'^tri \w+ (.*)$', text, re.M)
     files = {}
     for path in game:
         with open(path, 'rb') as f:
             files[path] = f.read()
-    good = bad = 0
+    good = bad = tri_checked = tri_bad = 0
     for i, line in enumerate(srcs):
         pat = bytes.fromhex(line.replace(' ', ''))[:32]
-        best, fewest = None, float('inf')
+        tri = (bytes.fromhex(firsts[i].replace(' ', ''))[:40]
+               if i < len(firsts) else b'')
+        mine = [it for it in items if it[0] == i]
+        theirs = (game_tris(meshes[i][0], meshes[i][1], ibs[mine[0][1]],
+                            mine) if mine else set())
+        best, fewest = None, (float('inf'), float('inf'))
         for path, data in files.items():
             for at, name, typ, size in chunks(data):
-                if typ != 0x2a or data.find(pat, at, at + size) < 0:
+                if (typ != 0x2a or data.find(pat, at, at + size) < 0 or
+                        data.find(tri, at, at + size) < 0):
                     continue
                 found = read_os2(data, at)
                 if found['nr'] + found['nw'] > len(meshes[i][0]):
                     continue
                 diff, moved = compare(found, meshes[i][0])
-                if diff < fewest:
-                    fewest = diff
+                # of the variants with these vertices, the one with
+                # the triangles the game drew
+                score = (diff, len(theirs - file_tris(found)) if not diff
+                         else float('inf'))
+                if score < fewest:
+                    fewest = score
                     best = (diff, moved, path, name, found['nr'] +
-                            found['nw'])
+                            found['nw'], found)
         if best is None:
             print(f'mesh {i}: not in the files given')
             continue
-        diff, moved, path, name, n = best
+        diff, moved, path, name, n, found = best
         bad += diff > 0
         good += diff == 0
         if diff:
             print(f'mesh {i} ({name}, {path}): {n} vertices, {diff} differ, '
                   f'{moved} in position')
+            continue
+        if not mine:
+            continue
+        ours = file_tris(found)
+        tri_checked += 1
+        if theirs - ours:
+            tri_bad += 1
+            print(f'mesh {i} ({name}): {len(theirs - ours)} of the game\'s '
+                  f'{len(theirs)} triangles not in the file\'s {len(ours)}')
+        elif ours - theirs:
+            print(f'mesh {i} ({name}): the file has {len(ours - theirs)} '
+                  f'triangles the game did not draw (hidden materials)')
     print(f'{good} meshes match, {bad} differ')
+    print(f'triangles: {tri_checked - tri_bad} of {tri_checked} meshes have '
+          f'every triangle the game drew')
 
 
 def main():

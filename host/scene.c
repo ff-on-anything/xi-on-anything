@@ -1116,7 +1116,7 @@ typedef struct Mesh {
 	GfxBuf *vb,
 		*uv; /* the vertices; their texture coordinates (the game's buffer is a dynamic one) */
 	GfxCharVertex *cpu; /* the vertices, kept for the character dump */
-	uint32_t uvmem; /* the texture coordinates in guest memory */
+	float *cpu_uv; /* its uv as built (the buffer is reused) */
 } Mesh;
 enum { MESH_SLOTS = 4096 };
 static Mesh g_meshes[MESH_SLOTS];
@@ -1243,11 +1243,18 @@ static GfxBuf *mesh_vb(uint32_t res, uint32_t vbuf, uint32_t total,
 			m->vb = gfx_buf_create(total * (uint32_t)sizeof *v);
 			gfx_buf_upload(m->vb, v, total * (uint32_t)sizeof *v);
 			free(m->cpu);
+			free(m->cpu_uv);
 			m->cpu = NULL;
-			if (cdump_keep())
-				m->cpu = v, m->uvmem = uvmem;
-			else
+			m->cpu_uv = NULL;
+			if (cdump_keep()) {
+				m->cpu = v;
+				m->cpu_uv = (float *)malloc(total * 8);
+				if (m->cpu_uv)
+					memcpy(m->cpu_uv, GUEST_PTR(uvmem),
+					       total * 8);
+			} else {
 				free(v);
+			}
 			m->uv = gfx_buf_create(total * 8);
 			gfx_buf_upload(m->uv, GUEST_PTR(uvmem), total * 8);
 			m->res = res, m->src = src, m->n = total;

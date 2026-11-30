@@ -73,7 +73,8 @@ static void cdump_item(GfxBuf *vb, uint32_t ib_iface, uint32_t first,
 	if (!g_cd.taking)
 		return;
 	for (uint32_t i = 0; i < MESH_SLOTS; ++i)
-		if (g_meshes[i].vb == vb && g_meshes[i].cpu)
+		if (g_meshes[i].vb == vb && g_meshes[i].cpu &&
+		    g_meshes[i].cpu_uv)
 			mesh = i;
 	if (mesh == MESH_SLOTS)
 		return;
@@ -174,7 +175,7 @@ static void cdump_write(void)
 
 		fwrite(&m->n, 4, 1, f);
 		fwrite(m->cpu, sizeof(GfxCharVertex), m->n, f);
-		fwrite(GUEST_PTR(m->uvmem), 8, m->n, f);
+		fwrite(m->cpu_uv, 8, m->n, f);
 	}
 	for (uint32_t i = 0; i < nib; ++i) {
 		uint32_t mem = d3d8_world_vmem(g_cd.ids[ib0 + i], &n), isize;
@@ -202,6 +203,34 @@ static void cdump_hex(FILE *f, const char *what, uint32_t a, uint32_t n)
 }
 
 /*
+ * A command stream's first triangle list or strip, which loading leaves
+ * as it is in the file (only the texture records change): it tells apart
+ * files whose meshes share their vertices but not their texture
+ * coordinates.
+ */
+static uint32_t cdump_first_tri(uint32_t p)
+{
+	for (uint32_t guard = 0; p && guard < 10000; ++guard) {
+		uint16_t op = rd16(p);
+		uint32_t n = rd16(p + 2);
+
+		if (op == 0xffff)
+			break;
+		if (op & 0x8000)
+			p += ((op >> 4) & 15) == 0 ? 0x12 : 0x2e;
+		else if (op == 0x54 || op == 0x5453)
+			return p;
+		else if (op == 0x43)
+			p += 4 + n * 10;
+		else if (op == 0x4353)
+			p += 0xc + n * 2;
+		else
+			break;
+	}
+	return p;
+}
+
+/*
  * Beside the dump, each mesh's resource as the game holds it (the bytes
  * around it and its first source vertices), to find it in the game's
  * files (tools/xidat.py).
@@ -223,6 +252,7 @@ static void cdump_resources(uint32_t nmesh)
 			i, m->res, m->src, rd16(counts), rd16(counts + 2));
 		cdump_hex(f, "head", m->res - 0x40, 0x100);
 		cdump_hex(f, "src", m->src, 0x40);
+		cdump_hex(f, "tri", cdump_first_tri(rd32(m->res + 0x36)), 0x28);
 	}
 	fclose(f);
 }
