@@ -20,6 +20,19 @@
  *     bone, mirrored copy (0 or 1), flags (1: an environment-mapped
  *     material, whose texture's alpha is the reflection's strength)
  */
+uint32_t xi_game_entity(uint32_t index); /* host/addons/game.h */
+
+/* the entity fields the dump reads (host/addons/game_fields.inc) */
+#define CDUMP_ENTITIES 0x900
+#define ENT_POS 0x04
+#define ENT_NAME 0x7c
+#define ENT_HEADING 0xe4
+#define ENT_ACTOR 0xa0
+#define ENT_TYPE 0xee
+#define ENT_RACE 0xef
+#define ENT_LOOK 0xfc
+#define ENT_SIZE 0x204
+
 struct cdump_item {
 	uint32_t mesh, ib, first, count, prim, tex, bone, mirror, flags;
 };
@@ -277,6 +290,26 @@ static void cdump_resources(uint32_t nmesh)
 			i, a[0], a[1], a[2], a[3]);
 		if (a[2])
 			cdump_hex(f, "skel", a[2] - 0x40, 0x140);
+	}
+	/*
+	 * The entities, to tell each actor's race and equipment (Look: the
+	 * nine model ids, face to ranged) when its files are looked up.
+	 */
+	for (uint32_t i = 0; i < CDUMP_ENTITIES; ++i) {
+		uint32_t e = xi_game_entity(i);
+
+		if (!e || !rd32(e + ENT_ACTOR))
+			continue;
+		fprintf(f,
+			"entity %u actor %08x type %u race %u at %.3f %.3f %.3f "
+			"yaw %.4f heading %.4f size %.4f name %.16s\n",
+			i, rd32(e + ENT_ACTOR), rd8(e + ENT_TYPE),
+			rd8(e + ENT_RACE), rdf32(e + ENT_POS),
+			rdf32(e + ENT_POS + 4), rdf32(e + ENT_POS + 8),
+			rdf32(e + ENT_POS + 0x14), rdf32(e + ENT_HEADING),
+			rdf32(e + ENT_SIZE),
+			(const char *)GUEST_PTR(e + ENT_NAME));
+		cdump_hex(f, "look", e + ENT_LOOK, 0x12);
 	}
 	fclose(f);
 }

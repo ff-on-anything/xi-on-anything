@@ -395,3 +395,42 @@ looked right, beside the crowd and the zone at 60 fps.
 Textures had been upside down: the image went into the tiles bottom row
 first and v was turned into 1 - v as well. Faces showed it. The
 converters now use D3D's v as it is.
+
+## A character from its race and equipment
+
+`tools/xifiles.py` turns a character's race and Look into the game's file
+numbers, with two tables found by their contents in the client:
+
+- **The gear groups**: for each race and slot, six groups of {first
+  file, models}. A model number is counted off group by group.
+- **The race files**: one a race. It holds the skeleton and the main
+  motions, and the next four hold more motion layers.
+
+`tools/char3ds.py` builds the character from those files alone, with no
+dump. `--from` can take the race, Look, place and heading from an entity
+in a dump's `.res` file, which the dump now records.
+
+Checked on the player-crowd replay scene, for all 26 actors of the
+player races (Hume male and female, Galka):
+
+- the triangles built from race and Look equal what the game drew, actor
+  by actor (1,726 to 2,420 each);
+- bone 0, placed from the entity's position and yaw, is within 0.0005 of
+  the game's.
+
+Not done:
+
+- The idle's last layer comes from the third or the fourth race file
+  after the base. On the scene the third matched armed characters and
+  the fourth unarmed ones, so the converter picks by the main hand. That
+  rule is read from the scene, not from the game's code.
+- The game scales some races (Galka by 0.96 on the scene). That scale
+  is not read yet. `--scale` gives it.
+- Race 31 and other bodies past the eight player races are NPC models,
+  not covered by these tables.
+
+Sheathed weapons hang from two bones of their own, which the idle places
+with a scale (1.2 and 1.35 for the Galka's). Motion elements with a
+scale are kept on those bones and left out elsewhere. On a New 3DS,
+2026-12-01, an armed Galka built from its race and Look drew with its
+weapons on its back and played its idle.
