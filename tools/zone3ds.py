@@ -152,9 +152,8 @@ def morton(x, y):
 def tile(px, alpha):
     """Rows (top first) as PICA200 16-bit texels, RGBA4 or RGB565.
 
-    The PICA200 stores a texture bottom row first, in 8x8 tiles, so
-    texture coordinate t runs up the image (the converter turns D3D's v
-    into 1 - v).
+    The rows go into 8x8 tiles bottom row first, and D3D's v is used as
+    it is: the PICA200 then shows the image the way up the game does.
     """
     h, w = len(px), len(px[0])
     out = bytearray(w * h * 2)
@@ -336,7 +335,7 @@ def vertices(data, world, tri):
         x, y, z = struct.unpack_from('<3f', data, i * 36)
         b, g, r, a = data[i * 36 + 24:i * 36 + 28]
         u, v = struct.unpack_from('<2f', data, i * 36 + 28)
-        out.append((transform(world, x, y, z), u, 1.0 - v, (r, g, b, a)))
+        out.append((transform(world, x, y, z), u, v, (r, g, b, a)))
     return tuple(out)
 
 

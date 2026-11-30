@@ -366,3 +366,32 @@ game's code, not a motion: the head and the like.
 
 Equipment variants share a mesh's vertices but not its triangles. So a
 mesh's file is found by its vertices and its first triangle together.
+
+## A character from the game's files, animated
+
+`tools/char3ds.py` builds one character from the DAT files alone: its
+meshes, textures, skeleton and motions. A character dump only says which
+files it wears and where it stands.
+
+- **Hiding.** Each mesh's hide byte hides material classes of the others.
+  The Hume of the player-crowd scene comes to 1,864 triangles, exactly
+  what the game drew for him.
+- **Layers.** The motions are layered in order, a later element over an
+  earlier one. Elements whose scale is not 1 are left out: the game
+  poses those bones itself.
+- **Frames.** Each frame holds every bone's local rotation (the motion's
+  times the rest), offset and scale. The pack's frame 13 gives 67 of the
+  Hume's 94 bones as the game posed them. The other 27 are the bones the
+  game poses in code, and their children.
+
+The viewer's `anim.c` plays the idle (idl0, idl1, idl2, 15 frames) in a
+loop. Each frame it blends the keys between two frames, builds the bones'
+matrices parents first, and uploads each batch's bones. ZR brings the
+character in front of the camera.
+
+On a New 3DS, 2026-12-01, the character drew correctly and its idle
+looked right, beside the crowd and the zone at 60 fps.
+
+Textures had been upside down: the image went into the tiles bottom row
+first and v was turned into 1 - v as well. Faces showed it. The
+converters now use D3D's v as it is.

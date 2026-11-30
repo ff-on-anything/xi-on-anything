@@ -228,11 +228,12 @@ def read_os2(data, at):
         da, db = struct.unpack_from('<HH', data, desc + 4 * (nr + i))
         verts.append((v[0:8:2], v[1:8:2], v[8:14:2], v[9:14:2],
                       bone(da), bone(db)))
-    return {'flags': flags, 'mirror': data[base + 4] & 1, 'verts': verts,
+    return {'flags': flags, 'hide': data[base + 3],
+            'mirror': data[base + 4] & 1, 'verts': verts,
             'nr': nr, 'nw': nw, 'cmd': data[cmd:cmd + cmd_len]}
 
 
-def os2_draws(cmd, nverts, interleaved):
+def os2_draws(cmd, nverts, interleaved, classes=False):
     """The command stream's draws: (texture name, triangles), a triangle
     three (vertex, u, v) corners; None if it doesn't parse.
 
@@ -241,8 +242,11 @@ def os2_draws(cmd, nverts, interleaved):
     as a list's, then each of n - 1 corners of 10 bytes (a vertex, u, v)
     makes a triangle with the two before it. `interleaved` reads a
     list's triangle as three such corners instead, to test the layout.
+    With `classes`, each draw also has its material's class: bits 8-11
+    of the material record's word at +0x0c, which a mesh's hide byte
+    hides.
     """
-    draws, tex, at = [], None, 0
+    draws, tex, cls, at = [], None, 0, 0
     while at + 2 <= len(cmd):
         op = struct.unpack_from('<H', cmd, at)[0]
         if op == 0xffff:
@@ -253,6 +257,8 @@ def os2_draws(cmd, nverts, interleaved):
                 tex = cmd[at + 2:at + 18].split(b'\0')[0].decode('latin-1')
                 at += 0x12
             elif kind == 1:
+                word = struct.unpack_from('<I', cmd, at + 2 + 0xc)[0]
+                cls = (word >> 8) & 15
                 at += 0x2e
             else:
                 return None
@@ -292,7 +298,7 @@ def os2_draws(cmd, nverts, interleaved):
             return None
         if any(v >= nverts for t in tris for v, _, _ in t):
             return None
-        draws.append((tex, tris))
+        draws.append((tex, tris, cls) if classes else (tex, tris))
     return draws
 
 
@@ -349,10 +355,11 @@ def file_tris(found):
     return out
 
 
-def check(dump_path, res_path, game):
+def check(dump_path, res_path, game, quiet=False):
     """Each dumped mesh against the os2 chunks holding its first vertices
     and its first triangle record (chars_*.res): equipment variants share
-    their vertices, not their texture coordinates.
+    their vertices, not their texture coordinates. Returns each matched
+    mesh's (file, chunk offset), by its index in the dump.
     """
     import re  # pylint: disable=import-outside-toplevel
     import chars3ds  # pylint: disable=import-outside-toplevel
@@ -368,6 +375,8 @@ def check(dump_path, res_path, game):
         with open(path, 'rb') as f:
             files[path] = f.read()
     good = bad = tri_checked = tri_bad = 0
+    sources = {}
+    say = (lambda *a: None) if quiet else print
     for i, line in enumerate(srcs):
         pat = bytes.fromhex(line.replace(' ', ''))[:32]
         tri = (bytes.fromhex(firsts[i].replace(' ', ''))[:40]
@@ -392,15 +401,17 @@ def check(dump_path, res_path, game):
                 if score < fewest:
                     fewest = score
                     best = (diff, moved, path, name, found['nr'] +
-                            found['nw'], found)
+                            found['nw'], found, at)
         if best is None:
-            print(f'mesh {i}: not in the files given')
+            say(f'mesh {i}: not in the files given')
             continue
-        diff, moved, path, name, n, found = best
+        diff, moved, path, name, n, found, at = best
         bad += diff > 0
         good += diff == 0
+        if not diff:
+            sources[i] = (path, at)
         if diff:
-            print(f'mesh {i} ({name}, {path}): {n} vertices, {diff} differ, '
+            say(f'mesh {i} ({name}, {path}): {n} vertices, {diff} differ, '
                   f'{moved} in position')
             continue
         if not mine:
@@ -409,14 +420,15 @@ def check(dump_path, res_path, game):
         tri_checked += 1
         if theirs - ours:
             tri_bad += 1
-            print(f'mesh {i} ({name}): {len(theirs - ours)} of the game\'s '
+            say(f'mesh {i} ({name}): {len(theirs - ours)} of the game\'s '
                   f'{len(theirs)} triangles not in the file\'s {len(ours)}')
         elif ours - theirs:
-            print(f'mesh {i} ({name}): the file has {len(ours - theirs)} '
+            say(f'mesh {i} ({name}): the file has {len(ours - theirs)} '
                   f'triangles the game did not draw (hidden materials)')
-    print(f'{good} meshes match, {bad} differ')
-    print(f'triangles: {tri_checked - tri_bad} of {tri_checked} meshes have '
+    say(f'{good} meshes match, {bad} differ')
+    say(f'triangles: {tri_checked - tri_bad} of {tri_checked} meshes have '
           f'every triangle the game drew')
+    return sources
 
 
 def check_skeletons(dump_path, res_path, dats):

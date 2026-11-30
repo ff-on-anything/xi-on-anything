@@ -96,7 +96,7 @@ def skin_vertex(vert, uv, mirror, bone0):
         a, b = flip(a, axes & 3), flip(b, (axes >> 2) & 3)
     else:
         ba, bb = bones & 255, (bones >> 8) & 255
-    return (a, b, (uv[0], 1.0 - uv[1]), bone0 + ba, bone0 + bb)
+    return (a, b, (uv[0], uv[1]), bone0 + ba, bone0 + bb)
 
 
 class Batch:

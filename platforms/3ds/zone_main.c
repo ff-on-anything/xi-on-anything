@@ -12,7 +12,8 @@
  * Controls: circle pad moves, C-stick (or ABXY) looks, L and R go down
  * and up, D-pad up and down change speed, D-pad left and right change the
  * far models' distance, SELECT changes the draw distance, ZL turns the
- * characters (chars.c) on and off, START quits. The bottom screen shows
+ * characters (chars.c) on and off, ZR brings the animated character
+ * (anim.c) in front of the camera, START quits. The bottom screen shows
  * the frame's cost.
  */
 #include <3ds.h>
@@ -23,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "anim.h"
 #include "chars.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
@@ -80,6 +82,7 @@ static float g_far = 120.0f, g_lod = 64.0f, g_speed = 8.0f;
 static int g_chars_on = 1;
 static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
+static float g_dt; /* this frame's seconds, for the animated character */
 
 static void *read_all(const char *path, size_t *size, int linear)
 {
@@ -399,6 +402,7 @@ static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
 		g_ctris = 0;
 		if (g_chars_on) {
 			chars_draw(&proj, &view, &g_cdraws, &g_ctris);
+			anim_draw(&proj, &view, g_dt, &g_cdraws, &g_ctris);
 			C3D_FrameSplit(0);
 			C3D_BindProgram(&g_prog);
 			set_attributes();
@@ -422,6 +426,15 @@ static void keys(u32 down)
 		g_lod = fminf(1024.0f, g_lod * 2.0f);
 	if (down & KEY_ZL)
 		g_chars_on = !g_chars_on;
+	if (down & KEY_ZR) {
+		/* the animated character, three units ahead of the camera */
+		float f[3], at[3];
+
+		forward(f);
+		for (int i = 0; i < 3; ++i)
+			at[i] = g_pos[i] + 3.0f * f[i];
+		anim_place(at);
+	}
 }
 
 int main(void)
@@ -460,6 +473,7 @@ int main(void)
 		goto out;
 	}
 	chars_load();
+	anim_load();
 	set_attributes();
 	start_camera();
 
@@ -474,7 +488,8 @@ int main(void)
 		if (down & KEY_START)
 			break;
 		keys(down);
-		move(dt > 0.1f ? 0.1f : dt);
+		g_dt = dt > 0.1f ? 0.1f : dt;
+		move(g_dt);
 
 		u64 t0 = svcGetSystemTick();
 

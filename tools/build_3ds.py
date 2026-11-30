@@ -7,7 +7,7 @@ go to your own console only, never anywhere else.
   py -3.12 tools/build_3ds.py translate      generated/3ds-all
   py -3.12 tools/build_3ds.py bench <caps>   build/3ds/xibench.3dsx
   py -3.12 tools/build_3ds.py bench-pc       build/3ds/replay_pc.exe
-  py -3.12 tools/build_3ds.py zone <pack> [chars]
+  py -3.12 tools/build_3ds.py zone <pack> [chars] [char]
                                              build/3ds/xizone.3dsx
   py -3.12 tools/build_3ds.py deploy <ip>    send it over 3dslink
 
@@ -133,15 +133,17 @@ def bench_pc():
     print(f'built {out}')
 
 
-def zone(pack, chars=None):
+def zone(pack, chars=None, char=None):
     """The zone viewer .3dsx, with its packs in the RomFS.
 
-    pack is from tools/zone3ds.py, chars (if given) from tools/chars3ds.py.
+    pack is from tools/zone3ds.py, chars (if given) from tools/chars3ds.py,
+    char (if given, an animated character) from tools/char3ds.py.
     """
     cc = ARM + 'gcc'
     flags = ARCH + ['-O2', '-g', '-Wall'] + OWN
     objs = compile_all(cc, [('platforms/3ds/zone_main.c', flags),
-                            ('platforms/3ds/chars.c', flags)],
+                            ('platforms/3ds/chars.c', flags),
+                            ('platforms/3ds/anim.c', flags)],
                        os.path.join(OUT, 'obj-zone'))
     elf = os.path.join(OUT, 'xizone.elf')
     run([cc, '-specs=3dsx.specs', '-g'] + ARCH + objs +
@@ -157,6 +159,8 @@ def zone(pack, chars=None):
     shutil.copy(pack, os.path.join(romfs, 'zone.xz3'))
     if chars:
         shutil.copy(chars, os.path.join(romfs, 'chars.xc3'))
+    if char:
+        shutil.copy(char, os.path.join(romfs, 'char.xc3'))
     smdh = os.path.join(OUT, 'xizone.smdh')
     run([os.path.join(TOOLS, 'smdhtool'), '--create', 'XI zone viewer',
          'One FFXI zone, drawn natively', 'xi-on-anything',
@@ -182,7 +186,7 @@ def main():
     elif what == 'bench-pc':
         bench_pc()
     elif what == 'zone' and len(sys.argv) > 2:
-        zone(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
+        zone(*sys.argv[2:5])
     elif what == 'deploy' and len(sys.argv) > 2:
         deploy(sys.argv[2])
     else:
