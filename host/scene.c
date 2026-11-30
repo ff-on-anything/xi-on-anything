@@ -1115,9 +1115,12 @@ typedef struct Mesh {
 		n; /* the resource, its source vertices, vertices built */
 	GfxBuf *vb,
 		*uv; /* the vertices; their texture coordinates (the game's buffer is a dynamic one) */
+	GfxCharVertex *cpu; /* the vertices, kept for the character dump */
+	uint32_t uvmem; /* the texture coordinates in guest memory */
 } Mesh;
 enum { MESH_SLOTS = 4096 };
 static Mesh g_meshes[MESH_SLOTS];
+#include "scene_chars_dump.inc"
 static int
 	g_chars_only; /* FFXI_SCENE_CHARS=1: the characters only (chars_flush) */
 static uint32_t
@@ -1239,7 +1242,12 @@ static GfxBuf *mesh_vb(uint32_t res, uint32_t vbuf, uint32_t total,
 				gfx_buf_destroy(m->vb), gfx_buf_destroy(m->uv);
 			m->vb = gfx_buf_create(total * (uint32_t)sizeof *v);
 			gfx_buf_upload(m->vb, v, total * (uint32_t)sizeof *v);
-			free(v);
+			free(m->cpu);
+			m->cpu = NULL;
+			if (cdump_keep())
+				m->cpu = v, m->uvmem = uvmem;
+			else
+				free(v);
 			m->uv = gfx_buf_create(total * 8);
 			gfx_buf_upload(m->uv, GUEST_PTR(uvmem), total * 8);
 			m->res = res, m->src = src, m->n = total;
@@ -1710,6 +1718,9 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
 					it->palette = palbase,
 					it->state = cur_state,
 					it->mirror = (uint32_t)m, it->tex = tex;
+					cdump_item(vb, ib_iface, idx, n,
+						   it->prim, tex_iface, pal, nb,
+						   (uint32_t)m);
 					if (front)
 						d3d8_world_sampler_front(
 							&it->samp); /* (the texture's part on the worker) */
@@ -1998,6 +2009,7 @@ static int chars_frame_of(GfxCharFrame *fp, const uint32_t vp[6],
 /* this frame's windowed brightness factor per channel (1000be50 on a grey light), 0 when the game isn't windowed */
 static void chars_frame(void)
 {
+	cdump_frame();
 	uint32_t l = g_scratch + 0x180, dev = rd32(FFXI_SCENE_DEV);
 	memset(GUEST_PTR(l), 0, 0x68);
 	wr32(l, 3);

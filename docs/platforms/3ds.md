@@ -278,3 +278,40 @@ The pack's geometry fell from 10.8 MB to 7.5 MB, with both lists.
 
 Verdict: a client written for the 3DS can draw FFXI's zones at full
 speed at a normal view distance.
+
+## Characters
+
+FFXI skins its characters on the CPU, from bone-space vertices with two
+bones each. A 3DS client would skin them in the PICA200's vertex shader.
+
+**Dump.** `host/scene_chars_dump.inc` records one frame of characters.
+- Set `FFXI_CHAR_DUMP=<folder>` with `FFXI_SCENE_CHARS=1`, so the scene
+  renderer takes the character draws.
+- `FFXI_CHAR_DUMP_AFTER` sets the seconds before the frame (default 20).
+- Each draw item is kept with its mesh's vertices, the game's index buffer
+  and texture, and its actor's bone palette.
+
+**Converter.** `tools/chars3ds.py` turns the dump into a pack.
+- It splits the items into batches of at most 20 bones.
+- It makes each mirrored copy as vertices of its own.
+
+**Viewer.** `platforms/3ds/chars.c` uploads each batch's bones as
+uniforms. `chars.v.pica` skins each vertex as A.a + B.b.
+
+**Measured** on the player-crowd scene in Bastok Markets, New 3DS,
+2026-12-01: about 40 characters, 28 distinct poses of about 100 bones
+each.
+
+| | |
+| --- | --- |
+| Frame rate | 47.2 fps (21.2 ms a frame) |
+| CPU | 8.8 ms |
+| GPU | 10.8 ms |
+| Characters | 1,004 draws, 52,236 triangles |
+| Zone in view | 61 draws, 4,198 triangles |
+
+What the numbers show:
+
+- **The CPU's time.** Most of it is issuing the characters' 1,004 draws.
+  An actor makes 18–70 draws but uses about 5.5 textures.
+- **The frame.** It is the CPU's time and the GPU's one after the other.

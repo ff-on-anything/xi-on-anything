@@ -11,8 +11,9 @@
  *
  * Controls: circle pad moves, C-stick (or ABXY) looks, L and R go down
  * and up, D-pad up and down change speed, D-pad left and right change the
- * far models' distance, SELECT changes the draw distance, START quits.
- * The bottom screen shows the frame's cost.
+ * far models' distance, SELECT changes the draw distance, ZL turns the
+ * characters (chars.c) on and off, START quits. The bottom screen shows
+ * the frame's cost.
  */
 #include <3ds.h>
 #include <citro3d.h>
@@ -21,6 +22,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "chars.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
 #define DISPLAY_TRANSFER_FLAGS                                 \
@@ -74,6 +77,8 @@ static int g_u_proj, g_u_view, g_u_uv;
 
 static float g_pos[3], g_yaw, g_pitch, g_up; /* g_up: +1 or -1 on y */
 static float g_far = 120.0f, g_lod = 64.0f, g_speed = 8.0f;
+static int g_chars_on = 1;
+static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
 
 static void *read_all(const char *path, size_t *size, int linear)
 {
@@ -377,6 +382,17 @@ static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
 				++*batches;
 			}
 		}
+		/* the characters, after the zone's opaque pass */
+		if (pass)
+			continue;
+		g_cdraws = 0;
+		g_ctris = 0;
+		if (g_chars_on) {
+			chars_draw(&proj, &view, &g_cdraws, &g_ctris);
+			C3D_BindProgram(&g_prog);
+			set_attributes();
+			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
+		}
 	}
 }
 
@@ -392,6 +408,8 @@ static void keys(u32 down)
 		g_lod = fmaxf(8.0f, g_lod / 2.0f);
 	if (down & KEY_DRIGHT)
 		g_lod = fminf(1024.0f, g_lod * 2.0f);
+	if (down & KEY_ZL)
+		g_chars_on = !g_chars_on;
 }
 
 int main(void)
@@ -410,7 +428,11 @@ int main(void)
 	if (fast)
 		osSetSpeedupEnable(true);
 	romfsInit();
-	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 4);
+	/*
+	 * A crowd's every draw carries up to 60 uniform vectors of bones:
+	 * about 1 KB of commands each, past citro3d's default buffer.
+	 */
+	C3D_Init(4u << 20);
 	target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8,
 					GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
@@ -425,6 +447,7 @@ int main(void)
 		}
 		goto out;
 	}
+	chars_load();
 	set_attributes();
 	start_camera();
 
@@ -460,14 +483,16 @@ int main(void)
 			       "%lu cells, %lu draws, %lu triangles\x1b[K\n"
 			       "draw distance %.0f, far models %.0f\x1b[K\n"
 			       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
-			       "begin %.1f, draw %.1f, end %.1f ms\x1b[K\n",
+			       "begin %.1f, draw %.1f, end %.1f ms\x1b[K\n"
+			       "characters %s: %lu draws, %lu triangles\x1b[K\n",
 			       1000.0f * frames / ms, ms / frames,
 			       C3D_GetProcessingTime(), C3D_GetDrawingTime(),
 			       cells, batches, tris, g_far, g_lod, g_speed,
 			       g_pos[0], g_pos[1], g_pos[2],
 			       part[0] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       part[1] * 1000.0f / SYSCLOCK_ARM11 / frames,
-			       part[2] * 1000.0f / SYSCLOCK_ARM11 / frames);
+			       part[2] * 1000.0f / SYSCLOCK_ARM11 / frames,
+			       g_chars_on ? "on" : "off", g_cdraws, g_ctris);
 			frames = 0;
 			ms = 0.0f;
 			memset(part, 0, sizeof(part));
