@@ -1534,7 +1534,7 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
      * meshes at +0x20, next +4; the CYySkl at +8: Sk2 handle +0xc, palette +0x14). The game's current palette
      * ([0x1045ec20]) is the last actor it posed: in a crowd its animation level of detail skips posing some actors
      * a frame (it draws their skinned buffers from before), and that palette is then another actor's. */
-	uint32_t pal = 0, nb = 0;
+	uint32_t pal = 0, nb = 0, skel = 0;
 	for (uint32_t part = rd32(model + 0x44), k = 0; part && k < 16 && !pal;
 	     part = rd32(part + 4), ++k)
 		for (uint32_t m = rd32(part + 0x20), j = 0; m && j < 256;
@@ -1544,6 +1544,7 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
 					 sk2 = h ? rd32(h) : 0;
 				pal = rd32(part + 0x14),
 				nb = sk2 ? rd16(sk2 + 0x32) : 0;
+				skel = sk2;
 				break;
 			}
 	if (!pal || !nb)
@@ -1729,7 +1730,8 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
 					cdump_item(vb, ib_iface, idx, n,
 						   it->prim, tex_iface, pal, nb,
 						   (uint32_t)m,
-						   envmap || cur_env);
+						   envmap || cur_env, skel,
+						   model);
 					if (front)
 						d3d8_world_sampler_front(
 							&it->samp); /* (the texture's part on the worker) */

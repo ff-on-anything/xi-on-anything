@@ -51,6 +51,134 @@ def img_info(data, at):
     return flag, name, w, h, bits, fourcc, size
 
 
+def read_sk2(data, at):
+    """An sk2 chunk's bones: (parent, flag, rotation, translation).
+
+    The data is a 16-bit word, the bone count, then 30 bytes a bone: its
+    parent, a flag byte, a rotation quaternion (x, y, z, w) and a
+    translation from its parent.
+    """
+    base = at + 16
+    n = struct.unpack_from('<H', data, base + 2)[0]
+    bones = []
+    for k in range(n):
+        p = base + 4 + 30 * k
+        parent, flag = data[p], data[p + 1]
+        bones.append((parent, flag, struct.unpack_from('<4f', data, p + 2),
+                      struct.unpack_from('<3f', data, p + 18)))
+    return bones
+
+
+def read_mo2(data, at):
+    """An mo2 chunk: frames, speed, and each bone's channels by frame.
+
+    The data is a 16-bit word, the element count, the frame count and a
+    float speed, then 84 bytes an element: its bone, then for the
+    rotation (x, y, z, w), the translation (x, y, z) and the scale
+    (x, y, z), each channel's key index and then the channels' defaults.
+    A key index counts floats from 10 bytes into the data, where a
+    channel's values follow one a frame; 0 or bit 31 set means none, and
+    the default holds.
+    """
+    base = at + 16
+    _, n, frames = struct.unpack_from('<3H', data, base)
+    speed = struct.unpack_from('<f', data, base + 6)[0]
+    bones = {}
+    for e in range(n):
+        p = base + 10 + 84 * e
+        words = struct.unpack_from('<21I', data, p)
+        floats = struct.unpack_from('<21f', data, p)
+
+        def channels(first, count, words=words, floats=floats):
+            out = []
+            for c in range(count):
+                idx, default = words[first + c], floats[first + count + c]
+                if idx & 0x80000000 or idx == 0:
+                    out.append([default] * frames)
+                else:
+                    out.append(list(struct.unpack_from(
+                        f'<{frames}f', data, base + 10 + 4 * idx)))
+            return out
+        bones[words[0]] = (channels(1, 4), channels(9, 3), channels(15, 3))
+    return {'frames': frames, 'speed': speed, 'bones': bones}
+
+
+def quat_rows(q):
+    """A quaternion (x, y, z, w) as a D3D row-major 3x3 (row vectors)."""
+    x, y, z, w = q
+    return [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
+            2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+            2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)]
+
+
+def quat_mul(a, b):
+    """a times b, quaternions (x, y, z, w)."""
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+def pose(bones, motions, frame, root, order):
+    """Every bone's world matrix (D3D row-major): its rest transform with
+    the motions' channels at a frame, parents first, from a root matrix.
+
+    `order` is how a motion's rotation and the bone's rest rotation
+    combine: 'motion*rest' or 'rest*motion'.
+    """
+    out = []
+    for k, (parent, _, rest_q, rest_t) in enumerate(bones):
+        q, t, s = rest_q, rest_t, (1.0, 1.0, 1.0)
+        for m in motions:
+            ch = m['bones'].get(k)
+            if not ch:
+                continue
+            f = min(frame, m['frames'] - 1)
+            mq = tuple(c[f] for c in ch[0])
+            q = quat_mul(mq, rest_q) if order == 'motion*rest' else \
+                quat_mul(rest_q, mq)
+            t = tuple(rest_t[i] + ch[1][i][f] for i in range(3))
+            s = tuple(c[f] for c in ch[2])
+        r = quat_rows(q)
+        local = [r[0] * s[0], r[1] * s[0], r[2] * s[0], 0.0,
+                 r[3] * s[1], r[4] * s[1], r[5] * s[1], 0.0,
+                 r[6] * s[2], r[7] * s[2], r[8] * s[2], 0.0,
+                 t[0], t[1], t[2], 1.0]
+        out.append(mat_mul(local, out[parent] if k else root))
+    return out
+
+
+def mat_inverse_rigid(m):
+    """The inverse of a D3D row-major rotation and translation matrix."""
+    r = [[m[4 * i + j] for j in range(3)] for i in range(3)]
+    t = m[12:15]
+    rt = [[r[j][i] for j in range(3)] for i in range(3)]
+    ti = [-sum(t[k] * rt[k][j] for k in range(3)) for j in range(3)]
+    return [rt[0][0], rt[0][1], rt[0][2], 0.0, rt[1][0], rt[1][1], rt[1][2],
+            0.0, rt[2][0], rt[2][1], rt[2][2], 0.0, ti[0], ti[1], ti[2], 1.0]
+
+
+def mat_mul(a, b):
+    """a times b, D3D row-major (a first)."""
+    return [sum(a[4 * i + k] * b[4 * k + j] for k in range(4))
+            for i in range(4) for j in range(4)]
+
+
+def check_skeleton(bones, palette):
+    """How far each bone's offset from its parent, as the game posed it,
+    is from the skeleton's: the largest difference."""
+    worst = 0.0
+    for k, (parent, _, _, trans) in enumerate(bones):
+        if k == 0:
+            continue
+        local = mat_mul(palette[k], mat_inverse_rigid(palette[parent]))
+        worst = max(worst, max(abs(local[12 + i] - trans[i])
+                               for i in range(3)))
+    return worst
+
+
 def os2_section(data, base, at):
     """An os2 header's (offset, length) pair at `at`, in bytes from base."""
     off, words = struct.unpack_from('<IH', data, base + at)
@@ -291,6 +419,38 @@ def check(dump_path, res_path, game):
           f'every triangle the game drew')
 
 
+def check_skeletons(dump_path, res_path, dats):
+    """Each dumped actor's palette against the sk2 chunk of its skeleton."""
+    import re  # pylint: disable=import-outside-toplevel
+    import chars3ds  # pylint: disable=import-outside-toplevel
+    with open(dump_path, 'rb') as f:
+        palette = chars3ds.read_dump(f.read())[5]
+    with open(res_path, encoding='utf-8') as f:
+        lines = f.read().splitlines()
+    skels = []
+    for path in dats:
+        with open(path, 'rb') as f:
+            data = f.read()
+        for at, name, typ, _ in chunks(data):
+            if typ == 0x29:
+                skels.append((path, name, data[at + 16:at + 16 + 44],
+                              read_sk2(data, at)))
+    for i, line in enumerate(lines):
+        m = re.match(r'actor (\d+) bone (\d+) bones (\d+)', line)
+        if not m or i + 1 >= len(lines):
+            continue
+        bone0, nb = int(m.group(2)), int(m.group(3))
+        raw = bytes.fromhex(''.join(lines[i + 1].split()[2:]))[0x70:0x70 + 44]
+        for path, name, head, bones in skels:
+            if head == raw and len(bones) == nb:
+                worst = check_skeleton(bones, palette[bone0:bone0 + nb])
+                print(f'actor {m.group(1)}: {nb} bones, sk2 {name!r} of '
+                      f'{path}: offsets within {worst:.4f}')
+                break
+        else:
+            print(f'actor {m.group(1)}: no sk2 chunk given has its bones')
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__.split('\n', maxsplit=1)[0])
@@ -301,9 +461,16 @@ def main():
     p.add_argument('dump', help='chars_*.xicd (host/scene_chars_dump.inc)')
     p.add_argument('res', help='its chars_*.res')
     p.add_argument('dats', nargs='+', help='the DAT files to look in')
+    p = sub.add_parser('skeletons', help='dumped palettes against sk2')
+    p.add_argument('dump', help='chars_*.xicd')
+    p.add_argument('res', help='its chars_*.res')
+    p.add_argument('dats', nargs='+', help='the DAT files to look in')
     a = ap.parse_args()
     if a.what == 'check':
         check(a.dump, a.res, a.dats)
+        return
+    if a.what == 'skeletons':
+        check_skeletons(a.dump, a.res, a.dats)
         return
     with open(a.dat, 'rb') as f:
         data = f.read()

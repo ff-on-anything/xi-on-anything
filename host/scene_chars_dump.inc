@@ -34,6 +34,9 @@ static struct {
 	uint32_t nbones, cap_bones, last_pal, last_base, last_nb;
 	uint32_t *ids; /* meshes (Mesh index), index buffers, textures */
 	uint32_t nids, cap_ids;
+	/* each actor: first bone, bones, skeleton (sk2), model */
+	uint32_t (*actor)[4];
+	uint32_t nactor, cap_actor;
 } g_cd;
 
 static void cdump_init(void)
@@ -65,7 +68,8 @@ static int cdump_keep(void)
  */
 static void cdump_item(GfxBuf *vb, uint32_t ib_iface, uint32_t first,
 		       uint32_t count, uint32_t prim, uint32_t tex_iface,
-		       uint32_t pal, uint32_t nb, uint32_t mirror, int env)
+		       uint32_t pal, uint32_t nb, uint32_t mirror, int env,
+		       uint32_t skel, uint32_t model)
 {
 	struct cdump_item it;
 	uint32_t mesh = MESH_SLOTS;
@@ -89,6 +93,17 @@ static void cdump_item(GfxBuf *vb, uint32_t ib_iface, uint32_t first,
 		g_cd.last_base = g_cd.nbones;
 		g_cd.last_pal = pal;
 		g_cd.last_nb = nb;
+		if (g_cd.nactor == g_cd.cap_actor) {
+			g_cd.cap_actor = g_cd.cap_actor ? g_cd.cap_actor * 2 :
+							  64;
+			g_cd.actor =
+				realloc(g_cd.actor,
+					g_cd.cap_actor * sizeof(*g_cd.actor));
+		}
+		g_cd.actor[g_cd.nactor][0] = g_cd.nbones;
+		g_cd.actor[g_cd.nactor][1] = nb;
+		g_cd.actor[g_cd.nactor][2] = skel;
+		g_cd.actor[g_cd.nactor++][3] = model;
 		g_cd.nbones += nb;
 	}
 	it = (struct cdump_item){ mesh,		  ib_iface, first,
@@ -254,6 +269,15 @@ static void cdump_resources(uint32_t nmesh)
 		cdump_hex(f, "src", m->src, 0x40);
 		cdump_hex(f, "tri", cdump_first_tri(rd32(m->res + 0x36)), 0x28);
 	}
+	for (uint32_t i = 0; i < g_cd.nactor; ++i) {
+		const uint32_t *a = g_cd.actor[i];
+
+		fprintf(f,
+			"actor %u bone %u bones %u skeleton %08x model %08x\n",
+			i, a[0], a[1], a[2], a[3]);
+		if (a[2])
+			cdump_hex(f, "skel", a[2] - 0x40, 0x140);
+	}
 	fclose(f);
 }
 
@@ -273,6 +297,7 @@ static void cdump_frame(void)
 		g_cd.taking = 1;
 		g_cd.nitem = 0;
 		g_cd.nbones = 0;
+		g_cd.nactor = 0;
 		g_cd.last_pal = 0;
 	}
 }

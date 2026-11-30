@@ -342,3 +342,27 @@ them, have no index buffer of the game's. They are drawn by another path
 of the game that the scene renderer doesn't take. The dump only measures
 the cost, from one posed frame. A real client would read the game's model
 files: every mesh, and the animations as well.
+
+## Reading the game's model files
+
+A real client reads its characters from the game's DAT files, not from a
+dump of the PC game. `tools/xidat.py` reads them, and checks each part
+against a dump of the player-crowd scene.
+
+| Chunk | Type | What `xidat.py` reads | Checked against the game |
+| --- | --- | --- | --- |
+| os2 (mesh) | 0x2a | Vertices with their bones and mirrors; the triangles with their texture coordinates | All 82 meshes: every vertex, and every triangle drawn |
+| img (texture) | 0x20 | The name the meshes use, the size, DXT3 texels | — |
+| sk2 (skeleton) | 0x29 | Each bone's parent, rest rotation and offset | Bone offsets as the game posed them, for every race in the scene |
+| mo2 (motion) | 0x2b | Each bone's rotation, translation and scale, by frame | A Hume's posed bones, from its idle motions at the dumped frame |
+
+A bone's local rotation is the motion's quaternion times the rest
+rotation. Its offset from its parent is the rest translation plus the
+motion's. A Galka's bones also carry a size scale of 0.96.
+
+Of the Hume's 27 posed bones, the game's idle motions (idl0, btl1,
+btl2) at frame 13 give 24 within 0.001. The other 3 are posed by the
+game's code, not a motion: the head and the like.
+
+Equipment variants share a mesh's vertices but not its triangles. So a
+mesh's file is found by its vertices and its first triangle together.
