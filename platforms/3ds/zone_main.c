@@ -4,12 +4,15 @@
  * client written for the 3DS draw FFXI's zones fast enough.
  *
  * The pack is read whole into linear memory, where the GPU draws its
- * vertices in place. It comes from sdmc:/3ds/xizone/zone.xz3 if there is
- * one, else from the RomFS.
+ * vertices and indices in place. It comes from sdmc:/3ds/xizone/zone.xz3
+ * if there is one, else from the RomFS. Each batch's 16-bit positions and
+ * texture coordinates are scaled back by uniforms. A cell past the far
+ * distance draws its far models.
  *
  * Controls: circle pad moves, C-stick (or ABXY) looks, L and R go down
- * and up, D-pad up and down change speed, SELECT changes the draw
- * distance, START quits. The bottom screen shows the frame's cost.
+ * and up, D-pad up and down change speed, D-pad left and right change the
+ * far models' distance, SELECT changes the draw distance, START quits.
+ * The bottom screen shows the frame's cost.
  */
 #include <3ds.h>
 #include <citro3d.h>
@@ -26,8 +29,12 @@
 	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |        \
 	 GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |        \
 	 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
-#define VERTEX 24 /* float x, y, z, u, v, then RGBA bytes */
-#define DRAW_MAX 65535u /* vertices in one draw */
+/*
+ * 16-bit x, y, z and an unused fourth, 16-bit u, v, then RGBA bytes. The
+ * attributes fill the stride exactly: the PICA200 finds each one from the
+ * sizes of those before it.
+ */
+#define VERTEX 16
 
 u32 __ctru_heap_size = 12u << 20;
 u32 __ctru_linear_heap_size = 48u << 20;
@@ -35,20 +42,21 @@ u32 __ctru_linear_heap_size = 48u << 20;
 struct pack_head {
 	char magic[8];
 	float cam[3], fwd[3], up[3];
-	u32 ntex, ncell, nbatch, vbytes, tex_start, vert_start;
+	u32 ntex, ncell, nbatch, tex_start, geo_start, geo_bytes;
 };
 
 struct pack_tex {
-	u32 format, width, height, offset, bytes;
+	u32 format, width, height, levels, offset, bytes;
 };
 
 struct pack_cell {
 	float lo[3], hi[3];
-	u32 first, count;
+	u32 near_first, near_count, far_first, far_count;
 };
 
 struct pack_batch {
-	u32 tex, flags, verts, offset;
+	u32 tex, flags, verts, indices, voff, ioff;
+	float org[3], scale, uvs[2], uvo[2];
 };
 
 enum { B_ATEST = 1, B_BLEND = 2, B_CLAMP = 4 };
@@ -62,10 +70,10 @@ static C3D_Tex *g_tex;
 
 static DVLB_s *g_dvlb;
 static shaderProgram_s g_prog;
-static int g_u_proj, g_u_view;
+static int g_u_proj, g_u_view, g_u_uv;
 
 static float g_pos[3], g_yaw, g_pitch, g_up; /* g_up: +1 or -1 on y */
-static float g_far = 120.0f, g_speed = 8.0f;
+static float g_far = 120.0f, g_lod = 64.0f, g_speed = 8.0f;
 
 static void *read_all(const char *path, size_t *size, int linear)
 {
@@ -91,6 +99,30 @@ static void *read_all(const char *path, size_t *size, int linear)
 	return p;
 }
 
+static void load_texture(u32 i)
+{
+	const struct pack_tex *t = &g_tex_table[i];
+	GPU_TEXCOLOR fmt = t->format ? GPU_RGBA4 : GPU_RGB565;
+	C3D_Tex *tex = &g_tex[i];
+	bool ok;
+
+	if (t->levels > 1)
+		ok = C3D_TexInitMipmap(tex, t->width, t->height, fmt);
+	else
+		ok = C3D_TexInit(tex, t->width, t->height, fmt);
+	if (!ok)
+		return;
+	u32 room = C3D_TexCalcTotalSize(tex->size, tex->maxLevel);
+
+	memcpy(tex->data, g_pack + g_head->tex_start + t->offset,
+	       t->bytes < room ? t->bytes : room);
+	C3D_TexFlush(tex);
+	C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+	if (t->levels > 1)
+		C3D_TexSetFilterMipmap(tex, GPU_LINEAR);
+	C3D_TexSetWrap(tex, GPU_REPEAT, GPU_REPEAT);
+}
+
 static int load_pack(void)
 {
 	size_t size = 0;
@@ -103,26 +135,16 @@ static int load_pack(void)
 		return 0;
 	}
 	g_head = (const struct pack_head *)g_pack;
-	if (memcmp(g_head->magic, "XZ3P0001", 8)) {
-		printf("not a zone pack\n");
+	if (memcmp(g_head->magic, "XZ3P0002", 8)) {
+		printf("not a zone pack (XZ3P0002)\n");
 		return 0;
 	}
 	g_tex_table = (const struct pack_tex *)(g_head + 1);
 	g_cells = (const struct pack_cell *)(g_tex_table + g_head->ntex);
 	g_batches = (const struct pack_batch *)(g_cells + g_head->ncell);
 	g_tex = calloc(g_head->ntex, sizeof(*g_tex));
-	for (u32 i = 0; i < g_head->ntex; ++i) {
-		const struct pack_tex *t = &g_tex_table[i];
-		GPU_TEXCOLOR fmt = t->format ? GPU_RGBA4 : GPU_RGB565;
-
-		if (!C3D_TexInit(&g_tex[i], t->width, t->height, fmt))
-			continue;
-		memcpy(g_tex[i].data, g_pack + g_head->tex_start + t->offset,
-		       t->bytes);
-		C3D_TexFlush(&g_tex[i]);
-		C3D_TexSetFilter(&g_tex[i], GPU_LINEAR, GPU_LINEAR);
-		C3D_TexSetWrap(&g_tex[i], GPU_REPEAT, GPU_REPEAT);
-	}
+	for (u32 i = 0; i < g_head->ntex; ++i)
+		load_texture(i);
 	printf("zone: %lu cells, %lu batches, %lu textures, %lu KB\n",
 	       g_head->ncell, g_head->nbatch, g_head->ntex,
 	       (unsigned long)(size >> 10));
@@ -144,6 +166,7 @@ static int load_shader(void)
 						    "projection");
 	g_u_view = shaderInstanceGetUniformLocation(g_prog.vertexShader,
 						    "modelView");
+	g_u_uv = shaderInstanceGetUniformLocation(g_prog.vertexShader, "uvxf");
 	return 1;
 }
 
@@ -152,8 +175,8 @@ static void set_attributes(void)
 	C3D_AttrInfo *a = C3D_GetAttrInfo();
 
 	AttrInfo_Init(a);
-	AttrInfo_AddLoader(a, 0, GPU_FLOAT, 3);
-	AttrInfo_AddLoader(a, 1, GPU_FLOAT, 2);
+	AttrInfo_AddLoader(a, 0, GPU_SHORT, 4);
+	AttrInfo_AddLoader(a, 1, GPU_SHORT, 2);
 	AttrInfo_AddLoader(a, 2, GPU_UNSIGNED_BYTE, 4);
 }
 
@@ -234,7 +257,7 @@ static void move(float dt)
 /* a cell's box against the frustum, in clip space; 1 if it may be seen */
 static int visible(const C3D_Mtx *vp, const struct pack_cell *c)
 {
-	int out[6] = { 0 };
+	int out[5] = { 0 };
 
 	for (int k = 0; k < 8; ++k) {
 		C3D_FVec p = FVec4_New(k & 1 ? c->hi[0] : c->lo[0],
@@ -267,29 +290,46 @@ static float box_distance(const struct pack_cell *c)
 	return sqrtf(d2);
 }
 
-static void draw_batch(const struct pack_batch *b, u32 *tris)
+static void draw_batch(const struct pack_batch *b, const C3D_Mtx *view,
+		       u32 *tris)
 {
 	C3D_BufInfo *buf = C3D_GetBufInfo();
-	const u8 *v = g_pack + g_head->vert_start + b->offset;
+	const u8 *geo = g_pack + g_head->geo_start;
 	int textured = b->tex < g_head->ntex && g_tex[b->tex].data;
+	GPU_TEXTURE_WRAP_PARAM wrap = b->flags & B_CLAMP ? GPU_CLAMP_TO_EDGE :
+							   GPU_REPEAT;
+	C3D_Mtx mv = *view;
 
+	Mtx_Translate(&mv, b->org[0], b->org[1], b->org[2], true);
+	Mtx_Scale(&mv, b->scale, b->scale, b->scale);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, &mv);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_uv, b->uvs[0], b->uvs[1],
+		      b->uvo[0], b->uvo[1]);
 	if (textured) {
 		C3D_TexBind(0, &g_tex[b->tex]);
-		C3D_TexSetWrap(
-			&g_tex[b->tex],
-			b->flags & B_CLAMP ? GPU_CLAMP_TO_EDGE : GPU_REPEAT,
-			b->flags & B_CLAMP ? GPU_CLAMP_TO_EDGE : GPU_REPEAT);
+		C3D_TexSetWrap(&g_tex[b->tex], wrap, wrap);
 	}
 	set_combiner(textured);
 	C3D_AlphaTest(b->flags & B_ATEST ? true : false, GPU_GREATER, 0x60);
-	for (u32 at = 0; at < b->verts; at += DRAW_MAX) {
-		u32 n = b->verts - at < DRAW_MAX ? b->verts - at : DRAW_MAX;
+	BufInfo_Init(buf);
+	BufInfo_Add(buf, geo + b->voff, VERTEX, 3, 0x210);
+	C3D_DrawElements(GPU_TRIANGLES, b->indices, C3D_UNSIGNED_SHORT,
+			 geo + b->ioff);
+	*tris += b->indices / 3;
+}
 
-		BufInfo_Init(buf);
-		BufInfo_Add(buf, v + (size_t)at * VERTEX, VERTEX, 3, 0x210);
-		C3D_DrawArrays(GPU_TRIANGLES, 0, n);
+static void set_pass(int blended)
+{
+	if (blended) {
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
+			       GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA,
+			       GPU_ONE_MINUS_SRC_ALPHA);
+	} else {
+		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
+			       GPU_ONE, GPU_ZERO);
 	}
-	*tris += b->verts / 3;
 }
 
 static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
@@ -311,38 +351,47 @@ static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
 	C3D_RenderTargetClear(target, C3D_CLEAR_ALL, CLEAR_COLOR, 0);
 	C3D_FrameDrawOn(target);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, &view);
 	C3D_CullFace(GPU_CULL_NONE);
 
-	*cells = *batches = *tris = 0;
+	*cells = 0;
+	*batches = 0;
+	*tris = 0;
 	for (int pass = 0; pass < 2; ++pass) {
-		if (pass) {
-			C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
-			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
-				       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
-				       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-		} else {
-			C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE,
-				       GPU_ZERO, GPU_ONE, GPU_ZERO);
-		}
+		set_pass(pass);
 		for (u32 i = 0; i < g_head->ncell; ++i) {
 			const struct pack_cell *c = &g_cells[i];
+			float d = box_distance(c);
+			u32 first = d > g_lod ? c->far_first : c->near_first;
+			u32 count = d > g_lod ? c->far_count : c->near_count;
 
-			if (box_distance(c) > g_far || !visible(&vp, c))
+			if (d > g_far || !visible(&vp, c))
 				continue;
 			*cells += !pass;
-			for (u32 k = 0; k < c->count; ++k) {
+			for (u32 k = 0; k < count; ++k) {
 				const struct pack_batch *b =
-					&g_batches[c->first + k];
+					&g_batches[first + k];
 
 				if (!(b->flags & B_BLEND) != !pass)
 					continue;
-				draw_batch(b, tris);
+				draw_batch(b, &view, tris);
 				++*batches;
 			}
 		}
 	}
+}
+
+static void keys(u32 down)
+{
+	if (down & KEY_SELECT)
+		g_far = g_far >= 240.0f ? 60.0f : g_far * 2.0f;
+	if (down & KEY_DUP)
+		g_speed *= 2.0f;
+	if (down & KEY_DDOWN)
+		g_speed = fmaxf(1.0f, g_speed / 2.0f);
+	if (down & KEY_DLEFT)
+		g_lod = fmaxf(8.0f, g_lod / 2.0f);
+	if (down & KEY_DRIGHT)
+		g_lod = fminf(1024.0f, g_lod * 2.0f);
 }
 
 int main(void)
@@ -352,6 +401,8 @@ int main(void)
 	u64 last = osGetTime();
 	u32 frames = 0, cells = 0, batches = 0, tris = 0;
 	float ms = 0.0f;
+	/* ticks spent waiting to begin a frame, drawing it and ending it */
+	u64 part[3] = { 0 };
 
 	gfxInitDefault();
 	consoleInit(GFX_BOTTOM, NULL);
@@ -387,31 +438,39 @@ int main(void)
 		down = hidKeysDown();
 		if (down & KEY_START)
 			break;
-		if (down & KEY_SELECT)
-			g_far = g_far >= 240.0f ? 60.0f : g_far * 2.0f;
-		if (down & KEY_DUP)
-			g_speed *= 2.0f;
-		if (down & KEY_DDOWN)
-			g_speed = fmaxf(1.0f, g_speed / 2.0f);
+		keys(down);
 		move(dt > 0.1f ? 0.1f : dt);
 
-		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-		render(target, &cells, &batches, &tris);
-		C3D_FrameEnd(0);
+		u64 t0 = svcGetSystemTick();
 
+		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+		u64 t1 = svcGetSystemTick();
+
+		render(target, &cells, &batches, &tris);
+		u64 t2 = svcGetSystemTick();
+
+		C3D_FrameEnd(0);
+		part[0] += t1 - t0;
+		part[1] += t2 - t1;
+		part[2] += svcGetSystemTick() - t2;
 		ms += dt * 1000.0f;
 		if (++frames == 30) {
 			printf("\x1b[2;0H%5.1f fps  %5.1f ms a frame\x1b[K\n"
 			       "CPU %5.1f ms  GPU %5.1f ms\x1b[K\n"
 			       "%lu cells, %lu draws, %lu triangles\x1b[K\n"
-			       "draw distance %.0f, speed %.0f\x1b[K\n"
-			       "at %.1f %.1f %.1f\x1b[K\n",
+			       "draw distance %.0f, far models %.0f\x1b[K\n"
+			       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
+			       "begin %.1f, draw %.1f, end %.1f ms\x1b[K\n",
 			       1000.0f * frames / ms, ms / frames,
 			       C3D_GetProcessingTime(), C3D_GetDrawingTime(),
-			       cells, batches, tris, g_far, g_speed, g_pos[0],
-			       g_pos[1], g_pos[2]);
+			       cells, batches, tris, g_far, g_lod, g_speed,
+			       g_pos[0], g_pos[1], g_pos[2],
+			       part[0] * 1000.0f / SYSCLOCK_ARM11 / frames,
+			       part[1] * 1000.0f / SYSCLOCK_ARM11 / frames,
+			       part[2] * 1000.0f / SYSCLOCK_ARM11 / frames);
 			frames = 0;
 			ms = 0.0f;
+			memset(part, 0, sizeof(part));
 		}
 	}
 out:

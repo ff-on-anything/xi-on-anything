@@ -3,20 +3,23 @@
  * (tools/zone3ds.py). Set FFXI_ZONE_DUMP to a folder. Once a zone's
  * instances have stayed the same for ten seconds, one file is written for
  * it: the view, every instance of both slots with its world matrix and
- * flags, the vertex buffers of their nearest models (FVF 0x152: 36-byte
- * vertices) and each texture's first level of 128 texels or less.
+ * flags, the vertex buffers of its nearest and its farthest model (FVF
+ * 0x152: 36-byte vertices), and each texture's largest level that holds
+ * its texels in memory, up to 256 wide and tall.
  *
  * It reads the zone manager (CTsZoneMap) with scene.c's layout, but
  * needs no address for the build: the manager is found once in the
  * game's data, as the object whose vtable is the manager's.
  *
  * zone_<key>.xizd, little-endian 32-bit words unless said:
- *   "XIZD0001", view[16] (floats), the counts of instances, vertex
+ *   "XIZD0002", view[16] (floats), the counts of instances, vertex
  *   buffers and textures, then
  *   each texture: D3D format, width, height, bytes, the bytes
  *   each vertex buffer: bytes, the bytes
- *   each instance: world[16] (floats), flags, submeshes, then
- *     each submesh: vb, tex (~0 for none), prim (D3D), count, flags
+ *   each instance: world[16] (floats), flags, the near model's
+ *   submeshes, the far model's (0 when it has only one model), then
+ *     each submesh, near first: vb, tex (~0 for none), prim (D3D), count,
+ *     flags
  * Instance flags: 1 alpha test, 2 clamped, 4 mirrored, 8 translucent.
  * Submesh flags: 1 blended, 2 two-sided.
  */
@@ -29,7 +32,7 @@
 #include "gwin.h"
 #include "runtime.h"
 
-#define DUMP_MAX_TEX 128u
+#define DUMP_MAX_TEX 256u
 #define SETTLE_FRAMES 600u
 #define PRIM_LIST 4u
 #define PRIM_STRIP 5u
@@ -75,7 +78,7 @@ struct dump_sub {
 
 struct dump_inst {
 	float world[16];
-	uint32_t flags, first, nsub;
+	uint32_t flags, first, nnear, nfar;
 };
 
 static struct {
@@ -190,22 +193,17 @@ static uint32_t dump_vb(uint32_t sb, uint32_t prim, uint32_t count)
 	return vb;
 }
 
-static void dump_model(uint32_t inst, uint32_t model)
+/* a model's submeshes, added to the list: how many */
+static uint32_t dump_model(uint32_t model)
 {
-	struct dump_inst d;
 	uint32_t prim = rd32(model + MODEL_PRIM);
 	uint32_t ngroups = rd32(model + MODEL_NGROUPS);
 	uint32_t groups = rd32(model + MODEL_GROUPS);
-	uint32_t mode = rd16(inst + INST_MODE);
+	uint32_t first = g_dump.nsub;
 
 	if (rd32(model + MODEL_KIND) == 2 || !groups || ngroups > 64 ||
 	    (prim != PRIM_LIST && prim != PRIM_STRIP))
-		return;
-	read_mat(d.world, inst + INST_WORLD);
-	d.flags = (mode == 1 ? 1u : 0u) | (mode == 2 ? 2u : 0u) |
-		  (rd16(inst + INST_MIRRORED) ? 4u : 0u) |
-		  (rd8(inst + INST_DEFERRED) ? 8u : 0u);
-	d.first = g_dump.nsub;
+		return 0;
 	for (uint32_t gi = 0; gi < ngroups; ++gi) {
 		uint32_t g = groups + gi * 0x24, nsub = rd32(g);
 		uint32_t subs = rd32(g + 4);
@@ -228,9 +226,32 @@ static void dump_model(uint32_t inst, uint32_t model)
 			dump_sub_add(&s);
 		}
 	}
-	d.nsub = g_dump.nsub - d.first;
-	if (d.nsub)
+	return g_dump.nsub - first;
+}
+
+static void dump_instance(uint32_t inst)
+{
+	struct dump_inst d;
+	uint32_t mode = rd16(inst + INST_MODE);
+	uint32_t near = rd32(inst + INST_NEAR), far = rd32(inst + INST_FAR);
+
+	if (!near)
+		near = rd32(inst + INST_MID);
+	if (!near)
+		near = far;
+	if (!near)
+		return;
+	read_mat(d.world, inst + INST_WORLD);
+	d.flags = (mode == 1 ? 1u : 0u) | (mode == 2 ? 2u : 0u) |
+		  (rd16(inst + INST_MIRRORED) ? 4u : 0u) |
+		  (rd8(inst + INST_DEFERRED) ? 8u : 0u);
+	d.first = g_dump.nsub;
+	d.nnear = dump_model(near);
+	d.nfar = far && far != near ? dump_model(far) : 0;
+	if (d.nnear)
 		dump_inst_add(&d);
+	else
+		g_dump.nsub = d.first;
 }
 
 static void dump_gather(uint32_t mgr)
@@ -246,17 +267,10 @@ static void dump_gather(uint32_t mgr)
 		if (!state || state == 3 || !arr || count > 65536)
 			continue;
 		for (uint32_t k = 0; k < count; ++k) {
-			uint32_t inst = arr + k * INST_SIZE, model;
+			uint32_t inst = arr + k * INST_SIZE;
 
-			if (rd32(inst + INST_STATE) == 1)
-				continue;
-			model = rd32(inst + INST_NEAR);
-			if (!model)
-				model = rd32(inst + INST_MID);
-			if (!model)
-				model = rd32(inst + INST_FAR);
-			if (model)
-				dump_model(inst, model);
+			if (rd32(inst + INST_STATE) != 1)
+				dump_instance(inst);
 		}
 	}
 }
@@ -291,7 +305,7 @@ static void dump_write(uint32_t mgr)
 		return;
 	}
 	read_mat(view, mgr + MGR_VIEW);
-	fwrite("XIZD0001", 8, 1, f);
+	fwrite("XIZD0002", 8, 1, f);
 	fwrite(view, sizeof(view), 1, f);
 	fwrite(&g_dump.ninst, 4, 1, f);
 	fwrite(&nvb, 4, 1, f);
@@ -315,9 +329,10 @@ static void dump_write(uint32_t mgr)
 
 		fwrite(d->world, sizeof(d->world), 1, f);
 		fwrite(&d->flags, 4, 1, f);
-		fwrite(&d->nsub, 4, 1, f);
-		fwrite(&g_dump.sub[d->first], sizeof(struct dump_sub), d->nsub,
-		       f);
+		fwrite(&d->nnear, 4, 1, f);
+		fwrite(&d->nfar, 4, 1, f);
+		fwrite(&g_dump.sub[d->first], sizeof(struct dump_sub),
+		       d->nnear + d->nfar, f);
 	}
 	fclose(f);
 	rt_log("[recomp] zone dump: %s: %u instances, %u submeshes, %u vertex buffers, %u textures\n",

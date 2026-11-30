@@ -248,8 +248,33 @@ zone in view:
 | Drawn | 98,721 triangles in 840 draws |
 
 **What it shows.** The GPU is the limit, at about 2.5 million triangles a
-second, and the CPU has room to spare. The next steps for the renderer:
-- shared, indexed vertices
-- mipmaps
-- 16-bit vertex data
-- the game's far models for distant cells
+second, and the CPU has room to spare.
+
+**The renderer since.** Four changes to the pack and the viewer:
+- shared vertices, drawn with 16-bit indices
+- 16-byte vertices: 16-bit positions and texture coordinates, scaled back
+  per batch by uniforms
+- mipmaps down to 8x8, the top level capped at 256
+- the game's far models for cells past the far distance (this zone saves
+  little: 128,000 far triangles against 153,000 near)
+
+The pack's geometry fell from 10.8 MB to 7.5 MB, with both lists.
+
+**Measured again**, on the same console and zone:
+
+| View | Frame rate | CPU | GPU | Triangles |
+| --- | --- | --- | --- | --- |
+| Draw distance 240, most of the zone | 21.2 fps | 8.0 ms | 13.5 ms | 85,960 |
+| Draw distance 120, near the street | 59.8 fps (vsync) | 2.5 ms | 5.0 ms | 29,657 |
+
+- **Vertices.** The GPU's time on most of the zone fell from 39 ms to
+  13.5 ms.
+- **Pixels.** With most of the zone in view, the frame still took 47 ms.
+  Looking up at the sky with the same triangles in range, it took 21 ms.
+  So filling and texturing the screen is what is left at long range, and
+  `C3D_GetDrawingTime` does not count it.
+- **A normal view.** At a draw distance of 120, Bastok Markets holds the
+  3DS's 60 fps with two-thirds of the frame to spare.
+
+Verdict: a client written for the 3DS can draw FFXI's zones at full
+speed at a normal view distance.

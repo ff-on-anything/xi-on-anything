@@ -1,37 +1,42 @@
-"""Converts a zone dump (host/scene_dump.inc) into a pack for the 3DS viewer.
+"""Converts a zone dump (host/zone_dump.c) into a pack for the 3DS viewer.
 
   py -3.12 tools/zone3ds.py <zone_XXXXXXXX.xizd> <out.xz3> [--cell 32]
 
 The pack is what platforms/3ds/zone_main.c draws. It holds:
-  - textures, decoded from D3D formats and tiled for the PICA200
-    (RGB565, or RGBA4 when a texture has alpha)
-  - the zone's triangles in world space, grouped into square cells on
-    the ground plane and, within a cell, into batches of one texture and
-    material
+  - textures, decoded from D3D formats, with mip levels, tiled for the
+    PICA200 (RGB565, or RGBA4 when a texture has alpha)
+  - the zone's triangles in world space, in square cells on the ground
+    plane. Each cell has two lists of batches: the near models' and the
+    far models'. A batch is one texture and material, with shared
+    vertices and 16-bit indices.
   - where the game's camera was
 
 Packs are made from your own game files. Keep them on your own console.
 
 Pack layout, little-endian:
-  "XZ3P0001", cam[3], fwd[3], up[3] (floats), ntex, ncell, nbatch,
-  vbytes, where the texture data starts, where the vertex data starts,
+  "XZ3P0002", cam[3], fwd[3], up[3] (floats), ntex, ncell, nbatch,
+  where the texture data starts, where the geometry starts, its bytes,
   then
-  ntex times: format (0 RGB565, 1 RGBA4), width, height, offset, bytes
-  ncell times: min[3], max[3] (floats), first batch, batches
-  nbatch times: texture (~0 none), flags (1 alpha test, 2 blended,
-    4 clamped), vertices, offset
-  then the texture data and the vertex data (24-byte vertices: float
-  x, y, z, u, v, then RGBA bytes). Offsets in the tables are from the
-  start of their data, and every texture starts 128-byte aligned.
+  each texture: format (0 RGB565, 1 RGBA4), width, height, levels,
+    offset, bytes
+  each cell: min[3], max[3] (floats), the near list's first batch and
+    count, the far list's
+  each batch: texture (~0 none), flags (1 alpha test, 2 blended,
+    4 clamped), vertices, indices, vertex offset, index offset, then
+    floats: origin[3], position scale, uv scale[2], uv offset[2]
+  then the texture data and the geometry. A vertex is 16 bytes: x, y, z
+  and an unused fourth, then u, v, as 16-bit integers (origin plus scale
+  times them), then RGBA bytes. Offsets are from the start of their
+  data.
 """
 import argparse
-import collections
 import struct
 import sys
 
 DXT1, DXT2, DXT3, DXT4, DXT5 = (struct.unpack('<I', s)[0] for s in (
     b'DXT1', b'DXT2', b'DXT3', b'DXT4', b'DXT5'))
 D3DPT_TRIANGLELIST, D3DPT_TRIANGLESTRIP = 4, 5
+MAX_TEX = 256
 
 
 class Reader:
@@ -99,8 +104,7 @@ def decode_dxt(fmt, w, h, data):
                 table = dxt5_alphas(blk[0], blk[1])
                 bits = int.from_bytes(blk[2:8], 'little')
                 alpha = [table[(bits >> (3 * i)) & 7] for i in range(16)]
-            col = blk[-8:]
-            c0, c1, idx = struct.unpack('<HHI', col)
+            c0, c1, idx = struct.unpack('<HHI', blk[-8:])
             pal = dxt_colors(c0, c1, fmt != DXT1)
             for i in range(16):
                 x, y = bx * 4 + (i & 3), by * 4 + (i >> 2)
@@ -145,39 +149,79 @@ def morton(x, y):
             (x & 4) << 2 | (y & 4) << 3)
 
 
-def tile(px):
-    """Rows (top first) as PICA200 16-bit texels: format and bytes.
+def tile(px, alpha):
+    """Rows (top first) as PICA200 16-bit texels, RGBA4 or RGB565.
 
     The PICA200 stores a texture bottom row first, in 8x8 tiles, so
     texture coordinate t runs up the image (the converter turns D3D's v
-    into 1 - v). Textures smaller than 8 texels are scaled up to 8.
+    into 1 - v).
     """
     h, w = len(px), len(px[0])
-    tw, th = max(8, w), max(8, h)
-    alpha = any(p[3] < 250 for row in px for p in row)
-    out = bytearray(tw * th * 2)
-    for ty in range(th):
-        src = px[(ty * h) // th]
-        yb = th - 1 - ty
-        for tx in range(tw):
-            r, g, b, a = src[(tx * w) // tw]
+    out = bytearray(w * h * 2)
+    for ty in range(h):
+        src = px[ty]
+        yb = h - 1 - ty
+        for tx in range(w):
+            r, g, b, a = src[tx]
             if alpha:
                 v = (r >> 4) << 12 | (g >> 4) << 8 | (b >> 4) << 4 | a >> 4
             else:
                 v = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
-            at = ((yb // 8) * (tw // 8) + tx // 8) * 64 + morton(tx, yb)
+            at = ((yb // 8) * (w // 8) + tx // 8) * 64 + morton(tx, yb)
             struct.pack_into('<H', out, at * 2, v)
-    return (1 if alpha else 0), tw, th, bytes(out)
+    return bytes(out)
+
+
+def resize(px, w, h):
+    """Nearest texels at another size (for textures under 8 texels)."""
+    sh, sw = len(px), len(px[0])
+    return [[px[(y * sh) // h][(x * sw) // w] for x in range(w)]
+            for y in range(h)]
+
+
+def halve(px):
+    """A box filter to half the size, in each direction that is over 1."""
+    h, w = len(px), len(px[0])
+    nw, nh = max(1, w // 2), max(1, h // 2)
+    out = []
+    for y in range(nh):
+        row = []
+        for x in range(nw):
+            s = [px[min(h - 1, 2 * y + dy)][min(w - 1, 2 * x + dx)]
+                 for dy in (0, 1) for dx in (0, 1)]
+            row.append(tuple((sum(p[c] for p in s) + 2) // 4
+                             for c in range(4)))
+        out.append(row)
+    return out
 
 
 def convert_texture(fmt, w, h, data):
+    """A texture's format, size, mip levels and tiled texels.
+
+    The top level is at most MAX_TEX wide and tall, and the levels go down
+    until the smaller side is 8, as citro3d's C3D_TexInitMipmap lays them
+    out.
+    """
     if fmt in (DXT1, DXT2, DXT3, DXT4, DXT5):
         px = decode_dxt(fmt, w, h, data)
     else:
         px = decode_plain(fmt, w, h, data)
     if px is None:
         px = [[(128, 128, 128, 255)] * max(w, 1) for _ in range(max(h, 1))]
-    return tile(px)
+    while len(px[0]) > MAX_TEX or len(px) > MAX_TEX:
+        px = halve(px)
+    if len(px[0]) < 8 or len(px) < 8:
+        px = resize(px, max(8, len(px[0])), max(8, len(px)))
+    alpha = any(p[3] < 250 for row in px for p in row)
+    w, h = len(px[0]), len(px)
+    levels, out = 0, bytearray()
+    while True:
+        out += tile(px, alpha)
+        levels += 1
+        if min(len(px[0]), len(px)) <= 8:
+            break
+        px = halve(px)
+    return (1 if alpha else 0), w, h, levels, bytes(out)
 
 
 # --- geometry ---------------------------------------------------------------
@@ -210,14 +254,57 @@ def camera(view):
     return pos, fwd, up
 
 
-def align(b, n=128):
-    return b + bytes(-len(b) % n)
+def quantize(x, origin, scale):
+    return max(-32767, min(32767, round((x - origin) / scale)))
 
 
-def convert(dump, out, cell_size):
-    r = Reader(dump)
-    if r.take(8) != b'XIZD0001':
-        raise SystemExit('not a zone dump (XIZD0001)')
+class Batch:
+    """Triangles of one cell, texture and material, with shared vertices."""
+
+    def __init__(self):
+        self.index = {}
+        self.verts = []
+        self.tris = []
+
+    def full(self):
+        return len(self.verts) > 65535 - 3
+
+    def add(self, tri):
+        ids = []
+        for v in tri:
+            i = self.index.get(v)
+            if i is None:
+                i = self.index[v] = len(self.verts)
+                self.verts.append(v)
+            ids.append(i)
+        self.tris.append(ids)
+
+    def pack(self):
+        """Vertex and index bytes, and the quantization: org, scale, uv."""
+        lo = [min(v[0][i] for v in self.verts) for i in range(3)]
+        hi = [max(v[0][i] for v in self.verts) for i in range(3)]
+        org = [(a + b) / 2 for a, b in zip(lo, hi)]
+        scale = max(max(b - a for a, b in zip(lo, hi)) / 2 / 32767, 1e-6)
+        ulo = [min(v[i + 1] for v in self.verts) for i in range(2)]
+        uhi = [max(v[i + 1] for v in self.verts) for i in range(2)]
+        uvo = [(a + b) / 2 for a, b in zip(ulo, uhi)]
+        uvs = [max((b - a) / 2 / 32767, 1e-6) for a, b in zip(ulo, uhi)]
+        vb = bytearray()
+        for p, u, v, c in self.verts:
+            vb += struct.pack('<3h2x2h4B',
+                              *(quantize(p[i], org[i], scale)
+                                for i in range(3)),
+                              quantize(u, uvo[0], uvs[0]),
+                              quantize(v, uvo[1], uvs[1]), *c)
+        ib = struct.pack(f'<{3 * len(self.tris)}H',
+                         *(i for t in self.tris for i in t))
+        return bytes(vb), ib, org, scale, uvs, uvo
+
+
+def read_dump(data):
+    r = Reader(data)
+    if r.take(8) != b'XIZD0002':
+        raise SystemExit('not a zone dump (XIZD0002): dump the zone again')
     view = r.f32(16)
     ninst, nvb, ntex = r.u32(3)
     textures = []
@@ -228,85 +315,122 @@ def convert(dump, out, cell_size):
     for _ in range(nvb):
         n = r.u32()
         vbs.append(r.take(n))
-
-    # (cell, texture, flags) -> vertex bytes
-    batches = collections.defaultdict(bytearray)
-    boxes = {}
-    tris = 0
+    instances = []
     for _ in range(ninst):
         world = r.f32(16)
-        iflags, nsub = r.u32(2)
-        for _ in range(nsub):
-            vb, tex, prim, count, sflags = r.u32(5)
-            data = vbs[vb]
-            flags = ((1 if iflags & 1 else 0) |
-                     (2 if sflags & 1 or iflags & 8 else 0) |
-                     (4 if iflags & 2 else 0))
-            for tri in triangles(prim, count):
-                verts = []
-                for i in tri:
-                    x, y, z = struct.unpack_from('<3f', data, i * 36)
-                    color = data[i * 36 + 24:i * 36 + 28]  # B, G, R, A
-                    u, v = struct.unpack_from('<2f', data, i * 36 + 28)
-                    verts.append((transform(world, x, y, z), u, v, color))
-                p = [v[0] for v in verts]
-                if p[0] == p[1] or p[1] == p[2] or p[0] == p[2]:
-                    continue
-                cx = sum(q[0] for q in p) / 3
-                cz = sum(q[2] for q in p) / 3
-                cell = (int(cx // cell_size), int(cz // cell_size))
-                key = (cell, tex, flags)
-                buf = batches[key]
-                for (x, y, z), u, v, c in verts:
-                    buf += struct.pack('<5f4B', x, y, z, u, 1.0 - v,
-                                       c[2], c[1], c[0], c[3])
-                lo, hi = boxes.get(cell, ([1e30] * 3, [-1e30] * 3))
-                for q in p:
-                    lo = [min(a, b) for a, b in zip(lo, q)]
-                    hi = [max(a, b) for a, b in zip(hi, q)]
-                boxes[cell] = (lo, hi)
-                tris += 1
+        flags, nnear, nfar = r.u32(3)
+        subs = [r.u32(5) for _ in range(nnear + nfar)]
+        instances.append((world, flags, subs[:nnear], subs[nnear:]))
+    return view, textures, vbs, instances
 
-    cells = sorted(boxes)
-    cam, fwd, up = camera(view)
+
+def material(iflags, sflags):
+    return ((1 if iflags & 1 else 0) |
+            (2 if sflags & 1 or iflags & 8 else 0) |
+            (4 if iflags & 2 else 0))
+
+
+def vertices(data, world, tri):
+    out = []
+    for i in tri:
+        x, y, z = struct.unpack_from('<3f', data, i * 36)
+        b, g, r, a = data[i * 36 + 24:i * 36 + 28]
+        u, v = struct.unpack_from('<2f', data, i * 36 + 28)
+        out.append((transform(world, x, y, z), u, 1.0 - v, (r, g, b, a)))
+    return tuple(out)
+
+
+class Zone:
+    """Batches by (cell, far) and (texture, material), and cell boxes."""
+
+    def __init__(self, cell_size):
+        self.cell_size = cell_size
+        self.lists = {}
+        self.boxes = {}
+
+    def add(self, far, key, verts):
+        p = [v[0] for v in verts]
+        if p[0] == p[1] or p[1] == p[2] or p[0] == p[2]:
+            return 0
+        cell = (int(sum(q[0] for q in p) / 3 // self.cell_size),
+                int(sum(q[2] for q in p) / 3 // self.cell_size))
+        runs = self.lists.setdefault((cell, far), {}).setdefault(key, [])
+        if not runs or runs[-1].full():
+            runs.append(Batch())
+        runs[-1].add(verts)
+        lo, hi = self.boxes.get(cell, ([1e30] * 3, [-1e30] * 3))
+        self.boxes[cell] = ([min(lo[i], *(q[i] for q in p)) for i in range(3)],
+                            [max(hi[i], *(q[i] for q in p)) for i in range(3)])
+        return 1
+
+    def gather(self, instances, vbs, far):
+        """Every instance's near model, or its far one (else its near)."""
+        tris = 0
+        for world, iflags, near_subs, far_subs in instances:
+            for vb, tex, prim, count, sflags in (
+                    far_subs if far and far_subs else near_subs):
+                key = (tex, material(iflags, sflags))
+                for tri in triangles(prim, count):
+                    tris += self.add(far, key,
+                                     vertices(vbs[vb], world, tri))
+        return tris
+
+
+def convert(dump, out, cell_size):
+    view, textures, vbs, instances = read_dump(dump)
+    zone = Zone(cell_size)
+    near_tris = zone.gather(instances, vbs, False)
+    far_tris = zone.gather(instances, vbs, True)
+
     tex_blob, tex_table = bytearray(), []
-    for fmt, w, h, data in textures:
-        tex_table.append((fmt, w, h, len(tex_blob), len(data)))
+    for fmt, w, h, levels, data in textures:
+        tex_table.append((fmt, w, h, levels, len(tex_blob), len(data)))
         tex_blob += data
         tex_blob += bytes(-len(tex_blob) % 128)
-    vert_blob, cell_table, batch_table = bytearray(), [], []
-    for cell in cells:
-        first = len(batch_table)
-        # opaque first, blended last, within a cell
-        keys = sorted((k for k in batches if k[0] == cell),
-                      key=lambda k: (k[2] & 2, k[1]))
-        for k in keys:
-            data = batches[k]
-            batch_table.append((k[1], k[2], len(data) // 24, len(vert_blob)))
-            vert_blob += data
-            vert_blob += bytes(-len(vert_blob) % 16)
-        lo, hi = boxes[cell]
-        cell_table.append((lo, hi, first, len(batch_table) - first))
+    geo, cell_table, batch_table = bytearray(), [], []
+    for cell in sorted(zone.boxes):
+        lists = []
+        for far in (False, True):
+            first = len(batch_table)
+            keyed = zone.lists.get((cell, far), {})
+            # opaque first, blended last
+            for key in sorted(keyed, key=lambda k: (k[1] & 2, k[0])):
+                for b in keyed[key]:
+                    vb, ib, org, scale, uvs, uvo = b.pack()
+                    voff = len(geo)
+                    geo += vb
+                    geo += bytes(-len(geo) % 16)
+                    ioff = len(geo)
+                    geo += ib
+                    geo += bytes(-len(geo) % 16)
+                    batch_table.append((key[0], key[1], len(b.verts),
+                                        len(ib) // 2, voff, ioff,
+                                        *org, scale, *uvs, *uvo))
+            lists += [first, len(batch_table) - first]
+        lo, hi = zone.boxes[cell]
+        cell_table.append((lo, hi, lists))
 
-    head = bytearray(b'XZ3P0001')
+    cam, fwd, up = camera(view)
+    head = bytearray(b'XZ3P0002')
     head += struct.pack('<9f', *cam, *fwd, *up)
     head += struct.pack('<6I', len(tex_table), len(cell_table),
-                        len(batch_table), len(vert_blob), 0, 0)
+                        len(batch_table), 0, 0, len(geo))
     for t in tex_table:
-        head += struct.pack('<5I', *t)
-    for lo, hi, first, n in cell_table:
-        head += struct.pack('<6f2I', *lo, *hi, first, n)
+        head += struct.pack('<6I', *t)
+    for lo, hi, lists in cell_table:
+        head += struct.pack('<6f4I', *lo, *hi, *lists)
     for b in batch_table:
-        head += struct.pack('<4I', *b)
+        head += struct.pack('<6I8f', *b)
     tex_start = len(head) + (-len(head) % 128)
-    struct.pack_into('<2I', head, 60, tex_start, tex_start + len(tex_blob))
+    struct.pack_into('<2I', head, 56, tex_start, tex_start + len(tex_blob))
     with open(out, 'wb') as f:
-        f.write(align(bytes(head)))
-        f.write(bytes(tex_blob))
-        f.write(bytes(vert_blob))
-    print(f'{out}: {tris} triangles in {len(cell_table)} cells and '
-          f'{len(batch_table)} batches, {len(tex_table)} textures '
-          f'({len(tex_blob) >> 10} KB), vertices {len(vert_blob) >> 20} MB')
+        f.write(head + bytes(-len(head) % 128))
+        f.write(tex_blob)
+        f.write(geo)
+    print(f'{out}: {near_tris} triangles near, {far_tris} far, '
+          f'{len(cell_table)} cells, {len(batch_table)} batches, '
+          f'{len(tex_table)} textures ({len(tex_blob) >> 10} KB), '
+          f'geometry {len(geo) >> 10} KB')
 
 
 def main():
