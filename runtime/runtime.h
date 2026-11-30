@@ -72,6 +72,8 @@ uint64_t rt_monotonic_ns(void);
 
 /* The guest lock's yield (release, let a waiter in, reacquire), run at safepoints. */
 void rt_set_yield(void (*yield)(void));
+typedef void (*RtYield)(void);
+RtYield rt_get_yield(void);
 
 /* Called for indirect targets with no translation (imports, mostly). Returns nonzero if handled. */
 typedef int (*RtNativeHandler)(Guest *g, uint32_t target);

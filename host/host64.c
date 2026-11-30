@@ -119,6 +119,7 @@
 #include "vfs.h"
 #include "../runtime/portable/geometry/geometry_guest.h"
 #include "watermark.h"
+#include "capture.h"
 #include "scene.h"
 #include "ps2fix.h"
 #include "texload.h"
@@ -2059,6 +2060,7 @@ int main(int argc, char **argv)
 	}
 	gt_init();
 	rt_set_native_handler(thunk_dispatch);
+	capture_init();
 	/* The game sees Windows paths. The install (FINAL FANTASY XI and the viewer folder, side by
      * side as retail installs them) is mounted. On Windows the game sees the install's own path.
      * Elsewhere it sees the folder where a retail install puts it. The mount keeps the host path

@@ -1,0 +1,155 @@
+"""Builds for the New 3DS (devkitARM, libctru): the replay benchmark.
+
+The benchmark times captured calls to game functions on the console
+(tests/bench/README.md). Built binaries hold translated game code: they
+go to your own console only, never anywhere else.
+
+  py -3.12 tools/build_3ds.py translate      generated/3ds-all
+  py -3.12 tools/build_3ds.py bench <caps>   build/3ds/xibench.3dsx
+  py -3.12 tools/build_3ds.py bench-pc       build/3ds/replay_pc.exe
+  py -3.12 tools/build_3ds.py deploy <ip>    send it over 3dslink
+
+devkitPro is found at DEVKITPRO or D:/msys64/opt/devkitpro, and the PC
+benchmark is built with mingw64's gcc beside it.
+"""
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+DKP = os.environ.get('DEVKITPRO', 'D:/msys64/opt/devkitpro')
+ARM = os.path.join(DKP, 'devkitARM', 'bin', 'arm-none-eabi-')
+TOOLS = os.path.join(DKP, 'tools', 'bin')
+CTRU = os.path.join(DKP, 'libctru')
+MINGW = os.environ.get('XI_MINGW', 'D:/msys64/mingw64/bin')
+GEN = 'generated/3ds-all'
+OUT = os.path.join(ROOT, 'build', '3ds')
+
+ARCH = ['-march=armv6k', '-mtune=mpcore', '-mfloat-abi=hard', '-mfpu=vfp',
+        '-mtp=soft', '-marm']
+COMMON = ['-O2', '-g', '-ffunction-sections', '-fno-strict-aliasing',
+          '-DRT_GUEST_WINDOW', '-I' + os.path.join(ROOT, 'runtime'),
+          '-I' + os.path.join(ROOT, 'runtime', 'portable'),
+          '-I' + os.path.join(ROOT, 'generated'),
+          '-I' + os.path.join(ROOT, 'tests', 'bench')]
+# the translation reads the window's base into a local (guest.h)
+GEN_FLAGS = ['-DRT_LOCAL_BASE', '-w', '-I' + os.path.join(ROOT, GEN)]
+# ours: the GCC bug tools/build_switch.py works around is in this one too
+OWN = ['-fno-tree-pta', '-D__3DS__', '-I' + os.path.join(CTRU, 'include')]
+
+
+def run(args, env=None):
+    args = [str(a) for a in args]
+    line = ' '.join(args)
+    print('> ' + (line if len(line) < 200 else line[:200] + ' ...'),
+          flush=True)
+    subprocess.run(args, check=True, cwd=ROOT, env=env)
+
+
+def translate():
+    """The game translated for the 3DS: the Switch's fast forms and DIV32."""
+    import build  # pylint: disable=import-outside-toplevel
+    os.environ['XI_TRANSLATE_FAST'] = '1'
+    os.environ['XI_DIV32'] = '1'
+    build.write_build_h()
+    build.recomp(GEN, ['--all'])
+
+
+def compile_all(cc, jobs, objdir):
+    """Compiles (source, flags) pairs into objdir, the stale ones only."""
+    os.makedirs(objdir, exist_ok=True)
+
+    def one(job):
+        src, flags = job
+        obj = os.path.join(objdir, os.path.basename(src)[:-2] + '.o')
+        if (os.path.exists(obj) and
+                os.path.getmtime(obj) > os.path.getmtime(src) and
+                os.path.getmtime(obj) > os.path.getmtime(
+                    os.path.join(ROOT, 'runtime', 'guest.h'))):
+            return obj
+        subprocess.run([cc] + flags + ['-c', src, '-o', obj], check=True,
+                       cwd=ROOT)
+        return obj
+
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as ex:
+        return list(ex.map(one, jobs))
+
+
+def game_sources():
+    gen = os.path.join(ROOT, GEN)
+    if not os.path.isdir(gen):
+        raise SystemExit(f'{GEN} is missing: run "build_3ds.py translate"')
+    return [os.path.join(GEN, f) for f in sorted(os.listdir(gen))
+            if f.endswith('.c')]
+
+
+def bench(caps):
+    """The benchmark .3dsx, with the captures in caps/ in its RomFS."""
+    cc = ARM + 'gcc'
+    flags = ARCH + COMMON
+    jobs = [(s, flags + GEN_FLAGS) for s in game_sources()]
+    jobs += [(s, flags + OWN) for s in (
+        'runtime/runtime.c', 'tests/bench/replay.c',
+        'platforms/3ds/bench_main.c')]
+    objs = compile_all(cc, jobs, os.path.join(OUT, 'obj'))
+    elf = os.path.join(OUT, 'xibench.elf')
+    run([cc, '-specs=3dsx.specs', '-g'] + ARCH + objs +
+        ['-L' + os.path.join(CTRU, 'lib'), '-lctru', '-lm', '-o', elf])
+    romfs = os.path.join(OUT, 'romfs')
+    shutil.rmtree(romfs, ignore_errors=True)
+    os.makedirs(os.path.join(romfs, 'caps'))
+    n = 0
+    for f in sorted(os.listdir(caps)):
+        if f.endswith('.cap'):
+            shutil.copy(os.path.join(caps, f), os.path.join(romfs, 'caps'))
+            n += 1
+    smdh = os.path.join(OUT, 'xibench.smdh')
+    run([os.path.join(TOOLS, 'smdhtool'), '--create', 'XI replay bench',
+         'Times game code from captures', 'xi-on-anything',
+         os.path.join(CTRU, 'default_icon.png'), smdh])
+    out = os.path.join(OUT, 'xibench.3dsx')
+    run([os.path.join(TOOLS, '3dsxtool'), elf, out, '--smdh=' + smdh,
+         '--romfs=' + romfs])
+    print(f'built {out} with {n} captures')
+
+
+def bench_pc():
+    """The benchmark on this PC, with the same translation (mingw gcc)."""
+    cc = os.path.join(MINGW, 'gcc')
+    env = dict(os.environ, PATH=MINGW + os.pathsep + os.environ['PATH'])
+    flags = COMMON + ['-march=x86-64-v2']
+    jobs = [(s, flags + GEN_FLAGS) for s in game_sources()]
+    jobs += [(s, flags) for s in ('runtime/runtime.c', 'tests/bench/replay.c',
+                                  'tests/bench/main_pc.c')]
+    os.environ['PATH'] = env['PATH']
+    objs = compile_all(cc, jobs, os.path.join(OUT, 'obj-pc'))
+    out = os.path.join(OUT, 'replay_pc.exe')
+    run([cc] + objs + ['-lm', '-o', out], env=env)
+    print(f'built {out}')
+
+
+def deploy(ip):
+    """Sends the .3dsx to the Homebrew Launcher (press Y there first)."""
+    run([os.path.join(TOOLS, '3dslink'), '-a', ip,
+         os.path.join(OUT, 'xibench.3dsx')])
+
+
+def main():
+    what = sys.argv[1] if len(sys.argv) > 1 else ''
+    if what == 'translate':
+        translate()
+    elif what == 'bench' and len(sys.argv) > 2:
+        bench(sys.argv[2])
+    elif what == 'bench-pc':
+        bench_pc()
+    elif what == 'deploy' and len(sys.argv) > 2:
+        deploy(sys.argv[2])
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

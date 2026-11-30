@@ -156,8 +156,56 @@ at 804 MHz does a third to a quarter of the work of the Switch's A57 at
 | World | 26 ms at 1020 MHz | 100–150 ms (7–10 fps) |
 | Busy town | 39 ms at 1224 MHz | about 200 ms |
 
-The estimates come from clock and per-clock speed. Only a console can
-measure them. A playable frame rate needs work outside the translator:
+The estimates come from clock and per-clock speed. The next section
+measures them on a console.
+
+## Measured on a New 3DS
+
+The replay benchmark (`tests/bench/README.md`) ran on a New 3DS at 804 MHz
+with the L2 cache, on 2026-11-30.
+
+**What was captured.** 108 calls to 18 hot game functions, recorded on a PC
+during the Bastok Markets, player-crowd and Kazham scenes.
+
+**What could run.**
+- 21 of the 108 fit in the 3DS's address space (below). All of them ran.
+- 19 of those ended byte for byte as on the PC. The other 2 are a CRT
+  routine whose memory matched but whose ending registers differed, as
+  they did on the PC.
+- None crashed.
+
+| Function | PC (Ryzen 7 5700X3D) | New 3DS | 3DS / PC |
+| --- | --- | --- | --- |
+| `10027b20` | 0.084 µs | 4.05 µs | 48× |
+| `103101ec` (CRT) | 0.011 µs | 0.32 µs | 29× |
+| `10028040` | 0.010 µs | 0.50 µs | 50× |
+| `100280d0` | 0.009 µs | 0.63 µs | 70× (noisy) |
+
+**What that means for a frame.** The game's code runs 30 to 50 times slower
+than on this PC. That is about 4 to 5 times slower than a Switch, which
+does about a tenth of this PC's work.
+- On the PC, the game's own code takes about 3.7 ms of each frame in these
+  scenes. The runtime and d3d8 take another 2.6 ms.
+- At 40 times slower, that is about **250 ms a frame (4 fps) before
+  anything is drawn**.
+- The replay runs with warm caches, so the game would do worse.
+
+**The address space is a second blocker.**
+- A 3DS app has 96 MB of virtual space it can place memory in: the heap
+  area, 0x08000000–0x0E000000. The 64 MB map area only holds aliases and
+  does not join on.
+- The game's guest memory needs at least about 170 MB of address range
+  packed tightly: its images, its 90 MB pool, the heap runs and the rest.
+- A single base-plus-address window cannot hold it.
+- The hot calls captured here touch pages 210–340 MB apart, so 87 of the
+  108 could not be placed at all.
+- A full port would need a page table on every guest memory access, and
+  more than half of all instructions are memory accesses.
+
+**Verdict: a port of the PC client to the New 3DS is not viable.** The CPU
+alone puts it near 4 fps before rendering. The address space would make it
+slower still. A playable FFXI on a 3DS would need another design, such as
+a client written for the 3DS, as WoW3DS is for WoW. A playable frame rate needs work outside the translator:
 
 - a direct d3d8-to-citro3d path (d3d8 and its recording are 31% of the game
   thread on the Switch)
