@@ -458,25 +458,43 @@ def fsr_dlls(out):
         shutil.copy(path, os.path.join(ROOT, out))
 
 
-def host64(env):
+def host64(env, name='host64', extra=()):
     """The 64-bit game host: FFXiMain and FFXi.dll translated, the portable runtime, SDL3."""
     objs = game_objects(env)
     sdl_inc, sdl_lib = sdl3()
     rt_shaders(env)
-    objs += compile_stale(env, PORTABLE + HOST_SOURCES, 'build\\host64', sdl_inc + HOST_INCLUDES, CFLAGS64)
-    objs += addon_objects(env, CFLAGS64, 'build\\host64')
+    cflags = CFLAGS64 + list(extra)
+    objdir = 'build\\' + name
+    objs += compile_stale(env, PORTABLE + HOST_SOURCES, objdir,
+                          sdl_inc + HOST_INCLUDES, cflags)
+    objs += addon_objects(env, cflags, objdir)
     # Addons' ffi.C looks in the exe's own exports first, then the CRT, kernel32, user32 and gdi32: the
     # D3DX and gdifonts stand-ins (host/addons/d3d_ffi.c, gdifont_ffi.c) are __declspec(dllexport), so
     # host64.exe exports them (link also writes an import .lib/.exp nobody needs). Win32 functions are the
     # real ones (win32_ffi.c is empty on Windows); ones in other DLLs (winmm's PlaySound, shell32) need
     # xi.lua to ffi.load the real DLL there rather than map it to ffi.C.
-    objs.append(host_resources(env, 'build\\host64'))
+    objs.append(host_resources(env, objdir))
     # /MAP: tools/debug/sample_report.py reads FFXI_SAMPLE's samples against it
-    run(['link', '/nologo', '/OUT:build\\host64.exe', '/MANIFEST:NO', '/MAP:build\\host64.map', '/MACHINE:X64', sdl_lib] + HOST_LIBS + objs, env)
+    run(['link', '/nologo', f'/OUT:build\\{name}.exe', '/MANIFEST:NO',
+         f'/MAP:build\\{name}.map', '/MACHINE:X64', sdl_lib]
+        + HOST_LIBS + objs, env)
     shutil.copy(os.path.join(SDL3, 'lib', 'x64', 'SDL3.dll'), os.path.join(ROOT, 'build'))
     fsr_dlls('build')
     buildinfo.stamp(os.path.join(ROOT, 'build', 'runtime.json'))
-    print('built build\\host64.exe; run: build\\host64.exe --game "%s" ...' % BUILD['game'])
+    game = BUILD['game']
+    print(f'built build\\{name}.exe; '
+          f'run: build\\{name}.exe --game "{game}" ...')
+
+
+def host64_watermark(env):
+    """host64 with -DRT_WATERMARK, for sizing small targets.
+
+    It builds build/host64-wm.exe from objects of its own, so the normal
+    build stays as it is. It logs stack depth and guest memory
+    (runtime/portable/watermark.c), and at each new peak the guest memory
+    in use by the site that made it.
+    """
+    host64(env, 'host64-wm', ['/DRT_WATERMARK'])
 
 
 def host64_gl(env):
@@ -564,10 +582,12 @@ def main():
     what = sys.argv[1] if len(sys.argv) > 1 else 'difftest'
     targets = {'difftest': difftest, 'host': host, 'boot64': boot64, 'host64': host64, 'host64-gl': host64_gl,
                'host64-headless': host64_headless, 'uwp-lib': uwp_lib, 'gfxtest': gfxtest, 'gfxtest-gl': gfxtest_gl}
+    targets['host64-watermark'] = host64_watermark
     if what not in targets:
         raise SystemExit('targets: ' + ', '.join(targets))
-    env = msvc_env('x64' if what in ('boot64', 'host64', 'host64-gl', 'host64-headless', 'uwp-lib', 'gfxtest',
-                                     'gfxtest-gl') else 'x86')
+    x64 = ('boot64', 'host64', 'host64-gl', 'host64-watermark',
+           'host64-headless', 'uwp-lib', 'gfxtest', 'gfxtest-gl')
+    env = msvc_env('x64' if what in x64 else 'x86')
     if what not in ('gfxtest', 'gfxtest-gl'):  # the others translate the game: they need the build prepare.py chose
         if BUILD is None:
             buildinfo.current()  # exits: run tools/prepare.py first

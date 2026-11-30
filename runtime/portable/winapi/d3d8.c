@@ -732,8 +732,14 @@ static void bind(uint32_t *slot, uint32_t p)
 
 static uint32_t obj_mem(Obj *o)
 {
-	if (!o->mem)
+	if (!o->mem) {
+		uint32_t site = gwin_tag(o->kind == O_VB || o->kind == O_IB ?
+						 GWIN_SITE_BUFFER :
+						 GWIN_SITE_TEXTURE);
+
 		o->mem = gheap_alloc(o->size ? o->size : 16, 1);
+		gwin_tag(site);
+	}
 	return o->mem;
 }
 

@@ -150,7 +150,10 @@ GThread *gt_self(void)
 	if (t_self)
 		return t_self;
 	GThread *t = (GThread *)calloc(1, sizeof *t);
+	uint32_t site = gwin_tag(GWIN_SITE_STACK);
 	uint32_t stack = gwin_alloc(GT_STACK_SIZE);
+
+	gwin_tag(site);
 	uint32_t teb = gheap_alloc(0x1000, 1);
 	if (!t || !stack || !teb) {
 		rt_log("[recomp] out of memory creating a guest thread\n");

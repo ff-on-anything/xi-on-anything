@@ -10,6 +10,7 @@
 
 #include "../gthread.h"
 #include "../gwin.h"
+#include "../watermark.h"
 #include "k32.h"
 #include "pe.h"
 #include "../plat.h"
@@ -238,7 +239,11 @@ static void sh_HeapDestroy(Guest *g)
 }
 static void sh_HeapAlloc(Guest *g)
 {
-	RET(gheap_alloc(ARG(2), (ARG(1) & HEAP_ZERO_MEMORY) != 0), 3);
+	uint32_t site = gwin_tag(watermark_site(g, ARG(2)));
+	uint32_t p = gheap_alloc(ARG(2), (ARG(1) & HEAP_ZERO_MEMORY) != 0);
+
+	gwin_tag(site);
+	RET(p, 3);
 }
 static void sh_HeapFree(Guest *g)
 {
@@ -261,9 +266,13 @@ static void sh_HeapCompact(Guest *g)
 static void sh_HeapReAlloc(Guest *g)
 {
 	uint32_t flags = ARG(1);
-	RET(gheap_realloc(ARG(2), ARG(3), (flags & HEAP_ZERO_MEMORY) != 0,
-			  (flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0),
-	    4);
+	uint32_t site = gwin_tag(watermark_site(g, ARG(3)));
+	uint32_t p = gheap_realloc(ARG(2), ARG(3),
+				   (flags & HEAP_ZERO_MEMORY) != 0,
+				   (flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0);
+
+	gwin_tag(site);
+	RET(p, 4);
 }
 
 #define MEM_COMMIT 0x1000u
@@ -276,7 +285,10 @@ static void sh_VirtualAlloc(Guest *g)
 	uint32_t addr = ARG(0), size = ARG(1), type = ARG(2);
 	uint32_t a = addr;
 	if (type & MEM_RESERVE) {
+		uint32_t site = gwin_tag(watermark_site(g, ~0u));
+
 		a = gwin_reserve(addr & ~0xFFFFu, size + (addr & 0xFFFFu));
+		gwin_tag(site);
 		if (!a)
 			RET(0, 4);
 		if (addr)

@@ -109,8 +109,11 @@ static int map_build(const char *path, const Build *b, uint32_t load_base)
 		free(f);
 		return 0;
 	}
-	if (gwin_reserve(load_base, image_size) != load_base ||
-	    !gwin_commit(load_base, image_size)) {
+	uint32_t site = gwin_tag(GWIN_SITE_IMAGE);
+	uint32_t at = gwin_reserve(load_base, image_size);
+
+	gwin_tag(site);
+	if (at != load_base || !gwin_commit(load_base, image_size)) {
 		rt_log("[recomp] cannot map %s at %08x\n", b->name, load_base);
 		free(f);
 		return 0;

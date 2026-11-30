@@ -27,6 +27,38 @@ typedef struct GwinStats {
 } GwinStats;
 void gwin_stats(GwinStats *s);
 
+/*
+ * Who made each reservation, for sizing small targets (-DRT_WATERMARK,
+ * watermark.c). A thread sets its site before it reserves, and every
+ * reservation it makes is counted under that site. Sites from
+ * GWIN_SITE_GUEST up are the game's own call chains (watermark_site).
+ */
+enum {
+	GWIN_SITE_RUNTIME, /* our own guest objects, untagged */
+	GWIN_SITE_IMAGE,
+	GWIN_SITE_STACK,
+	GWIN_SITE_HEAP, /* the runs that small heap blocks are carved from */
+	GWIN_SITE_TEXTURE,
+	GWIN_SITE_BUFFER, /* vertex and index buffers */
+	GWIN_SITE_SOUND,
+	GWIN_SITE_VIEW, /* file views (MapViewOfFile) */
+	GWIN_SITE_CEXI,
+	GWIN_SITE_GUEST
+};
+
+#if defined(RT_WATERMARK)
+uint32_t gwin_tag(uint32_t site); /* returns the site it replaces */
+typedef void (*GwinEach)(uint32_t addr, uint32_t size, uint32_t committed,
+			 uint32_t site, void *ctx);
+void gwin_each(GwinEach fn, void *ctx); /* fn runs under gwin's lock */
+#else
+static inline uint32_t gwin_tag(uint32_t site)
+{
+	(void)site;
+	return 0;
+}
+#endif
+
 /* Heap. Every heap handle shares one allocator; the handles only keep identities apart.
  * Callers hold the guest lock (the runtime's own startup code runs before any other thread). */
 uint32_t gheap_alloc(uint32_t size, int zero);

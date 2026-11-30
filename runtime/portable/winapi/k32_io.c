@@ -7,6 +7,7 @@
 
 #include "../gthread.h"
 #include "../gwin.h"
+#include "../watermark.h"
 #include "k32.h"
 #include "kobj.h"
 #include "../plat.h"
@@ -186,7 +187,24 @@ static void sh_GlobalMemoryStatus(Guest *g)
 	plat_memory(&total, &avail);
 	uint32_t p = ARG(0);
 	uint32_t t = total > 0x7FFFFFFFu ? 0x7FFFFFFFu : (uint32_t)total,
-		 a = avail > t ? t : (uint32_t)avail;
+		 a = avail > t ? t : (uint32_t)avail, va = 0x60000000u;
+#if defined(RT_WATERMARK)
+	/*
+	 * A small machine's memory, to see how the game sizes its pools:
+	 * FFXI_WM_RAM_MB caps the RAM, FFXI_WM_VIRT_MB the free address space.
+	 */
+	const char *ram = getenv("FFXI_WM_RAM_MB"),
+		   *virt = getenv("FFXI_WM_VIRT_MB");
+
+	if (ram) {
+		t = (uint32_t)atoi(ram) << 20;
+		a = a > t / 2 ? t / 2 : a;
+	}
+	if (virt)
+		va = (uint32_t)atoi(virt) << 20;
+	rt_log("[recomp] GlobalMemoryStatus: %u MB RAM, %u MB free, %u MB address space free\n",
+	       t >> 20, a >> 20, va >> 20);
+#endif
 	wr32(p + 0, 32);
 	wr32(p + 4, t ? 100 - (uint32_t)((uint64_t)a * 100 / t) :
 			0); /* dwMemoryLoad */
@@ -196,7 +214,7 @@ static void sh_GlobalMemoryStatus(Guest *g)
 	wr32(p + 20, 0x7FFFFFFFu);
 	wr32(p + 24,
 	     0x7FFE0000u); /* the 2 GB user address space of a 32-bit process */
-	wr32(p + 28, 0x60000000u);
+	wr32(p + 28, va);
 	RET(0, 1);
 }
 
@@ -1079,6 +1097,15 @@ static void mapping_close(void *p)
 	free(m);
 }
 
+static uint32_t shared_alloc(Guest *g, uint32_t size)
+{
+	uint32_t site = gwin_tag(watermark_site(g, ~0u));
+	uint32_t a = gwin_alloc(size);
+
+	gwin_tag(site);
+	return a;
+}
+
 /* CreateFileMappingA(hFile, lpAttributes, flProtect, dwMaximumSizeHigh, dwMaximumSizeLow, lpName) */
 static void sh_CreateFileMappingA(Guest *g)
 {
@@ -1103,11 +1130,15 @@ static void sh_CreateFileMappingA(Guest *g)
 		}
 		if (!m->size)
 			m->size = (uint32_t)plat_file_size(m->file);
-	} else if (!m->size || !(m->shared = gwin_alloc(m->size))) {
-		gt_set_error(m->size ? ERROR_NOT_ENOUGH_MEMORY :
-				       ERROR_INVALID_PARAMETER);
-		free(m);
-		RET(0, 6);
+	} else {
+		if (m->size)
+			m->shared = shared_alloc(g, m->size);
+		if (!m->shared) {
+			gt_set_error(m->size ? ERROR_NOT_ENOUGH_MEMORY :
+					       ERROR_INVALID_PARAMETER);
+			free(m);
+			RET(0, 6);
+		}
 	}
 	if (name) {
 		snprintf(m->name, sizeof m->name, "%s", name);
@@ -1136,7 +1167,10 @@ static void sh_MapViewOfFile(Guest *g)
 		n = m->size - off;
 	if (m->shared)
 		RET(m->shared + off, 5);
+	uint32_t site = gwin_tag(GWIN_SITE_VIEW);
 	uint32_t v = gwin_alloc(n ? n : 1);
+
+	gwin_tag(site);
 	if (!v) {
 		gt_set_error(ERROR_NOT_ENOUGH_MEMORY);
 		RET(0, 5);

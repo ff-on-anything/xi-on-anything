@@ -33,6 +33,19 @@ static uint32_t g_hint = LOW_RESERVED / GRANULE;
 static uint32_t g_pages, g_pages_peak,
 	g_top; /* committed pages now and at most; end of the highest reservation */
 
+#if defined(RT_WATERMARK)
+static uint32_t g_site[GRANULES]; /* by a reservation's first granule */
+static RT_TLS uint32_t t_site;
+
+uint32_t gwin_tag(uint32_t site)
+{
+	uint32_t old = t_site;
+
+	t_site = site;
+	return old;
+}
+#endif
+
 static void lock(void)
 {
 	while (plat_atomic_cas32(&g_lock, 0, 1) != 0)
@@ -113,6 +126,9 @@ uint32_t gwin_reserve(uint32_t addr, uint32_t size)
 	for (uint32_t g = start; g < start + n; ++g)
 		g_used[g] = 1;
 	g_res[start] = n;
+#if defined(RT_WATERMARK)
+	g_site[start] = t_site;
+#endif
 	if ((start + n) * GRANULE > g_top)
 		g_top = (start + n) * GRANULE;
 	unlock();
@@ -184,6 +200,24 @@ void gwin_stats(GwinStats *s)
 	s->top = g_top;
 	unlock();
 }
+
+#if defined(RT_WATERMARK)
+void gwin_each(GwinEach fn, void *ctx)
+{
+	lock();
+	for (uint32_t g = 0; g < GRANULES; ++g) {
+		uint32_t n = g_res[g], pages = 0;
+
+		if (!n)
+			continue;
+		for (uint32_t p = g * (GRANULE / PAGE);
+		     p < (g + n) * (GRANULE / PAGE); ++p)
+			pages += (g_committed[p >> 3] >> (p & 7)) & 1;
+		fn(g * GRANULE, n * GRANULE, pages * PAGE, g_site[g], ctx);
+	}
+	unlock();
+}
+#endif
 
 int gwin_is_committed(uint32_t addr)
 {
@@ -284,7 +318,10 @@ uint32_t gheap_alloc(uint32_t size, int zero)
 			zero = 1;
 		} else {
 			if (g_bump[c] + CLASS_SIZE[c] > g_bump_end[c]) {
+				uint32_t site = gwin_tag(GWIN_SITE_HEAP);
 				uint32_t run = gwin_alloc(RUN);
+
+				gwin_tag(site);
 
 				if (!run) {
 					hunlock();

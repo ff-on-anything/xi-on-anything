@@ -635,8 +635,11 @@ static int setup_slots(const char *game)
 {
 	if (!menu_dat_ok(game))
 		return 0;
-	if (gwin_reserve(FFXI_CEXI_REGION, R_SIZE) != FFXI_CEXI_REGION ||
-	    !gwin_commit(FFXI_CEXI_REGION, R_SIZE)) {
+	uint32_t site = gwin_tag(GWIN_SITE_CEXI);
+	uint32_t at = gwin_reserve(FFXI_CEXI_REGION, R_SIZE);
+
+	gwin_tag(site);
+	if (at != FFXI_CEXI_REGION || !gwin_commit(FFXI_CEXI_REGION, R_SIZE)) {
 		rt_log("[recomp] cexi: guest memory at %#x is taken; the spell and ability ceilings stay retail\n",
 		       FFXI_CEXI_REGION);
 		return 0;

@@ -361,7 +361,10 @@ static void DS_CreateSoundBuffer(Guest *g)
 		b->data = (Data *)calloc(1, sizeof(Data));
 		b->data->refs = 1;
 		b->data->size = bytes - bytes % b->block;
+		uint32_t site = gwin_tag(GWIN_SITE_SOUND);
+
 		b->data->mem = gheap_alloc(b->data->size, 1);
+		gwin_tag(site);
 		if (b->bits == 8)
 			memset(GUEST_PTR(b->data->mem), 0x80, b->data->size);
 	}

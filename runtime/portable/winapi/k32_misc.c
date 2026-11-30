@@ -7,6 +7,7 @@
 
 #include "../gthread.h"
 #include "../gwin.h"
+#include "../watermark.h"
 #include "k32.h"
 #include "pe.h"
 #include "thunk.h"
@@ -130,7 +131,11 @@ static void sh_IsBadCodePtr(Guest *g)
 /* --- global memory: fixed blocks, the handle is the pointer ----------------------------------------- */
 static void sh_GlobalAlloc(Guest *g)
 {
-	RET(gheap_alloc(ARG(1) ? ARG(1) : 1, (ARG(0) & 0x40) != 0), 2);
+	uint32_t site = gwin_tag(watermark_site(g, ARG(1)));
+	uint32_t p = gheap_alloc(ARG(1) ? ARG(1) : 1, (ARG(0) & 0x40) != 0);
+
+	gwin_tag(site);
+	RET(p, 2);
 } /* GMEM_ZEROINIT */
 static void sh_GlobalLock(Guest *g)
 {
