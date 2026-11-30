@@ -1,7 +1,8 @@
 /*
  * The zone viewer's characters: a pack from tools/chars3ds.py, skinned in
  * the vertex shader (chars.v.pica) from the pose of the dumped frame. Each
- * batch uploads its bone matrices, at most 20, as uniforms.
+ * batch uploads its bone matrices, at most 28, as uniforms. A batch
+ * holds one actor's triangles of one texture.
  *
  * The pack is read whole into linear memory and drawn in place. It comes
  * from sdmc:/3ds/xizone/chars.xc3 if there is one, else from the RomFS.
@@ -25,8 +26,14 @@ struct chars_tex {
 };
 
 struct chars_batch {
-	u32 tex, verts, indices, voff, ioff, slots, moff;
+	u32 tex, flags, verts, indices, voff, ioff, slots, moff;
 };
+
+/*
+ * An environment-mapped material: its texture's alpha is the strength of
+ * the reflection the game adds, not its opacity, so it is not alpha tested.
+ */
+#define B_ENV 1
 
 static u8 *g_pack;
 static const struct chars_head *g_head;
@@ -35,6 +42,7 @@ static C3D_Tex *g_tex;
 static DVLB_s *g_dvlb;
 static shaderProgram_s g_prog;
 static int g_u_proj, g_u_view, g_u_bones;
+static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 
 static void *read_all(const char *path, size_t *size, int linear)
 {
@@ -95,8 +103,8 @@ int chars_load(void)
 	if (!g_pack || !bin)
 		return 0;
 	g_head = (const struct chars_head *)g_pack;
-	if (memcmp(g_head->magic, "XC3P0001", 8)) {
-		printf("not a character pack (XC3P0001)\n");
+	if (memcmp(g_head->magic, "XC3P0002", 8)) {
+		printf("not a character pack (XC3P0002)\n");
 		return 0;
 	}
 	tt = (const struct chars_tex *)(g_head + 1);
@@ -158,7 +166,11 @@ static void draw_batch(const struct chars_batch *b, u32 *tris)
 		u[i] = FVec4_New(m[0], m[1], m[2], m[3]);
 	if (textured)
 		C3D_TexBind(0, &g_tex[b->tex]);
-	set_combiner(textured);
+	if (textured != g_comb) {
+		set_combiner(textured);
+		g_comb = textured;
+	}
+	C3D_AlphaTest(!(b->flags & B_ENV), GPU_GREATER, 0x45);
 	BufInfo_Init(buf);
 	BufInfo_Add(buf, geo + b->voff, VERTEX, 4, 0x3210);
 	C3D_DrawElements(GPU_TRIANGLES, b->indices, C3D_UNSIGNED_SHORT,
@@ -174,7 +186,7 @@ void chars_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 	set_attributes();
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, proj);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, view);
-	C3D_AlphaTest(true, GPU_GREATER, 0x45);
+	g_comb = -1;
 	for (u32 i = 0; i < g_head->nbatch; ++i) {
 		draw_batch(&g_batches[i], tris);
 		++*draws;

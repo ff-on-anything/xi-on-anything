@@ -3,7 +3,7 @@
 ; weight applied (w is the weight), and the first uniform of each bone's
 ; matrix in bones[] (slot times 3). The world position is A.a + B.b.
 
-.fvec projection[4], modelView[4], bones[60]
+.fvec projection[4], modelView[4], bones[84]
 
 .constf one(1.0, 1.0, 1.0, 1.0)
 

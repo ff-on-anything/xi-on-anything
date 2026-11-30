@@ -78,6 +78,7 @@ static int g_u_proj, g_u_view, g_u_uv;
 static float g_pos[3], g_yaw, g_pitch, g_up; /* g_up: +1 or -1 on y */
 static float g_far = 120.0f, g_lod = 64.0f, g_speed = 8.0f;
 static int g_chars_on = 1;
+static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
 
 static void *read_all(const char *path, size_t *size, int linear)
@@ -311,10 +312,13 @@ static void draw_batch(const struct pack_batch *b, const C3D_Mtx *view,
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_uv, b->uvs[0], b->uvs[1],
 		      b->uvo[0], b->uvo[1]);
 	if (textured) {
-		C3D_TexBind(0, &g_tex[b->tex]);
 		C3D_TexSetWrap(&g_tex[b->tex], wrap, wrap);
+		C3D_TexBind(0, &g_tex[b->tex]);
 	}
-	set_combiner(textured);
+	if (textured != g_comb) {
+		set_combiner(textured);
+		g_comb = textured;
+	}
 	C3D_AlphaTest(b->flags & B_ATEST ? true : false, GPU_GREATER, 0x60);
 	BufInfo_Init(buf);
 	BufInfo_Add(buf, geo + b->voff, VERTEX, 3, 0x210);
@@ -357,6 +361,7 @@ static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
 	C3D_FrameDrawOn(target);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
 	C3D_CullFace(GPU_CULL_NONE);
+	g_comb = -1;
 
 	*cells = 0;
 	*batches = 0;
@@ -382,16 +387,23 @@ static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
 				++*batches;
 			}
 		}
-		/* the characters, after the zone's opaque pass */
+		/*
+		 * The characters, after the zone's opaque pass. Each part goes
+		 * to the GPU when it is made, so it draws the zone while the
+		 * characters' commands are built.
+		 */
 		if (pass)
 			continue;
+		C3D_FrameSplit(0);
 		g_cdraws = 0;
 		g_ctris = 0;
 		if (g_chars_on) {
 			chars_draw(&proj, &view, &g_cdraws, &g_ctris);
+			C3D_FrameSplit(0);
 			C3D_BindProgram(&g_prog);
 			set_attributes();
 			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
+			g_comb = -1;
 		}
 	}
 }
@@ -429,8 +441,8 @@ int main(void)
 		osSetSpeedupEnable(true);
 	romfsInit();
 	/*
-	 * A crowd's every draw carries up to 60 uniform vectors of bones:
-	 * about 1 KB of commands each, past citro3d's default buffer.
+	 * A crowd's every draw carries up to 84 uniform vectors of bones:
+	 * about 1.4 KB of commands each, past citro3d's default buffer.
 	 */
 	C3D_Init(4u << 20);
 	target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8,

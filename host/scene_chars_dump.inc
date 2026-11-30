@@ -9,7 +9,7 @@
  * buffer and texture, and its actor's palette as it was then. The next
  * frame writes them to chars_<frame>.xicd, little-endian 32-bit words
  * unless said:
- *   "XICD0001", view[16], projection[16] (floats, D3D row-major), the
+ *   "XICD0002", view[16], projection[16] (floats, D3D row-major), the
  *   counts of meshes, index buffers, textures, bones and items, then
  *   each texture: D3D format, width, height, bytes, the bytes
  *   each mesh: vertices, GfxCharVertex each (72 bytes), uv (8 bytes each)
@@ -17,10 +17,11 @@
  *   the bones: 16 floats each (world space, D3D row-major)
  *   each item: mesh, index buffer, first index, primitives, primitive
  *     (GFX_TRIANGLELIST or GFX_TRIANGLESTRIP), texture (~0 none), first
- *     bone, mirrored copy (0 or 1)
+ *     bone, mirrored copy (0 or 1), flags (1: an environment-mapped
+ *     material, whose texture's alpha is the reflection's strength)
  */
 struct cdump_item {
-	uint32_t mesh, ib, first, count, prim, tex, bone, mirror;
+	uint32_t mesh, ib, first, count, prim, tex, bone, mirror, flags;
 };
 
 static struct {
@@ -64,7 +65,7 @@ static int cdump_keep(void)
  */
 static void cdump_item(GfxBuf *vb, uint32_t ib_iface, uint32_t first,
 		       uint32_t count, uint32_t prim, uint32_t tex_iface,
-		       uint32_t pal, uint32_t nb, uint32_t mirror)
+		       uint32_t pal, uint32_t nb, uint32_t mirror, int env)
 {
 	struct cdump_item it;
 	uint32_t mesh = MESH_SLOTS;
@@ -89,8 +90,9 @@ static void cdump_item(GfxBuf *vb, uint32_t ib_iface, uint32_t first,
 		g_cd.last_nb = nb;
 		g_cd.nbones += nb;
 	}
-	it = (struct cdump_item){ mesh, ib_iface,  first,	   count,
-				  prim, tex_iface, g_cd.last_base, mirror };
+	it = (struct cdump_item){ mesh,		  ib_iface, first,
+				  count,	  prim,	    tex_iface,
+				  g_cd.last_base, mirror,   env ? 1u : 0u };
 	if (g_cd.nitem == g_cd.cap_item) {
 		g_cd.cap_item = g_cd.cap_item ? g_cd.cap_item * 2 : 1024;
 		g_cd.item =
@@ -149,7 +151,7 @@ static void cdump_write(void)
 		rt_log("[recomp] character dump: cannot write %s\n", path);
 		return;
 	}
-	fwrite("XICD0001", 8, 1, f);
+	fwrite("XICD0002", 8, 1, f);
 	fwrite(view, sizeof(view), 1, f);
 	fwrite(proj, sizeof(proj), 1, f);
 	fwrite(&nmesh, 4, 1, f);

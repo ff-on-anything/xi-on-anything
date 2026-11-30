@@ -292,7 +292,8 @@ bones each. A 3DS client would skin them in the PICA200's vertex shader.
   and texture, and its actor's bone palette.
 
 **Converter.** `tools/chars3ds.py` turns the dump into a pack.
-- It splits the items into batches of at most 20 bones.
+- It puts each actor's triangles of one texture in a batch, split past
+  28 bones.
 - It makes each mirrored copy as vertices of its own.
 
 **Viewer.** `platforms/3ds/chars.c` uploads each batch's bones as
@@ -315,3 +316,29 @@ What the numbers show:
 - **The CPU's time.** Most of it is issuing the characters' 1,004 draws.
   An actor makes 18–70 draws but uses about 5.5 textures.
 - **The frame.** It is the CPU's time and the GPU's one after the other.
+
+**After two fixes.** One batch for each actor and texture took the draws
+from 1,004 to 157. The frame now goes to the GPU in parts
+(`C3D_FrameSplit`), so the GPU draws the zone while the CPU builds the
+characters' commands. With the shiny armour (below) added:
+
+| | Before | After |
+| --- | --- | --- |
+| Frame rate | 47.2 fps | 59.8 fps (vsync) |
+| CPU | 8.8 ms | 2.9 ms |
+| GPU | 10.8 ms | 9.8 ms |
+
+So a Bastok crowd with the zone around it holds the 3DS's 60 fps.
+
+**Shiny armour.** Environment-mapped materials are FFXI's shiny armour.
+- In them, the texture's alpha is the strength of the reflection, not
+  the opacity. So the viewer draws them without the alpha test. It does
+  not draw the reflection yet.
+- When the back end draws no environment layer, the scene renderer
+  leaves such meshes to the game. The dump frame records them anyway.
+
+**What the dump still misses.** About 59 small meshes a frame, belts among
+them, have no index buffer of the game's. They are drawn by another path
+of the game that the scene renderer doesn't take. The dump only measures
+the cost, from one posed frame. A real client would read the game's model
+files: every mesh, and the animations as well.

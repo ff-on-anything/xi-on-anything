@@ -1485,7 +1485,8 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
 						envmap_at = g_frame_no,
 						envmap_on = gfx_fx_get(
 							"scene_shadow_envmap");
-					if (envmap_on <= 0.0f)
+					/* (the dump frame keeps them) */
+					if (envmap_on <= 0.0f && !g_cd.taking)
 						return ++g_ccount.why[3], 0;
 					envmap =
 						1; /* environment-mapped: the game draws it, it casts */
@@ -1720,7 +1721,8 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
 					it->mirror = (uint32_t)m, it->tex = tex;
 					cdump_item(vb, ib_iface, idx, n,
 						   it->prim, tex_iface, pal, nb,
-						   (uint32_t)m);
+						   (uint32_t)m,
+						   envmap || cur_env);
 					if (front)
 						d3d8_world_sampler_front(
 							&it->samp); /* (the texture's part on the worker) */
