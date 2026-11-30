@@ -96,3 +96,70 @@ Not measured yet:
   check (Phase 3 of the port plan).
 
 Verdict: memory is a conditional go for the `.cia` mode.
+
+## The translation on the ARM11
+
+The game's translation compiles for the ARM11 with no source changes:
+
+```
+-march=armv6k -mtune=mpcore -mfloat-abi=hard -mfpu=vfp -marm -O2
+-DRT_GUEST_WINDOW -DRT_LOCAL_BASE
+```
+
+Compared with the Switch's (`generated/switch-all` for the Cortex-A57):
+
+| | ARM11 | A57 |
+| --- | --- | --- |
+| Code size | 20.0 MB (18.4 MB with `-Os`) | 19.2 MB |
+| Instructions | 4.91 M | 4.44 M |
+| Memory accesses | 55% | 47% |
+| Of them, the stack (spills and the guest's locals) | 11% | 9.5% |
+| Double-precision arithmetic | 1.2% | — |
+
+What the table shows:
+
+- **Register pressure.** The ARM11 has 14 registers against the A57's 31.
+  It costs only a little more stack traffic.
+- **x87 math.** Floating point is a small share of the code, so running
+  the x87 code in `float` would gain little.
+- **The compact window.** A guest window offset from the base costs
+  nothing on a 32-bit host. The offset folds into the base, because the
+  address arithmetic wraps.
+
+Two things are slow on the ARM11 and have exact fast paths:
+
+**Rounding.** Before ARMv8, ARM has no instruction that rounds a double, so
+`trunc`, `floor`, `ceil` and `nearbyint` are library calls. VFPv2 has no
+conversion to int64, so the 961 inlined `_ftol` calls each went through
+`__aeabi_d2lz`.
+- With `__ARM_ARCH < 8`, `frnd_cw` and `fist*_cw` (`runtime/guest.h`)
+  round any value below 2³¹ through one int32 conversion (`frnd_small`).
+- `tests/runtime/round_test.c` checks `frnd_small` bit for bit against the
+  C library.
+
+**Divides.** The ARM11 has no divide instruction. An x86 `div` or `idiv`
+divides 64 bits by 32, which is a library call on a 32-bit host.
+- With `XI_DIV32=1`, `recomp/x86c.py` divides in 32 bits when `edx` is only
+  the zero or sign extension of `eax`. That covers 544 sites.
+- `tests/tools/div32_test.py` checks it against the 64-bit form.
+- `XI_DIV32` is not part of `XI_TRANSLATE_FAST`, so the Switch's
+  translation is unchanged.
+
+A 3DS translation is made with `XI_TRANSLATE_FAST=1 XI_DIV32=1`.
+
+These fixes should gain 5–15%. The CPU is the real limit. An in-order ARM11
+at 804 MHz does a third to a quarter of the work of the Switch's A57 at
+1020 MHz.
+
+| Place | Switch game thread | New 3DS, estimated |
+| --- | --- | --- |
+| World | 26 ms at 1020 MHz | 100–150 ms (7–10 fps) |
+| Busy town | 39 ms at 1224 MHz | about 200 ms |
+
+The estimates come from clock and per-clock speed. Only a console can
+measure them. A playable frame rate needs work outside the translator:
+
+- a direct d3d8-to-citro3d path (d3d8 and its recording are 31% of the game
+  thread on the Switch)
+- the second full core for the d3d8 worker and audio
+- lighter settings: a shorter draw distance and fewer characters drawn
