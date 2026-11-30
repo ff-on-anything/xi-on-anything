@@ -8370,6 +8370,33 @@ uint32_t d3d8_world_vmem(uint32_t iface, uint32_t *size)
 	return mem;
 }
 
+uint32_t d3d8_world_texmem(uint32_t iface, uint32_t max, uint32_t *format,
+			   uint32_t *width, uint32_t *height, uint32_t *bytes)
+{
+	Obj *t, *s = NULL;
+
+	d3dw_sync_at("d3d8_world_texmem");
+	t = obj(iface);
+	if (!t || t->kind != O_TEXTURE || !t->nsubs)
+		return 0;
+	for (uint32_t i = 0; i < t->nsubs; ++i) {
+		Obj *l = obj(t->subs[i]);
+
+		if (!l || !l->mem)
+			continue;
+		s = l;
+		if (l->width <= max && l->height <= max)
+			break;
+	}
+	if (!s)
+		return 0;
+	*format = s->format;
+	*width = s->width;
+	*height = s->height;
+	*bytes = s->size;
+	return s->mem;
+}
+
 GfxBuf *d3d8_world_ibuf(uint32_t iface, uint32_t *size, uint32_t *index_size)
 {
 	d3dw_sync_at(

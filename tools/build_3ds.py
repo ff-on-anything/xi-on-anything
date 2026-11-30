@@ -7,6 +7,7 @@ go to your own console only, never anywhere else.
   py -3.12 tools/build_3ds.py translate      generated/3ds-all
   py -3.12 tools/build_3ds.py bench <caps>   build/3ds/xibench.3dsx
   py -3.12 tools/build_3ds.py bench-pc       build/3ds/replay_pc.exe
+  py -3.12 tools/build_3ds.py zone <pack>    build/3ds/xizone.3dsx
   py -3.12 tools/build_3ds.py deploy <ip>    send it over 3dslink
 
 devkitPro is found at DEVKITPRO or D:/msys64/opt/devkitpro, and the PC
@@ -131,6 +132,32 @@ def bench_pc():
     print(f'built {out}')
 
 
+def zone(pack):
+    """The zone viewer .3dsx, with a pack from tools/zone3ds.py in its RomFS."""
+    cc = ARM + 'gcc'
+    objs = compile_all(cc, [('platforms/3ds/zone_main.c',
+                             ARCH + ['-O2', '-g', '-Wall'] + OWN)],
+                       os.path.join(OUT, 'obj-zone'))
+    elf = os.path.join(OUT, 'xizone.elf')
+    run([cc, '-specs=3dsx.specs', '-g'] + ARCH + objs +
+        ['-L' + os.path.join(CTRU, 'lib'), '-lcitro3d', '-lctru', '-lm',
+         '-o', elf])
+    romfs = os.path.join(OUT, 'romfs-zone')
+    shutil.rmtree(romfs, ignore_errors=True)
+    os.makedirs(romfs)
+    run([os.path.join(TOOLS, 'picasso'), '-o',
+         os.path.join(romfs, 'zone.shbin'), 'platforms/3ds/zone.v.pica'])
+    shutil.copy(pack, os.path.join(romfs, 'zone.xz3'))
+    smdh = os.path.join(OUT, 'xizone.smdh')
+    run([os.path.join(TOOLS, 'smdhtool'), '--create', 'XI zone viewer',
+         'One FFXI zone, drawn natively', 'xi-on-anything',
+         os.path.join(CTRU, 'default_icon.png'), smdh])
+    out = os.path.join(OUT, 'xizone.3dsx')
+    run([os.path.join(TOOLS, '3dsxtool'), elf, out, '--smdh=' + smdh,
+         '--romfs=' + romfs])
+    print(f'built {out}')
+
+
 def deploy(ip):
     """Sends the .3dsx to the Homebrew Launcher (press Y there first)."""
     run([os.path.join(TOOLS, '3dslink'), '-a', ip,
@@ -145,6 +172,8 @@ def main():
         bench(sys.argv[2])
     elif what == 'bench-pc':
         bench_pc()
+    elif what == 'zone' and len(sys.argv) > 2:
+        zone(sys.argv[2])
     elif what == 'deploy' and len(sys.argv) > 2:
         deploy(sys.argv[2])
     else:

@@ -114,6 +114,12 @@ GfxBuf *d3d8_world_vbuf(uint32_t iface, uint32_t *size);
 GfxBuf *d3d8_world_ibuf(uint32_t iface, uint32_t *size, uint32_t *index_size);
 /* a vertex or index buffer's guest memory (what the game wrote into it), 0 before its first lock */
 uint32_t d3d8_world_vmem(uint32_t iface, uint32_t *size);
+/*
+ * A 2D texture's largest level no wider or taller than max, in guest
+ * memory (its D3D format, size and bytes), or 0. For the zone dump.
+ */
+uint32_t d3d8_world_texmem(uint32_t iface, uint32_t max, uint32_t *format,
+			   uint32_t *width, uint32_t *height, uint32_t *bytes);
 int d3d8_world_begin(uint32_t vp[6], uint32_t game_vp[6]);
 /* With the worker on (FFXI_D3D_WORKER=1) the work after a batch is the worker's, so the batch is sent from the game's
  * thread instead: fn runs there before the call that would come after it (the same calls; a character draw - returning

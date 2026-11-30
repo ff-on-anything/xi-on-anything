@@ -1,0 +1,34 @@
+; The zone viewer's vertex shader (zone_main.c): world positions to the
+; screen, texture coordinates through, vertex colours from bytes to 0..1.
+
+.fvec projection[4], modelView[4]
+
+.constf one(1.0, 1.0, 1.0, 1.0)
+.constf inv255(0.00392157, 0.00392157, 0.00392157, 0.00392157)
+
+.out outpos position
+.out outtc0 texcoord0
+.out outclr color
+
+.alias inpos v0
+.alias intex v1
+.alias inclr v2
+
+.proc main
+	mov r0.xyz, inpos
+	mov r0.w, one
+
+	dp4 r1.x, modelView[0], r0
+	dp4 r1.y, modelView[1], r0
+	dp4 r1.z, modelView[2], r0
+	dp4 r1.w, modelView[3], r0
+
+	dp4 outpos.x, projection[0], r1
+	dp4 outpos.y, projection[1], r1
+	dp4 outpos.z, projection[2], r1
+	dp4 outpos.w, projection[3], r1
+
+	mov outtc0, intex
+	mul outclr, inv255, inclr
+	end
+.end

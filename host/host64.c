@@ -121,6 +121,7 @@
 #include "watermark.h"
 #include "capture.h"
 #include "scene.h"
+#include "zone_dump.h"
 #include "ps2fix.h"
 #include "texload.h"
 #include "texcache.h"
@@ -1443,6 +1444,9 @@ static void present_hook(void)
 	fix_draw_distance();
 	lod_frame();
 	scene_frame();
+#if defined(_WIN32)
+	zone_dump_frame();
+#endif
 	modern_frame();
 	cexi_frame();
 	shadow_focus();

@@ -211,3 +211,45 @@ a client written for the 3DS, as WoW3DS is for WoW. A playable frame rate needs 
   thread on the Switch)
 - the second full core for the d3d8 worker and audio
 - lighter settings: a shorter draw distance and fewer characters drawn
+
+## A client written for the 3DS: the first zone
+
+A port is out, but a client written for the 3DS, as WoW3DS is for WoW, is
+another matter. Its first question is whether the New 3DS can draw FFXI's
+zones. The first zone answers it.
+
+**Dump.** `host/zone_dump.c` writes the zone as the running game holds it.
+- Set `FFXI_ZONE_DUMP=<folder>` in the Windows host.
+- It finds the zone manager in the game's data by its vtable, so it needs
+  no address for the build.
+- Once a zone has stood still for ten seconds, it writes every instance's
+  geometry, its world matrix and flags, the textures and the camera.
+
+**Converter.** `tools/zone3ds.py` turns a dump into a pack.
+- It puts the triangles in world space, decodes the textures, and tiles
+  them for the PICA200.
+- It groups the triangles into 32-unit cells.
+- `py -3.12 tools/build_3ds.py zone <pack>` builds `build/3ds/xizone.3dsx`
+  with the pack in its RomFS.
+- A pack is made from your own game files. Keep it on your own console.
+
+**Viewer.** `platforms/3ds/zone_main.c` draws the pack with citro3d at
+804 MHz. Cells outside the view, or beyond the draw distance, are skipped.
+
+**Measured.** Bastok Markets is 153,000 triangles in 298 cells, a 14 MB
+pack. On a New 3DS, 2026-11-30, at a draw distance of 240 with most of the
+zone in view:
+
+| | |
+| --- | --- |
+| Frame rate | 21.9 fps |
+| CPU | 6.4 ms a frame |
+| GPU | 39.1 ms a frame |
+| Drawn | 98,721 triangles in 840 draws |
+
+**What it shows.** The GPU is the limit, at about 2.5 million triangles a
+second, and the CPU has room to spare. The next steps for the renderer:
+- shared, indexed vertices
+- mipmaps
+- 16-bit vertex data
+- the game's far models for distant cells
