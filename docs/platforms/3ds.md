@@ -664,3 +664,22 @@ the game puts it in place itself, and where is not known yet.
 
 On a New 3DS, 2026-12-01, the viewer signed in to CatsEyeXI and drew
 the character on the ground in zone 118, with its gear, at 60 fps.
+
+### Walking
+
+With the zone server's word of where our character stands, the circle
+pad walks it the way the camera looks, at the game's base speed (4 units
+a second), and it faces the way it walks. The heading is LandSandBoat's,
+(cos h, -sin h) in x and z. Each step stands on the ground under it
+nearest its height. A step onto ground more than 2 units up or down is
+not taken. The C-stick turns the camera around the character, and the
+camera follows. Our place and heading go to the server in the position
+message every 400 ms, its height on the ground from the first, as the
+game does.
+
+Left and right had been the wrong way round in the free camera: FFXI's
+up is -y, which shows +x on the left. Both now take up's sign.
+
+On a New 3DS, 2026-12-01, on CatsEyeXI: the controls went the right way,
+the character faced where it walked and kept to the ground. It still
+plays its idle as it walks.

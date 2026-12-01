@@ -232,6 +232,10 @@ static void forward(float *f)
 	f[2] = cosf(g_pitch) * cosf(g_yaw);
 }
 
+/*
+ * The free camera. Left and right take up's sign: a zone whose up is -y
+ * (FFXI's) shows +x on the left.
+ */
 static void move(float dt)
 {
 	circlePosition cp, cs;
@@ -241,7 +245,7 @@ static void move(float dt)
 	hidCircleRead(&cp);
 	hidCstickRead(&cs);
 	if (abs(cs.dx) > 15)
-		g_yaw += look * cs.dx / 150.0f;
+		g_yaw += g_up * look * cs.dx / 150.0f;
 	if (abs(cs.dy) > 15)
 		g_pitch += look * cs.dy / 150.0f;
 	if (held & KEY_X)
@@ -249,9 +253,9 @@ static void move(float dt)
 	if (held & KEY_B)
 		g_pitch -= look;
 	if (held & KEY_Y)
-		g_yaw -= look;
+		g_yaw -= g_up * look;
 	if (held & KEY_A)
-		g_yaw += look;
+		g_yaw += g_up * look;
 	g_pitch = fmaxf(-1.5f, fminf(1.5f, g_pitch));
 	forward(f);
 	if (abs(cp.dy) > 15) {
@@ -259,13 +263,86 @@ static void move(float dt)
 			g_pos[i] += f[i] * step * cp.dy / 150.0f;
 	}
 	if (abs(cp.dx) > 15) {
-		g_pos[0] += cosf(g_yaw) * step * cp.dx / 150.0f;
-		g_pos[2] -= sinf(g_yaw) * step * cp.dx / 150.0f;
+		g_pos[0] += g_up * cosf(g_yaw) * step * cp.dx / 150.0f;
+		g_pos[2] -= g_up * sinf(g_yaw) * step * cp.dx / 150.0f;
 	}
 	if (held & KEY_R)
 		g_pos[1] += g_up * step;
 	if (held & KEY_L)
 		g_pos[1] -= g_up * step;
+}
+
+/*
+ * Walking our character (in the zone server's hands): where it stands and
+ * which way it faces, the zone server told as it changes (xinet_zone.c
+ * sends our place every 400 ms)
+ */
+static float g_me[3], g_me_yaw;
+static int g_walking;
+static struct xi_zone g_zone;
+
+/* units a second: the game's base speed (0x00D's Speed 40, times 0.1) */
+#define WALK_SPEED 4.0f
+#define MAX_STEP 2.0f
+/* the camera this far behind, and the point it looks at this high */
+#define FOLLOW 4.5f
+#define CHEST 1.2f
+
+static float ground(float x, float y, float z);
+
+/*
+ * The circle pad walks the character the way the camera looks, the
+ * C-stick (or ABXY) turns the camera around it, and the camera follows.
+ * A step onto ground more than MAX_STEP up or down is not taken: a wall
+ * or a cliff. The heading is LandSandBoat's: (cos h, -sin h) in x, z
+ * (its worldAngle). Left and right take up's sign, as in move(): FFXI's
+ * up is -y, which mirrors them.
+ */
+static void walk(float dt)
+{
+	circlePosition cp, cs;
+	u32 held = hidKeysHeld();
+	float f[3], look = 1.6f * dt;
+
+	hidCircleRead(&cp);
+	hidCstickRead(&cs);
+	if (abs(cs.dx) > 15)
+		g_yaw += g_up * look * cs.dx / 150.0f;
+	if (abs(cs.dy) > 15)
+		g_pitch += look * cs.dy / 150.0f;
+	if (held & KEY_X)
+		g_pitch += look;
+	if (held & KEY_B)
+		g_pitch -= look;
+	if (held & KEY_Y)
+		g_yaw -= g_up * look;
+	if (held & KEY_A)
+		g_yaw += g_up * look;
+	g_pitch = fmaxf(-1.2f, fminf(1.2f, g_pitch));
+	if (abs(cp.dx) > 15 || abs(cp.dy) > 15) {
+		float dx = cp.dx / 150.0f, dy = cp.dy / 150.0f;
+		float vx = sinf(g_yaw) * dy + g_up * cosf(g_yaw) * dx;
+		float vz = cosf(g_yaw) * dy - g_up * sinf(g_yaw) * dx;
+		float n = sqrtf(vx * vx + vz * vz), step, x, z, y;
+
+		step = WALK_SPEED * dt * fminf(1.0f, sqrtf(dx * dx + dy * dy));
+		x = g_me[0] + vx / n * step;
+		z = g_me[2] + vz / n * step;
+		y = ground(x, g_me[1], z);
+		if (fabsf(y - g_me[1]) <= MAX_STEP) {
+			g_me[0] = x;
+			g_me[1] = y;
+			g_me[2] = z;
+		}
+		g_me_yaw = atan2f(-vz, vx);
+		memcpy(g_zone.pos, g_me, sizeof(g_me));
+		g_zone.yaw = g_me_yaw;
+	}
+	/* the camera behind, looking at the character's chest */
+	forward(f);
+	for (int i = 0; i < 3; ++i)
+		g_pos[i] = g_me[i] - FOLLOW * f[i];
+	g_pos[1] += CHEST * g_up;
 }
 
 /* a cell's box against the frustum, in clip space; 1 if it may be seen */
@@ -436,7 +513,6 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
  * remembered on this console (platforms/3ds/net/session.c).
  */
 static struct xi_login g_login;
-static struct xi_zone g_zone;
 static struct xi_huffman g_huffman;
 static u32 g_player[XI_ENTITIES]; /* the id each entity was drawn as */
 static u32 g_players;
@@ -574,8 +650,18 @@ static void net_frame(void)
 	}
 	/* the camera to our character once, when the server first says where */
 	if (!g_placed && g_zone.logged_in) {
+		/*
+		 * standing on the ground, which the server is told with our
+		 * next place, as the game does
+		 */
+		g_me[0] = g_zone.pos[0];
+		g_me[1] = ground(g_zone.pos[0], g_zone.pos[1], g_zone.pos[2]);
+		g_me[2] = g_zone.pos[2];
+		g_me_yaw = g_zone.yaw;
+		memcpy(g_zone.pos, g_me, sizeof(g_me));
 		to_self();
 		g_placed = 1;
+		g_walking = 1;
 	}
 	g_players = 0;
 	for (int i = 0; i < XI_ENTITIES; ++i) {
@@ -591,6 +677,16 @@ static void net_frame(void)
 		at[0] = e->pos[0];
 		at[1] = g_drawn_y[i];
 		at[2] = e->pos[2];
+		/* our own character where we walk it, not the server's word */
+		if (g_walking && e->id == g_login.character) {
+			memcpy(at, g_me, sizeof(at));
+			if (here &&
+			    gear_set(e->id, e->race, e->look, at, g_me_yaw)) {
+				g_player[i] = e->id;
+				++g_players;
+			}
+			continue;
+		}
 		if (here && gear_set(e->id, e->race, e->look, at, e->yaw)) {
 			g_player[i] = e->id;
 			++g_players;
@@ -731,7 +827,10 @@ int main(void)
 			break;
 		keys(down);
 		g_dt = dt > 0.1f ? 0.1f : dt;
-		move(g_dt);
+		if (g_walking)
+			walk(g_dt);
+		else
+			move(g_dt);
 
 		/*
 		 * The characters are posed before the frame begins, while the
