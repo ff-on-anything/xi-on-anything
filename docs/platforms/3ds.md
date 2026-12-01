@@ -539,3 +539,10 @@ taken out.
 Each kind now has a second, farther version at 15% of its triangles,
 drawn past 20 units. At most the 60 nearest characters in view are
 drawn, as the game leaves out some of a crowd.
+
+| | ms a frame | fps |
+| --- | --- | --- |
+| from afar, the nearest 60: 404 draws, 18,228 triangles | 16.7 (pose 1.5, draw 4.4; GPU 6.4) | 59.9 |
+| inside the crowd: 448 draws, 63,362 triangles | 23.4 (pose 2.6, draw 6.5; GPU 16.1) | 42.7 |
+
+Inside the crowd most of the 60 are within 10 units and draw whole.
