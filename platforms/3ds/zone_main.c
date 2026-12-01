@@ -278,11 +278,29 @@ static void move(float dt)
  * sends our place every 400 ms)
  */
 static float g_me[3], g_me_yaw;
-static int g_walking;
+static int g_walking, g_me_moving;
 static struct xi_zone g_zone;
 
-/* units a second: the game's base speed (0x00D's Speed 40, times 0.1) */
-#define WALK_SPEED 4.0f
+/*
+ * How fast a character moves and its motion plays, from the server's
+ * Speed and SpeedBase (0x00A, 0x00D): Speed tenths of a unit a second,
+ * the motion Speed / SpeedBase times its own rate. CatsEyeXI sends 50 and
+ * 50; 40 is kept until the server sends any.
+ */
+static u8 g_me_speed = 40, g_me_speed_base = 40;
+
+static const char NET_STATUS[] =
+	"\x1b[11;0Hzone %u, %lu players, speed %u/%u. ZR: to me\x1b[K\n";
+
+static float units_a_second(u8 speed)
+{
+	return (speed ? speed : 40) * 0.1f;
+}
+
+static float motion_rate(u8 speed, u8 base)
+{
+	return speed && base ? (float)speed / base : 1.0f;
+}
 #define MAX_STEP 2.0f
 /* the camera this far behind, and the point it looks at this high */
 #define FOLLOW 4.5f
@@ -319,13 +337,16 @@ static void walk(float dt)
 	if (held & KEY_A)
 		g_yaw += g_up * look;
 	g_pitch = fmaxf(-1.2f, fminf(1.2f, g_pitch));
-	if (abs(cp.dx) > 15 || abs(cp.dy) > 15) {
+	/* running while the stick is pushed, standing when let go */
+	g_me_moving = abs(cp.dx) > 15 || abs(cp.dy) > 15;
+	if (g_me_moving) {
 		float dx = cp.dx / 150.0f, dy = cp.dy / 150.0f;
 		float vx = sinf(g_yaw) * dy + g_up * cosf(g_yaw) * dx;
 		float vz = cosf(g_yaw) * dy - g_up * sinf(g_yaw) * dx;
 		float n = sqrtf(vx * vx + vz * vz), step, x, z, y;
 
-		step = WALK_SPEED * dt * fminf(1.0f, sqrtf(dx * dx + dy * dy));
+		step = units_a_second(g_me_speed) * dt *
+		       fminf(1.0f, sqrtf(dx * dx + dy * dy));
 		x = g_me[0] + vx / n * step;
 		z = g_me[2] + vz / n * step;
 		y = ground(x, g_me[1], z);
@@ -519,7 +540,46 @@ static u32 g_players;
 static int g_net, g_placed;
 
 /* where each entity was told to stand, and the height it is drawn at */
-static float g_told[XI_ENTITIES][3], g_drawn_y[XI_ENTITIES];
+/*
+ * Where each other player is drawn: it glides to where the server last
+ * said, which comes in steps, at up to CATCH_UP, on the ground under it
+ * (ground()); a step longer than SNAP goes at once.
+ */
+static float g_shown[XI_ENTITIES][3];
+static u8 g_shown_ok[XI_ENTITIES];
+
+#define CATCH_UP 8.0f
+#define SNAP 15.0f
+
+/* 1 while the player moves toward its place */
+static int glide(int i, const struct xi_entity *e, float dt)
+{
+	float *s = g_shown[i], dx, dz, d, step;
+
+	if (!g_shown_ok[i]) {
+		s[0] = e->pos[0];
+		s[2] = e->pos[2];
+		s[1] = ground(s[0], e->pos[1], s[2]);
+		g_shown_ok[i] = 1;
+		return 0;
+	}
+	dx = e->pos[0] - s[0];
+	dz = e->pos[2] - s[2];
+	d = sqrtf(dx * dx + dz * dz);
+	if (d < 0.05f)
+		return 0;
+	if (d > SNAP) {
+		s[0] = e->pos[0];
+		s[2] = e->pos[2];
+		s[1] = ground(s[0], e->pos[1], s[2]);
+		return 0;
+	}
+	step = fminf(d, CATCH_UP * dt);
+	s[0] += dx / d * step;
+	s[2] += dz / d * step;
+	s[1] = ground(s[0], s[1], s[2]);
+	return 1;
+}
 
 /*
  * The zone's surface under x, z nearest the height y, from the near
@@ -641,7 +701,7 @@ static int net_start(void)
 	return 1;
 }
 
-static void net_frame(void)
+static void net_frame(float dt)
 {
 	if (!xi_zone_poll(&g_zone, 0)) {
 		printf("\x1b[20;0Hnetwork: %s\x1b[K\n", g_zone.err);
@@ -658,6 +718,10 @@ static void net_frame(void)
 		g_me[1] = ground(g_zone.pos[0], g_zone.pos[1], g_zone.pos[2]);
 		g_me[2] = g_zone.pos[2];
 		g_me_yaw = g_zone.yaw;
+		if (g_zone.speed) {
+			g_me_speed = g_zone.speed;
+			g_me_speed_base = g_zone.speed_base;
+		}
 		memcpy(g_zone.pos, g_me, sizeof(g_me));
 		to_self();
 		g_placed = 1;
@@ -668,31 +732,40 @@ static void net_frame(void)
 		const struct xi_entity *e = &g_zone.entity[i];
 		int here = e->seen && e->is_player && e->race >= 1 &&
 			   e->race <= 8;
-		float at[3];
+		int motion = GEAR_IDLE, ok;
 
-		if (here && memcmp(g_told[i], e->pos, sizeof(g_told[i]))) {
-			memcpy(g_told[i], e->pos, sizeof(g_told[i]));
-			g_drawn_y[i] = ground(e->pos[0], e->pos[1], e->pos[2]);
-		}
-		at[0] = e->pos[0];
-		at[1] = g_drawn_y[i];
-		at[2] = e->pos[2];
-		/* our own character where we walk it, not the server's word */
-		if (g_walking && e->id == g_login.character) {
-			memcpy(at, g_me, sizeof(at));
-			if (here &&
-			    gear_set(e->id, e->race, e->look, at, g_me_yaw)) {
-				g_player[i] = e->id;
-				++g_players;
-			}
+		if (!here) {
+			if (g_player[i])
+				gear_remove(g_player[i]);
+			g_player[i] = 0;
+			g_shown_ok[i] = 0;
 			continue;
 		}
-		if (here && gear_set(e->id, e->race, e->look, at, e->yaw)) {
+		/* our own character where we walk it, not the server's word */
+		if (g_walking && e->id == g_login.character) {
+			if (e->speed) {
+				g_me_speed = e->speed;
+				g_me_speed_base = e->speed_base;
+			}
+			ok = gear_set(e->id, e->race, e->look, g_me, g_me_yaw,
+				      g_me_moving ? GEAR_RUN : GEAR_IDLE,
+				      g_me_moving ?
+					      motion_rate(g_me_speed,
+							  g_me_speed_base) :
+					      1.0f);
+		} else {
+			if (glide(i, e, dt))
+				motion = GEAR_RUN;
+			ok = gear_set(e->id, e->race, e->look, g_shown[i],
+				      e->yaw, motion,
+				      motion == GEAR_RUN ?
+					      motion_rate(e->speed,
+							  e->speed_base) :
+					      1.0f);
+		}
+		if (ok) {
 			g_player[i] = e->id;
 			++g_players;
-		} else if (g_player[i]) {
-			gear_remove(g_player[i]);
-			g_player[i] = 0;
 		}
 	}
 }
@@ -718,7 +791,7 @@ static void gear_crowd(void)
 			continue;
 		for (int k = 0; k < 9; ++k)
 			w[k] = (u16)look[k];
-		gear_set(++id, (int)race, w, at, yaw);
+		gear_set(++id, (int)race, w, at, yaw, GEAR_IDLE, 1.0f);
 	}
 	fclose(f);
 	gear_counts(&n, &kinds);
@@ -840,7 +913,7 @@ int main(void)
 
 		camera(&proj, &view);
 		if (g_net)
-			net_frame();
+			net_frame(g_dt);
 		if (g_chars_on)
 			anim_pose(&proj, &view, g_dt),
 				gear_pose(&proj, &view, g_dt);
@@ -878,8 +951,8 @@ int main(void)
 			       g_chars_on ? "on" : "off",
 			       anim_far_on ? "on" : "off", g_cdraws, g_ctris);
 			if (g_net)
-				printf("\x1b[11;0Hzone %u, %lu players. ZR: to me\x1b[K\n",
-				       g_zone.zone, g_players);
+				printf(NET_STATUS, g_zone.zone, g_players,
+				       g_me_speed, g_me_speed_base);
 			frames = 0;
 			ms = 0.0f;
 			memset(part, 0, sizeof(part));

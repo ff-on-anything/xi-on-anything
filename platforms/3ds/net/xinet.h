@@ -105,6 +105,8 @@ struct xi_entity {
 	uint16_t look[9];
 	float pos[3]; /* x, height, z */
 	float yaw; /* radians */
+	/* how fast it moves (units a second, times 10) and its motions play */
+	uint8_t speed, speed_base;
 	char name[16];
 };
 
@@ -131,6 +133,7 @@ struct xi_zone {
 	uint16_t zone;
 	float pos[3];
 	float yaw;
+	uint8_t speed, speed_base; /* as xi_entity's */
 	uint16_t self_index;
 	struct xi_entity entity[XI_ENTITIES];
 	/* packets the server sent, and those our key could not open */

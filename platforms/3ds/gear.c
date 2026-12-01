@@ -2,15 +2,16 @@
  * Characters put together on the console from their race and Look, out
  * of tools/gear3ds.py's files: tables.bin says which gear files a Look
  * wears (tools/xifiles.py), gear.pak holds each file's piece, and a race
- * file holds the skeleton and the idle's layers.
+ * file holds the skeleton and the idle, walk and run, each in layers.
  *
  * A kind (a race and a Look) is made once and shared by every character
  * that looks the same. Its pieces are read from gear.pak into linear
  * memory, where the GPU draws them in place, and their textures are
  * shared by their hash. The classes any of its pieces hides are left out
- * of all of them, and its idle takes each bone from the last layer that
- * moves it: a layer that moves a bone with a scale counts only for the
- * bones a weapon hangs from (tools/char3ds.py).
+ * of all of them, and each motion takes each bone from the last layer
+ * that moves it: a layer that moves a bone with a scale counts only for
+ * the bones a weapon hangs from and their parents (tools/char3ds.py).
+ * A character plays one motion at a time, from its start when it changes.
  *
  * Posing and drawing are anim.c's: a far version past 10 units and a
  * farther one past 20, the nearest MAX_DRAWN, posing before the frame.
@@ -69,13 +70,18 @@ struct layer {
 	const float **bone; /* each bone's frames, NULL when not moved */
 };
 
+struct motion {
+	u32 frames;
+	float speed;
+	struct layer layer[LAYERS];
+};
+
 struct race {
 	u8 *blob;
-	u32 nbones, frames;
-	float speed;
+	u32 nbones;
 	const u32 *parents;
 	const float *rest;
-	struct layer layer[LAYERS];
+	struct motion motion[GEAR_MOTIONS];
 };
 
 struct kind {
@@ -83,15 +89,16 @@ struct kind {
 	u16 look[SLOTS];
 	struct piece *piece[SLOTS];
 	u32 hidden;
-	float *frames; /* frames x bones x 10 */
-	float unrest[16]; /* bone 0's first frame, inverted */
+	float *frames[GEAR_MOTIONS]; /* each motion's frames x bones x 10 */
+	float unrest[16]; /* bone 0's first idle frame, inverted */
 	float scale;
 	int used;
 };
 
 struct gchar {
 	u32 id;
-	int used;
+	int used, motion;
+	float rate; /* times the motion's own speed */
 	struct kind *kind;
 	float root[16];
 	float time, depth;
@@ -156,32 +163,37 @@ static int load_race(int race)
 		return 1;
 	snprintf(path, sizeof(path), "%s/race/%d.xr", g_dir, race);
 	r->blob = read_all(path, &size, 0);
-	if (!r->blob || size < 24 || memcmp(r->blob, "XR3R0001", 8)) {
+	if (!r->blob || size < 20 || memcmp(r->blob, "XR3R0002", 8)) {
 		free(r->blob);
 		r->blob = NULL;
 		return 0;
 	}
 	p = r->blob + 8;
 	memcpy(&r->nbones, p, 4);
-	memcpy(&r->frames, p + 8, 4);
-	memcpy(&r->speed, p + 12, 4);
 	if (r->nbones > MAX_BONES)
 		return 0;
-	r->parents = (const u32 *)(p + 16);
-	r->rest = (const float *)(p + 16 + 4 * r->nbones);
-	p += 16 + 4 * r->nbones + 40 * r->nbones;
-	for (int l = 0; l < LAYERS; ++l) {
-		struct layer *y = &r->layer[l];
+	r->parents = (const u32 *)(p + 12);
+	r->rest = (const float *)(p + 12 + 4 * r->nbones);
+	p += 12 + 4 * r->nbones + 40 * r->nbones;
+	for (int m = 0; m < GEAR_MOTIONS; ++m) {
+		struct motion *mo = &r->motion[m];
 
-		memcpy(&y->frames, p, 4);
-		y->kinds = p + 4;
-		p += 4 + ((r->nbones + 3) & ~3u);
-		y->bone = calloc(r->nbones, sizeof(*y->bone));
-		for (u32 b = 0; b < r->nbones; ++b)
-			if (y->kinds[b]) {
-				y->bone[b] = (const float *)p;
-				p += 40 * y->frames;
-			}
+		memcpy(&mo->frames, p, 4);
+		memcpy(&mo->speed, p + 4, 4);
+		p += 8;
+		for (int l = 0; l < LAYERS; ++l) {
+			struct layer *y = &mo->layer[l];
+
+			memcpy(&y->frames, p, 4);
+			y->kinds = p + 4;
+			p += 4 + ((r->nbones + 3) & ~3u);
+			y->bone = calloc(r->nbones, sizeof(*y->bone));
+			for (u32 b = 0; b < r->nbones; ++b)
+				if (y->kinds[b]) {
+					y->bone[b] = (const float *)p;
+					p += 40 * y->frames;
+				}
+		}
 	}
 	return 1;
 }
@@ -317,6 +329,40 @@ static void mat_mul(float *out, const float *a, const float *b)
 	memcpy(out, r, sizeof(r));
 }
 
+/* a motion's frames for a kind: each bone from the last layer moving it */
+static float *compose(const struct race *r, const struct motion *mo,
+		      const u32 weapon[4], int armed)
+{
+	const int order[3] = { 0, 1, armed ? 2 : 3 };
+	float *frames = malloc(mo->frames * r->nbones * 10 * sizeof(float));
+
+	if (!frames)
+		return NULL;
+	for (u32 b = 0; b < r->nbones; ++b) {
+		const struct layer *from = NULL;
+
+		for (int i = 0; i < 3; ++i) {
+			const struct layer *y = &mo->layer[order[i]];
+			int kind = y->kinds[b];
+
+			if (kind == 1 ||
+			    (kind == 2 && (weapon[b / 32] >> (b % 32)) & 1))
+				from = y;
+		}
+		for (u32 f = 0; f < mo->frames; ++f) {
+			float *to = frames + 10 * (f * r->nbones + b);
+			u32 ff = from && f >= from->frames ? from->frames - 1 :
+							     f;
+
+			memcpy(to,
+			       from ? from->bone[b] + 10 * ff :
+				      r->rest + 10 * b,
+			       10 * sizeof(float));
+		}
+	}
+	return frames;
+}
+
 static struct kind *make_kind(int race, const u16 look[SLOTS])
 {
 	struct kind *k = NULL;
@@ -374,34 +420,12 @@ static struct kind *make_kind(int race, const u16 look[SLOTS])
 
 			weapon[p / 32] |= 1u << (p % 32);
 		}
-	/* the idle: each bone from the last layer that moves it */
-	k->frames = malloc(r->frames * r->nbones * 10 * sizeof(float));
-	if (!k->frames)
-		return NULL;
-	for (u32 b = 0; b < r->nbones; ++b) {
-		const struct layer *from = NULL;
-		const int order[3] = { 0, 1, armed ? 2 : 3 };
-
-		for (int i = 0; i < 3; ++i) {
-			const struct layer *y = &r->layer[order[i]];
-			int kind = y->kinds[b];
-
-			if (kind == 1 ||
-			    (kind == 2 && (weapon[b / 32] >> (b % 32)) & 1))
-				from = y;
-		}
-		for (u32 f = 0; f < r->frames; ++f) {
-			float *to = k->frames + 10 * (f * r->nbones + b);
-			u32 ff = from && f >= from->frames ? from->frames - 1 :
-							     f;
-
-			memcpy(to,
-			       from ? from->bone[b] + 10 * ff :
-				      r->rest + 10 * b,
-			       10 * sizeof(float));
-		}
+	for (int m = 0; m < GEAR_MOTIONS; ++m) {
+		k->frames[m] = compose(r, &r->motion[m], weapon, armed);
+		if (!k->frames[m])
+			return NULL;
 	}
-	unrest_of(k->unrest, k->frames);
+	unrest_of(k->unrest, k->frames[GEAR_IDLE]);
 	k->scale = race == 8 ? GALKA_SCALE : 1.0f;
 	k->used = 1;
 	return k;
@@ -468,7 +492,8 @@ static void standing(float *m, const float at[3], float yaw, float scale)
 	m[15] = 1.0f;
 }
 
-int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw)
+int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
+	     int motion, float rate)
 {
 	struct gchar *c = NULL, *free_slot = NULL;
 	float w[16];
@@ -500,6 +525,14 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw)
 		c->time = (float)(id % 97) * 0.618034f;
 		c->posed = 0;
 	}
+	/* a new motion starts from its first frame */
+	if (motion < 0 || motion >= GEAR_MOTIONS)
+		motion = GEAR_IDLE;
+	if (motion != c->motion) {
+		c->motion = motion;
+		c->time = 0.0f;
+	}
+	c->rate = rate > 0.0f ? rate : 1.0f;
 	standing(w, at, yaw, c->kind->scale);
 	mat_mul(c->root, c->kind->unrest, w);
 	c->used = 1;
@@ -570,7 +603,9 @@ static void local_of(float *l, const float *f0, const float *f1, float a)
 static void pose(struct gchar *c, int blend)
 {
 	const struct race *r = &g_race[c->kind->race];
-	u32 nb = r->nbones, f0 = (u32)c->time, f1 = (f0 + 1) % r->frames;
+	const struct motion *mo = &r->motion[c->motion];
+	const float *frames = c->kind->frames[c->motion];
+	u32 nb = r->nbones, f0 = (u32)c->time, f1 = (f0 + 1) % mo->frames;
 	float a = c->time - (float)f0, l[12];
 	C3D_FVec root[3];
 
@@ -582,9 +617,8 @@ static void pose(struct gchar *c, int blend)
 	for (u32 k = 0; k < nb; ++k) {
 		const C3D_FVec *p = k ? c->rows + 3 * r->parents[k] : root;
 
-		local_of(l, c->kind->frames + 10 * (f0 * nb + k),
-			 blend ? c->kind->frames + 10 * (f1 * nb + k) : NULL,
-			 a);
+		local_of(l, frames + 10 * (f0 * nb + k),
+			 blend ? frames + 10 * (f1 * nb + k) : NULL, a);
 		for (int i = 0; i < 3; ++i)
 			c->rows[3 * k + i] = FVec4_New(
 				p[i].x * l[0] + p[i].y * l[4] + p[i].z * l[8],
@@ -644,14 +678,14 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 	++g_tick;
 	for (int i = 0; i < CHARS; ++i) {
 		struct gchar *c = &g_char[i];
-		const struct race *r;
+		const struct motion *mo;
 
 		if (!c->used)
 			continue;
-		r = &g_race[c->kind->race];
+		mo = &g_race[c->kind->race].motion[c->motion];
 		c->was = c->seen;
-		c->time = fmodf(c->time + dt * r->speed * TICKS,
-				(float)r->frames);
+		c->time = fmodf(c->time + dt * mo->speed * c->rate * TICKS,
+				(float)mo->frames);
 		c->seen = in_view(&pv, c, &c->depth);
 	}
 	keep_nearest();

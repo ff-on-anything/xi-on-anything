@@ -200,6 +200,8 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 	z->pos[0] = rdf(m + 12);
 	z->pos[1] = rdf(m + 16);
 	z->pos[2] = rdf(m + 20);
+	z->speed = m[28];
+	z->speed_base = m[29];
 	z->zone = (uint16_t)rd32(m + 0x30);
 	if (!z->logged_in) {
 		uint8_t ok[12];
@@ -234,6 +236,8 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 		e->pos[0] = rdf(m + 12);
 		e->pos[1] = rdf(m + 16);
 		e->pos[2] = rdf(m + 20);
+		e->speed = m[28];
+		e->speed_base = m[29];
 	}
 	if (flags & 0x10) {
 		for (int k = 0; k < 9; ++k)

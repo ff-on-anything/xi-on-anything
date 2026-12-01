@@ -683,3 +683,21 @@ up is -y, which shows +x on the left. Both now take up's sign.
 On a New 3DS, 2026-12-01, on CatsEyeXI: the controls went the right way,
 the character faced where it walked and kept to the ground. It still
 plays its idle as it walks.
+
+### Running
+
+Race files (`XR3R0002`) hold the idle, the walk and the run, each in
+the idle's three layers. Every race keeps `wlk` and `run` where it keeps
+`idl`. A kind on the console has frames for each motion, and a character
+plays one at a time, from its start when it changes. Our character runs
+while the circle pad is pushed and stands when it is let go. Other
+players glide to where the server last said, at up to 8 units a second,
+running while they glide; a jump of more than 15 units goes at once.
+
+How fast a character moves comes from the server: `0x00A` and `0x00D`
+carry Speed (tenths of a unit a second) and SpeedBase, and the motion
+plays at Speed / SpeedBase times its own rate. CatsEyeXI sends 50 and
+50. The 40 used before made the character slower than the game's.
+
+On a New 3DS, 2026-12-01, the character ran and stood as it should, at
+the game's pace.

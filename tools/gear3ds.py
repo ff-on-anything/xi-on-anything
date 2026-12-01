@@ -25,10 +25,12 @@ the console leaves those out of the character's other pieces. A piece
 also says which bones its vertices hang from: a weapon's, whose motion
 elements with a scale are kept (tools/char3ds.py).
 
-A race file is the skeleton, and the idle's layers as each bone's local
-rotation, offset and scale a frame: idl0, idl1, and idl2 for the armed
-and for the unarmed (tools/char3ds.py says how they were found). Each
-layer marks the bones it moves, and whether with a scale that is not 1.
+A race file is the skeleton, and the idle, the walk and the run, each in
+layers as each bone's local rotation, offset and scale a frame: layer 0
+from the race file, 1 from the one after, and 2 for the armed and for
+the unarmed (tools/char3ds.py says how they were found for the idle;
+wlk and run lie the same way). Each layer marks the bones it moves, and
+whether with a scale that is not 1.
 
 Pieces are made from your own game files. Keep them on your own console.
 
@@ -41,11 +43,12 @@ Piece layout ("XG3P0001"), little-endian 32-bit words:
     and bones as the batch before), vertices, indices, vertex offset,
     index offset, bone slots, where its slots' bones start
   the texture data, and the geometry as tools/char3ds.py's.
-Race layout ("XR3R0001"): bones, layers (4), frames, speed (float), then
-  the parents (a word a bone), the rest (10 floats a bone), and each
-  layer: its frames, a byte a bone (0 none, 1 moved, 2 moved with a
-  scale; padded to 4), then for each bone it moves its frames' 10 floats
-  (the rotation x, y, z, w, the offset, the scale).
+Race layout ("XR3R0002"): bones, motions (3: idle, walk, run), layers
+  (4), then the parents (a word a bone), the rest (10 floats a bone),
+  and each motion: its frames, its speed (float), and each layer: its
+  frames, a byte a bone (0 none, 1 moved, 2 moved with a scale; padded
+  to 4), then for each bone it moves its frames' 10 floats (the rotation
+  x, y, z, w, the offset, the scale).
 """
 import argparse
 import concurrent.futures
@@ -61,7 +64,10 @@ import xidat  # noqa: E402  pylint: disable=wrong-import-position
 import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
-LAYERS = (('idl0', 0), ('idl1', 1), ('idl2', 3), ('idl2', 4))
+# a motion's layers: the layer number, and which race file it is in
+LAYERS = ((0, 0), (1, 1), (2, 3), (2, 4))
+# the motions a character plays: standing, walking, running
+MOTIONS = ('idl', 'wlk', 'run')
 CLASSES = 16
 
 
@@ -159,39 +165,45 @@ def piece(data, rest):
             bytes(geo))
 
 
+def layer_blob(skel, m):
+    """A motion layer: its frames, a byte a bone (0 not moved, 1 moved,
+    2 moved with a scale), then each moved bone's frames."""
+    kinds, body = [], bytearray()
+    for b, (_, _, rest_q, rest_t) in enumerate(skel):
+        ch = m['bones'].get(b)
+        if not ch:
+            kinds.append(0)
+            continue
+        unit = all(abs(c[0] - 1.0) < 1e-6 for c in ch[2])
+        kinds.append(1 if unit else 2)
+        for f in range(m['frames']):
+            q = xidat.quat_mul(tuple(c[f] for c in ch[0]), rest_q)
+            t = tuple(rest_t[i] + ch[1][i][f] for i in range(3))
+            s = tuple(c[f] for c in ch[2])
+            body += struct.pack('<10f', *q, *t, *s)
+    kb = bytes(kinds) + bytes(-len(kinds) % 4)
+    return struct.pack('<I', m['frames']) + kb + body
+
+
 def race_file(files, client, race):
-    """A race's skeleton and idle layers."""
+    """A race's skeleton and its idle, walk and run, each in layers."""
     base_number = client.race_files[race]
     base = read(files.path(base_number))
     skel = skeleton_of(base)
-    out_layers = []
-    for name, k in LAYERS:
-        data = base if k == 0 else read(files.path(base_number + k))
-        m = char3ds.motion_named(data, name, base)
-        kinds, body = [], bytearray()
-        for b, (_, _, rest_q, rest_t) in enumerate(skel):
-            ch = m['bones'].get(b)
-            if not ch:
-                kinds.append(0)
-                continue
-            unit = all(abs(c[0] - 1.0) < 1e-6 for c in ch[2])
-            kinds.append(1 if unit else 2)
-            for f in range(m['frames']):
-                q = xidat.quat_mul(tuple(c[f] for c in ch[0]), rest_q)
-                t = tuple(rest_t[i] + ch[1][i][f] for i in range(3))
-                s = tuple(c[f] for c in ch[2])
-                body += struct.pack('<10f', *q, *t, *s)
-        kb = bytes(kinds) + bytes(-len(kinds) % 4)
-        out_layers.append((m, struct.pack('<I', m['frames']) + kb + body))
-    first = out_layers[0][0]
-    out = bytearray(b'XR3R0001')
-    out += struct.pack('<3If', len(skel), len(LAYERS), first['frames'],
-                       first['speed'])
+    out = bytearray(b'XR3R0002')
+    out += struct.pack('<3I', len(skel), len(MOTIONS), len(LAYERS))
     out += struct.pack(f'<{len(skel)}I', *(p for p, _, _, _ in skel))
     for _, _, q, t in skel:
         out += struct.pack('<10f', *q, *t, 1.0, 1.0, 1.0)
-    for _, blob in out_layers:
-        out += blob
+    for motion in MOTIONS:
+        layers = []
+        for layer, k in LAYERS:
+            data = base if k == 0 else read(files.path(base_number + k))
+            layers.append(char3ds.motion_named(data, f'{motion}{layer}',
+                                               base))
+        out += struct.pack('<If', layers[0]['frames'], layers[0]['speed'])
+        for m in layers:
+            out += layer_blob(skel, m)
     return bytes(out)
 
 
