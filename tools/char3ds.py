@@ -35,8 +35,10 @@ about the vertical, as the game puts it. The game also scales some
 races' characters (Galka by 0.96 on the replay scenes); that scale is
 not read from the files yet, so it is --scale, 1 for a race not given.
 
-Textures are shared by their bytes, and characters of the same race and
-Look share their batches and frames.
+A character's triangles go into groups of at most 28 bones, two or
+three a character, each drawn as a batch for each texture. Textures are
+shared by their bytes, and characters of the same race and Look share
+their batches and frames.
 
 Packs are made from your own game files. Keep them on your own console.
 
@@ -48,9 +50,10 @@ Pack layout, little-endian:
     first frame (floats), root[16] (floats, D3D row-major), where its
     parents start, where its frames start (from the start of the
     geometry)
-  each batch: texture (~0 none), flags (as tools/chars3ds.py's),
-    vertices, indices, vertex offset, index offset, bone slots, where its
-    slots' bones start (bytes, from the start of the geometry)
+  each batch: texture (~0 none), flags (0x100: the same vertices and
+    bones as the batch before, so the viewer sends no bones), vertices,
+    indices, vertex offset, index offset, bone slots, where its slots'
+    bones start (bytes, from the start of the geometry)
   then the texture data and the geometry: the vertices and indices as
   tools/chars3ds.py's, each batch's bones (a byte a slot), the parents
   (a 32-bit word a bone) and the frames (10 floats a bone a frame: the
@@ -73,6 +76,9 @@ import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 HIDES = {2: (1,), 3: (1, 2), 4: (1, 2, 3), 5: (1, 2, 3, 8, 4),
          6: (1, 2, 3, 8), 0x12: (5,), 0x22: (7,), 0x32: (6,)}
 IDENT = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+# a batch's flag: a further part of the batch before it, with the same
+# vertices and bones
+SAME_GROUP = 0x100
 
 
 def read(path):
@@ -166,18 +172,33 @@ def standing(at, yaw, scale):
             at[0], at[1], at[2], 1.0]
 
 
-class Batch(chars3ds.Batch):
-    """chars3ds's batch, its slots naming skeleton bones."""
+class Group(chars3ds.Batch):
+    """Triangles of any texture sharing one set of at most 28 bones and
+    one vertex buffer: drawn as a part for each texture, the bones sent
+    once.
+    """
+
+    def __init__(self):
+        super().__init__(0, 0)
+        self.texes = []
+
+    def add_tri(self, tex, tri):
+        self.add(tri)
+        self.texes.append(tex)
 
     def pack(self, bones=None):
+        """The vertices, each part's (texture, indices), and the bones."""
         vb = bytearray()
         for a, b, uv, ba, bb in self.verts:
             vb += struct.pack('<10f4B', *a, *b, *uv,
                               3 * self.slots[ba], 3 * self.slots[bb], 0, 0)
-        ib = struct.pack(f'<{3 * len(self.tris)}H',
-                         *(i for t in self.tris for i in t))
+        parts = []
+        for tex in sorted(set(self.texes)):
+            ids = [i for t, ids in zip(self.texes, self.tris) if t == tex
+                   for i in ids]
+            parts.append((tex, struct.pack(f'<{len(ids)}H', *ids)))
         order = sorted(self.slots.items(), key=lambda s: s[1])
-        return bytes(vb), ib, bytes(bone for bone, _ in order)
+        return bytes(vb), parts, bytes(bone for bone, _ in order)
 
 
 def skin(vert, uv, mirror):
@@ -189,12 +210,17 @@ def skin(vert, uv, mirror):
     return (tuple(a), tuple(b), (uv[0], uv[1]), ba, bb)
 
 
-def batches_of(found):
-    """The meshes' visible triangles in batches, and their textures."""
+def groups_of(found):
+    """The meshes' visible triangles in groups, and their textures.
+
+    The triangles go into groups in the meshes' order, a new group when
+    one would pass 28 bones: a mesh's triangles use bones near each
+    other, so a character comes to two or three groups.
+    """
     hidden = set()
     for m in found:
         hidden |= set(HIDES.get(m['hide'], ()))
-    names, batches, tris = [], [], 0
+    names, groups, tris = [], [Group()], 0
     for m in found:
         draws = xidat.os2_draws(m['cmd'], m['nr'] + m['nw'], False,
                                 classes=True) or []
@@ -204,18 +230,14 @@ def batches_of(found):
             if tex not in names:
                 names.append(tex)
             for mirror in range(1 + m['mirror']):
-                cur = Batch(names.index(tex), 0)
                 for t in corners:
                     tri = tuple(skin(m['verts'][k], (u, v), mirror)
                                 for k, u, v in t)
-                    if not cur.fits(tri):
-                        batches.append(cur)
-                        cur = Batch(names.index(tex), 0)
-                    cur.add(tri)
+                    if not groups[-1].fits(tri):
+                        groups.append(Group())
+                    groups[-1].add_tri(names.index(tex), tri)
                     tris += 1
-                if cur.tris:
-                    batches.append(cur)
-    return names, batches, tris
+    return names, [g for g in groups if g.tris], tris
 
 
 class Pack:
@@ -288,23 +310,25 @@ class Pack:
             motion_named(self.data_of(race_files[1]), 'idl1'),
             motion_named(self.data_of(race_files[3 if armed else 4]),
                          'idl2')], weapon_bones)
-        names, batches, tris = batches_of(found)
+        names, groups, tris = groups_of(found)
         textures = find_textures(datas)
         index = [self.texture(textures.get(n, (0, 8, 8, b''))) for n in names]
 
         first = len(self.batches)
-        for b in batches:
-            vb, ib, slots = b.pack()
-            voff, ioff, soff = self.put(vb), self.put(ib), self.put(slots)
-            self.batches.append((index[b.tex], b.flags, len(b.verts),
-                                 len(ib) // 2, voff, ioff, len(b.slots),
-                                 soff))
+        for g in groups:
+            vb, parts, slots = g.pack()
+            voff, soff = self.put(vb), self.put(slots)
+            for k, (tex, ib) in enumerate(parts):
+                self.batches.append((index[tex], SAME_GROUP if k else 0,
+                                     len(g.verts), len(ib) // 2, voff,
+                                     self.put(ib), len(g.slots), soff))
+        nbatch = len(self.batches) - first
         parents_at = self.put(struct.pack(
             f'<{len(skel)}I', *(p for p, _, _, _ in skel)))
         frames_at = self.put(b''.join(struct.pack('<10f', *f)
                                       for f in frames_of(skel, motion)))
         rest = xidat.pose(skel, [motion], 0, IDENT, 'motion*rest')
-        self.kinds[key] = (first, len(batches), len(skel), motion['frames'],
+        self.kinds[key] = (first, nbatch, len(skel), motion['frames'],
                            motion['speed'], parents_at, frames_at,
                            xidat.mat_inverse_rigid(rest[0]), tris)
         return self.kinds[key]

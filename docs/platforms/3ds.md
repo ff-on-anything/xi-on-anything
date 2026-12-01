@@ -450,6 +450,15 @@ kinds) all played their idle. Their gear and weapons were in place.
 | --- | --- | --- |
 | whole crowd in view: 1,823 draws, 92,680 triangles | 43.0 (CPU 24.6, GPU 18.3) | 23.3 |
 
-Each batch holds at most 28 bones, so a character comes to about 40
-batches. Each batch is a draw that uploads its bones again, and that
-is most of the CPU's time.
+The first pack cut each texture's triangles into batches of at most 28
+bones, about 40 a character, each a draw that uploaded its bones again.
+Now a character's triangles go into groups of 28 bones whatever their
+texture, two or three a character. Each group sends its bones once and
+draws a part for each texture. The 12 kinds went from 479 batches to 89.
+
+| | ms a frame | fps |
+| --- | --- | --- |
+| grouped, crowd in view: 326 draws, 86,814 triangles | 26.8 (CPU 11.6, GPU 14.7) | 37.4 |
+
+The CPU and the GPU now take turns: the frame starts by waiting about
+15 ms for the GPU.

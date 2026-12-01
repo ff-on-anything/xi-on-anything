@@ -24,6 +24,8 @@
 /* a character whose root is past this, or this far out of view, is skipped */
 #define FAR 80.0f
 #define REACH 2.5f
+/* a batch's flag (tools/char3ds.py): the batch before's vertices and bones */
+#define SAME_GROUP 0x100
 
 struct anim_head {
 	char magic[8];
@@ -236,39 +238,56 @@ static int in_view(const C3D_Mtx *pv, const struct anim_char *c)
 	       fabsf(p.y) < p.w + REACH;
 }
 
+/* the combiner and texture last set, so a batch changes only what differs */
+static int g_textured = -1;
+static const C3D_Tex *g_bound;
+
 static void set_combiner(int textured)
 {
 	C3D_TexEnv *env = C3D_GetTexEnv(0);
 
+	if (textured == g_textured)
+		return;
+	g_textured = textured;
 	C3D_TexEnvInit(env);
 	C3D_TexEnvSrc(env, C3D_Both,
 		      textured ? GPU_TEXTURE0 : GPU_PRIMARY_COLOR, 0, 0);
 	C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
 }
 
+/*
+ * A batch that is a further part of its group keeps the group's bones
+ * and vertices, and only its texture and indices change.
+ */
 static void draw_batch(const struct anim_char *c, const struct anim_batch *b,
 		       u32 *tris)
 {
 	const u8 *geo = g_pack + g_head->geo_start;
-	const u8 *slot = geo + b->soff;
-	C3D_FVec *u =
-		C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, g_u_bones, 3 * b->slots);
-	C3D_BufInfo *buf = C3D_GetBufInfo();
 	int textured = b->tex < g_head->ntex && g_tex[b->tex].data;
 
-	/* a slot is 3 rows, one each for world x, y and z */
-	for (u32 i = 0; i < b->slots; ++i) {
-		const float *m = g_world[slot[i] < c->nbones ? slot[i] : 0];
+	if (!(b->flags & SAME_GROUP)) {
+		const u8 *slot = geo + b->soff;
+		C3D_FVec *u = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, g_u_bones,
+						 3 * b->slots);
+		C3D_BufInfo *buf = C3D_GetBufInfo();
 
-		for (int r = 0; r < 3; ++r)
-			u[3 * i + r] =
-				FVec4_New(m[r], m[4 + r], m[8 + r], m[12 + r]);
+		/* a slot is 3 rows, one each for world x, y and z */
+		for (u32 i = 0; i < b->slots; ++i) {
+			const float *m =
+				g_world[slot[i] < c->nbones ? slot[i] : 0];
+
+			for (int r = 0; r < 3; ++r)
+				u[3 * i + r] = FVec4_New(m[r], m[4 + r],
+							 m[8 + r], m[12 + r]);
+		}
+		BufInfo_Init(buf);
+		BufInfo_Add(buf, geo + b->voff, VERTEX, 4, 0x3210);
 	}
-	if (textured)
+	if (textured && g_bound != &g_tex[b->tex]) {
+		g_bound = &g_tex[b->tex];
 		C3D_TexBind(0, &g_tex[b->tex]);
+	}
 	set_combiner(textured);
-	BufInfo_Init(buf);
-	BufInfo_Add(buf, geo + b->voff, VERTEX, 4, 0x3210);
 	C3D_DrawElements(GPU_TRIANGLES, b->indices, C3D_UNSIGNED_SHORT,
 			 geo + b->ioff);
 	*tris += b->indices / 3;
@@ -306,6 +325,9 @@ void anim_draw(const C3D_Mtx *proj, const C3D_Mtx *view, float dt, u32 *draws,
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, proj);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, view);
 	C3D_AlphaTest(true, GPU_GREATER, 0x45);
+	/* the zone and chars.c set their own in between */
+	g_textured = -1;
+	g_bound = NULL;
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		const struct anim_char *c = &g_chars[i];
 
