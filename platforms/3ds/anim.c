@@ -66,7 +66,6 @@ static shaderProgram_s g_prog;
 static int g_u_proj, g_u_view, g_u_bones;
 static float *g_time; /* each character's, in frames */
 static float g_shift[3]; /* added to every root (anim_place) */
-static float g_world[MAX_BONES][16]; /* D3D row-major, row vectors */
 /*
  * Each character's bones as anim_pose left them, 3 uniform rows a bone
  * (world x, y and z), from its first row in g_rows. g_seen says which
@@ -75,6 +74,9 @@ static float g_world[MAX_BONES][16]; /* D3D row-major, row vectors */
 static C3D_FVec *g_rows;
 static u32 *g_first_row;
 static u8 *g_seen;
+/* whether g_rows holds a pose for where the characters now stand */
+static u8 *g_posed;
+static u32 g_tick; /* anim_pose calls */
 
 static void *read_all(const char *path, size_t *size, int linear)
 {
@@ -147,6 +149,7 @@ int anim_load(void)
 	g_time = calloc(g_head->nchar, sizeof(*g_time));
 	g_first_row = calloc(g_head->nchar, sizeof(*g_first_row));
 	g_seen = calloc(g_head->nchar, 1);
+	g_posed = calloc(g_head->nchar, 1);
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		if (g_chars[i].nbones > MAX_BONES) {
 			printf("character %lu: %lu bones, more than %d\n", i,
@@ -178,80 +181,88 @@ int anim_load(void)
 }
 
 /* a times b, D3D row-major (a first) */
-static void mat_mul(float *out, const float *a, const float *b)
+/*
+ * A bone's local transform as 3 rows of 4 (l[4 * j + c]): parent axis j
+ * of local axis c, and the offset in the fourth. It comes from the
+ * rotation (x, y, z, w), offset and scale, blended between two frames
+ * by a, the rotation by normalized lerp. With f1 NULL, f0 is taken as it
+ * is.
+ */
+static void local_of(float *l, const float *f0, const float *f1, float a)
 {
-	float r[16];
+	float q[4], t[3], s[3], x, y, z, w;
 
-	for (int i = 0; i < 4; ++i)
-		for (int j = 0; j < 4; ++j)
-			r[4 * i + j] = a[4 * i] * b[j] +
-				       a[4 * i + 1] * b[4 + j] +
-				       a[4 * i + 2] * b[8 + j] +
-				       a[4 * i + 3] * b[12 + j];
-	memcpy(out, r, sizeof(r));
+	if (f1) {
+		float n = 0.0f, dot = 0.0f;
+
+		for (int i = 0; i < 4; ++i)
+			dot += f0[i] * f1[i];
+		for (int i = 0; i < 4; ++i) {
+			q[i] = f0[i] +
+			       a * ((dot < 0.0f ? -f1[i] : f1[i]) - f0[i]);
+			n += q[i] * q[i];
+		}
+		n = n > 0.0f ? 1.0f / sqrtf(n) : 1.0f;
+		for (int i = 0; i < 4; ++i)
+			q[i] *= n;
+		for (int i = 0; i < 3; ++i) {
+			t[i] = f0[4 + i] + a * (f1[4 + i] - f0[4 + i]);
+			s[i] = f0[7 + i] + a * (f1[7 + i] - f0[7 + i]);
+		}
+	} else {
+		memcpy(q, f0, sizeof(q));
+		memcpy(t, f0 + 4, sizeof(t));
+		memcpy(s, f0 + 7, sizeof(s));
+	}
+	x = q[0];
+	y = q[1];
+	z = q[2];
+	w = q[3];
+	l[0] = (1 - 2 * (y * y + z * z)) * s[0];
+	l[1] = 2 * (x * y - z * w) * s[1];
+	l[2] = 2 * (x * z + y * w) * s[2];
+	l[3] = t[0];
+	l[4] = 2 * (x * y + z * w) * s[0];
+	l[5] = (1 - 2 * (x * x + z * z)) * s[1];
+	l[6] = 2 * (y * z - x * w) * s[2];
+	l[7] = t[1];
+	l[8] = 2 * (x * z - y * w) * s[0];
+	l[9] = 2 * (y * z + x * w) * s[1];
+	l[10] = (1 - 2 * (x * x + y * y)) * s[2];
+	l[11] = t[2];
 }
 
 /*
- * A bone's local matrix from its rotation (x, y, z, w), offset and scale,
- * blended between two frames by a: the rotation by normalized lerp.
+ * Every bone's 3 uniform rows, parents first: a bone's rows are its
+ * parent's times its local transform. blend 0 takes the nearest frame.
  */
-static void local_of(float *m, const float *f0, const float *f1, float a)
-{
-	float q[4], t[3], s[3], n = 0.0f, dot = 0.0f, x, y, z, w;
-
-	for (int i = 0; i < 4; ++i)
-		dot += f0[i] * f1[i];
-	for (int i = 0; i < 4; ++i) {
-		q[i] = f0[i] + a * ((dot < 0.0f ? -f1[i] : f1[i]) - f0[i]);
-		n += q[i] * q[i];
-	}
-	n = n > 0.0f ? 1.0f / sqrtf(n) : 1.0f;
-	x = q[0] * n;
-	y = q[1] * n;
-	z = q[2] * n;
-	w = q[3] * n;
-	for (int i = 0; i < 3; ++i) {
-		t[i] = f0[4 + i] + a * (f1[4 + i] - f0[4 + i]);
-		s[i] = f0[7 + i] + a * (f1[7 + i] - f0[7 + i]);
-	}
-	m[0] = (1 - 2 * (y * y + z * z)) * s[0];
-	m[1] = 2 * (x * y + z * w) * s[0];
-	m[2] = 2 * (x * z - y * w) * s[0];
-	m[3] = 0.0f;
-	m[4] = 2 * (x * y - z * w) * s[1];
-	m[5] = (1 - 2 * (x * x + z * z)) * s[1];
-	m[6] = 2 * (y * z + x * w) * s[1];
-	m[7] = 0.0f;
-	m[8] = 2 * (x * z + y * w) * s[2];
-	m[9] = 2 * (y * z - x * w) * s[2];
-	m[10] = (1 - 2 * (x * x + y * y)) * s[2];
-	m[11] = 0.0f;
-	m[12] = t[0];
-	m[13] = t[1];
-	m[14] = t[2];
-	m[15] = 1.0f;
-}
-
-static void pose(const struct anim_char *c, float time, C3D_FVec *rows)
+static void pose(const struct anim_char *c, float time, int blend,
+		 C3D_FVec *rows)
 {
 	const u8 *geo = g_pack + g_head->geo_start;
 	const u32 *parents = (const u32 *)(geo + c->parents_at);
 	const float *frames = (const float *)(geo + c->frames_at);
 	u32 nb = c->nbones, f0 = (u32)time, f1 = (f0 + 1) % c->frames;
-	float a = time - (float)f0, local[16], root[16];
+	float a = time - (float)f0, l[12];
+	C3D_FVec root[3];
 
-	memcpy(root, c->root, sizeof(root));
-	for (int i = 0; i < 3; ++i)
-		root[12 + i] += g_shift[i];
+	if (!blend && a >= 0.5f)
+		f0 = f1;
+	for (int r = 0; r < 3; ++r)
+		root[r] = FVec4_New(c->root[r], c->root[4 + r], c->root[8 + r],
+				    c->root[12 + r] + g_shift[r]);
 	for (u32 k = 0; k < nb; ++k) {
-		local_of(local, frames + 10 * (f0 * nb + k),
-			 frames + 10 * (f1 * nb + k), a);
-		mat_mul(g_world[k], local, k ? g_world[parents[k]] : root);
+		const C3D_FVec *p = k ? rows + 3 * parents[k] : root;
+
+		local_of(l, frames + 10 * (f0 * nb + k),
+			 blend ? frames + 10 * (f1 * nb + k) : NULL, a);
 		for (int r = 0; r < 3; ++r)
-			rows[3 * k + r] = FVec4_New(g_world[k][r],
-						    g_world[k][4 + r],
-						    g_world[k][8 + r],
-						    g_world[k][12 + r]);
+			rows[3 * k + r] = FVec4_New(
+				p[r].x * l[0] + p[r].y * l[4] + p[r].z * l[8],
+				p[r].x * l[1] + p[r].y * l[5] + p[r].z * l[9],
+				p[r].x * l[2] + p[r].y * l[6] + p[r].z * l[10],
+				p[r].x * l[3] + p[r].y * l[7] + p[r].z * l[11] +
+					p[r].w);
 	}
 }
 
@@ -330,6 +341,7 @@ void anim_place(const float *at)
 			mid[k] += g_chars[i].root[12 + k] / g_head->nchar;
 	g_shift[0] = at[0] - mid[0];
 	g_shift[2] = at[2] - mid[2];
+	memset(g_posed, 0, g_head->nchar);
 }
 
 void anim_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
@@ -339,14 +351,26 @@ void anim_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 	if (!g_head)
 		return;
 	Mtx_Multiply(&pv, proj, view);
+	++g_tick;
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		const struct anim_char *c = &g_chars[i];
+		int was = g_seen[i];
 
 		g_time[i] = fmodf(g_time[i] + dt * c->speed * TICKS,
 				  (float)c->frames);
 		g_seen[i] = in_view(&pv, c);
-		if (g_seen[i])
-			pose(c, g_time[i], g_rows + g_first_row[i]);
+		/*
+		 * A character far away is posed every second frame, without
+		 * blending, half of them each frame. In between it keeps its
+		 * last pose.
+		 */
+		if (g_seen[i] == FAR_AWAY && was != OUT && g_posed[i] &&
+		    (i + g_tick) & 1)
+			continue;
+		g_posed[i] = g_seen[i] != OUT;
+		if (g_posed[i])
+			pose(c, g_time[i], g_seen[i] == NEAR,
+			     g_rows + g_first_row[i]);
 	}
 }
 

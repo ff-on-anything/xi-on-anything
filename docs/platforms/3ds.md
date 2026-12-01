@@ -496,3 +496,23 @@ thousand zone triangles, 4.5 ms a frame besides.
 | far on: 37,148 character triangles | 22.3 (GPU 12.8) | 44.9 |
 
 The GPU has room now. The CPU poses for 9.1 ms and draws for 5.0 ms.
+
+### Cheaper posing
+
+Each bone's transform is now built as the 3 rows of 4 that the shader
+takes: its parent's rows times its local transform. Before, it was a
+4x4 product, then a transpose. A character past 10 units is posed every
+second frame, half of them each frame, at the nearest motion frame
+without blending.
+
+| | ms a frame | fps |
+| --- | --- | --- |
+| draw distance 120, crowd partly near, far on: 38,363 character triangles | 16.7 (pose 1.2, draw 5.0; GPU 11.5) | 59.9 |
+
+Posing went from 9.1 ms to 1.2 ms, and the viewer holds 60 fps with
+the crowd in view.
+
+The draw distance and the far versions are on the bottom screen: its
+left half turns the far versions on and off, and its right half changes
+the draw distance. No button does it, so Rosalina's menu (L, D-pad down,
+SELECT) changes nothing in the view.

@@ -11,11 +11,11 @@
  *
  * Controls: circle pad moves, C-stick (or ABXY) looks, L and R go down
  * and up, D-pad up and down change speed, D-pad left and right change the
- * far models' distance, SELECT changes the draw distance, ZL turns the
- * characters on and off, ZR brings the animated characters (anim.c)
- * in front of the camera, a touch of the bottom screen turns their far
- * versions on and off, START quits. The bottom screen shows the frame's
- * cost.
+ * far models' distance, ZL turns the characters on and off, ZR brings the
+ * animated characters (anim.c) in front of the camera, START quits. A
+ * touch of the bottom screen's left half turns the characters' far
+ * versions on and off, of its right half changes the draw distance. The
+ * bottom screen shows the frame's cost.
  */
 #include <3ds.h>
 #include <citro3d.h>
@@ -420,8 +420,21 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 
 static void keys(u32 down)
 {
-	if (down & KEY_SELECT)
-		g_far = g_far >= 240.0f ? 60.0f : g_far * 2.0f;
+	/*
+	 * The bottom screen's left half turns the characters' far versions
+	 * on and off, its right half changes the draw distance. Neither is
+	 * on a button, so Rosalina's menu (L, D-pad down, SELECT) changes
+	 * nothing.
+	 */
+	if (down & KEY_TOUCH) {
+		touchPosition t;
+
+		hidTouchRead(&t);
+		if (t.px < 160)
+			anim_far_on = !anim_far_on;
+		else
+			g_far = g_far >= 240.0f ? 60.0f : g_far * 2.0f;
+	}
 	if (down & KEY_DUP)
 		g_speed *= 2.0f;
 	if (down & KEY_DDOWN)
@@ -498,8 +511,6 @@ int main(void)
 		if (down & KEY_START)
 			break;
 		keys(down);
-		if (down & KEY_TOUCH)
-			anim_far_on = !anim_far_on;
 		g_dt = dt > 0.1f ? 0.1f : dt;
 		move(g_dt);
 
@@ -533,7 +544,8 @@ int main(void)
 			       "draw distance %.0f, far models %.0f\x1b[K\n"
 			       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
 			       "pose %.1f begin %.1f draw %.1f end %.1f\x1b[K\n"
-			       "chars %s, far %s: %lu draws, %lu tris\x1b[K\n",
+			       "chars %s, far %s: %lu draws, %lu tris\x1b[K\n"
+			       "\ntouch left: far on/off, right: distance\x1b[K\n",
 			       1000.0f * frames / ms, ms / frames,
 			       C3D_GetProcessingTime(), C3D_GetDrawingTime(),
 			       cells, batches, tris, g_far, g_lod, g_speed,
