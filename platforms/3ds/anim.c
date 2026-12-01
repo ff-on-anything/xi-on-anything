@@ -28,6 +28,14 @@
 #define REACH 2.5f
 /* a batch's flag (tools/char3ds.py): the batch before's vertices and bones */
 #define SAME_GROUP 0x100
+/* past this, a character draws its far version (tools/charlod.py) */
+#define AFAR 10.0f
+/* where a character is this frame (g_seen) */
+#define OUT 0
+#define NEAR 1
+#define FAR_AWAY 2
+
+int anim_far_on = 1;
 
 struct anim_head {
 	char magic[8];
@@ -39,7 +47,7 @@ struct anim_tex {
 };
 
 struct anim_char {
-	u32 first, nbatch, nbones, frames;
+	u32 first, nbatch, far_first, far_nbatch, nbones, frames;
 	float speed, phase, root[16];
 	u32 parents_at, frames_at;
 };
@@ -62,7 +70,7 @@ static float g_world[MAX_BONES][16]; /* D3D row-major, row vectors */
 /*
  * Each character's bones as anim_pose left them, 3 uniform rows a bone
  * (world x, y and z), from its first row in g_rows. g_seen says which
- * characters were posed this frame, to be drawn.
+ * characters were posed this frame, to be drawn, and which version.
  */
 static C3D_FVec *g_rows;
 static u32 *g_first_row;
@@ -128,8 +136,8 @@ int anim_load(void)
 	if (!g_pack || !bin)
 		return 0;
 	g_head = (const struct anim_head *)g_pack;
-	if (memcmp(g_head->magic, "XC3A0002", 8)) {
-		printf("not an animated character pack (XC3A0002)\n");
+	if (memcmp(g_head->magic, "XC3A0003", 8)) {
+		printf("not an animated character pack (XC3A0003)\n");
 		g_head = NULL;
 		return 0;
 	}
@@ -255,8 +263,10 @@ static int in_view(const C3D_Mtx *pv, const struct anim_char *c)
 						     c->root[14] + g_shift[2],
 						     1.0f));
 
-	return p.w > -REACH && p.w < FAR && fabsf(p.x) < p.w + REACH &&
-	       fabsf(p.y) < p.w + REACH;
+	if (p.w <= -REACH || p.w >= FAR || fabsf(p.x) >= p.w + REACH ||
+	    fabsf(p.y) >= p.w + REACH)
+		return OUT;
+	return p.w > AFAR && anim_far_on ? FAR_AWAY : NEAR;
 }
 
 /* the combiner and texture last set, so a batch changes only what differs */
@@ -362,11 +372,14 @@ void anim_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		const struct anim_char *c = &g_chars[i];
 
-		if (!g_seen[i])
+		u32 first = g_seen[i] == FAR_AWAY ? c->far_first : c->first;
+		u32 n = g_seen[i] == FAR_AWAY ? c->far_nbatch : c->nbatch;
+
+		if (g_seen[i] == OUT)
 			continue;
-		for (u32 k = 0; k < c->nbatch; ++k) {
+		for (u32 k = 0; k < n; ++k) {
 			draw_batch(c, g_rows + g_first_row[i],
-				   &g_batches[c->first + k], tris);
+				   &g_batches[first + k], tris);
 			++*draws;
 		}
 	}

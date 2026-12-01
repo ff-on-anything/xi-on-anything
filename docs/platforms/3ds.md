@@ -473,3 +473,26 @@ posed bones into the uniforms.
 
 The GPU is now the limit: 18.5 ms a frame, most of it the characters'
 triangles.
+
+### Far versions
+
+The game's gear files hold one mesh each, with no lower detail one. So
+`tools/charlod.py` makes a far version of each kind. It collapses edges
+by their quadric error, in the rest pose, until 40% of the triangles are
+left (`--far-share`). A vertex only moves onto one already there, so
+every vertex left keeps its bones, weights and texture coordinates.
+Open edges cost more to move off, so outlines and texture seams hold. A
+collapse that would turn a triangle over is not made. The viewer draws
+the far version past 10 units. A touch of the bottom screen turns it on
+and off.
+
+A test build that drew a share of each batch's triangles found the
+GPU's cost: about 0.10 ms a thousand character triangles, 0.15 ms a
+thousand zone triangles, 4.5 ms a frame besides.
+
+| | ms a frame | fps |
+| --- | --- | --- |
+| far off: 92,680 character triangles | 25.1 (GPU 18.2) | 39.9 |
+| far on: 37,148 character triangles | 22.3 (GPU 12.8) | 44.9 |
+
+The GPU has room now. The CPU poses for 9.1 ms and draws for 5.0 ms.
