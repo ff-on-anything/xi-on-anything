@@ -1,0 +1,288 @@
+/*
+ * xinet's sockets and TLS: Winsock on the PC test build, libctru's BSD
+ * sockets on the 3DS. Sockets block, and select() waits for them. TLS is
+ * mbedtls, without checking the server's certificate: LandSandBoat servers
+ * have their own, as xiloader does not check either.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#define sock_close closesocket
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+#define sock_close close
+#endif
+
+#include <psa/crypto.h>
+
+#include "xinet.h"
+#include "xinet_sock.h"
+
+#if defined(__3DS__)
+#include <3ds.h>
+#endif
+
+uint64_t xi_ms(void)
+{
+#if defined(_WIN32)
+	return GetTickCount64();
+#elif defined(__3DS__)
+	return osGetTime();
+#else
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+#endif
+}
+
+void xi_sleep_ms(int ms)
+{
+#if defined(_WIN32)
+	Sleep(ms);
+#elif defined(__3DS__)
+	svcSleepThread((int64_t)ms * 1000000);
+#else
+	usleep(ms * 1000);
+#endif
+}
+
+static int started(void)
+{
+#if defined(_WIN32)
+	static int done;
+
+	if (!done) {
+		WSADATA w;
+
+		done = WSAStartup(MAKEWORD(2, 2), &w) == 0 ? 1 : -1;
+	}
+	return done == 1;
+#else
+	return 1;
+#endif
+}
+
+int xi_resolve(const char *name, uint32_t *ip)
+{
+	struct addrinfo hints, *res = NULL;
+	struct in_addr a;
+
+	if (!started())
+		return 0;
+	if (inet_pton(AF_INET, name, &a) == 1) {
+		*ip = ntohl(a.s_addr);
+		return 1;
+	}
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	if (getaddrinfo(name, NULL, &hints, &res) || !res)
+		return 0;
+	*ip = ntohl(((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr);
+	freeaddrinfo(res);
+	return 1;
+}
+
+static void address(struct sockaddr_in *a, uint32_t ip, uint16_t port)
+{
+	memset(a, 0, sizeof(*a));
+	a->sin_family = AF_INET;
+	a->sin_port = htons(port);
+	a->sin_addr.s_addr = htonl(ip);
+}
+
+/* whether fd has something to read within wait_ms */
+static int readable(intptr_t fd, int wait_ms)
+{
+	fd_set r;
+	struct timeval tv;
+
+	FD_ZERO(&r);
+	FD_SET((int)fd, &r);
+	tv.tv_sec = wait_ms / 1000;
+	tv.tv_usec = (wait_ms % 1000) * 1000;
+	return select((int)fd + 1, &r, NULL, NULL, &tv) > 0;
+}
+
+static int bio_send(void *ctx, const unsigned char *buf, size_t len)
+{
+	struct xi_conn *c = ctx;
+	int n = send((int)c->fd, (const char *)buf, (int)len, 0);
+
+	return n >= 0 ? n : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+}
+
+static int bio_recv(void *ctx, unsigned char *buf, size_t len)
+{
+	struct xi_conn *c = ctx;
+	int n;
+
+	if (!readable(c->fd, 10000))
+		return MBEDTLS_ERR_SSL_TIMEOUT;
+	n = recv((int)c->fd, (char *)buf, (int)len, 0);
+	if (n > 0)
+		return n;
+	return n == 0 ? MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY :
+			MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+}
+
+int xi_conn_open(struct xi_conn *c, uint32_t ip, uint16_t port, int tls,
+		 char *err, size_t errn)
+{
+	struct sockaddr_in a;
+	int r;
+
+	memset(c, 0, sizeof(*c));
+	c->fd = -1;
+	if (!started()) {
+		snprintf(err, errn, "no network");
+		return 0;
+	}
+	c->fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	address(&a, ip, port);
+	if (c->fd < 0 ||
+	    connect((int)c->fd, (struct sockaddr *)&a, sizeof(a))) {
+		snprintf(err, errn, "could not connect to port %u", port);
+		xi_conn_close(c);
+		return 0;
+	}
+	if (!tls)
+		return 1;
+	c->tls = 1;
+	mbedtls_ssl_init(&c->ssl);
+	mbedtls_ssl_config_init(&c->conf);
+	if (psa_crypto_init() != PSA_SUCCESS ||
+	    mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
+					MBEDTLS_SSL_TRANSPORT_STREAM,
+					MBEDTLS_SSL_PRESET_DEFAULT)) {
+		snprintf(err, errn, "TLS setup failed");
+		xi_conn_close(c);
+		return 0;
+	}
+	mbedtls_ssl_conf_authmode(&c->conf, MBEDTLS_SSL_VERIFY_NONE);
+	if (mbedtls_ssl_setup(&c->ssl, &c->conf)) {
+		snprintf(err, errn, "TLS setup failed");
+		xi_conn_close(c);
+		return 0;
+	}
+	mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
+	while ((r = mbedtls_ssl_handshake(&c->ssl)) != 0)
+		if (r != MBEDTLS_ERR_SSL_WANT_READ &&
+		    r != MBEDTLS_ERR_SSL_WANT_WRITE) {
+			snprintf(err, errn,
+				 "TLS handshake on port %u failed (-0x%04x)",
+				 port, (unsigned int)-r);
+			xi_conn_close(c);
+			return 0;
+		}
+	return 1;
+}
+
+int xi_conn_send(struct xi_conn *c, const void *p, size_t n)
+{
+	const uint8_t *b = p;
+
+	for (size_t done = 0; done < n;) {
+		int r = c->tls ?
+				mbedtls_ssl_write(&c->ssl, b + done, n - done) :
+				send((int)c->fd, (const char *)b + done,
+				     (int)(n - done), 0);
+
+		if (r > 0)
+			done += r;
+		else if (!c->tls || (r != MBEDTLS_ERR_SSL_WANT_READ &&
+				     r != MBEDTLS_ERR_SSL_WANT_WRITE))
+			return 0;
+	}
+	return 1;
+}
+
+long xi_conn_recv(struct xi_conn *c, void *p, size_t n, int wait_ms)
+{
+	int r;
+
+	if (c->fd < 0)
+		return -1;
+	if (c->tls && mbedtls_ssl_get_bytes_avail(&c->ssl) == 0 &&
+	    !readable(c->fd, wait_ms))
+		return 0;
+	if (!c->tls) {
+		if (!readable(c->fd, wait_ms))
+			return 0;
+		r = recv((int)c->fd, (char *)p, (int)n, 0);
+		return r > 0 ? r : -1;
+	}
+	for (;;) {
+		r = mbedtls_ssl_read(&c->ssl, p, n);
+		if (r > 0)
+			return r;
+		if (r == MBEDTLS_ERR_SSL_WANT_READ ||
+		    r == MBEDTLS_ERR_SSL_WANT_WRITE
+#if defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+		    || r == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET
+#endif
+		)
+			continue;
+		return -1;
+	}
+}
+
+void xi_conn_close(struct xi_conn *c)
+{
+	if (c->tls) {
+		mbedtls_ssl_free(&c->ssl);
+		mbedtls_ssl_config_free(&c->conf);
+		c->tls = 0;
+	}
+	if (c->fd >= 0)
+		sock_close((int)c->fd);
+	c->fd = -1;
+}
+
+intptr_t xi_udp_open(uint32_t ip, uint16_t port)
+{
+	struct sockaddr_in a;
+	intptr_t fd;
+
+	if (!started())
+		return -1;
+	fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	address(&a, ip, port);
+	if (fd < 0 || connect((int)fd, (struct sockaddr *)&a, sizeof(a))) {
+		if (fd >= 0)
+			sock_close((int)fd);
+		return -1;
+	}
+	return fd;
+}
+
+int xi_udp_send(intptr_t fd, const void *p, size_t n)
+{
+	return send((int)fd, (const char *)p, (int)n, 0) == (int)n;
+}
+
+long xi_udp_recv(intptr_t fd, void *p, size_t n, int wait_ms)
+{
+	int r;
+
+	if (!readable(fd, wait_ms))
+		return 0;
+	r = recv((int)fd, (char *)p, (int)n, 0);
+	return r >= 0 ? r : -1;
+}
+
+void xi_udp_close(intptr_t fd)
+{
+	if (fd >= 0)
+		sock_close((int)fd);
+}

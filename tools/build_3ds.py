@@ -9,6 +9,7 @@ go to your own console only, never anywhere else.
   py -3.12 tools/build_3ds.py bench-pc       build/3ds/replay_pc.exe
   py -3.12 tools/build_3ds.py zone <pack> [chars] [char]
                                              build/3ds/xizone.3dsx
+  py -3.12 tools/build_3ds.py net-test       build/3ds/xinet_test.exe
   py -3.12 tools/build_3ds.py deploy <ip>    send it over 3dslink
 
 devkitPro is found at DEVKITPRO or D:/msys64/opt/devkitpro, and the PC
@@ -171,6 +172,38 @@ def zone(pack, chars=None, char=None):
     print(f'built {out}')
 
 
+NET = ['platforms/3ds/net/xinet_crypto.c', 'platforms/3ds/net/xinet_sock.c',
+       'platforms/3ds/net/xinet_lobby.c', 'platforms/3ds/net/xinet_zone.c']
+
+
+def mbedtls(cc, ar, out_dir, cflags):
+    """mbedtls (third_party/mbedtls) compiled by cc into out_dir, through
+    thirdparty.py, which takes its compiler from the environment; the
+    flags that code including its headers needs."""
+    env = dict(os.environ, XI_CC=cc.replace('\\', '/'),
+               XI_AR=ar.replace('\\', '/'), XI_TP_DIR=out_dir,
+               XI_TP_CFLAGS=' '.join(cflags),
+               PATH=MINGW + os.pathsep + os.environ['PATH'])
+    run([sys.executable, os.path.join(ROOT, 'tools', 'thirdparty.py'),
+         'mbedtls'], env=env)
+    import thirdparty  # pylint: disable=import-outside-toplevel
+    return (os.path.join(out_dir, 'mbedtls.a'), thirdparty.flags('mbedtls'))
+
+
+def net_test():
+    """The 3DS client's network code on this PC (mingw gcc), to try it
+    against a server: build/3ds/xinet_test.exe (platforms/3ds/net)."""
+    cc = os.path.join(MINGW, 'gcc')
+    env = dict(os.environ, PATH=MINGW + os.pathsep + os.environ['PATH'])
+    lib, inc = mbedtls(cc, os.path.join(MINGW, 'ar'),
+                       os.path.join(OUT, 'pc', 'third_party'), [])
+    flags = ['-O2', '-g', '-Wall'] + inc
+    out = os.path.join(OUT, 'xinet_test.exe')
+    run([cc] + flags + NET + ['platforms/3ds/net/xinet_test.c', lib,
+                              '-lws2_32', '-lbcrypt', '-o', out], env=env)
+    print(f'built {out}')
+
+
 def deploy(ip):
     """Sends the .3dsx to the Homebrew Launcher (press Y there first)."""
     run([os.path.join(TOOLS, '3dslink'), '-a', ip,
@@ -187,6 +220,8 @@ def main():
         bench_pc()
     elif what == 'zone' and len(sys.argv) > 2:
         zone(*sys.argv[2:5])
+    elif what == 'net-test':
+        net_test()
     elif what == 'deploy' and len(sys.argv) > 2:
         deploy(sys.argv[2])
     else:

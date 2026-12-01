@@ -546,3 +546,37 @@ drawn, as the game leaves out some of a crowd.
 | inside the crowd: 448 draws, 63,362 triangles | 23.4 (pose 2.6, draw 6.5; GPU 16.1) | 42.7 |
 
 Inside the crowd most of the 60 are within 10 units and draw whole.
+
+## The network client
+
+`platforms/3ds/net/` (xinet) speaks to a LandSandBoat server as xiloader
+and the game do together:
+
+- **Sign-in:** auth over TLS (54231) with the name, the password and the
+  loader version. A server that wants another version names it, and the
+  client signs in again with that.
+- **Lobby:** the data port (54230) answered as the server asks (0xA1,
+  0xA2). The view port (54001) takes the game's requests: 0x26 with the
+  game's version, 0x1F (the characters), 0x24 (the worlds) and 0x07 (the
+  one picked; 0x0B gives its zone server). From loader 3 on, both are TLS.
+- **Zone key:** md5 of the session hash, then a counter that starts at
+  0x05's key plus one. It steps for each of some requests and replies
+  (LandSandBoat `view_session.cpp`), and twice more at zone connect.
+- **Zone:** the login (0x00A) goes in the clear. Everything else is
+  Huffman-compressed (or raw, a leading 0), followed by its bit count and
+  an MD5, and enciphered with the game's Blowfish. A message goes again in
+  each packet until the server's header says it took that packet. The
+  client reads its own place (0x00A) and other players' race, Look and
+  place (0x00D).
+
+`tools/build_3ds.py net-test` builds it for the PC with a test,
+`xinet_test`, that signs in, enters the zone and lists the players.
+
+On 2026-12-01 it entered the zone on the repo's static server and on
+CatsEyeXI. CatsEyeXI runs LandSandBoat from about October 2025: loader
+2.0 (plain TCP on the data and view ports), the game's version from its
+deciphered `patch.ver` (`30251227_0`). That server acts on the login only
+when its sync is past 0, and sends a character's inventory ahead of the
+zone reply. All 50 packets of the zone-in decrypted.
+
+Not done: logging out, changing zones, and reading NPCs (0x00E).

@@ -1,0 +1,31 @@
+/* xinet's sockets and TLS (xinet_sock.c), for the lobby and the zone. */
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <mbedtls/ssl.h>
+
+struct xi_conn {
+	intptr_t fd; /* -1 when closed */
+	int tls;
+	mbedtls_ssl_context ssl;
+	mbedtls_ssl_config conf;
+};
+
+/* A TCP connection, over TLS when tls; 1, or 0 with a message */
+int xi_conn_open(struct xi_conn *c, uint32_t ip, uint16_t port, int tls,
+		 char *err, size_t errn);
+int xi_conn_send(struct xi_conn *c, const void *p, size_t n);
+/* Bytes read within wait_ms: > 0 some, 0 none yet, -1 closed */
+long xi_conn_recv(struct xi_conn *c, void *p, size_t n, int wait_ms);
+void xi_conn_close(struct xi_conn *c);
+
+/* A UDP socket sending to ip:port; -1 when it fails */
+intptr_t xi_udp_open(uint32_t ip, uint16_t port);
+int xi_udp_send(intptr_t fd, const void *p, size_t n);
+/* A datagram within wait_ms: its size, 0 none, -1 broken */
+long xi_udp_recv(intptr_t fd, void *p, size_t n, int wait_ms);
+void xi_udp_close(intptr_t fd);
+
+void xi_sleep_ms(int ms);
