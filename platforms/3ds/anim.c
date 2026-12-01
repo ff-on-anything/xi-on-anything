@@ -1,10 +1,12 @@
 /*
  * The zone viewer's animated characters: a pack from tools/char3ds.py,
  * built from the game's files. Each frame, every character in view has
- * its motion's keys blended between the two nearest frames, every bone's
- * matrix built from its rotation, offset and scale, parents first, and
- * each batch's bones sent to the character shader (chars.v.pica) as
- * uniforms. Characters of one kind share their batches and frames.
+ * its motion's keys blended between the two nearest frames and every
+ * bone's matrix built from its rotation, offset and scale, parents
+ * first (anim_pose). That needs no GPU, so it runs before the frame
+ * begins, while the GPU still draws the last one. Then each batch's
+ * bones go to the character shader (chars.v.pica) as uniforms
+ * (anim_draw). Characters of one kind share their batches and frames.
  *
  * The pack is read whole into linear memory and drawn in place. It comes
  * from sdmc:/3ds/xizone/char.xc3 if there is one, else from the RomFS.
@@ -57,6 +59,14 @@ static int g_u_proj, g_u_view, g_u_bones;
 static float *g_time; /* each character's, in frames */
 static float g_shift[3]; /* added to every root (anim_place) */
 static float g_world[MAX_BONES][16]; /* D3D row-major, row vectors */
+/*
+ * Each character's bones as anim_pose left them, 3 uniform rows a bone
+ * (world x, y and z), from its first row in g_rows. g_seen says which
+ * characters were posed this frame, to be drawn.
+ */
+static C3D_FVec *g_rows;
+static u32 *g_first_row;
+static u8 *g_seen;
 
 static void *read_all(const char *path, size_t *size, int linear)
 {
@@ -108,6 +118,7 @@ int anim_load(void)
 {
 	const struct anim_tex *tt;
 	size_t size = 0;
+	u32 rows = 0;
 	u32 *bin;
 
 	g_pack = read_all("sdmc:/3ds/xizone/char.xc3", &size, 1);
@@ -126,6 +137,8 @@ int anim_load(void)
 	g_chars = (const struct anim_char *)(tt + g_head->ntex);
 	g_batches = (const struct anim_batch *)(g_chars + g_head->nchar);
 	g_time = calloc(g_head->nchar, sizeof(*g_time));
+	g_first_row = calloc(g_head->nchar, sizeof(*g_first_row));
+	g_seen = calloc(g_head->nchar, 1);
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		if (g_chars[i].nbones > MAX_BONES) {
 			printf("character %lu: %lu bones, more than %d\n", i,
@@ -134,7 +147,10 @@ int anim_load(void)
 			return 0;
 		}
 		g_time[i] = g_chars[i].phase;
+		g_first_row[i] = rows;
+		rows += 3 * g_chars[i].nbones;
 	}
+	g_rows = malloc(rows * sizeof(*g_rows));
 	g_tex = calloc(g_head->ntex, sizeof(*g_tex));
 	for (u32 i = 0; i < g_head->ntex; ++i)
 		load_texture(&g_tex[i], &tt[i]);
@@ -208,7 +224,7 @@ static void local_of(float *m, const float *f0, const float *f1, float a)
 	m[15] = 1.0f;
 }
 
-static void pose(const struct anim_char *c, float time)
+static void pose(const struct anim_char *c, float time, C3D_FVec *rows)
 {
 	const u8 *geo = g_pack + g_head->geo_start;
 	const u32 *parents = (const u32 *)(geo + c->parents_at);
@@ -223,6 +239,11 @@ static void pose(const struct anim_char *c, float time)
 		local_of(local, frames + 10 * (f0 * nb + k),
 			 frames + 10 * (f1 * nb + k), a);
 		mat_mul(g_world[k], local, k ? g_world[parents[k]] : root);
+		for (int r = 0; r < 3; ++r)
+			rows[3 * k + r] = FVec4_New(g_world[k][r],
+						    g_world[k][4 + r],
+						    g_world[k][8 + r],
+						    g_world[k][12 + r]);
 	}
 }
 
@@ -259,8 +280,8 @@ static void set_combiner(int textured)
  * A batch that is a further part of its group keeps the group's bones
  * and vertices, and only its texture and indices change.
  */
-static void draw_batch(const struct anim_char *c, const struct anim_batch *b,
-		       u32 *tris)
+static void draw_batch(const struct anim_char *c, const C3D_FVec *rows,
+		       const struct anim_batch *b, u32 *tris)
 {
 	const u8 *geo = g_pack + g_head->geo_start;
 	int textured = b->tex < g_head->ntex && g_tex[b->tex].data;
@@ -271,15 +292,10 @@ static void draw_batch(const struct anim_char *c, const struct anim_batch *b,
 						 3 * b->slots);
 		C3D_BufInfo *buf = C3D_GetBufInfo();
 
-		/* a slot is 3 rows, one each for world x, y and z */
-		for (u32 i = 0; i < b->slots; ++i) {
-			const float *m =
-				g_world[slot[i] < c->nbones ? slot[i] : 0];
-
-			for (int r = 0; r < 3; ++r)
-				u[3 * i + r] = FVec4_New(m[r], m[4 + r],
-							 m[8 + r], m[12 + r]);
-		}
+		for (u32 i = 0; i < b->slots; ++i)
+			memcpy(u + 3 * i,
+			       rows + 3 * (slot[i] < c->nbones ? slot[i] : 0),
+			       3 * sizeof(*u));
 		BufInfo_Init(buf);
 		BufInfo_Add(buf, geo + b->voff, VERTEX, 4, 0x3210);
 	}
@@ -306,15 +322,30 @@ void anim_place(const float *at)
 	g_shift[2] = at[2] - mid[2];
 }
 
-void anim_draw(const C3D_Mtx *proj, const C3D_Mtx *view, float dt, u32 *draws,
-	       u32 *tris)
+void anim_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 {
-	C3D_AttrInfo *a;
 	C3D_Mtx pv;
 
 	if (!g_head)
 		return;
 	Mtx_Multiply(&pv, proj, view);
+	for (u32 i = 0; i < g_head->nchar; ++i) {
+		const struct anim_char *c = &g_chars[i];
+
+		g_time[i] = fmodf(g_time[i] + dt * c->speed * TICKS,
+				  (float)c->frames);
+		g_seen[i] = in_view(&pv, c);
+		if (g_seen[i])
+			pose(c, g_time[i], g_rows + g_first_row[i]);
+	}
+}
+
+void anim_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
+{
+	C3D_AttrInfo *a;
+
+	if (!g_head)
+		return;
 	C3D_BindProgram(&g_prog);
 	a = C3D_GetAttrInfo();
 	AttrInfo_Init(a);
@@ -331,13 +362,11 @@ void anim_draw(const C3D_Mtx *proj, const C3D_Mtx *view, float dt, u32 *draws,
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		const struct anim_char *c = &g_chars[i];
 
-		g_time[i] = fmodf(g_time[i] + dt * c->speed * TICKS,
-				  (float)c->frames);
-		if (!in_view(&pv, c))
+		if (!g_seen[i])
 			continue;
-		pose(c, g_time[i]);
 		for (u32 k = 0; k < c->nbatch; ++k) {
-			draw_batch(c, &g_batches[c->first + k], tris);
+			draw_batch(c, g_rows + g_first_row[i],
+				   &g_batches[c->first + k], tris);
 			++*draws;
 		}
 	}

@@ -344,10 +344,8 @@ static void set_pass(int blended)
 	}
 }
 
-static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
-		   u32 *tris)
+static void camera(C3D_Mtx *proj, C3D_Mtx *view)
 {
-	C3D_Mtx proj, view, vp;
 	float f[3];
 	C3D_FVec eye, at, up;
 
@@ -355,9 +353,16 @@ static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
 	eye = FVec3_New(g_pos[0], g_pos[1], g_pos[2]);
 	at = FVec3_New(g_pos[0] + f[0], g_pos[1] + f[1], g_pos[2] + f[2]);
 	up = FVec3_New(0.0f, g_up, 0.0f);
-	Mtx_LookAt(&view, eye, at, up, true);
-	Mtx_PerspTilt(&proj, C3D_AngleFromDegrees(55.0f), C3D_AspectRatioTop,
+	Mtx_LookAt(view, eye, at, up, true);
+	Mtx_PerspTilt(proj, C3D_AngleFromDegrees(55.0f), C3D_AspectRatioTop,
 		      0.5f, g_far, true);
+}
+
+static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
+		   const C3D_Mtx *pview, u32 *cells, u32 *batches, u32 *tris)
+{
+	C3D_Mtx proj = *pproj, view = *pview, vp;
+
 	Mtx_Multiply(&vp, &proj, &view);
 
 	C3D_RenderTargetClear(target, C3D_CLEAR_ALL, CLEAR_COLOR, 0);
@@ -402,7 +407,7 @@ static void render(C3D_RenderTarget *target, u32 *cells, u32 *batches,
 		g_ctris = 0;
 		if (g_chars_on) {
 			chars_draw(&proj, &view, &g_cdraws, &g_ctris);
-			anim_draw(&proj, &view, g_dt, &g_cdraws, &g_ctris);
+			anim_draw(&proj, &view, &g_cdraws, &g_ctris);
 			C3D_FrameSplit(0);
 			C3D_BindProgram(&g_prog);
 			set_attributes();
@@ -444,8 +449,12 @@ int main(void)
 	u64 last = osGetTime();
 	u32 frames = 0, cells = 0, batches = 0, tris = 0;
 	float ms = 0.0f;
-	/* ticks spent waiting to begin a frame, drawing it and ending it */
-	u64 part[3] = { 0 };
+	/*
+	 * ticks spent waiting to begin a frame, drawing it, ending it and
+	 * posing the characters before it
+	 */
+	u64 part[4] = { 0 };
+	C3D_Mtx proj, view;
 
 	gfxInitDefault();
 	consoleInit(GFX_BOTTOM, NULL);
@@ -491,18 +500,28 @@ int main(void)
 		g_dt = dt > 0.1f ? 0.1f : dt;
 		move(g_dt);
 
+		/*
+		 * The characters are posed before the frame begins, while the
+		 * GPU still draws the last one.
+		 */
 		u64 t0 = svcGetSystemTick();
 
-		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+		camera(&proj, &view);
+		if (g_chars_on)
+			anim_pose(&proj, &view, g_dt);
 		u64 t1 = svcGetSystemTick();
 
-		render(target, &cells, &batches, &tris);
+		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 		u64 t2 = svcGetSystemTick();
 
+		render(target, &proj, &view, &cells, &batches, &tris);
+		u64 t3 = svcGetSystemTick();
+
 		C3D_FrameEnd(0);
-		part[0] += t1 - t0;
-		part[1] += t2 - t1;
-		part[2] += svcGetSystemTick() - t2;
+		part[3] += t1 - t0;
+		part[0] += t2 - t1;
+		part[1] += t3 - t2;
+		part[2] += svcGetSystemTick() - t3;
 		ms += dt * 1000.0f;
 		if (++frames == 30) {
 			printf("\x1b[2;0H%5.1f fps  %5.1f ms a frame\x1b[K\n"
@@ -510,12 +529,13 @@ int main(void)
 			       "%lu cells, %lu draws, %lu triangles\x1b[K\n"
 			       "draw distance %.0f, far models %.0f\x1b[K\n"
 			       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
-			       "begin %.1f, draw %.1f, end %.1f ms\x1b[K\n"
+			       "pose %.1f begin %.1f draw %.1f end %.1f\x1b[K\n"
 			       "characters %s: %lu draws, %lu triangles\x1b[K\n",
 			       1000.0f * frames / ms, ms / frames,
 			       C3D_GetProcessingTime(), C3D_GetDrawingTime(),
 			       cells, batches, tris, g_far, g_lod, g_speed,
 			       g_pos[0], g_pos[1], g_pos[2],
+			       part[3] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       part[0] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       part[1] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       part[2] * 1000.0f / SYSCLOCK_ARM11 / frames,

@@ -462,3 +462,14 @@ draws a part for each texture. The 12 kinds went from 479 batches to 89.
 
 The CPU and the GPU now take turns: the frame starts by waiting about
 15 ms for the GPU.
+
+Posing needs no GPU, so `anim_pose` now runs before the frame begins,
+while the GPU still draws the last one. `anim_draw` only copies the
+posed bones into the uniforms.
+
+| | ms a frame | fps |
+| --- | --- | --- |
+| posed before the frame, crowd in view: 348 draws, 92,680 triangles | 25.1 (pose 9.0, wait 10.5, draw 5.2; GPU 18.5) | 39.9 |
+
+The GPU is now the limit: 18.5 ms a frame, most of it the characters'
+triangles.
