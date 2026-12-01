@@ -142,15 +142,18 @@ def zone(pack, chars=None, char=None):
     char (if given, an animated character) from tools/char3ds.py.
     """
     cc = ARM + 'gcc'
+    lib, inc = net_tls()
     flags = ARCH + ['-O2', '-g', '-Wall'] + OWN
-    objs = compile_all(cc, [('platforms/3ds/zone_main.c', flags),
+    net_flags = flags + inc + [f.replace('"', '') for f in TLS_3DS]
+    objs = compile_all(cc, [('platforms/3ds/zone_main.c', net_flags),
                             ('platforms/3ds/chars.c', flags),
                             ('platforms/3ds/anim.c', flags),
-                            ('platforms/3ds/gear.c', flags)],
+                            ('platforms/3ds/gear.c', flags)] +
+                       [(s, net_flags) for s in NET + NET_3DS],
                        os.path.join(OUT, 'obj-zone'))
     elf = os.path.join(OUT, 'xizone.elf')
     run([cc, '-specs=3dsx.specs', '-g'] + ARCH + objs +
-        ['-L' + os.path.join(CTRU, 'lib'), '-lcitro3d', '-lctru', '-lm',
+        [lib, '-L' + os.path.join(CTRU, 'lib'), '-lcitro3d', '-lctru', '-lm',
          '-o', elf])
     romfs = os.path.join(OUT, 'romfs-zone')
     shutil.rmtree(romfs, ignore_errors=True)
@@ -214,18 +217,27 @@ TLS_3DS = ['-I' + NET_DIR,
            '-DMBEDTLS_USER_CONFIG_FILE="<mbedtls_config.h>"']
 
 
+# the network client's parts that are the 3DS's own
+NET_3DS = ['platforms/3ds/net/tls_3ds.c', 'platforms/3ds/net/account.c',
+           'platforms/3ds/net/session.c']
+
+
+def net_tls():
+    """mbedtls for the 3DS, and the flags that code including it needs."""
+    return mbedtls(ARM + 'gcc', ARM + 'ar', os.path.join(OUT, 'third_party'),
+                   ARCH + ['-D__3DS__', '-ffunction-sections',
+                           '-I' + os.path.join(CTRU, 'include')
+                           .replace('\\', '/')] + TLS_3DS)
+
+
 def net():
     """The network client on the 3DS: build/3ds/xinet.3dsx
     (platforms/3ds/net/net_main.c)."""
     cc = ARM + 'gcc'
-    lib, inc = mbedtls(cc, ARM + 'ar', os.path.join(OUT, 'third_party'),
-                       ARCH + ['-D__3DS__', '-ffunction-sections',
-                               '-I' + os.path.join(CTRU, 'include')
-                               .replace('\\', '/')] + TLS_3DS)
+    lib, inc = net_tls()
     flags = ARCH + ['-O2', '-g', '-Wall'] + OWN + inc + [
         f.replace('"', '') for f in TLS_3DS]
-    objs = compile_all(cc, [(s, flags) for s in NET + [
-        'platforms/3ds/net/tls_3ds.c', 'platforms/3ds/net/account.c',
+    objs = compile_all(cc, [(s, flags) for s in NET + NET_3DS + [
         'platforms/3ds/net/net_main.c']], os.path.join(OUT, 'obj-net'))
     elf = os.path.join(OUT, 'xinet.elf')
     run([cc, '-specs=3dsx.specs', '-g'] + ARCH + objs + [

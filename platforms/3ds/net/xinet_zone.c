@@ -342,8 +342,9 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 
 	if (!heard)
 		heard = xi_ms();
+	/* with no wait, what has come is taken and nothing more waited for */
 	do {
-		n = xi_udp_recv(z->sock, p, sizeof(p), 10);
+		n = xi_udp_recv(z->sock, p, sizeof(p), wait_ms ? 10 : 0);
 		if (n < 0) {
 			snprintf(z->err, sizeof(z->err),
 				 "the zone socket broke");
@@ -354,7 +355,7 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 			if (!take(z, p, (size_t)n))
 				return 0;
 		}
-	} while (xi_ms() < until);
+	} while (wait_ms ? xi_ms() < until : n > 0);
 	if (xi_ms() - heard > SILENCE_MS) {
 		snprintf(z->err, sizeof(z->err), "the zone server went quiet");
 		return 0;

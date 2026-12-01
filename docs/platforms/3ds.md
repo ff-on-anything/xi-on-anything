@@ -635,3 +635,32 @@ puts together a `crowd.txt` (`gear3ds.py --crowd`) at start.
 On a New 3DS, 2026-12-01, the player-crowd's 139 characters made from 68
 pieces drew as the whole-character pack does: 51.3 fps inside the crowd,
 487 draws, 59,758 triangles.
+
+## Live players in the viewer
+
+The zone viewer signs in with the sign-in `xinet.3dsx` remembered
+(`platforms/3ds/net/session.c`, which both use) and enters the zone with
+the first character. Each frame it takes what the server sent without
+waiting. Every player the server tells of is put together from
+`gear.pak` (`gear.c`) where the server says, facing its way. A player
+who goes is taken out. ZR brings the camera back to our character.
+
+The server may keep a height off the ground. CatsEyeXI keeps this
+character at 0.53 in Buburimu Peninsula (zone 118), where the ground is
+at -15 (up is -y). The game stands its own character on the ground, so
+the viewer draws each player on the zone's surface under it that is
+nearest the server's height. It does not send that height back yet.
+
+Zone 118's pack came from the PC game in that zone (the static server
+put a character there, `FFXI_ZONE_DUMP`): 150,593 triangles in 1,064
+cells. The dump now waits for a zone's slots to fill: an empty key
+counted as settled and wrote an empty dump.
+
+A weapon's bones take their parents with them. A Mithra's main hand
+hangs from bone 84, and its parent 83's scaled element places it. No
+race has a scaled bone above another, so the Galka checked against the
+game is unchanged. A ranged weapon hung from bone 0 alone is left out:
+the game puts it in place itself, and where is not known yet.
+
+On a New 3DS, 2026-12-01, the viewer signed in to CatsEyeXI and drew
+the character on the ground in zone 118, with its gear, at 60 fps.

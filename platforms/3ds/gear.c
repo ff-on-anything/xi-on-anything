@@ -349,11 +349,31 @@ static struct kind *make_kind(int race, const u16 look[SLOTS])
 		k->piece[slot] = number ? load_piece(number) : NULL;
 		if (!k->piece[slot])
 			continue;
+		/*
+		 * a weapon hung from bone 0 alone (a ranged one) the game
+		 * puts in its place itself, which is not known yet: left out
+		 */
+		if (slot >= 6 && k->piece[slot]->bones[0] == 1 &&
+		    !k->piece[slot]->bones[1] && !k->piece[slot]->bones[2] &&
+		    !k->piece[slot]->bones[3]) {
+			k->piece[slot] = NULL;
+			continue;
+		}
 		k->hidden |= k->piece[slot]->hides;
 		if (slot >= 6)
 			for (int i = 0; i < 4; ++i)
 				weapon[i] |= k->piece[slot]->bones[i];
 	}
+	/*
+	 * a weapon's bones and their parents: a Mithra's main hand hangs from
+	 * bone 84, which its parent 83's scaled element places
+	 */
+	for (u32 b = r->nbones; b-- > 1;)
+		if ((weapon[b / 32] >> (b % 32)) & 1) {
+			u32 p = r->parents[b];
+
+			weapon[p / 32] |= 1u << (p % 32);
+		}
 	/* the idle: each bone from the last layer that moves it */
 	k->frames = malloc(r->frames * r->nbones * 10 * sizeof(float));
 	if (!k->frames)

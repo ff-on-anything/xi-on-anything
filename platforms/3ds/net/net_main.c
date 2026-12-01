@@ -27,19 +27,14 @@
 #include <3ds.h>
 
 #include "account.h"
+#include "session.h"
 #include "xinet.h"
 
-#define DIR "sdmc:/3ds/xinet"
+#define DIR NET_DIR
 #define SOC_SIZE 0x100000
 
 static const char NO_TABLE[] =
 	"No " DIR "/compress.dat (a LandSandBoat install's res/compress.dat).";
-
-struct settings {
-	char server[128];
-	char version[16];
-	int loader[3];
-};
 
 static FILE *g_log;
 static uint64_t g_start;
@@ -101,40 +96,6 @@ static int ask(const char *question)
 		gspWaitForVBlank();
 	}
 	return 0;
-}
-
-static void read_settings(struct settings *s)
-{
-	FILE *f = fopen(DIR "/net.txt", "r");
-	char line[200];
-
-	snprintf(s->server, sizeof(s->server), "play.catseyexi.com");
-	snprintf(s->version, sizeof(s->version), "30251227_0");
-	s->loader[0] = 2;
-	s->loader[1] = 0;
-	s->loader[2] = 0;
-	if (!f) {
-		f = fopen(DIR "/net.txt", "w");
-		if (f) {
-			fprintf(f, "server=%s\nversion=%s\nloader=2.0.0\n",
-				s->server, s->version);
-			fclose(f);
-		}
-		return;
-	}
-	while (fgets(line, sizeof(line), f)) {
-		line[strcspn(line, "\r\n")] = 0;
-		if (!strncmp(line, "server=", 7))
-			snprintf(s->server, sizeof(s->server), "%.127s",
-				 line + 7);
-		else if (!strncmp(line, "version=", 8))
-			snprintf(s->version, sizeof(s->version), "%.15s",
-				 line + 8);
-		else if (!strncmp(line, "loader=", 7))
-			sscanf(line + 7, "%d.%d.%d", &s->loader[0],
-			       &s->loader[1], &s->loader[2]);
-	}
-	fclose(f);
 }
 
 /* text from the keyboard; 0 when cancelled */
@@ -227,24 +188,16 @@ static void run(void)
 	static struct xi_login l;
 	static struct xi_zone z;
 	static struct xi_huffman h;
-	static uint8_t table[2048];
-	struct settings s;
+	struct net_settings s;
 	char user[64] = { 0 }, password[64] = { 0 }, err[300];
-	FILE *f;
 	int remembered, which;
 	uint64_t drawn = 0, logged = 0;
 
-	mkdir(DIR, 0777);
-	read_settings(&s);
-	f = fopen(DIR "/compress.dat", "rb");
-	if (!f || fread(table, 1, sizeof(table), f) != sizeof(table) ||
-	    !xi_huffman_init(&h, table)) {
-		if (f)
-			fclose(f);
+	net_settings(&s);
+	if (!net_huffman(&h)) {
 		wait_start(NO_TABLE);
 		return;
 	}
-	fclose(f);
 	remembered = account_load(DIR "/account.bin", user, sizeof(user),
 				  password, sizeof(password));
 	if (!remembered) {
@@ -256,16 +209,10 @@ static void run(void)
 			say("It could not be saved.");
 	}
 	say("Signing in to %s as %s...", s.server, user);
-	if (!xi_resolve(s.server, &l.server.ip)) {
+	if (!net_server(&l.server, &s)) {
 		wait_start("The server's name does not resolve.");
 		return;
 	}
-	l.server.auth_port = 54231;
-	l.server.data_port = 54230;
-	l.server.view_port = 54001;
-	memcpy(l.server.loader, s.loader, sizeof(s.loader));
-	snprintf(l.server.client_version, sizeof(l.server.client_version), "%s",
-		 s.version);
 	if (!xi_signin(&l, user, password, err, sizeof(err))) {
 		memset(password, 0, sizeof(password));
 		wait_start(err);

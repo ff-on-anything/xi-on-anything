@@ -360,6 +360,12 @@ class Pack:
                 weapon_bones |= {v[k][0] for m in meshes
                                  for v in m['verts'] for k in (4, 5)}
             found += meshes
+        # and their parents: a Mithra's main hand hangs from bone 84,
+        # which its parent 83's scaled element places
+        for b in sorted(weapon_bones, reverse=True):
+            while b:
+                b = skel[b][0]
+                weapon_bones.add(b)
         armed = look[xifiles.SLOTS.index('main')] & 0xfff
         motion = merged_motion([
             motion_named(base, 'idl0'),

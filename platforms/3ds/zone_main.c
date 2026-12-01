@@ -25,9 +25,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <malloc.h>
+
 #include "anim.h"
 #include "chars.h"
 #include "gear.h"
+#include "net/session.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
 #define DISPLAY_TRANSFER_FLAGS                                 \
@@ -426,14 +429,184 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
  * each, the race, the Look's 9 words, x, y, z and yaw
  * (gear3ds.py --crowd).
  */
+/*
+ * The players the zone server tells of, put together from their race and
+ * Look (gear.c) and moved to where it says they are. Each frame, what the
+ * server sent is taken without waiting. The sign-in is the one xinet.3dsx
+ * remembered on this console (platforms/3ds/net/session.c).
+ */
+static struct xi_login g_login;
+static struct xi_zone g_zone;
+static struct xi_huffman g_huffman;
+static u32 g_player[XI_ENTITIES]; /* the id each entity was drawn as */
+static u32 g_players;
+static int g_net, g_placed;
+
+/* where each entity was told to stand, and the height it is drawn at */
+static float g_told[XI_ENTITIES][3], g_drawn_y[XI_ENTITIES];
+
+/*
+ * The zone's surface under x, z nearest the height y, from the near
+ * models of the cells around it; y itself when there is none. The game
+ * stands its own character on the ground, and the server may keep a
+ * height off it (a character 15 units under Buburimu's ground).
+ */
+/* the height of triangle p over x, z, seen from above; 0 when not over */
+static int over(float p[3][3], float x, float z, float *h)
+{
+	float d = (p[1][2] - p[2][2]) * (p[0][0] - p[2][0]) +
+		  (p[2][0] - p[1][0]) * (p[0][2] - p[2][2]);
+	float a, e;
+
+	if (fabsf(d) < 1e-9f)
+		return 0;
+	a = ((p[1][2] - p[2][2]) * (x - p[2][0]) +
+	     (p[2][0] - p[1][0]) * (z - p[2][2])) /
+	    d;
+	e = ((p[2][2] - p[0][2]) * (x - p[2][0]) +
+	     (p[0][0] - p[2][0]) * (z - p[2][2])) /
+	    d;
+	if (a < 0.0f || e < 0.0f || a + e > 1.0f)
+		return 0;
+	*h = a * p[0][1] + e * p[1][1] + (1.0f - a - e) * p[2][1];
+	return 1;
+}
+
+/* the surface nearest the height y over x, z of one batch */
+static void batch_ground(const struct pack_batch *b, float x, float y, float z,
+			 float *best, float *gap)
+{
+	const u8 *geo = g_pack + g_head->geo_start;
+	const s16 *v = (const s16 *)(geo + b->voff);
+	const u16 *ix = (const u16 *)(geo + b->ioff);
+
+	for (u32 t = 0; t + 2 < b->indices; t += 3) {
+		float p[3][3], h;
+
+		for (int n = 0; n < 3; ++n)
+			for (int j = 0; j < 3; ++j)
+				p[n][j] = b->org[j] +
+					  b->scale * v[8 * ix[t + n] + j];
+		if (over(p, x, z, &h) && fabsf(h - y) < *gap) {
+			*gap = fabsf(h - y);
+			*best = h;
+		}
+	}
+}
+
+static float ground(float x, float y, float z)
+{
+	float best = y, gap = 1e30f;
+
+	for (u32 i = 0; i < g_head->ncell; ++i) {
+		const struct pack_cell *c = &g_cells[i];
+
+		if (x < c->lo[0] || x > c->hi[0] || z < c->lo[2] ||
+		    z > c->hi[2])
+			continue;
+		for (u32 k = 0; k < c->near_count; ++k) {
+			const struct pack_batch *b =
+				&g_batches[c->near_first + k];
+
+			if (!(b->flags & B_BLEND))
+				batch_ground(b, x, y, z, &best, &gap);
+		}
+	}
+	return best;
+}
+
+/* the camera beside our character at head height, looking at it */
+static void camera_at(const float *at)
+{
+	float d[3], n;
+
+	g_pos[0] = at[0] + 1.5f;
+	g_pos[1] = at[1] + 1.8f * g_up;
+	g_pos[2] = at[2] + 1.5f;
+	d[0] = at[0] - g_pos[0];
+	d[1] = at[1] + 1.0f * g_up - g_pos[1];
+	d[2] = at[2] - g_pos[2];
+	n = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+	g_yaw = atan2f(d[0], d[2]);
+	g_pitch = asinf(d[1] / n * g_up);
+}
+
+/* the camera to our character, once the server has said where it is */
+static void to_self(void)
+{
+	u16 i = g_zone.self_index;
+	float at[3];
+
+	if (!g_zone.logged_in || i >= XI_ENTITIES)
+		return;
+	at[0] = g_zone.pos[0];
+	at[1] = ground(g_zone.pos[0], g_zone.pos[1], g_zone.pos[2]);
+	at[2] = g_zone.pos[2];
+	camera_at(at);
+}
+
+static int net_start(void)
+{
+	static u32 *soc;
+	char err[300];
+
+	if (R_FAILED(psInit()))
+		return 0;
+	soc = memalign(0x1000, 0x100000);
+	if (!soc || R_FAILED(socInit(soc, 0x100000)) ||
+	    !net_huffman(&g_huffman))
+		return 0;
+	printf("signing in...\n");
+	if (!net_join(&g_login, &g_zone, &g_huffman, err, sizeof(err))) {
+		printf("network: %s\n", err);
+		return 0;
+	}
+	printf("in the zone server's hands\n");
+	return 1;
+}
+
+static void net_frame(void)
+{
+	if (!xi_zone_poll(&g_zone, 0)) {
+		printf("\x1b[20;0Hnetwork: %s\x1b[K\n", g_zone.err);
+		g_net = 0;
+		return;
+	}
+	/* the camera to our character once, when the server first says where */
+	if (!g_placed && g_zone.logged_in) {
+		to_self();
+		g_placed = 1;
+	}
+	g_players = 0;
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		int here = e->seen && e->is_player && e->race >= 1 &&
+			   e->race <= 8;
+		float at[3];
+
+		if (here && memcmp(g_told[i], e->pos, sizeof(g_told[i]))) {
+			memcpy(g_told[i], e->pos, sizeof(g_told[i]));
+			g_drawn_y[i] = ground(e->pos[0], e->pos[1], e->pos[2]);
+		}
+		at[0] = e->pos[0];
+		at[1] = g_drawn_y[i];
+		at[2] = e->pos[2];
+		if (here && gear_set(e->id, e->race, e->look, at, e->yaw)) {
+			g_player[i] = e->id;
+			++g_players;
+		} else if (g_player[i]) {
+			gear_remove(g_player[i]);
+			g_player[i] = 0;
+		}
+	}
+}
+
 static void gear_crowd(void)
 {
 	FILE *f;
 	char line[256];
 	u32 id = 0, n = 0, kinds = 0;
 
-	if (!gear_open("sdmc:/3ds/xinet"))
-		return;
 	f = fopen("sdmc:/3ds/xinet/crowd.txt", "r");
 	if (!f)
 		return;
@@ -483,7 +656,10 @@ static void keys(u32 down)
 		g_lod = fminf(1024.0f, g_lod * 2.0f);
 	if (down & KEY_ZL)
 		g_chars_on = !g_chars_on;
-	if (down & KEY_ZR) {
+	/* in the zone server's hands: back to our character */
+	if ((down & KEY_ZR) && g_net) {
+		to_self();
+	} else if (down & KEY_ZR) {
 		/* the animated characters, around a point ten units ahead */
 		float f[3], at[3];
 
@@ -535,7 +711,11 @@ int main(void)
 	}
 	chars_load();
 	anim_load();
-	gear_crowd();
+	if (gear_open("sdmc:/3ds/xinet")) {
+		g_net = net_start();
+		if (!g_net)
+			gear_crowd();
+	}
 	set_attributes();
 	start_camera();
 
@@ -560,6 +740,8 @@ int main(void)
 		u64 t0 = svcGetSystemTick();
 
 		camera(&proj, &view);
+		if (g_net)
+			net_frame();
 		if (g_chars_on)
 			anim_pose(&proj, &view, g_dt),
 				gear_pose(&proj, &view, g_dt);
@@ -596,11 +778,16 @@ int main(void)
 			       part[2] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       g_chars_on ? "on" : "off",
 			       anim_far_on ? "on" : "off", g_cdraws, g_ctris);
+			if (g_net)
+				printf("\x1b[11;0Hzone %u, %lu players. ZR: to me\x1b[K\n",
+				       g_zone.zone, g_players);
 			frames = 0;
 			ms = 0.0f;
 			memset(part, 0, sizeof(part));
 		}
 	}
+	if (g_net)
+		xi_zone_stop(&g_zone);
 out:
 	C3D_Fini();
 	romfsExit();

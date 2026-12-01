@@ -362,8 +362,9 @@ void zone_dump_frame(void)
 		g_dump.key = key;
 		g_dump.since = g_dump.frame;
 		g_dump.done = 0;
-	} else if (!g_dump.done &&
+	} else if (key && !g_dump.done &&
 		   g_dump.frame - g_dump.since >= SETTLE_FRAMES) {
+		/* key 0: no zone yet, its slots still empty */
 		g_dump.done = 1;
 		dump_write(mgr);
 	}
