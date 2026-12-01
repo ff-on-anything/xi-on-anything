@@ -141,6 +141,11 @@ struct xi_zone {
 	/* a packet of the server's taken and not yet acknowledged */
 	int owe_ack;
 	uint64_t last_send_ms;
+	/* a zone change the server asked for (0x00B), and the changes made */
+	int changing;
+	uint32_t next_ip;
+	uint16_t next_port;
+	uint32_t changes;
 	/* where we are */
 	uint16_t zone;
 	float pos[3];
@@ -153,6 +158,7 @@ struct xi_zone {
 	/* our packets the socket refused, in all and in a row; its error */
 	uint32_t not_sent, not_sent_in_a_row;
 	int send_error;
+	uint64_t reopened_ms; /* when the socket was last opened again */
 	char err[160];
 };
 
@@ -165,6 +171,8 @@ int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
  * ends.
  */
 int xi_zone_poll(struct xi_zone *z, int wait_ms);
+/* Says a line of chat (0x0B5), with our next packet */
+void xi_zone_say(struct xi_zone *z, const char *text);
 void xi_zone_stop(struct xi_zone *z);
 
 /* --- the platform (xinet_sock.c) --- */

@@ -5,7 +5,8 @@
  *
  * The pack is read whole into linear memory, where the GPU draws its
  * vertices and indices in place. It comes from sdmc:/3ds/xizone/zone.xz3
- * if there is one, else from the RomFS. Each batch's 16-bit positions and
+ * if there is one, else from the RomFS. Signed in, each zone the server
+ * puts us in reads its own (zone_pack()). Each batch's 16-bit positions and
  * texture coordinates are scaled back by uniforms. A cell past the far
  * distance draws its far models.
  *
@@ -13,7 +14,8 @@
  * and up, D-pad up and down change speed, D-pad left and right change the
  * far models' distance, ZL turns the characters on and off, ZR brings the
  * animated characters (anim.c) in front of the camera, START quits. A
- * touch of the bottom screen's left half turns the characters' far
+ * touch of the bottom screen's top strip asks a local server for a zone
+ * (ask_zone()), of the rest of its left half turns the characters' far
  * versions on and off, of its right half changes the draw distance. The
  * bottom screen shows the frame's cost.
  */
@@ -138,20 +140,42 @@ static void load_texture(u32 i)
 	C3D_TexSetWrap(tex, GPU_REPEAT, GPU_REPEAT);
 }
 
-static int load_pack(void)
+/* no zone drawn: no cells, no textures */
+static const struct pack_head g_no_pack = { .fwd = { 0.0f, 0.0f, 1.0f },
+					    .up = { 0.0f, -1.0f, 0.0f } };
+
+static void free_pack(void)
+{
+	if (g_pack) {
+		for (u32 i = 0; i < g_head->ntex; ++i)
+			if (g_tex[i].data)
+				C3D_TexDelete(&g_tex[i]);
+		free(g_tex);
+		linearFree(g_pack);
+	}
+	g_pack = NULL;
+	g_tex = NULL;
+	g_head = &g_no_pack;
+}
+
+/* 1 with path's pack in place of the last one, or 0 with none */
+static int load_pack(const char *path)
 {
 	size_t size = 0;
 
-	g_pack = read_all("sdmc:/3ds/xizone/zone.xz3", &size, 1);
-	if (!g_pack)
-		g_pack = read_all("romfs:/zone.xz3", &size, 1);
+	free_pack();
+	g_pack = read_all(path, &size, 1);
 	if (!g_pack) {
-		printf("no zone pack (%u bytes wanted)\n", (unsigned int)size);
+		printf("no zone pack %s (%u KB wanted)\n", path,
+		       (unsigned int)(size >> 10));
 		return 0;
 	}
 	g_head = (const struct pack_head *)g_pack;
 	if (memcmp(g_head->magic, "XZ3P0002", 8)) {
 		printf("not a zone pack (XZ3P0002)\n");
+		linearFree(g_pack);
+		g_pack = NULL;
+		g_head = &g_no_pack;
 		return 0;
 	}
 	g_tex_table = (const struct pack_tex *)(g_head + 1);
@@ -558,6 +582,8 @@ static void log_line(const char *fmt, ...)
 /* characters drawn, and of the NPCs those in player gear and the others */
 static u32 g_players, g_dressed, g_modelled, g_models_drawn;
 static int g_net, g_placed;
+static u32 g_changes; /* the zone changes taken */
+static int g_pack_zone = -1; /* the zone the pack is for */
 
 /* where each entity was told to stand, and the height it is drawn at */
 /*
@@ -751,6 +777,37 @@ static int net_start(void)
 	return 1;
 }
 
+/*
+ * The zone's pack, sdmc:/3ds/xinet/zones/z<zone>.xz3 (tools/zone3ds.py),
+ * read when the server puts us in a zone. The pack the viewer started
+ * with stays for the first zone when there is none for it.
+ */
+static void zone_pack(u16 zone)
+{
+	char path[64];
+	FILE *f;
+
+	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/z%u.xz3", zone);
+	f = fopen(path, "rb");
+	if (f)
+		fclose(f);
+	if (!f && g_pack_zone < 0) {
+		g_pack_zone = zone;
+		return;
+	}
+	g_pack_zone = zone;
+	/* the GPU done with the last frame, which draws the old pack */
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	C3D_FrameEnd(0);
+	if (load_pack(path))
+		log_line("zone %u: %lu cells, %lu KB linear free\n", zone,
+			 g_head->ncell,
+			 (unsigned long)(linearSpaceFree() / 1024));
+	else
+		log_line("zone %u: no pack (%s)\n", zone,
+			 f ? "too big" : "not on the card");
+}
+
 static void net_frame(float dt)
 {
 	if (!xi_zone_poll(&g_zone, 0)) {
@@ -758,6 +815,15 @@ static void net_frame(float dt)
 		g_net = 0;
 		return;
 	}
+	/* a new zone: our character placed again, and the others logged */
+	if (g_zone.changes != g_changes) {
+		g_changes = g_zone.changes;
+		g_placed = 0;
+		g_walking = 0;
+		memset(g_logged, 0, sizeof(g_logged));
+	}
+	if (g_zone.logged_in && (int)g_zone.zone != g_pack_zone)
+		zone_pack(g_zone.zone);
 	/* the camera to our character once, when the server first says where */
 	if (!g_placed && g_zone.logged_in) {
 		/*
@@ -884,6 +950,37 @@ static void gear_crowd(void)
 	printf("gear crowd: %lu characters, %lu kinds\n", n, kinds);
 }
 
+/*
+ * A server on a private network: ours, the static server
+ * (tools/replay/staticserver.py), which takes !zone. To a public one the
+ * line would be said aloud.
+ */
+static int local_server(void)
+{
+	u32 ip = g_login.server.ip;
+
+	return ip >> 24 == 10 || ip >> 24 == 127 || ip >> 16 == 0xc0a8 ||
+	       ip >> 20 == 0xac1;
+}
+
+/* the static server's !zone, for a zone number typed on the keyboard */
+static void ask_zone(void)
+{
+	SwkbdState kb;
+	char text[8], line[24];
+
+	if (!g_net || !local_server())
+		return;
+	swkbdInit(&kb, SWKBD_TYPE_NUMPAD, 2, 3);
+	swkbdSetHintText(&kb, "zone number");
+	if (swkbdInputText(&kb, text, sizeof(text)) != SWKBD_BUTTON_CONFIRM ||
+	    !text[0])
+		return;
+	snprintf(line, sizeof(line), "!zone %s", text);
+	xi_zone_say(&g_zone, line);
+	log_line("asked for zone %s\n", text);
+}
+
 static void keys(u32 down)
 {
 	/*
@@ -896,7 +993,9 @@ static void keys(u32 down)
 		touchPosition t;
 
 		hidTouchRead(&t);
-		if (t.px < 160)
+		if (t.py < 40)
+			ask_zone();
+		else if (t.px < 160)
 			anim_far_on = !anim_far_on;
 		else
 			g_far = g_far >= 240.0f ? 60.0f : g_far * 2.0f;
@@ -955,7 +1054,8 @@ int main(void)
 					GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
 				  DISPLAY_TRANSFER_FLAGS);
-	if (!load_shader() || !load_pack()) {
+	if (!load_shader() || (!load_pack("sdmc:/3ds/xizone/zone.xz3") &&
+			       !load_pack("romfs:/zone.xz3"))) {
 		printf("START quits\n");
 		while (aptMainLoop()) {
 			hidScanInput();

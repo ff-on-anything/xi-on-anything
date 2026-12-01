@@ -427,7 +427,11 @@ class Server:
 
     def serve_zone(self, sock):
         while True:
-            data, addr = sock.recvfrom(4096)
+            try:
+                data, addr = sock.recvfrom(4096)
+            except ConnectionResetError:
+                # Windows: a packet to a client that has gone came back
+                continue
             try:
                 s = self.sessions.get(addr)
                 out = self.session_class.incoming(self, s, addr, bytearray(data))

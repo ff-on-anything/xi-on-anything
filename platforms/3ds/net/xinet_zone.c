@@ -314,14 +314,51 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 	}
 }
 
-/* a zone change or logout (0x00B): the zone ends here */
+/*
+ * A logout or a zone change (0x00B: its kind at +4, 2 for a zone change,
+ * then the next zone server's address at +8 and port at +12). A logout
+ * ends the zone. A zone change is taken up by xi_zone_poll, once this
+ * packet is acknowledged.
+ */
 static int read_logout(struct xi_zone *z, const uint8_t *m)
 {
-	snprintf(z->err, sizeof(z->err),
-		 m[4] == 2 ?
-			 "the server moves us to another zone (not done yet)" :
-			 "the server logged us out");
-	return 0;
+	if (m[4] != 2) {
+		snprintf(z->err, sizeof(z->err), "the server logged us out");
+		return 0;
+	}
+	z->next_ip = (uint32_t)m[8] << 24 | m[9] << 16 | m[10] << 8 | m[11];
+	z->next_port = (uint16_t)rd32(m + 12);
+	z->changing = 1;
+	return 1;
+}
+
+/*
+ * The next zone: its server, with the key moved on by 2 (its last word, a
+ * number), and a login there as at the first
+ */
+static int change_zone(struct xi_zone *z)
+{
+	xi_udp_close(z->sock);
+	wr32(z->key + 16, rd32(z->key + 16) + 2);
+	xi_zone_cipher(&z->cipher, z->key);
+	z->ip = z->next_ip ? z->next_ip : z->ip;
+	z->port = z->next_port ? z->next_port : z->port;
+	z->sent = z->got = 0;
+	z->logged_in = z->answered = z->owe_ack = z->changing = 0;
+	memset(z->entity, 0, sizeof(z->entity));
+	g_queued = 0;
+	++z->changes;
+	z->sock = xi_udp_open(z->ip, z->port);
+	if (z->sock < 0) {
+		snprintf(z->err, sizeof(z->err), "no UDP socket to the zone");
+		return 0;
+	}
+	z->last_send_ms = xi_ms();
+	if (!send_login(z)) {
+		snprintf(z->err, sizeof(z->err), "the login did not go");
+		return 0;
+	}
+	return 1;
 }
 
 static int take(struct xi_zone *z, uint8_t *p, size_t n)
@@ -414,19 +451,26 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 	/* with no wait, what has come is taken and nothing more waited for */
 	do {
 		n = xi_udp_recv(z->sock, p, sizeof(p), wait_ms ? 10 : 0);
-		if (n < 0) {
-			snprintf(z->err, sizeof(z->err),
-				 "the zone socket broke");
-			return 0;
-		}
+		/* a socket that fails is as one that is quiet: see the sends */
 		if (n > 0) {
 			heard = xi_ms();
 			if (!take(z, p, (size_t)n))
 				return 0;
 		}
 	} while (wait_ms ? xi_ms() < until : n > 0);
+	/* the zone change acknowledged with the old key, then the next zone */
+	if (z->changing) {
+		send_packet(z);
+		heard = xi_ms();
+		return change_zone(z);
+	}
 	if (xi_ms() - heard > SILENCE_MS) {
-		snprintf(z->err, sizeof(z->err), "the zone server went quiet");
+		if (z->not_sent_in_a_row)
+			snprintf(z->err, sizeof(z->err),
+				 "packets do not go (error %d)", z->send_error);
+		else
+			snprintf(z->err, sizeof(z->err),
+				 "the zone server went quiet");
 		return 0;
 	}
 	if (z->owe_ack || xi_ms() - z->last_send_ms >= SEND_EVERY_MS) {
@@ -437,22 +481,40 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 		else if (!send_packet(z)) {
 			/*
 			 * UDP loses packets anyway, and the next one carries
-			 * what this one did: only a socket that keeps
-			 * refusing ends the zone
+			 * what this one did. Wi-Fi that drops for a moment
+			 * (ENETDOWN) leaves the socket refusing: it is opened
+			 * again each second the sends fail, until the server
+			 * has gone quiet (SILENCE_MS).
 			 */
 			++z->not_sent;
+			++z->not_sent_in_a_row;
 			z->send_error = xi_sock_error();
-			if (++z->not_sent_in_a_row >= 50) {
-				snprintf(z->err, sizeof(z->err),
-					 "packets do not go (error %d)",
-					 z->send_error);
-				return 0;
+			if (xi_ms() - z->reopened_ms >= 1000) {
+				z->reopened_ms = xi_ms();
+				xi_udp_close(z->sock);
+				z->sock = xi_udp_open(z->ip, z->port);
 			}
 		} else {
 			z->not_sent_in_a_row = 0;
 		}
 	}
 	return 1;
+}
+
+void xi_zone_say(struct xi_zone *z, const char *text)
+{
+	uint8_t m[128];
+	size_t n = strlen(text), size;
+
+	(void)z;
+	if (n > sizeof(m) - 8)
+		n = sizeof(m) - 8;
+	/* the kind (0, say) at +4, then the text and its zero */
+	size = (6 + n + 1 + 3) & ~(size_t)3;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0B5, size, 0);
+	memcpy(m + 6, text, n);
+	queue(m, size);
 }
 
 void xi_zone_stop(struct xi_zone *z)

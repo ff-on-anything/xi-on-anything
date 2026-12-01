@@ -762,3 +762,33 @@ list is still a run of them and the viewer is unchanged. Zone 118 went
 from 33.5 MB to 20 MB, all 298 from 5.3 GB to 3.2 GB. A pack is read
 whole into the 48 MB of linear memory, which the largest (zone 35,
 93 MB) does not fit.
+
+## Zone changes
+
+A zone change is `0x00B` with its kind 2 at +4 and the next zone
+server's address and port at +8 and +12. The client sends one more
+packet under the old key, which acknowledges it, moves the key's last
+word on by 2, and logs in at the new address as at the first zone. The
+entities are dropped. The viewer then places our character again and
+reads `sdmc:/3ds/xinet/zones/z<zone>.xz3`, after a frame that waits
+for the GPU to finish with the old pack.
+
+Teleporting on a public server is not something to test there, so
+zone changes are tried on the static server on the PC
+(`staticserver.py --bind 0.0.0.0 --public-ip <PC>`), with `net.txt`
+naming it. A touch of the bottom screen's top strip opens a number
+keyboard and says `!zone <number>`, only to a server on a private
+address: on a public one, the line would be said aloud. On Windows the
+static server's port must be open on the network's profile. A Wi-Fi
+marked Public keeps the console out.
+
+With the position message each frame, 50 failed sends in a row had
+been under a second, and Wi-Fi that drops for a moment (ENETDOWN, 115)
+ended the session. Failed sends and reads now go on, the socket opened
+again each second while sends fail. Only 15 s with nothing from the
+server end it.
+
+On a New 3DS, 2026-12-01, on the static server: 118, 231, 235 and 244
+in one session, each map read at its zone (from 21.6 to 33.3 MB of
+linear memory free), and back to the same free memory each time. Zones
+35, 91 and 104 logged in and drew nothing, as their packs do not fit.
