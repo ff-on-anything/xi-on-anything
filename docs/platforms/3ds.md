@@ -792,3 +792,23 @@ On a New 3DS, 2026-12-01, on the static server: 118, 231, 235 and 244
 in one session, each map read at its zone (from 21.6 to 33.3 MB of
 linear memory free), and back to the same free memory each time. Zones
 35, 91 and 104 logged in and drew nothing, as their packs do not fit.
+
+## Streaming the large zones
+
+The viewer reads a pack's index and textures at its zone, and each
+cell's geometry only when the cell comes within the draw distance and
+16 units more. A thread of its own reads from the card, as reads are
+slow, and the main thread alone allocates and frees. When linear memory
+runs short (6 MB is kept for the characters and the GPU), the farthest
+cells the GPU has finished with are dropped. Before our character is
+placed, the cells within 8 units of it are read, so that it has ground
+under it.
+
+On a New 3DS in zone 35, the frame rate fell to 19 fps with nothing
+being read: the GPU draws about 6000 triangles a millisecond, and the
+worst views drew 290,000. So the far models' distance and the draw
+distance shrink when a frame passes 110,000 triangles, to 30% at the
+least, and grow back when there is room. The cells are still read out
+to the full distance. The worst views then run at 30 fps, the rate
+below 60 with vsync: at 30% the nearest cells alone are still 130,000
+triangles.

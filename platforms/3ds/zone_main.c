@@ -116,7 +116,8 @@ static void *read_all(const char *path, size_t *size, int linear)
 	return p;
 }
 
-static void load_texture(u32 i)
+/* texture i, from the pack's texture data */
+static void load_texture(u32 i, const u8 *data)
 {
 	const struct pack_tex *t = &g_tex_table[i];
 	GPU_TEXCOLOR fmt = t->format ? GPU_RGBA4 : GPU_RGB565;
@@ -131,8 +132,7 @@ static void load_texture(u32 i)
 		return;
 	u32 room = C3D_TexCalcTotalSize(tex->size, tex->maxLevel);
 
-	memcpy(tex->data, g_pack + g_head->tex_start + t->offset,
-	       t->bytes < room ? t->bytes : room);
+	memcpy(tex->data, data + t->offset, t->bytes < room ? t->bytes : room);
 	C3D_TexFlush(tex);
 	C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
 	if (t->levels > 1)
@@ -144,49 +144,273 @@ static void load_texture(u32 i)
 static const struct pack_head g_no_pack = { .fwd = { 0.0f, 0.0f, 1.0f },
 					    .up = { 0.0f, -1.0f, 0.0f } };
 
+/*
+ * Each cell's geometry is read from the pack's file when the cell comes
+ * near (stream_cells()), and dropped when linear memory runs short: the
+ * largest packs (zone 35's 86 MB of geometry) do not fit whole. The pack
+ * keeps a cell's batches, and so its geometry, in one run. A thread of
+ * its own reads, as the card is slow; the main thread alone allocates
+ * and frees.
+ */
+enum { GEO_OUT, GEO_ASKED, GEO_IN, GEO_FAILED };
+
+struct cell_geo {
+	u32 lo, size; /* its bytes in the pack's geometry */
+	u8 *mem; /* those bytes in linear memory, once asked for */
+	u32 state; /* shared with the reader: state_of(), set_state() */
+	u32 used; /* the frame it was last drawn in */
+	float d; /* how far from the camera, this frame */
+};
+
+#define ASK_MAX 8
+/* linear memory kept for the characters and the GPU */
+#define GEO_RESERVE (6u << 20)
+/* cells this far past the draw distance are read too, before they show */
+#define PRELOAD 16.0f
+/* the cells read around a character placed, this far from it */
+#define NEAR_CELLS 8.0f
+
+static struct cell_geo *g_geo;
+static FILE *g_geo_file;
+static u32 g_frame, g_geo_bytes;
+static u32 g_asked_bytes; /* the bytes asked for since the last log line */
+static LightLock g_ask_lock;
+static LightEvent g_ask_event;
+static u32 g_ask[ASK_MAX], g_asks; /* the cells for the reader, in order */
+static int g_reading, g_quit; /* __atomic, as the reader shares them */
+static Thread g_reader;
+
+/* the state, seen by the main thread after the bytes the reader read */
+static u32 state_of(const struct cell_geo *c)
+{
+	return __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+}
+
+static void set_state(struct cell_geo *c, u32 state)
+{
+	__atomic_store_n(&c->state, state, __ATOMIC_RELEASE);
+}
+
+static void reader(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&g_quit, __ATOMIC_ACQUIRE)) {
+		LightEvent_Wait(&g_ask_event);
+		for (;;) {
+			struct cell_geo *c = NULL;
+			int ok;
+
+			LightLock_Lock(&g_ask_lock);
+			if (g_asks) {
+				c = &g_geo[g_ask[0]];
+				memmove(g_ask, g_ask + 1,
+					--g_asks * sizeof(g_ask[0]));
+				__atomic_store_n(&g_reading, 1,
+						 __ATOMIC_RELEASE);
+			}
+			LightLock_Unlock(&g_ask_lock);
+			if (!c)
+				break;
+			ok = !fseek(g_geo_file, g_head->geo_start + c->lo,
+				    SEEK_SET) &&
+			     fread(c->mem, 1, c->size, g_geo_file) == c->size;
+			GSPGPU_FlushDataCache(c->mem, c->size);
+			set_state(c, ok ? GEO_IN : GEO_FAILED);
+			__atomic_store_n(&g_reading, 0, __ATOMIC_RELEASE);
+		}
+	}
+}
+
+static void start_reader(void)
+{
+	s32 prio = 0x30;
+
+	LightLock_Init(&g_ask_lock);
+	LightEvent_Init(&g_ask_event, RESET_ONESHOT);
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	/* below the main thread, on its core: it runs while that waits */
+	g_reader = threadCreate(reader, NULL, 16 * 1024, prio + 1, -2, false);
+}
+
+static void stop_reader(void)
+{
+	if (!g_reader)
+		return;
+	__atomic_store_n(&g_quit, 1, __ATOMIC_RELEASE);
+	LightEvent_Signal(&g_ask_event);
+	threadJoin(g_reader, U64_MAX);
+	threadFree(g_reader);
+	g_reader = NULL;
+}
+
+/* the reader's cells forgotten, and the one it has finished */
+static void stop_reading(void)
+{
+	LightLock_Lock(&g_ask_lock);
+	g_asks = 0;
+	LightLock_Unlock(&g_ask_lock);
+	while (__atomic_load_n(&g_reading, __ATOMIC_ACQUIRE))
+		svcSleepThread(1000000);
+}
+
+static void drop_cell(struct cell_geo *c)
+{
+	linearFree(c->mem);
+	g_geo_bytes -= c->size;
+	c->mem = NULL;
+	c->state = GEO_OUT;
+}
+
+/*
+ * Room in linear memory for size more bytes: the cells farther than d
+ * that the GPU is done with (none drawn in the last two frames) dropped,
+ * the farthest first
+ */
+static int make_room(u32 size, float d)
+{
+	while (linearSpaceFree() < GEO_RESERVE + size) {
+		struct cell_geo *far = NULL;
+
+		for (u32 i = 0; i < g_head->ncell; ++i) {
+			struct cell_geo *c = &g_geo[i];
+
+			if (state_of(c) == GEO_IN && c->d > d &&
+			    c->used + 2 <= g_frame && (!far || c->d > far->d))
+				far = c;
+		}
+		if (!far)
+			return 0;
+		drop_cell(far);
+	}
+	return 1;
+}
+
+/* cell i for the reader; 0 when there is no room for it yet */
+static int ask(u32 i)
+{
+	struct cell_geo *c = &g_geo[i];
+	int queued = 0;
+
+	if (g_asks >= ASK_MAX || !make_room(c->size, c->d))
+		return 0;
+	c->mem = linearAlloc(c->size);
+	if (!c->mem)
+		return 0;
+	g_geo_bytes += c->size;
+	g_asked_bytes += c->size;
+	c->state = GEO_ASKED;
+	LightLock_Lock(&g_ask_lock);
+	if (g_asks < ASK_MAX) {
+		g_ask[g_asks++] = i;
+		queued = 1;
+	}
+	LightLock_Unlock(&g_ask_lock);
+	if (!queued) {
+		drop_cell(c);
+		return 0;
+	}
+	LightEvent_Signal(&g_ask_event);
+	return 1;
+}
+
 static void free_pack(void)
 {
+	stop_reading();
+	if (g_geo) {
+		for (u32 i = 0; i < g_head->ncell; ++i)
+			if (g_geo[i].mem)
+				drop_cell(&g_geo[i]);
+		free(g_geo);
+	}
+	if (g_geo_file)
+		fclose(g_geo_file);
 	if (g_pack) {
 		for (u32 i = 0; i < g_head->ntex; ++i)
 			if (g_tex[i].data)
 				C3D_TexDelete(&g_tex[i]);
 		free(g_tex);
-		linearFree(g_pack);
+		free(g_pack);
 	}
+	g_geo = NULL;
+	g_geo_file = NULL;
+	g_geo_bytes = 0;
 	g_pack = NULL;
 	g_tex = NULL;
 	g_head = &g_no_pack;
 }
 
-/* 1 with path's pack in place of the last one, or 0 with none */
+/* where each cell's geometry is: from its first batch to its last */
+static void find_cells(void)
+{
+	g_geo = calloc(g_head->ncell, sizeof(*g_geo));
+	for (u32 i = 0; i < g_head->ncell; ++i) {
+		const struct pack_cell *c = &g_cells[i];
+		u32 first = c->near_first;
+		u32 end = c->far_first + c->far_count;
+		u32 lo = ~0u, hi = 0;
+
+		if (c->near_first + c->near_count > end)
+			end = c->near_first + c->near_count;
+		for (u32 k = first; k < end; ++k) {
+			const struct pack_batch *b = &g_batches[k];
+
+			lo = b->voff < lo ? b->voff : lo;
+			if (b->ioff + 2 * b->indices > hi)
+				hi = b->ioff + 2 * b->indices;
+		}
+		g_geo[i].lo = hi ? lo : 0;
+		g_geo[i].size = hi ? hi - lo : 0;
+		g_geo[i].state = hi ? GEO_OUT : GEO_IN;
+	}
+}
+
+/*
+ * 1 with path's pack in place of the last one, or 0 with none. Its index
+ * and textures are read now, its geometry as it is needed.
+ */
 static int load_pack(const char *path)
 {
-	size_t size = 0;
+	struct pack_head head;
+	u8 *tex = NULL;
+	u32 tex_bytes;
+	FILE *f;
 
 	free_pack();
-	g_pack = read_all(path, &size, 1);
-	if (!g_pack) {
-		printf("no zone pack %s (%u KB wanted)\n", path,
-		       (unsigned int)(size >> 10));
+	f = fopen(path, "rb");
+	if (!f || fread(&head, sizeof(head), 1, f) != 1 ||
+	    memcmp(head.magic, "XZ3P0002", 8) ||
+	    head.geo_start < head.tex_start) {
+		printf("no zone pack %s\n", path);
+		if (f)
+			fclose(f);
+		return 0;
+	}
+	tex_bytes = head.geo_start - head.tex_start;
+	g_pack = malloc(head.tex_start);
+	tex = malloc(tex_bytes);
+	if (!g_pack || !tex || fseek(f, 0, SEEK_SET) ||
+	    fread(g_pack, 1, head.tex_start, f) != head.tex_start ||
+	    fread(tex, 1, tex_bytes, f) != tex_bytes) {
+		printf("zone pack %s: not read\n", path);
+		free(tex);
+		free(g_pack);
+		g_pack = NULL;
+		fclose(f);
 		return 0;
 	}
 	g_head = (const struct pack_head *)g_pack;
-	if (memcmp(g_head->magic, "XZ3P0002", 8)) {
-		printf("not a zone pack (XZ3P0002)\n");
-		linearFree(g_pack);
-		g_pack = NULL;
-		g_head = &g_no_pack;
-		return 0;
-	}
 	g_tex_table = (const struct pack_tex *)(g_head + 1);
 	g_cells = (const struct pack_cell *)(g_tex_table + g_head->ntex);
 	g_batches = (const struct pack_batch *)(g_cells + g_head->ncell);
 	g_tex = calloc(g_head->ntex, sizeof(*g_tex));
 	for (u32 i = 0; i < g_head->ntex; ++i)
-		load_texture(i);
+		load_texture(i, tex);
+	free(tex);
+	find_cells();
+	g_geo_file = f;
 	printf("zone: %lu cells, %lu batches, %lu textures, %lu KB\n",
 	       g_head->ncell, g_head->nbatch, g_head->ntex,
-	       (unsigned long)(size >> 10));
+	       (unsigned long)(g_head->geo_bytes >> 10));
 	return 1;
 }
 
@@ -427,11 +651,74 @@ static float box_distance(const struct pack_cell *c)
 	return sqrtf(d2);
 }
 
-static void draw_batch(const struct pack_batch *b, const C3D_Mtx *view,
-		       u32 *tris)
+/* where the pack's geometry would start in memory, for cell i's batches */
+static const u8 *cell_base(u32 i)
+{
+	return g_geo[i].mem - g_geo[i].lo;
+}
+
+/* the nearest cells not read yet, for the reader, nearest first */
+static void stream_cells(void)
+{
+	u32 want[ASK_MAX];
+	int n = 0;
+
+	++g_frame;
+	for (u32 i = 0; i < g_head->ncell; ++i) {
+		struct cell_geo *c = &g_geo[i];
+		int k;
+
+		c->d = box_distance(&g_cells[i]);
+		if (state_of(c) != GEO_OUT || c->d > g_far + PRELOAD)
+			continue;
+		for (k = n; k > 0 && g_geo[want[k - 1]].d > c->d; --k)
+			if (k < ASK_MAX)
+				want[k] = want[k - 1];
+		if (k < ASK_MAX) {
+			want[k] = i;
+			n += n < ASK_MAX;
+		}
+	}
+	for (int k = 0; k < n && ask(want[k]); ++k)
+		;
+}
+
+/*
+ * The cells around x, z read before going on, at most 3 s: the ground
+ * under a character placed there is in them
+ */
+static void read_near(float x, float z)
+{
+	u64 until = osGetTime() + 3000;
+	int waiting = 1;
+
+	while (waiting && osGetTime() < until) {
+		waiting = 0;
+		for (u32 i = 0; i < g_head->ncell; ++i) {
+			const struct pack_cell *c = &g_cells[i];
+			struct cell_geo *g = &g_geo[i];
+
+			if (x < c->lo[0] - NEAR_CELLS ||
+			    x > c->hi[0] + NEAR_CELLS ||
+			    z < c->lo[2] - NEAR_CELLS ||
+			    z > c->hi[2] + NEAR_CELLS)
+				continue;
+			g->d = 0.0f;
+			if (state_of(g) == GEO_OUT)
+				ask(i);
+			if (state_of(g) == GEO_OUT || state_of(g) == GEO_ASKED)
+				waiting = 1;
+		}
+		if (waiting)
+			svcSleepThread(5000000);
+	}
+}
+
+/* geo: where the pack's geometry would start, for the batch's cell */
+static void draw_batch(const struct pack_batch *b, const u8 *geo,
+		       const C3D_Mtx *view, u32 *tris)
 {
 	C3D_BufInfo *buf = C3D_GetBufInfo();
-	const u8 *geo = g_pack + g_head->geo_start;
 	int textured = b->tex < g_head->ntex && g_tex[b->tex].data;
 	GPU_TEXTURE_WRAP_PARAM wrap = b->flags & B_CLAMP ? GPU_CLAMP_TO_EDGE :
 							   GPU_REPEAT;
@@ -486,10 +773,29 @@ static void camera(C3D_Mtx *proj, C3D_Mtx *view)
 		      0.5f, g_far, true);
 }
 
+/*
+ * The GPU draws about 6000 of the zone's triangles a millisecond. Past
+ * TRI_BUDGET a frame, the far models' distance and the draw distance
+ * shrink by g_scale, and grow back when there is room. The cells are
+ * still read out to the full distance.
+ */
+#define TRI_BUDGET 110000
+#define SCALE_MIN 0.3f
+static float g_scale = 1.0f;
+
+static void fit_budget(u32 tris)
+{
+	if (tris > TRI_BUDGET)
+		g_scale = fmaxf(SCALE_MIN, g_scale * 0.93f);
+	else if (tris < TRI_BUDGET * 4 / 5)
+		g_scale = fminf(1.0f, g_scale * 1.02f);
+}
+
 static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		   const C3D_Mtx *pview, u32 *cells, u32 *batches, u32 *tris)
 {
 	C3D_Mtx proj = *pproj, view = *pview, vp;
+	float lod = g_lod * g_scale, draw = g_far * g_scale;
 
 	Mtx_Multiply(&vp, &proj, &view);
 
@@ -506,20 +812,22 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		set_pass(pass);
 		for (u32 i = 0; i < g_head->ncell; ++i) {
 			const struct pack_cell *c = &g_cells[i];
-			float d = box_distance(c);
-			u32 first = d > g_lod ? c->far_first : c->near_first;
-			u32 count = d > g_lod ? c->far_count : c->near_count;
+			float d = g_geo[i].d;
+			u32 first = d > lod ? c->far_first : c->near_first;
+			u32 count = d > lod ? c->far_count : c->near_count;
 
-			if (d > g_far || !visible(&vp, c))
+			if (d > draw || state_of(&g_geo[i]) != GEO_IN ||
+			    !visible(&vp, c))
 				continue;
 			*cells += !pass;
+			g_geo[i].used = g_frame;
 			for (u32 k = 0; k < count; ++k) {
 				const struct pack_batch *b =
 					&g_batches[first + k];
 
 				if (!(b->flags & B_BLEND) != !pass)
 					continue;
-				draw_batch(b, &view, tris);
+				draw_batch(b, cell_base(i), &view, tris);
 				++*batches;
 			}
 		}
@@ -572,7 +880,7 @@ static void log_line(const char *fmt, ...)
 
 	if (!g_log)
 		g_log = fopen("sdmc:/3ds/xinet/zone_log.txt", "w");
-	if (!g_log || ++lines > 2000)
+	if (!g_log || ++lines > 8000)
 		return;
 	va_start(ap, fmt);
 	vfprintf(g_log, fmt, ap);
@@ -685,10 +993,9 @@ static int over(float p[3][3], float x, float z, float *h)
 }
 
 /* the surface nearest the height y over x, z of one batch */
-static void batch_ground(const struct pack_batch *b, float x, float y, float z,
-			 float *best, float *gap)
+static void batch_ground(const struct pack_batch *b, const u8 *geo, float x,
+			 float y, float z, float *best, float *gap)
 {
-	const u8 *geo = g_pack + g_head->geo_start;
 	const s16 *v = (const s16 *)(geo + b->voff);
 	const u16 *ix = (const u16 *)(geo + b->ioff);
 
@@ -714,14 +1021,15 @@ static float ground(float x, float y, float z)
 		const struct pack_cell *c = &g_cells[i];
 
 		if (x < c->lo[0] || x > c->hi[0] || z < c->lo[2] ||
-		    z > c->hi[2])
+		    z > c->hi[2] || state_of(&g_geo[i]) != GEO_IN)
 			continue;
 		for (u32 k = 0; k < c->near_count; ++k) {
 			const struct pack_batch *b =
 				&g_batches[c->near_first + k];
 
 			if (!(b->flags & B_BLEND))
-				batch_ground(b, x, y, z, &best, &gap);
+				batch_ground(b, cell_base(i), x, y, z, &best,
+					     &gap);
 		}
 	}
 	return best;
@@ -799,13 +1107,17 @@ static void zone_pack(u16 zone)
 	/* the GPU done with the last frame, which draws the old pack */
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 	C3D_FrameEnd(0);
-	if (load_pack(path))
-		log_line("zone %u: %lu cells, %lu KB linear free\n", zone,
-			 g_head->ncell,
-			 (unsigned long)(linearSpaceFree() / 1024));
-	else
+	if (load_pack(path)) {
+		read_near(g_zone.pos[0], g_zone.pos[2]);
+		log_line(
+			"zone %u: %lu cells, %lu KB of %lu read near us, %lu KB linear free\n",
+			zone, g_head->ncell, (unsigned long)(g_geo_bytes >> 10),
+			(unsigned long)(g_head->geo_bytes >> 10),
+			(unsigned long)(linearSpaceFree() / 1024));
+	} else {
 		log_line("zone %u: no pack (%s)\n", zone,
-			 f ? "too big" : "not on the card");
+			 f ? "not read" : "not on the card");
+	}
 }
 
 static void net_frame(float dt)
@@ -1054,6 +1366,7 @@ int main(void)
 					GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
 				  DISPLAY_TRANSFER_FLAGS);
+	start_reader();
 	if (!load_shader() || (!load_pack("sdmc:/3ds/xizone/zone.xz3") &&
 			       !load_pack("romfs:/zone.xz3"))) {
 		printf("START quits\n");
@@ -1105,6 +1418,7 @@ int main(void)
 		camera(&proj, &view);
 		if (g_net)
 			net_frame(g_dt);
+		stream_cells();
 		if (g_chars_on)
 			anim_pose(&proj, &view, g_dt),
 				gear_pose(&proj, &view, g_dt);
@@ -1114,6 +1428,7 @@ int main(void)
 		u64 t2 = svcGetSystemTick();
 
 		render(target, &proj, &view, &cells, &batches, &tris);
+		fit_budget(tris + g_ctris);
 		u64 t3 = svcGetSystemTick();
 
 		C3D_FrameEnd(0);
@@ -1126,21 +1441,35 @@ int main(void)
 			printf("\x1b[2;0H%5.1f fps  %5.1f ms a frame\x1b[K\n"
 			       "CPU %5.1f ms  GPU %5.1f ms\x1b[K\n"
 			       "%lu cells, %lu draws, %lu triangles\x1b[K\n"
-			       "draw distance %.0f, far models %.0f\x1b[K\n"
+			       "draw distance %.0f, far models %.0f (%.0f%%)\x1b[K\n"
 			       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
 			       "pose %.1f begin %.1f draw %.1f end %.1f\x1b[K\n"
 			       "chars %s, far %s: %lu draws, %lu tris\x1b[K\n"
 			       "\ntouch left: far on/off, right: distance\x1b[K\n",
 			       1000.0f * frames / ms, ms / frames,
 			       C3D_GetProcessingTime(), C3D_GetDrawingTime(),
-			       cells, batches, tris, g_far, g_lod, g_speed,
-			       g_pos[0], g_pos[1], g_pos[2],
+			       cells, batches, tris, g_far, g_lod,
+			       g_scale * 100.0f, g_speed, g_pos[0], g_pos[1],
+			       g_pos[2],
 			       part[3] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       part[0] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       part[1] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       part[2] * 1000.0f / SYSCLOCK_ARM11 / frames,
 			       g_chars_on ? "on" : "off",
 			       anim_far_on ? "on" : "off", g_cdraws, g_ctris);
+			log_line(
+				"z%u %.1f fps, %lu cells %lu tris, scale %.2f, GPU %.1f, pose %.1f begin %.1f draw %.1f end %.1f ms, read %lu KB, %lu KB in, %lu KB free\n",
+				g_pack_zone < 0 ? 0 : g_pack_zone,
+				1000.0f * frames / ms, cells, tris, g_scale,
+				C3D_GetDrawingTime(),
+				part[3] * 1000.0f / SYSCLOCK_ARM11 / frames,
+				part[0] * 1000.0f / SYSCLOCK_ARM11 / frames,
+				part[1] * 1000.0f / SYSCLOCK_ARM11 / frames,
+				part[2] * 1000.0f / SYSCLOCK_ARM11 / frames,
+				(unsigned long)(g_asked_bytes >> 10),
+				(unsigned long)(g_geo_bytes >> 10),
+				(unsigned long)(linearSpaceFree() >> 10));
+			g_asked_bytes = 0;
 			if (g_net)
 				printf(NET_STATUS, g_zone.zone,
 				       g_players - g_dressed, g_dressed,
@@ -1154,6 +1483,8 @@ int main(void)
 	if (g_net)
 		xi_zone_stop(&g_zone);
 out:
+	free_pack();
+	stop_reader();
 	C3D_Fini();
 	romfsExit();
 	gfxExit();
