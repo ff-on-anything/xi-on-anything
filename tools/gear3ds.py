@@ -1,0 +1,375 @@
+"""Gear pieces and race files for the 3DS client, from the game's files.
+
+  py -3.12 tools/gear3ds.py <game folder> --out <folder> [--race N]
+      [--limit N] [--jobs N]
+
+The console builds a character the server describes (its race and Look)
+from these: a piece for each of its nine slots' files, and its race's
+file. tools/char3ds.py builds whole characters on the PC instead; this
+cuts that work at the file, so any Look can be put together later.
+
+  <out>/gear/<number // 1000>/<number>.xg   a gear file's piece
+  <out>/race/<race>.xr                      a race's skeleton and idle
+  <out>/tables.bin                          the client's tables of files
+  <out>/gear.pak                            every piece, in one file
+
+The console reads gear.pak; the pieces' folder is kept so a run again
+makes only the pieces not there yet.
+
+A piece is the file's meshes in three versions (whole, and simplified to
+40% and 15% of the triangles, tools/charlod.py), each in groups of at
+most 28 bones, a batch for each texture and material class. The class
+is kept because what a piece hides depends on the others: each piece
+says which classes it hides (a mesh's hide byte, scene.c hide_set), and
+the console leaves those out of the character's other pieces. A piece
+also says which bones its vertices hang from: a weapon's, whose motion
+elements with a scale are kept (tools/char3ds.py).
+
+A race file is the skeleton, and the idle's layers as each bone's local
+rotation, offset and scale a frame: idl0, idl1, and idl2 for the armed
+and for the unarmed (tools/char3ds.py says how they were found). Each
+layer marks the bones it moves, and whether with a scale that is not 1.
+
+Pieces are made from your own game files. Keep them on your own console.
+
+Piece layout ("XG3P0001"), little-endian 32-bit words:
+  the classes it hides (bit n for class n), the bones it uses (4 words,
+  bit n for bone n), textures, batches of each version (3 words), where
+  the texture data starts, where the geometry starts, its bytes, then
+  each texture: a hash of its texels, then as tools/zone3ds.py's
+  each batch: texture, material class, flags (0x100: the same vertices
+    and bones as the batch before), vertices, indices, vertex offset,
+    index offset, bone slots, where its slots' bones start
+  the texture data, and the geometry as tools/char3ds.py's.
+Race layout ("XR3R0001"): bones, layers (4), frames, speed (float), then
+  the parents (a word a bone), the rest (10 floats a bone), and each
+  layer: its frames, a byte a bone (0 none, 1 moved, 2 moved with a
+  scale; padded to 4), then for each bone it moves its frames' 10 floats
+  (the rotation x, y, z, w, the offset, the scale).
+"""
+import argparse
+import concurrent.futures
+import math
+import os
+import struct
+import sys
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import char3ds  # noqa: E402  pylint: disable=wrong-import-position
+import xidat  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
+
+LAYERS = (('idl0', 0), ('idl1', 1), ('idl2', 3), ('idl2', 4))
+CLASSES = 16
+
+
+def read(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def skeleton_of(data):
+    return next((xidat.read_sk2(data, at)
+                 for at, _, typ, _ in xidat.chunks(data) if typ == 0x29),
+                None)
+
+
+def piece_tris(found):
+    """Every triangle with its key, texture * CLASSES + class, and the
+    textures' names: none left out, as hiding is the console's."""
+    names, tris = [], []
+    for m in found:
+        draws = xidat.os2_draws(m['cmd'], m['nr'] + m['nw'], False,
+                                classes=True) or []
+        for tex, corners, cls in draws:
+            if tex not in names:
+                names.append(tex)
+            key = names.index(tex) * CLASSES + (cls % CLASSES)
+            for mirror in range(1 + m['mirror']):
+                for t in corners:
+                    tris.append((key, tuple(char3ds.skin(m['verts'][k],
+                                                         (u, v), mirror)
+                                            for k, u, v in t)))
+    return names, tris
+
+
+def piece(data, rest):
+    """A gear file's piece, or None when it has no mesh."""
+    found = [xidat.read_os2(data, at)
+             for at, _, typ, _ in xidat.chunks(data) if typ == 0x2a]
+    if not found:
+        return None
+    hides = 0
+    for m in found:
+        for cls in char3ds.HIDES.get(m['hide'], ()):
+            hides |= 1 << cls
+    bones = 0
+    for m in found:
+        for v in m['verts']:
+            for k in (4, 5):
+                if v[k][0] < 128:
+                    bones |= 1 << v[k][0]
+    names, tris = piece_tris(found)
+    textures = char3ds.find_textures([data])
+    versions = [tris] + [char3ds.far_tris(tris, rest, s)
+                         for s in char3ds.FAR_SHARES]
+
+    tex_blob, tex_table = bytearray(), []
+    for name in names:
+        conv = zone3ds.convert_texture(*textures.get(name, (0, 8, 8, b'')))
+        tex_table.append((zlib.crc32(conv[4]), conv[0], conv[1], conv[2],
+                          conv[3], len(tex_blob), len(conv[4])))
+        tex_blob += conv[4]
+        tex_blob += bytes(-len(tex_blob) % 128)
+    geo, batches, counts = bytearray(), [], []
+
+    def put(b):
+        at = len(geo)
+        geo.extend(b)
+        geo.extend(bytes(-len(geo) % 16))
+        return at
+
+    for v in versions:
+        first = len(batches)
+        for g in char3ds.groups_of(v):
+            vb, parts, slots = g.pack()
+            voff, soff = put(vb), put(slots)
+            for k, (key, ib) in enumerate(parts):
+                batches.append((key // CLASSES, key % CLASSES,
+                                char3ds.SAME_GROUP if k else 0, len(g.verts),
+                                len(ib) // 2, voff, put(ib), len(g.slots),
+                                soff))
+        counts.append(len(batches) - first)
+
+    head = bytearray(b'XG3P0001')
+    head += struct.pack('<I', hides)
+    head += struct.pack('<4I', *((bones >> (32 * i)) & 0xffffffff
+                                 for i in range(4)))
+    head += struct.pack('<I3I3I', len(tex_table), *counts, 0, 0, len(geo))
+    for t in tex_table:
+        head += struct.pack('<7I', *t)
+    for b in batches:
+        head += struct.pack('<9I', *b)
+    tex_start = len(head) + (-len(head) % 128)
+    struct.pack_into('<2I', head, 8 + 4 * 9, tex_start,
+                     tex_start + len(tex_blob))
+    return (bytes(head) + bytes(-len(head) % 128) + bytes(tex_blob) +
+            bytes(geo))
+
+
+def race_file(files, client, race):
+    """A race's skeleton and idle layers."""
+    base_number = client.race_files[race]
+    base = read(files.path(base_number))
+    skel = skeleton_of(base)
+    out_layers = []
+    for name, k in LAYERS:
+        data = base if k == 0 else read(files.path(base_number + k))
+        m = char3ds.motion_named(data, name, base)
+        kinds, body = [], bytearray()
+        for b, (_, _, rest_q, rest_t) in enumerate(skel):
+            ch = m['bones'].get(b)
+            if not ch:
+                kinds.append(0)
+                continue
+            unit = all(abs(c[0] - 1.0) < 1e-6 for c in ch[2])
+            kinds.append(1 if unit else 2)
+            for f in range(m['frames']):
+                q = xidat.quat_mul(tuple(c[f] for c in ch[0]), rest_q)
+                t = tuple(rest_t[i] + ch[1][i][f] for i in range(3))
+                s = tuple(c[f] for c in ch[2])
+                body += struct.pack('<10f', *q, *t, *s)
+        kb = bytes(kinds) + bytes(-len(kinds) % 4)
+        out_layers.append((m, struct.pack('<I', m['frames']) + kb + body))
+    first = out_layers[0][0]
+    out = bytearray(b'XR3R0001')
+    out += struct.pack('<3If', len(skel), len(LAYERS), first['frames'],
+                       first['speed'])
+    out += struct.pack(f'<{len(skel)}I', *(p for p, _, _, _ in skel))
+    for _, _, q, t in skel:
+        out += struct.pack('<10f', *q, *t, 1.0, 1.0, 1.0)
+    for _, blob in out_layers:
+        out += blob
+    return bytes(out)
+
+
+def tables(client):
+    """The client's tables the console needs to find a Look's files
+    (tools/xifiles.py): "XT3T0001", each race's file (9, the first for no
+    race), then each race's, slot's and group's first file and models
+    (8 x 9 x 6 pairs)."""
+    out = bytearray(b'XT3T0001')
+    out += struct.pack(f'<{xifiles.RACES + 1}I', *client.race_files)
+    for race in client.gear:
+        for slot in race:
+            for first, count in slot:
+                out += struct.pack('<2I', first, count)
+    return bytes(out)
+
+
+def pack(out, dest=None, only=None):
+    """The pieces in <out>/gear (those numbered in only, when given) in one
+    file, <dest or out>/gear.pak: one file to copy and to open on the
+    console, whose FAT32 card is slow with many.
+
+    "XGPK0001", the count and a zero word, then each piece's number, where
+    it starts and its bytes (sorted by number), then the pieces, each
+    16-byte aligned. Returns the count.
+    """
+    pieces = []
+    for d, _, names in os.walk(os.path.join(out, 'gear')):
+        for name in names:
+            if name.endswith('.xg') and (only is None or
+                                         int(name[:-3]) in only):
+                pieces.append((int(name[:-3]), os.path.join(d, name)))
+    pieces.sort()
+    out = dest or out
+    at = 16 + 12 * len(pieces)
+    at += -at % 16
+    index = bytearray()
+    with open(os.path.join(out, 'gear.pak.part'), 'wb') as f:
+        f.write(b'XGPK0001' + struct.pack('<2I', len(pieces), 0))
+        f.write(bytes(at - 16))
+        for number, path in pieces:
+            blob = read(path)
+            index += struct.pack('<3I', number, at, len(blob))
+            f.write(blob)
+            f.write(bytes(-len(blob) % 16))
+            at += len(blob) + (-len(blob) % 16)
+        f.seek(16)
+        f.write(index)
+    os.replace(os.path.join(out, 'gear.pak.part'),
+               os.path.join(out, 'gear.pak'))
+    return len(pieces)
+
+
+def crowd(out, res, dest, files, client):
+    """A dump's characters of a player race as dest/crowd.txt (a line
+    each: race, the Look's 9 words, x, y, z, yaw), and dest/gear.pak with
+    only their pieces, beside out's tables and race files."""
+    del files
+    os.makedirs(dest, exist_ok=True)
+    numbers = set()
+    lines = []
+    for _, race, look, at, yaw in char3ds.entities(res):
+        if not 1 <= race <= xifiles.RACES:
+            continue
+        _, gear = xifiles.character(client, race, look)
+        numbers |= {n for n in gear if n is not None}
+        lines.append(' '.join([str(race)] + [str(w) for w in look] +
+                              [f'{v:.3f}' for v in (*at, yaw)]))
+    with open(os.path.join(dest, 'crowd.txt'), 'w', encoding='ascii',
+              newline='\n') as f:
+        f.write('\n'.join(lines) + '\n')
+    for name in ('tables.bin',):
+        with open(os.path.join(out, name), 'rb') as f, \
+                open(os.path.join(dest, name), 'wb') as g:
+            g.write(f.read())
+    os.makedirs(os.path.join(dest, 'race'), exist_ok=True)
+    for race in range(1, xifiles.RACES + 1):
+        with open(os.path.join(out, 'race', f'{race}.xr'), 'rb') as f, \
+                open(os.path.join(dest, 'race', f'{race}.xr'), 'wb') as g:
+            g.write(f.read())
+    n = pack(out, dest, numbers)
+    print(f'{len(lines)} characters, {n} pieces in {dest}')
+
+
+def numbers_of(client, races):
+    """Each gear file number, and the race whose skeleton poses it."""
+    out = {}
+    for race in races:
+        for slot in range(len(xifiles.SLOTS)):
+            for first, count in client.gear[race - 1][slot]:
+                if first:
+                    for k in range(count):
+                        out.setdefault(first + k, race)
+    return out
+
+
+_WORK = {}
+
+
+def _start(game, image):
+    _WORK['files'] = xifiles.Files(game)
+    _WORK['client'] = xifiles.Client(image)
+    _WORK['rest'] = {}
+
+
+def _one(job):
+    number, race, path = job
+    files, client = _WORK['files'], _WORK['client']
+    src = files.path(number)
+    if not src or not os.path.exists(src):
+        return number, 'missing', 0
+    if race not in _WORK['rest']:
+        skel = skeleton_of(read(files.path(client.race_files[race])))
+        ident = list(char3ds.IDENT)
+        _WORK['rest'][race] = xidat.pose(skel, [], 0, ident, 'motion*rest')
+    blob = piece(read(src), _WORK['rest'][race])
+    if blob is None:
+        return number, 'no mesh', 0
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.part', 'wb') as f:
+        f.write(blob)
+    os.replace(path + '.part', path)
+    return number, 'made', len(blob)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__.split('\n', maxsplit=1)[0])
+    ap.add_argument('game')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--race', type=int, action='append',
+                    help='only this race (again for more)')
+    ap.add_argument('--limit', type=int, help='at most this many pieces')
+    ap.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
+    ap.add_argument('--crowd', nargs=2, metavar=('RES', 'DEST'),
+                    help='a dump\'s crowd, to try the console\'s assembly: '
+                    'DEST/crowd.txt and a gear.pak of its pieces only')
+    ap.add_argument('--image', default=xifiles.IMAGE)
+    args = ap.parse_args()
+    races = args.race or list(range(1, xifiles.RACES + 1))
+    files, client = xifiles.Files(args.game), xifiles.Client(args.image)
+
+    os.makedirs(os.path.join(args.out, 'race'), exist_ok=True)
+    with open(os.path.join(args.out, 'tables.bin'), 'wb') as f:
+        f.write(tables(client))
+    for race in races:
+        with open(os.path.join(args.out, 'race', f'{race}.xr'), 'wb') as f:
+            f.write(race_file(files, client, race))
+
+    jobs = []
+    for number, race in sorted(numbers_of(client, races).items()):
+        path = os.path.join(args.out, 'gear', str(number // 1000),
+                            f'{number}.xg')
+        if not os.path.exists(path):
+            jobs.append((number, race, path))
+    if args.limit is not None:
+        jobs = jobs[:args.limit]
+    made = size = 0
+    with concurrent.futures.ProcessPoolExecutor(
+            args.jobs, initializer=_start,
+            initargs=(args.game, args.image)) as ex:
+        for i, (number, what, n) in enumerate(ex.map(_one, jobs,
+                                                       chunksize=8)):
+            made += what == 'made'
+            size += n
+            if (i + 1) % 500 == 0 or i + 1 == len(jobs):
+                print(f'{i + 1}/{len(jobs)}: {made} pieces, '
+                      f'{size / 2**20:.0f} MB (last {number}: {what})',
+                      flush=True)
+    print(f'{len(races)} race files, {made} new pieces, '
+          f'{math.ceil(size / 2**20)} MB, in {args.out}')
+    if args.crowd:
+        crowd(args.out, args.crowd[0], args.crowd[1], files, client)
+        return
+    n = pack(args.out)
+    where = os.path.join(args.out, 'gear.pak')
+    print(f'{n} pieces in {where}')
+
+
+if __name__ == '__main__':
+    main()

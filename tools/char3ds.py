@@ -133,10 +133,15 @@ def find_textures(datas):
     return out
 
 
-def motion_named(data, name):
-    for at, n, typ, _ in xidat.chunks(data):
-        if typ == 0x2b and n == name:
-            return xidat.read_mo2(data, at)
+def motion_named(data, name, base=None):
+    """A motion of a race file; else of the race's base file, where some
+    races keep a layer (an Elvaan female's idl1)."""
+    for d in (data, base):
+        if d is None:
+            continue
+        for at, n, typ, _ in xidat.chunks(d):
+            if typ == 0x2b and n == name:
+                return xidat.read_mo2(d, at)
     raise SystemExit(f'no motion {name!r} in the race files')
 
 
@@ -358,9 +363,9 @@ class Pack:
         armed = look[xifiles.SLOTS.index('main')] & 0xfff
         motion = merged_motion([
             motion_named(base, 'idl0'),
-            motion_named(self.data_of(race_files[1]), 'idl1'),
+            motion_named(self.data_of(race_files[1]), 'idl1', base),
             motion_named(self.data_of(race_files[3 if armed else 4]),
-                         'idl2')], weapon_bones)
+                         'idl2', base)], weapon_bones)
         names, tris = tris_of(found)
         textures = find_textures(datas)
         index = [self.texture(textures.get(n, (0, 8, 8, b''))) for n in names]

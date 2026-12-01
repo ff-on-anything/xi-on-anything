@@ -1,0 +1,748 @@
+/*
+ * Characters put together on the console from their race and Look, out
+ * of tools/gear3ds.py's files: tables.bin says which gear files a Look
+ * wears (tools/xifiles.py), gear.pak holds each file's piece, and a race
+ * file holds the skeleton and the idle's layers.
+ *
+ * A kind (a race and a Look) is made once and shared by every character
+ * that looks the same. Its pieces are read from gear.pak into linear
+ * memory, where the GPU draws them in place, and their textures are
+ * shared by their hash. The classes any of its pieces hides are left out
+ * of all of them, and its idle takes each bone from the last layer that
+ * moves it: a layer that moves a bone with a scale counts only for the
+ * bones a weapon hangs from (tools/char3ds.py).
+ *
+ * Posing and drawing are anim.c's: a far version past 10 units and a
+ * farther one past 20, the nearest MAX_DRAWN, posing before the frame.
+ */
+#include "gear.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define VERTEX 44
+#define TICKS 30.0f
+#define FAR 80.0f
+#define REACH 2.5f
+#define AFAR 10.0f
+#define AFARTHER 20.0f
+#define MAX_DRAWN 60
+#define MAX_BONES 128
+#define SAME_GROUP 0x100
+#define SLOTS 9
+#define RACES 8
+#define GROUPS 6
+#define LAYERS 4
+#define OUT 0
+#define NEAR 1
+#define CHARS 256
+#define KINDS 64
+/* the scale the game draws a race at, where the replay scenes showed one */
+#define GALKA_SCALE 0.96f
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define PIECE_TEXTURES 4
+
+struct gear_tex {
+	u32 hash, format, width, height, levels, offset, bytes;
+};
+
+struct gear_batch {
+	u32 tex, cls, flags, verts, indices, voff, ioff, slots, soff;
+};
+
+struct piece {
+	u32 number;
+	u8 *blob;
+	u32 hides, bones[4], ntex, count[3];
+	const struct gear_batch *batch;
+	const u8 *geo;
+	struct piece *next;
+	/* the textures, shared (a gear file has three at most) */
+	u16 tex[PIECE_TEXTURES]; /* each one's place in g_tex, plus one */
+};
+
+struct layer {
+	u32 frames;
+	const u8 *kinds;
+	const float **bone; /* each bone's frames, NULL when not moved */
+};
+
+struct race {
+	u8 *blob;
+	u32 nbones, frames;
+	float speed;
+	const u32 *parents;
+	const float *rest;
+	struct layer layer[LAYERS];
+};
+
+struct kind {
+	int race;
+	u16 look[SLOTS];
+	struct piece *piece[SLOTS];
+	u32 hidden;
+	float *frames; /* frames x bones x 10 */
+	float unrest[16]; /* bone 0's first frame, inverted */
+	float scale;
+	int used;
+};
+
+struct gchar {
+	u32 id;
+	int used;
+	struct kind *kind;
+	float root[16];
+	float time, depth;
+	u8 seen, was, posed;
+	C3D_FVec *rows;
+};
+
+static FILE *g_pak;
+static u32 *g_index, g_npieces;
+static u32 g_race_files[RACES + 1];
+static u32 g_gear[RACES][SLOTS][GROUPS][2];
+static struct race g_race[RACES + 1];
+static struct piece *g_pieces;
+static struct kind g_kind[KINDS];
+static struct gchar g_char[CHARS];
+static char g_dir[128];
+static DVLB_s *g_dvlb;
+static shaderProgram_s g_prog;
+static int g_u_proj, g_u_view, g_u_bones, g_open;
+static u32 g_tick;
+
+/* the shared textures, by the hash of their texels */
+static struct {
+	u32 hash;
+	C3D_Tex *tex;
+} g_tex[1024];
+static u32 g_ntex;
+
+static void *read_all(const char *path, size_t *size, int linear)
+{
+	FILE *f = fopen(path, "rb");
+	void *p;
+	long n;
+
+	if (!f)
+		return NULL;
+	fseek(f, 0, SEEK_END);
+	n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	p = linear ? linearAlloc(n) : malloc(n);
+	if (p && fread(p, 1, n, f) != (size_t)n) {
+		if (linear)
+			linearFree(p);
+		else
+			free(p);
+		p = NULL;
+	}
+	fclose(f);
+	if (size)
+		*size = n;
+	return p;
+}
+
+static int load_race(int race)
+{
+	struct race *r = &g_race[race];
+	char path[160];
+	const u8 *p;
+	size_t size = 0;
+
+	if (r->blob)
+		return 1;
+	snprintf(path, sizeof(path), "%s/race/%d.xr", g_dir, race);
+	r->blob = read_all(path, &size, 0);
+	if (!r->blob || size < 24 || memcmp(r->blob, "XR3R0001", 8)) {
+		free(r->blob);
+		r->blob = NULL;
+		return 0;
+	}
+	p = r->blob + 8;
+	memcpy(&r->nbones, p, 4);
+	memcpy(&r->frames, p + 8, 4);
+	memcpy(&r->speed, p + 12, 4);
+	if (r->nbones > MAX_BONES)
+		return 0;
+	r->parents = (const u32 *)(p + 16);
+	r->rest = (const float *)(p + 16 + 4 * r->nbones);
+	p += 16 + 4 * r->nbones + 40 * r->nbones;
+	for (int l = 0; l < LAYERS; ++l) {
+		struct layer *y = &r->layer[l];
+
+		memcpy(&y->frames, p, 4);
+		y->kinds = p + 4;
+		p += 4 + ((r->nbones + 3) & ~3u);
+		y->bone = calloc(r->nbones, sizeof(*y->bone));
+		for (u32 b = 0; b < r->nbones; ++b)
+			if (y->kinds[b]) {
+				y->bone[b] = (const float *)p;
+				p += 40 * y->frames;
+			}
+	}
+	return 1;
+}
+
+/* a texture's place in g_tex, plus one; 0 when it could not be made */
+static u16 texture(const struct gear_tex *t, const u8 *data)
+{
+	GPU_TEXCOLOR fmt = t->format ? GPU_RGBA4 : GPU_RGB565;
+	C3D_Tex *tex;
+	u32 room;
+	bool ok;
+
+	for (u32 i = 0; i < g_ntex; ++i)
+		if (g_tex[i].hash == t->hash)
+			return (u16)(i + 1);
+	if (g_ntex == ARRAY_SIZE(g_tex))
+		return 0;
+	tex = calloc(1, sizeof(*tex));
+	ok = t->levels > 1 ? C3D_TexInitMipmap(tex, t->width, t->height, fmt) :
+			     C3D_TexInit(tex, t->width, t->height, fmt);
+	if (!ok) {
+		free(tex);
+		return 0;
+	}
+	room = C3D_TexCalcTotalSize(tex->size, tex->maxLevel);
+	memcpy(tex->data, data + t->offset, t->bytes < room ? t->bytes : room);
+	C3D_TexFlush(tex);
+	C3D_TexSetFilter(tex, GPU_LINEAR, GPU_LINEAR);
+	if (t->levels > 1)
+		C3D_TexSetFilterMipmap(tex, GPU_LINEAR);
+	C3D_TexSetWrap(tex, GPU_REPEAT, GPU_REPEAT);
+	g_tex[g_ntex].hash = t->hash;
+	g_tex[g_ntex++].tex = tex;
+	return (u16)g_ntex;
+}
+
+/* a gear file's piece, read the first time it is needed */
+static struct piece *load_piece(u32 number)
+{
+	struct piece *p;
+	u32 lo = 0, hi = g_npieces, at, size, tex_start;
+	const struct gear_tex *tt;
+
+	for (p = g_pieces; p; p = p->next)
+		if (p->number == number)
+			return p;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+
+		if (g_index[3 * mid] < number)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == g_npieces || g_index[3 * lo] != number)
+		return NULL;
+	at = g_index[3 * lo + 1];
+	size = g_index[3 * lo + 2];
+	p = calloc(1, sizeof(*p));
+	p->blob = linearAlloc(size);
+	if (!p->blob || fseek(g_pak, at, SEEK_SET) ||
+	    fread(p->blob, 1, size, g_pak) != size ||
+	    memcmp(p->blob, "XG3P0001", 8)) {
+		if (p->blob)
+			linearFree(p->blob);
+		free(p);
+		return NULL;
+	}
+	p->number = number;
+	memcpy(&p->hides, p->blob + 8, 4);
+	memcpy(p->bones, p->blob + 12, 16);
+	memcpy(&p->ntex, p->blob + 28, 4);
+	memcpy(p->count, p->blob + 32, 12);
+	memcpy(&tex_start, p->blob + 44, 4);
+	memcpy(&at, p->blob + 48, 4);
+	p->geo = p->blob + at;
+	tt = (const struct gear_tex *)(p->blob + 56);
+	p->batch = (const struct gear_batch *)(tt + p->ntex);
+	for (u32 i = 0; i < p->ntex && i < PIECE_TEXTURES; ++i)
+		p->tex[i] = texture(&tt[i], p->blob + tex_start);
+	p->next = g_pieces;
+	g_pieces = p;
+	return p;
+}
+
+/* a race's model in a slot as a gear file (tools/xifiles.py) */
+static u32 gear_file(int race, int slot, u32 model)
+{
+	for (int g = 0; g < GROUPS; ++g) {
+		u32 first = g_gear[race - 1][slot][g][0];
+		u32 count = g_gear[race - 1][slot][g][1];
+
+		if (model < count)
+			return first ? first + model : 0;
+		model -= count;
+	}
+	return 0;
+}
+
+/* bone 0's first frame as a D3D row-major matrix, inverted (rigid) */
+static void unrest_of(float *m, const float *f)
+{
+	float x = f[0], y = f[1], z = f[2], w = f[3], r[9];
+
+	r[0] = 1 - 2 * (y * y + z * z);
+	r[1] = 2 * (x * y + z * w);
+	r[2] = 2 * (x * z - y * w);
+	r[3] = 2 * (x * y - z * w);
+	r[4] = 1 - 2 * (x * x + z * z);
+	r[5] = 2 * (y * z + x * w);
+	r[6] = 2 * (x * z + y * w);
+	r[7] = 2 * (y * z - x * w);
+	r[8] = 1 - 2 * (x * x + y * y);
+	memset(m, 0, 16 * sizeof(float));
+	for (int i = 0; i < 3; ++i)
+		for (int j = 0; j < 3; ++j)
+			m[4 * i + j] = r[3 * j + i];
+	for (int j = 0; j < 3; ++j)
+		m[12 + j] = -(f[4] * m[j] + f[5] * m[4 + j] + f[6] * m[8 + j]);
+	m[15] = 1.0f;
+}
+
+static void mat_mul(float *out, const float *a, const float *b)
+{
+	float r[16];
+
+	for (int i = 0; i < 4; ++i)
+		for (int j = 0; j < 4; ++j)
+			r[4 * i + j] = a[4 * i] * b[j] +
+				       a[4 * i + 1] * b[4 + j] +
+				       a[4 * i + 2] * b[8 + j] +
+				       a[4 * i + 3] * b[12 + j];
+	memcpy(out, r, sizeof(r));
+}
+
+static struct kind *make_kind(int race, const u16 look[SLOTS])
+{
+	struct kind *k = NULL;
+	struct race *r;
+	u32 weapon[4] = { 0 };
+	int armed = (look[6] & 0xfff) != 0;
+
+	for (int i = 0; i < KINDS; ++i)
+		if (g_kind[i].used && g_kind[i].race == race &&
+		    !memcmp(g_kind[i].look, look, sizeof(g_kind[i].look)))
+			return &g_kind[i];
+	if (race < 1 || race > RACES || !load_race(race))
+		return NULL;
+	for (int i = 0; i < KINDS && !k; ++i)
+		if (!g_kind[i].used)
+			k = &g_kind[i];
+	if (!k)
+		return NULL;
+	r = &g_race[race];
+	memset(k, 0, sizeof(*k));
+	k->race = race;
+	memcpy(k->look, look, sizeof(k->look));
+	for (int slot = 0; slot < SLOTS; ++slot) {
+		u32 model = look[slot] & 0xfff, number;
+
+		/* an empty hand draws nothing */
+		if (slot >= 6 && !model)
+			continue;
+		number = gear_file(race, slot, model);
+		k->piece[slot] = number ? load_piece(number) : NULL;
+		if (!k->piece[slot])
+			continue;
+		k->hidden |= k->piece[slot]->hides;
+		if (slot >= 6)
+			for (int i = 0; i < 4; ++i)
+				weapon[i] |= k->piece[slot]->bones[i];
+	}
+	/* the idle: each bone from the last layer that moves it */
+	k->frames = malloc(r->frames * r->nbones * 10 * sizeof(float));
+	if (!k->frames)
+		return NULL;
+	for (u32 b = 0; b < r->nbones; ++b) {
+		const struct layer *from = NULL;
+		const int order[3] = { 0, 1, armed ? 2 : 3 };
+
+		for (int i = 0; i < 3; ++i) {
+			const struct layer *y = &r->layer[order[i]];
+			int kind = y->kinds[b];
+
+			if (kind == 1 ||
+			    (kind == 2 && (weapon[b / 32] >> (b % 32)) & 1))
+				from = y;
+		}
+		for (u32 f = 0; f < r->frames; ++f) {
+			float *to = k->frames + 10 * (f * r->nbones + b);
+			u32 ff = from && f >= from->frames ? from->frames - 1 :
+							     f;
+
+			memcpy(to,
+			       from ? from->bone[b] + 10 * ff :
+				      r->rest + 10 * b,
+			       10 * sizeof(float));
+		}
+	}
+	unrest_of(k->unrest, k->frames);
+	k->scale = race == 8 ? GALKA_SCALE : 1.0f;
+	k->used = 1;
+	return k;
+}
+
+int gear_open(const char *dir)
+{
+	char path[160];
+	u8 *t, head[16];
+	size_t size = 0, n;
+	u32 *bin;
+
+	snprintf(g_dir, sizeof(g_dir), "%s", dir);
+	snprintf(path, sizeof(path), "%s/tables.bin", dir);
+	t = read_all(path, &size, 0);
+	n = 8 + 4 * (RACES + 1) + sizeof(g_gear);
+	if (!t || size != n || memcmp(t, "XT3T0001", 8)) {
+		free(t);
+		return 0;
+	}
+	memcpy(g_race_files, t + 8, sizeof(g_race_files));
+	memcpy(g_gear, t + 8 + sizeof(g_race_files), sizeof(g_gear));
+	free(t);
+	snprintf(path, sizeof(path), "%s/gear.pak", dir);
+	g_pak = fopen(path, "rb");
+	if (!g_pak || fread(head, 1, 16, g_pak) != 16 ||
+	    memcmp(head, "XGPK0001", 8))
+		return 0;
+	memcpy(&g_npieces, head + 8, 4);
+	g_index = malloc(12 * (size_t)g_npieces);
+	if (!g_index || fread(g_index, 12, g_npieces, g_pak) != g_npieces)
+		return 0;
+	bin = read_all("romfs:/chars.shbin", &size, 0);
+	if (!bin)
+		return 0;
+	g_dvlb = DVLB_ParseFile(bin, size);
+	shaderProgramInit(&g_prog);
+	shaderProgramSetVsh(&g_prog, &g_dvlb->DVLE[0]);
+	g_u_proj = shaderInstanceGetUniformLocation(g_prog.vertexShader,
+						    "projection");
+	g_u_view = shaderInstanceGetUniformLocation(g_prog.vertexShader,
+						    "modelView");
+	g_u_bones =
+		shaderInstanceGetUniformLocation(g_prog.vertexShader, "bones");
+	printf("gear: %lu pieces\n", g_npieces);
+	g_open = 1;
+	return 1;
+}
+
+/* bone 0's world matrix: at the place, turned pi/2 - yaw (char3ds.py) */
+static void standing(float *m, const float at[3], float yaw, float scale)
+{
+	float a = 1.5707963f - yaw, c = cosf(a) * scale, s = sinf(a) * scale;
+
+	memset(m, 0, 16 * sizeof(float));
+	m[0] = c;
+	m[2] = s;
+	m[5] = scale;
+	m[8] = -s;
+	m[10] = c;
+	m[12] = at[0];
+	m[13] = at[1];
+	m[14] = at[2];
+	m[15] = 1.0f;
+}
+
+int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw)
+{
+	struct gchar *c = NULL, *free_slot = NULL;
+	float w[16];
+
+	if (!g_open)
+		return 0;
+	for (int i = 0; i < CHARS; ++i) {
+		if (g_char[i].used && g_char[i].id == id)
+			c = &g_char[i];
+		else if (!g_char[i].used && !free_slot)
+			free_slot = &g_char[i];
+	}
+	if (!c) {
+		if (!free_slot)
+			return 0;
+		c = free_slot;
+		memset(c, 0, sizeof(*c));
+		c->id = id;
+	}
+	if (!c->kind || c->kind->race != race ||
+	    memcmp(c->kind->look, look, sizeof(c->kind->look))) {
+		struct kind *k = make_kind(race, look);
+
+		if (!k)
+			return 0;
+		c->kind = k;
+		free(c->rows);
+		c->rows = malloc(3 * g_race[race].nbones * sizeof(C3D_FVec));
+		c->time = (float)(id % 97) * 0.618034f;
+		c->posed = 0;
+	}
+	standing(w, at, yaw, c->kind->scale);
+	mat_mul(c->root, c->kind->unrest, w);
+	c->used = 1;
+	return 1;
+}
+
+void gear_remove(u32 id)
+{
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].id == id)
+			g_char[i].used = 0;
+}
+
+void gear_counts(u32 *characters, u32 *kinds)
+{
+	*characters = *kinds = 0;
+	for (int i = 0; i < CHARS; ++i)
+		*characters += g_char[i].used;
+	for (int i = 0; i < KINDS; ++i)
+		*kinds += g_kind[i].used;
+}
+
+/* as anim.c's local_of: a bone's local transform as 3 rows of 4 */
+static void local_of(float *l, const float *f0, const float *f1, float a)
+{
+	float q[4], t[3], s[3], x, y, z, w;
+
+	if (f1) {
+		float n = 0.0f, dot = 0.0f;
+
+		for (int i = 0; i < 4; ++i)
+			dot += f0[i] * f1[i];
+		for (int i = 0; i < 4; ++i) {
+			q[i] = f0[i] +
+			       a * ((dot < 0.0f ? -f1[i] : f1[i]) - f0[i]);
+			n += q[i] * q[i];
+		}
+		n = n > 0.0f ? 1.0f / sqrtf(n) : 1.0f;
+		for (int i = 0; i < 4; ++i)
+			q[i] *= n;
+		for (int i = 0; i < 3; ++i) {
+			t[i] = f0[4 + i] + a * (f1[4 + i] - f0[4 + i]);
+			s[i] = f0[7 + i] + a * (f1[7 + i] - f0[7 + i]);
+		}
+	} else {
+		memcpy(q, f0, sizeof(q));
+		memcpy(t, f0 + 4, sizeof(t));
+		memcpy(s, f0 + 7, sizeof(s));
+	}
+	x = q[0];
+	y = q[1];
+	z = q[2];
+	w = q[3];
+	l[0] = (1 - 2 * (y * y + z * z)) * s[0];
+	l[1] = 2 * (x * y - z * w) * s[1];
+	l[2] = 2 * (x * z + y * w) * s[2];
+	l[3] = t[0];
+	l[4] = 2 * (x * y + z * w) * s[0];
+	l[5] = (1 - 2 * (x * x + z * z)) * s[1];
+	l[6] = 2 * (y * z - x * w) * s[2];
+	l[7] = t[1];
+	l[8] = 2 * (x * z - y * w) * s[0];
+	l[9] = 2 * (y * z + x * w) * s[1];
+	l[10] = (1 - 2 * (x * x + y * y)) * s[2];
+	l[11] = t[2];
+}
+
+static void pose(struct gchar *c, int blend)
+{
+	const struct race *r = &g_race[c->kind->race];
+	u32 nb = r->nbones, f0 = (u32)c->time, f1 = (f0 + 1) % r->frames;
+	float a = c->time - (float)f0, l[12];
+	C3D_FVec root[3];
+
+	if (!blend && a >= 0.5f)
+		f0 = f1;
+	for (int i = 0; i < 3; ++i)
+		root[i] = FVec4_New(c->root[i], c->root[4 + i], c->root[8 + i],
+				    c->root[12 + i]);
+	for (u32 k = 0; k < nb; ++k) {
+		const C3D_FVec *p = k ? c->rows + 3 * r->parents[k] : root;
+
+		local_of(l, c->kind->frames + 10 * (f0 * nb + k),
+			 blend ? c->kind->frames + 10 * (f1 * nb + k) : NULL,
+			 a);
+		for (int i = 0; i < 3; ++i)
+			c->rows[3 * k + i] = FVec4_New(
+				p[i].x * l[0] + p[i].y * l[4] + p[i].z * l[8],
+				p[i].x * l[1] + p[i].y * l[5] + p[i].z * l[9],
+				p[i].x * l[2] + p[i].y * l[6] + p[i].z * l[10],
+				p[i].x * l[3] + p[i].y * l[7] + p[i].z * l[11] +
+					p[i].w);
+	}
+}
+
+static int in_view(const C3D_Mtx *pv, const struct gchar *c, float *w)
+{
+	C3D_FVec p = Mtx_MultiplyFVec4(pv, FVec4_New(c->root[12], c->root[13],
+						     c->root[14], 1.0f));
+
+	*w = p.w;
+	if (p.w <= -REACH || p.w >= FAR || fabsf(p.x) >= p.w + REACH ||
+	    fabsf(p.y) >= p.w + REACH)
+		return OUT;
+	if (p.w <= AFAR)
+		return NEAR;
+	return p.w > AFARTHER ? NEAR + 2 : NEAR + 1;
+}
+
+static int by_depth(const void *a, const void *b)
+{
+	float d = *(const float *)a - *(const float *)b;
+
+	return (d > 0.0f) - (d < 0.0f);
+}
+
+/* the characters past the nearest MAX_DRAWN in view are left out */
+static void keep_nearest(void)
+{
+	static float w[CHARS];
+	u32 n = 0;
+
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].seen != OUT)
+			w[n++] = g_char[i].depth;
+	if (n <= MAX_DRAWN)
+		return;
+	qsort(w, n, sizeof(*w), by_depth);
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].seen != OUT &&
+		    g_char[i].depth > w[MAX_DRAWN - 1])
+			g_char[i].seen = OUT;
+}
+
+void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
+{
+	C3D_Mtx pv;
+
+	if (!g_open)
+		return;
+	Mtx_Multiply(&pv, proj, view);
+	++g_tick;
+	for (int i = 0; i < CHARS; ++i) {
+		struct gchar *c = &g_char[i];
+		const struct race *r;
+
+		if (!c->used)
+			continue;
+		r = &g_race[c->kind->race];
+		c->was = c->seen;
+		c->time = fmodf(c->time + dt * r->speed * TICKS,
+				(float)r->frames);
+		c->seen = in_view(&pv, c, &c->depth);
+	}
+	keep_nearest();
+	for (int i = 0; i < CHARS; ++i) {
+		struct gchar *c = &g_char[i];
+
+		if (!c->used || c->seen == OUT)
+			continue;
+		/* far away: every second frame, half of them each frame */
+		if (c->seen > NEAR && c->was != OUT && c->posed &&
+		    (i + g_tick) & 1)
+			continue;
+		pose(c, c->seen == NEAR);
+		c->posed = 1;
+	}
+}
+
+static int g_textured = -1;
+static const C3D_Tex *g_bound;
+
+static void set_combiner(int textured)
+{
+	C3D_TexEnv *env;
+
+	if (textured == g_textured)
+		return;
+	g_textured = textured;
+	env = C3D_GetTexEnv(0);
+	C3D_TexEnvInit(env);
+	C3D_TexEnvSrc(env, C3D_Both,
+		      textured ? GPU_TEXTURE0 : GPU_PRIMARY_COLOR, 0, 0);
+	C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+}
+
+/* a group's bones and vertices, before the first of its batches drawn */
+static void bind_group(const struct gchar *c, const struct piece *p,
+		       const struct gear_batch *b)
+{
+	const u8 *slot = p->geo + b->soff;
+	u32 nb = g_race[c->kind->race].nbones;
+	C3D_FVec *u =
+		C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, g_u_bones, 3 * b->slots);
+	C3D_BufInfo *buf = C3D_GetBufInfo();
+
+	for (u32 i = 0; i < b->slots; ++i)
+		memcpy(u + 3 * i, c->rows + 3 * (slot[i] < nb ? slot[i] : 0),
+		       3 * sizeof(*u));
+	BufInfo_Init(buf);
+	BufInfo_Add(buf, p->geo + b->voff, VERTEX, 4, 0x3210);
+}
+
+static void draw_piece(const struct gchar *c, const struct piece *p,
+		       int version, u32 *draws, u32 *tris)
+{
+	const struct gear_batch *b = p->batch, *leader = NULL;
+	int bound = 0;
+
+	for (int v = 0; v < version; ++v)
+		b += p->count[v];
+	for (u32 i = 0; i < p->count[version]; ++i, ++b) {
+		u16 t = b->tex < PIECE_TEXTURES ? p->tex[b->tex] : 0;
+		C3D_Tex *tex = t ? g_tex[t - 1].tex : NULL;
+
+		if (!(b->flags & SAME_GROUP)) {
+			leader = b;
+			bound = 0;
+		}
+		if ((c->kind->hidden >> b->cls) & 1 || !leader)
+			continue;
+		if (!bound) {
+			bind_group(c, p, leader);
+			bound = 1;
+		}
+		if (tex && g_bound != tex) {
+			g_bound = tex;
+			C3D_TexBind(0, tex);
+		}
+		set_combiner(tex != NULL);
+		C3D_DrawElements(GPU_TRIANGLES, b->indices, C3D_UNSIGNED_SHORT,
+				 p->geo + b->ioff);
+		*tris += b->indices / 3;
+		++*draws;
+	}
+}
+
+void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
+{
+	C3D_AttrInfo *a;
+
+	if (!g_open)
+		return;
+	C3D_BindProgram(&g_prog);
+	a = C3D_GetAttrInfo();
+	AttrInfo_Init(a);
+	AttrInfo_AddLoader(a, 0, GPU_FLOAT, 4);
+	AttrInfo_AddLoader(a, 1, GPU_FLOAT, 4);
+	AttrInfo_AddLoader(a, 2, GPU_FLOAT, 2);
+	AttrInfo_AddLoader(a, 3, GPU_UNSIGNED_BYTE, 4);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, proj);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, view);
+	C3D_AlphaTest(true, GPU_GREATER, 0x45);
+	g_textured = -1;
+	g_bound = NULL;
+	for (int i = 0; i < CHARS; ++i) {
+		const struct gchar *c = &g_char[i];
+
+		if (!c->used || c->seen == OUT || !c->posed)
+			continue;
+		for (int s = 0; s < SLOTS; ++s)
+			if (c->kind->piece[s])
+				draw_piece(c, c->kind->piece[s], c->seen - NEAR,
+					   draws, tris);
+	}
+}

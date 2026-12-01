@@ -27,6 +27,7 @@
 
 #include "anim.h"
 #include "chars.h"
+#include "gear.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
 #define DISPLAY_TRANSFER_FLAGS                                 \
@@ -409,6 +410,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		if (g_chars_on) {
 			chars_draw(&proj, &view, &g_cdraws, &g_ctris);
 			anim_draw(&proj, &view, &g_cdraws, &g_ctris);
+			gear_draw(&proj, &view, &g_cdraws, &g_ctris);
 			C3D_FrameSplit(0);
 			C3D_BindProgram(&g_prog);
 			set_attributes();
@@ -416,6 +418,42 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 			g_comb = -1;
 		}
 	}
+}
+
+/*
+ * Characters put together from their race and Look (gear.c), when
+ * sdmc:/3ds/xinet has tools/gear3ds.py's files and a crowd.txt: a line
+ * each, the race, the Look's 9 words, x, y, z and yaw
+ * (gear3ds.py --crowd).
+ */
+static void gear_crowd(void)
+{
+	FILE *f;
+	char line[256];
+	u32 id = 0, n = 0, kinds = 0;
+
+	if (!gear_open("sdmc:/3ds/xinet"))
+		return;
+	f = fopen("sdmc:/3ds/xinet/crowd.txt", "r");
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		unsigned int race, look[9];
+		u16 w[9];
+		float at[3], yaw;
+
+		if (sscanf(line, "%u %u %u %u %u %u %u %u %u %u %f %f %f %f",
+			   &race, &look[0], &look[1], &look[2], &look[3],
+			   &look[4], &look[5], &look[6], &look[7], &look[8],
+			   &at[0], &at[1], &at[2], &yaw) != 14)
+			continue;
+		for (int k = 0; k < 9; ++k)
+			w[k] = (u16)look[k];
+		gear_set(++id, (int)race, w, at, yaw);
+	}
+	fclose(f);
+	gear_counts(&n, &kinds);
+	printf("gear crowd: %lu characters, %lu kinds\n", n, kinds);
 }
 
 static void keys(u32 down)
@@ -497,6 +535,7 @@ int main(void)
 	}
 	chars_load();
 	anim_load();
+	gear_crowd();
 	set_attributes();
 	start_camera();
 
@@ -522,7 +561,8 @@ int main(void)
 
 		camera(&proj, &view);
 		if (g_chars_on)
-			anim_pose(&proj, &view, g_dt);
+			anim_pose(&proj, &view, g_dt),
+				gear_pose(&proj, &view, g_dt);
 		u64 t1 = svcGetSystemTick();
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);

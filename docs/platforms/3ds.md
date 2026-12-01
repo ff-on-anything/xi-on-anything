@@ -607,3 +607,31 @@ menu pauses the app.
 On a New 3DS, 2026-12-01, it signed in to CatsEyeXI with the remembered
 sign-in and stayed in zone 118 for 3 minutes, 539 packets, none
 unreadable, none lost, across Rosalina's menu.
+
+## Characters from gear pieces
+
+`tools/gear3ds.py` converts every gear file the client's tables name, all
+races and slots, into pieces the console puts together. A piece is one
+file's meshes in three versions (whole, 40% and 15%). Each is grouped by
+bones into a batch for each texture and material class. A piece also
+holds the classes it hides, the bones it uses and its textures, already
+converted. Race files hold each race's skeleton and idle layers, frame by
+frame. `tables.bin` holds the client's gear groups and race files. Every
+piece goes into one `gear.pak`, because the console's FAT32 card is slow
+with many files.
+
+In this install: 41,822 pieces from 0.79 GB of DAT files, 1.87 GB in
+all, made in under 5 minutes on 16 cores. Put together from pieces on
+the PC, the 12 kinds of the player-crowd scene had exactly the whole
+characters' triangles (1,726 to 2,420 each). The far versions differ by
+a few, as each piece is simplified alone.
+
+`platforms/3ds/gear.c` makes a kind from a race and a Look on the
+console. It reads the nine pieces from `gear.pak`, shares their
+textures by hash, leaves out the classes they hide, and composes the
+idle from the race file. It poses and draws as `anim.c` does. The viewer
+puts together a `crowd.txt` (`gear3ds.py --crowd`) at start.
+
+On a New 3DS, 2026-12-01, the player-crowd's 139 characters made from 68
+pieces drew as the whole-character pack does: 51.3 fps inside the crowd,
+487 draws, 59,758 triangles.
