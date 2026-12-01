@@ -674,7 +674,7 @@ a second), and it faces the way it walks. The heading is LandSandBoat's,
 nearest its height. A step onto ground more than 2 units up or down is
 not taken. The C-stick turns the camera around the character, and the
 camera follows. Our place and heading go to the server in the position
-message every 400 ms, its height on the ground from the first, as the
+message each frame, its height on the ground from the first, as the
 game does.
 
 Left and right had been the wrong way round in the free camera: FFXI's
@@ -691,8 +691,9 @@ the idle's three layers. Every race keeps `wlk` and `run` where it keeps
 `idl`. A kind on the console has frames for each motion, and a character
 plays one at a time, from its start when it changes. Our character runs
 while the circle pad is pushed and stands when it is let go. Other
-players glide to where the server last said, at up to 8 units a second,
-running while they glide; a jump of more than 15 units goes at once.
+players glide to where the server last said (see NPCs and monsters
+below for how), running while they glide; a jump of more than 15 units
+goes at once.
 
 How fast a character moves comes from the server: `0x00A` and `0x00D`
 carry Speed (tenths of a unit a second) and SpeedBase, and the motion
@@ -701,3 +702,63 @@ plays at Speed / SpeedBase times its own rate. CatsEyeXI sends 50 and
 
 On a New 3DS, 2026-12-01, the character ran and stood as it should, at
 the game's pace.
+
+## NPCs and monsters
+
+An NPC or monster of one model (`0x00E`, SubKind 0) names a model
+number. FFXiMain turns it into a file by range (its function at
+0x387959 in CatsEyeXI's build): 1300 + model under 1500, 51795 +
+(model - 1500) from 1500, 99907 + (model - 3000) from 3000 and 101739 +
+(model - 3500) from 3500. The file holds the whole model: skeleton,
+meshes, textures and motions.
+
+`tools/model3ds.py` makes `model.pak` from every such file: 2,820 models
+of the 4,500 numbers, 1.3 GB, in about three minutes. Each is a piece as
+gear has, and a race file of its own with its `idl0`, `wlk0` and `run0`
+in one layer (the idle where the others are missing). A monster keeps
+its scaled elements, which a player's race file leaves to weapons. The
+console reads a model the first time one is seen. The largest has 120
+bones and 22 textures. NPCs in player gear (SubKind 1) are drawn from
+their race and Look, as players are.
+
+CatsEyeXI's monster updates carry the model without SendFlg's Model
+bit, so the model is read until an entity has one, not only with that
+bit.
+
+The server sends what it has for a client only when the client sends,
+so the position message goes each frame, as the game's does. Between
+updates an entity walks to the last place at its own speed, faster when
+more than 0.6 s behind. It runs until it has stood for 0.25 s, since it
+can arrive a moment before the next update and a motion that changes
+starts over. It turns to the server's heading the shorter way, most of
+the way in about 0.1 s.
+
+`sdmc:/3ds/xinet/zone_log.txt` lists each NPC and monster the server
+sends, its kind, model, place, and whether it was drawn.
+
+On a New 3DS, 2026-12-01, in zone 118 on CatsEyeXI: monsters stood on
+the ground, faced and turned the way they moved, played their idle and
+run at the game's pace, and chased the character. No attack or battle
+motion plays yet.
+
+## Every zone
+
+The zone dump (`FFXI_ZONE_DUMP`) needs the game in the zone. One client
+session on the static server goes through all of them, moved to the
+next as soon as a dump is written. A session's first dump is the title
+screen's scene, written before the client signs in: it is taken only
+after the server has seen the client enter the zone it wants. The
+"zone 118" pack made before was that scene, which is why the character
+had stood 15 units under its ground.
+
+298 of the 300 zones LandSandBoat lists gave a dump, at about 10 s
+each; 0 has no map and 286 gave none. Some share one map: the Dynamis
+cities and their [D] versions, the ships, the airships, the Spires.
+
+A model with no far version had been in both of a cell's lists.
+`tools/zone3ds.py` keeps it once: a cell's batches are the near models'
+alone, then those in both, then the far models' alone, so that each
+list is still a run of them and the viewer is unchanged. Zone 118 went
+from 33.5 MB to 20 MB, all 298 from 5.3 GB to 3.2 GB. A pack is read
+whole into the 48 MB of linear memory, which the largest (zone 35,
+93 MB) does not fit.

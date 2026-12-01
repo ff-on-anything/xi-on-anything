@@ -329,6 +329,32 @@ static void trace_miss(const char *api, const char *path)
 		fprintf(stderr, "[trace] %s failed: %s\n", api, path);
 }
 
+/*
+ * FFXI_OPEN_LOG=<file>: every file the guest opens, with the milliseconds
+ * since the first, to tell which DATs a model or a zone reads
+ */
+static void log_open(const char *path)
+{
+	static FILE *f;
+	static int checked;
+	static uint64_t start;
+
+	if (!checked) {
+		const char *e = getenv("FFXI_OPEN_LOG");
+
+		checked = 1;
+		f = e && *e ? fopen(e, "w") : NULL;
+		start = rt_monotonic_ns();
+	}
+	if (f) {
+		fprintf(f, "%llu %s\n",
+			(unsigned long long)((rt_monotonic_ns() - start) /
+					     1000000),
+			path);
+		fflush(f);
+	}
+}
+
 static void sh_CreateFileA(Guest *g)
 {
 	char host[1400];
@@ -395,6 +421,7 @@ static void sh_CreateFileA(Guest *g)
 #endif
 	uint32_t h = k_new(K_FILE, f, file_close);
 	gt_set_error(existed ? ERROR_ALREADY_EXISTS : 0);
+	log_open(ARGS(0));
 	RET(h, 7);
 }
 

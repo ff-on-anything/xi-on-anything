@@ -21,6 +21,7 @@
 #include <citro3d.h>
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -290,7 +291,7 @@ static struct xi_zone g_zone;
 static u8 g_me_speed = 40, g_me_speed_base = 40;
 
 static const char NET_STATUS[] =
-	"\x1b[11;0Hzone %u, %lu players, speed %u/%u. ZR: to me\x1b[K\n";
+	"\x1b[11;0Hzone %u: %lu pc %lu npc %lu/%lu mob, speed %u/%u\x1b[K\n";
 
 static float units_a_second(u8 speed)
 {
@@ -536,25 +537,71 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 static struct xi_login g_login;
 static struct xi_huffman g_huffman;
 static u32 g_player[XI_ENTITIES]; /* the id each entity was drawn as */
-static u32 g_players;
+static u32 g_logged[XI_ENTITIES]; /* the id each entity was logged as */
+static FILE *g_log;
+
+/* a line in sdmc:/3ds/xinet/zone_log.txt, which is kept short */
+static void log_line(const char *fmt, ...)
+{
+	static u32 lines;
+	va_list ap;
+
+	if (!g_log)
+		g_log = fopen("sdmc:/3ds/xinet/zone_log.txt", "w");
+	if (!g_log || ++lines > 2000)
+		return;
+	va_start(ap, fmt);
+	vfprintf(g_log, fmt, ap);
+	va_end(ap);
+	fflush(g_log);
+}
+/* characters drawn, and of the NPCs those in player gear and the others */
+static u32 g_players, g_dressed, g_modelled, g_models_drawn;
 static int g_net, g_placed;
 
 /* where each entity was told to stand, and the height it is drawn at */
 /*
- * Where each other player is drawn: it glides to where the server last
- * said, which comes in steps, at up to CATCH_UP, on the ground under it
- * (ground()); a step longer than SNAP goes at once.
+ * Where each other entity is drawn: it walks to where the server last
+ * said, on the ground under it (ground()). The server's word comes in
+ * steps, one each time we send (SEND_EVERY_MS in net/xinet_zone.c), so
+ * it goes at its own speed to keep moving between them, faster when it
+ * is more than BEHIND seconds away. A step longer than SNAP goes at once.
  */
 static float g_shown[XI_ENTITIES][3];
 static u8 g_shown_ok[XI_ENTITIES];
 
-#define CATCH_UP 8.0f
+#define BEHIND 0.6f
 #define SNAP 15.0f
+
+/*
+ * How long each entity has stood where it was told: it runs until STILL
+ * seconds of it, as it may reach its place a moment before the next one
+ * comes, and a motion changed starts over.
+ */
+static float g_still[XI_ENTITIES];
+#define STILL 0.25f
+
+/*
+ * The way each entity is drawn facing: it turns to the server's, most
+ * of the way in about 1 / TURN seconds, the shorter way round.
+ */
+static float g_shown_yaw[XI_ENTITIES];
+#define TURN 10.0f
+
+static void turn(int i, float to, int fresh, float dt)
+{
+	float d = remainderf(to - g_shown_yaw[i], 6.2831853f);
+
+	if (fresh)
+		g_shown_yaw[i] = to;
+	else
+		g_shown_yaw[i] += d * fminf(1.0f, TURN * dt);
+}
 
 /* 1 while the player moves toward its place */
 static int glide(int i, const struct xi_entity *e, float dt)
 {
-	float *s = g_shown[i], dx, dz, d, step;
+	float *s = g_shown[i], dx, dz, d, step, rate;
 
 	if (!g_shown_ok[i]) {
 		s[0] = e->pos[0];
@@ -574,7 +621,10 @@ static int glide(int i, const struct xi_entity *e, float dt)
 		s[1] = ground(s[0], e->pos[1], s[2]);
 		return 0;
 	}
-	step = fminf(d, CATCH_UP * dt);
+	rate = units_a_second(e->speed);
+	if (d > rate * BEHIND)
+		rate = d / BEHIND;
+	step = fminf(d, rate * dt);
 	s[0] += dx / d * step;
 	s[2] += dz / d * step;
 	s[1] = ground(s[0], s[1], s[2]);
@@ -584,8 +634,8 @@ static int glide(int i, const struct xi_entity *e, float dt)
 /*
  * The zone's surface under x, z nearest the height y, from the near
  * models of the cells around it; y itself when there is none. The game
- * stands its own character on the ground, and the server may keep a
- * height off it (a character 15 units under Buburimu's ground).
+ * stands its own character on the ground, and the server's height may
+ * be off it.
  */
 /* the height of triangle p over x, z, seen from above; 0 when not over */
 static int over(float p[3][3], float x, float z, float *h)
@@ -727,18 +777,36 @@ static void net_frame(float dt)
 		g_placed = 1;
 		g_walking = 1;
 	}
-	g_players = 0;
+	g_players = g_dressed = g_modelled = g_models_drawn = 0;
 	for (int i = 0; i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
-		int here = e->seen && e->is_player && e->race >= 1 &&
-			   e->race <= 8;
+		/* players, dressed NPCs and models: what gear.c draws */
+		int dressed = (e->kind == XI_PLAYER || e->kind == XI_DRESSED) &&
+			      e->race >= 1 && e->race <= 8;
+		int here = e->seen && !e->hidden &&
+			   (dressed || (e->kind == XI_MODEL && e->model));
 		int motion = GEAR_IDLE, ok;
+		int log = e->seen && e->kind != XI_PLAYER &&
+			  e->id != g_logged[i];
+
+		if (log) {
+			g_logged[i] = e->id;
+			log_line(
+				"%u: %08lx kind %u model %u race %u hide %u %.1f %.1f %.1f\n",
+				i, e->id, e->kind, e->model, e->race, e->hidden,
+				e->pos[0], e->pos[1], e->pos[2]);
+		}
+		if (e->seen && !e->hidden && e->kind == XI_DRESSED)
+			++g_dressed;
+		else if (e->seen && !e->hidden && e->kind == XI_MODEL)
+			++g_modelled;
 
 		if (!here) {
 			if (g_player[i])
 				gear_remove(g_player[i]);
 			g_player[i] = 0;
 			g_shown_ok[i] = 0;
+			g_still[i] = STILL;
 			continue;
 		}
 		/* our own character where we walk it, not the server's word */
@@ -754,18 +822,36 @@ static void net_frame(float dt)
 							  g_me_speed_base) :
 					      1.0f);
 		} else {
+			turn(i, e->yaw, !g_shown_ok[i], dt);
 			if (glide(i, e, dt))
+				g_still[i] = 0.0f;
+			else
+				g_still[i] += dt;
+			if (g_still[i] < STILL)
 				motion = GEAR_RUN;
-			ok = gear_set(e->id, e->race, e->look, g_shown[i],
-				      e->yaw, motion,
-				      motion == GEAR_RUN ?
-					      motion_rate(e->speed,
-							  e->speed_base) :
-					      1.0f);
+			float rate =
+				motion == GEAR_RUN ?
+					motion_rate(e->speed, e->speed_base) :
+					1.0f;
+
+			ok = dressed ?
+				     gear_set(e->id, e->race, e->look,
+					      g_shown[i], g_shown_yaw[i],
+					      motion, rate) :
+				     gear_set_model(e->id, e->model, g_shown[i],
+						    g_shown_yaw[i], motion,
+						    rate);
 		}
+		if (log)
+			log_line("%u: %s, %lu KB linear free\n", i,
+				 ok ? "drawn" : "not made",
+				 (unsigned long)(linearSpaceFree() / 1024));
 		if (ok) {
 			g_player[i] = e->id;
-			++g_players;
+			if (dressed)
+				++g_players;
+			else
+				++g_models_drawn;
 		}
 	}
 }
@@ -842,6 +928,7 @@ static void keys(u32 down)
 int main(void)
 {
 	bool fast = false;
+	int geared;
 	C3D_RenderTarget *target;
 	u64 last = osGetTime();
 	u32 frames = 0, cells = 0, batches = 0, tris = 0;
@@ -880,7 +967,11 @@ int main(void)
 	}
 	chars_load();
 	anim_load();
-	if (gear_open("sdmc:/3ds/xinet")) {
+	geared = gear_open("sdmc:/3ds/xinet");
+	log_line("gear %s, %lu models, %lu KB linear free\n",
+		 geared ? "open" : "not open", gear_models(),
+		 (unsigned long)(linearSpaceFree() / 1024));
+	if (geared) {
 		g_net = net_start();
 		if (!g_net)
 			gear_crowd();
@@ -951,8 +1042,10 @@ int main(void)
 			       g_chars_on ? "on" : "off",
 			       anim_far_on ? "on" : "off", g_cdraws, g_ctris);
 			if (g_net)
-				printf(NET_STATUS, g_zone.zone, g_players,
-				       g_me_speed, g_me_speed_base);
+				printf(NET_STATUS, g_zone.zone,
+				       g_players - g_dressed, g_dressed,
+				       g_models_drawn, g_modelled, g_me_speed,
+				       g_me_speed_base);
 			frames = 0;
 			ms = 0.0f;
 			memset(part, 0, sizeof(part));

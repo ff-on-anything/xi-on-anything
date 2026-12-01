@@ -39,11 +39,11 @@
 #define OUT 0
 #define NEAR 1
 #define CHARS 256
-#define KINDS 64
+#define KINDS 128
 /* the scale the game draws a race at, where the replay scenes showed one */
 #define GALKA_SCALE 0.96f
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-#define PIECE_TEXTURES 4
+#define PIECE_TEXTURES 24
 
 struct gear_tex {
 	u32 hash, format, width, height, levels, offset, bytes;
@@ -60,7 +60,7 @@ struct piece {
 	const struct gear_batch *batch;
 	const u8 *geo;
 	struct piece *next;
-	/* the textures, shared (a gear file has three at most) */
+	/* the textures, shared (a gear file has three, a model up to 22) */
 	u16 tex[PIECE_TEXTURES]; /* each one's place in g_tex, plus one */
 };
 
@@ -85,7 +85,9 @@ struct race {
 };
 
 struct kind {
-	int race;
+	int race; /* 0 for a model */
+	int model; /* -1 for gear */
+	const struct race *r;
 	u16 look[SLOTS];
 	struct piece *piece[SLOTS];
 	u32 hidden;
@@ -106,8 +108,17 @@ struct gchar {
 	C3D_FVec *rows;
 };
 
-static FILE *g_pak;
-static u32 *g_index, g_npieces;
+struct model {
+	u32 number;
+	u8 *blob;
+	struct piece piece;
+	struct race race;
+	struct model *next;
+};
+
+static FILE *g_pak, *g_mpak;
+static u32 *g_index, g_npieces, *g_mindex, g_nmodels;
+static struct model *g_models;
 static u32 g_race_files[RACES + 1];
 static u32 g_gear[RACES][SLOTS][GROUPS][2];
 static struct race g_race[RACES + 1];
@@ -152,23 +163,9 @@ static void *read_all(const char *path, size_t *size, int linear)
 	return p;
 }
 
-static int load_race(int race)
+/* a race file's skeleton and motions, from just past its "XR3R0002" */
+static int parse_race(struct race *r, const u8 *p)
 {
-	struct race *r = &g_race[race];
-	char path[160];
-	const u8 *p;
-	size_t size = 0;
-
-	if (r->blob)
-		return 1;
-	snprintf(path, sizeof(path), "%s/race/%d.xr", g_dir, race);
-	r->blob = read_all(path, &size, 0);
-	if (!r->blob || size < 20 || memcmp(r->blob, "XR3R0002", 8)) {
-		free(r->blob);
-		r->blob = NULL;
-		return 0;
-	}
-	p = r->blob + 8;
 	memcpy(&r->nbones, p, 4);
 	if (r->nbones > MAX_BONES)
 		return 0;
@@ -196,6 +193,24 @@ static int load_race(int race)
 		}
 	}
 	return 1;
+}
+
+static int load_race(int race)
+{
+	struct race *r = &g_race[race];
+	char path[160];
+	size_t size = 0;
+
+	if (r->blob)
+		return 1;
+	snprintf(path, sizeof(path), "%s/race/%d.xr", g_dir, race);
+	r->blob = read_all(path, &size, 0);
+	if (!r->blob || size < 20 || memcmp(r->blob, "XR3R0002", 8)) {
+		free(r->blob);
+		r->blob = NULL;
+		return 0;
+	}
+	return parse_race(r, r->blob + 8);
 }
 
 /* a texture's place in g_tex, plus one; 0 when it could not be made */
@@ -230,53 +245,110 @@ static u16 texture(const struct gear_tex *t, const u8 *data)
 	return (u16)g_ntex;
 }
 
-/* a gear file's piece, read the first time it is needed */
-static struct piece *load_piece(u32 number)
+/* a piece's parts, from its "XG3P0001" in linear memory */
+static int parse_piece(struct piece *p, const u8 *blob)
 {
-	struct piece *p;
-	u32 lo = 0, hi = g_npieces, at, size, tex_start;
 	const struct gear_tex *tt;
+	u32 tex_start, geo;
 
-	for (p = g_pieces; p; p = p->next)
-		if (p->number == number)
-			return p;
+	if (memcmp(blob, "XG3P0001", 8))
+		return 0;
+	memcpy(&p->hides, blob + 8, 4);
+	memcpy(p->bones, blob + 12, 16);
+	memcpy(&p->ntex, blob + 28, 4);
+	memcpy(p->count, blob + 32, 12);
+	memcpy(&tex_start, blob + 44, 4);
+	memcpy(&geo, blob + 48, 4);
+	p->geo = blob + geo;
+	tt = (const struct gear_tex *)(blob + 56);
+	p->batch = (const struct gear_batch *)(tt + p->ntex);
+	for (u32 i = 0; i < p->ntex && i < PIECE_TEXTURES; ++i)
+		p->tex[i] = texture(&tt[i], blob + tex_start);
+	return 1;
+}
+
+/* a pak's entry for number (its index: number, where, bytes), or NULL */
+static const u32 *find(const u32 *index, u32 n, u32 number)
+{
+	u32 lo = 0, hi = n;
+
 	while (lo < hi) {
 		u32 mid = (lo + hi) / 2;
 
-		if (g_index[3 * mid] < number)
+		if (index[3 * mid] < number)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
-	if (lo == g_npieces || g_index[3 * lo] != number)
-		return NULL;
-	at = g_index[3 * lo + 1];
-	size = g_index[3 * lo + 2];
+	return lo < n && index[3 * lo] == number ? index + 3 * lo : NULL;
+}
+
+/* an entry's bytes in linear memory, for the GPU, or NULL */
+static u8 *read_entry(FILE *f, const u32 *e)
+{
+	u8 *blob = e ? linearAlloc(e[2]) : NULL;
+
+	if (blob &&
+	    (fseek(f, e[1], SEEK_SET) || fread(blob, 1, e[2], f) != e[2])) {
+		linearFree(blob);
+		blob = NULL;
+	}
+	return blob;
+}
+
+/* a gear file's piece, read the first time it is needed */
+static struct piece *load_piece(u32 number)
+{
+	struct piece *p;
+
+	for (p = g_pieces; p; p = p->next)
+		if (p->number == number)
+			return p;
 	p = calloc(1, sizeof(*p));
-	p->blob = linearAlloc(size);
-	if (!p->blob || fseek(g_pak, at, SEEK_SET) ||
-	    fread(p->blob, 1, size, g_pak) != size ||
-	    memcmp(p->blob, "XG3P0001", 8)) {
+	p->blob = read_entry(g_pak, find(g_index, g_npieces, number));
+	if (!p->blob || !parse_piece(p, p->blob)) {
 		if (p->blob)
 			linearFree(p->blob);
 		free(p);
 		return NULL;
 	}
 	p->number = number;
-	memcpy(&p->hides, p->blob + 8, 4);
-	memcpy(p->bones, p->blob + 12, 16);
-	memcpy(&p->ntex, p->blob + 28, 4);
-	memcpy(p->count, p->blob + 32, 12);
-	memcpy(&tex_start, p->blob + 44, 4);
-	memcpy(&at, p->blob + 48, 4);
-	p->geo = p->blob + at;
-	tt = (const struct gear_tex *)(p->blob + 56);
-	p->batch = (const struct gear_batch *)(tt + p->ntex);
-	for (u32 i = 0; i < p->ntex && i < PIECE_TEXTURES; ++i)
-		p->tex[i] = texture(&tt[i], p->blob + tex_start);
 	p->next = g_pieces;
 	g_pieces = p;
 	return p;
+}
+
+/*
+ * An NPC's or a monster's model (tools/model3ds.py), read the first time
+ * it is needed: one piece, and a race file of its own
+ */
+static struct model *load_model(u32 number)
+{
+	struct model *m;
+	u32 head[4];
+
+	for (m = g_models; m; m = m->next)
+		if (m->number == number)
+			return m;
+	if (!g_mpak)
+		return NULL;
+	m = calloc(1, sizeof(*m));
+	m->blob = read_entry(g_mpak, find(g_mindex, g_nmodels, number));
+	if (m->blob)
+		memcpy(head, m->blob + 8, sizeof(head));
+	if (!m->blob || memcmp(m->blob, "XM3M0001", 8) ||
+	    memcmp(m->blob + head[2], "XR3R0002", 8) ||
+	    !parse_piece(&m->piece, m->blob + head[0]) ||
+	    !parse_race(&m->race, m->blob + head[2] + 8)) {
+		if (m->blob)
+			linearFree(m->blob);
+		free(m);
+		return NULL;
+	}
+	m->number = number;
+	m->next = g_models;
+	g_models = m;
+	return m;
 }
 
 /* a race's model in a slot as a gear file (tools/xifiles.py) */
@@ -363,6 +435,16 @@ static float *compose(const struct race *r, const struct motion *mo,
 	return frames;
 }
 
+static struct kind *free_kind(void)
+{
+	for (int i = 0; i < KINDS; ++i)
+		if (!g_kind[i].used) {
+			memset(&g_kind[i], 0, sizeof(g_kind[i]));
+			return &g_kind[i];
+		}
+	return NULL;
+}
+
 static struct kind *make_kind(int race, const u16 look[SLOTS])
 {
 	struct kind *k = NULL;
@@ -376,14 +458,13 @@ static struct kind *make_kind(int race, const u16 look[SLOTS])
 			return &g_kind[i];
 	if (race < 1 || race > RACES || !load_race(race))
 		return NULL;
-	for (int i = 0; i < KINDS && !k; ++i)
-		if (!g_kind[i].used)
-			k = &g_kind[i];
+	k = free_kind();
 	if (!k)
 		return NULL;
 	r = &g_race[race];
-	memset(k, 0, sizeof(*k));
 	k->race = race;
+	k->model = -1;
+	k->r = r;
 	memcpy(k->look, look, sizeof(k->look));
 	for (int slot = 0; slot < SLOTS; ++slot) {
 		u32 model = look[slot] & 0xfff, number;
@@ -431,6 +512,37 @@ static struct kind *make_kind(int race, const u16 look[SLOTS])
 	return k;
 }
 
+/*
+ * A model's kind. Its motions keep every element, the scaled ones too: a
+ * monster's are its own, where a player's belong to its weapons.
+ */
+static struct kind *model_kind(int model)
+{
+	const u32 every[4] = { ~0u, ~0u, ~0u, ~0u };
+	struct model *m;
+	struct kind *k;
+
+	for (int i = 0; i < KINDS; ++i)
+		if (g_kind[i].used && g_kind[i].model == model)
+			return &g_kind[i];
+	m = load_model((u32)model);
+	k = m ? free_kind() : NULL;
+	if (!k)
+		return NULL;
+	k->model = model;
+	k->r = &m->race;
+	k->piece[0] = &m->piece;
+	for (int i = 0; i < GEAR_MOTIONS; ++i) {
+		k->frames[i] = compose(k->r, &k->r->motion[i], every, 0);
+		if (!k->frames[i])
+			return NULL;
+	}
+	unrest_of(k->unrest, k->frames[GEAR_IDLE]);
+	k->scale = 1.0f;
+	k->used = 1;
+	return k;
+}
+
 int gear_open(const char *dir)
 {
 	char path[160];
@@ -458,6 +570,17 @@ int gear_open(const char *dir)
 	g_index = malloc(12 * (size_t)g_npieces);
 	if (!g_index || fread(g_index, 12, g_npieces, g_pak) != g_npieces)
 		return 0;
+	/* the models are there when tools/model3ds.py has made them */
+	snprintf(path, sizeof(path), "%s/model.pak", dir);
+	g_mpak = fopen(path, "rb");
+	if (g_mpak && fread(head, 1, 16, g_mpak) == 16 &&
+	    !memcmp(head, "XMPK0001", 8)) {
+		memcpy(&g_nmodels, head + 8, 4);
+		g_mindex = malloc(12 * (size_t)g_nmodels);
+		if (!g_mindex ||
+		    fread(g_mindex, 12, g_nmodels, g_mpak) != g_nmodels)
+			g_nmodels = 0;
+	}
 	bin = read_all("romfs:/chars.shbin", &size, 0);
 	if (!bin)
 		return 0;
@@ -470,7 +593,7 @@ int gear_open(const char *dir)
 						    "modelView");
 	g_u_bones =
 		shaderInstanceGetUniformLocation(g_prog.vertexShader, "bones");
-	printf("gear: %lu pieces\n", g_npieces);
+	printf("gear: %lu pieces, %lu models\n", g_npieces, g_nmodels);
 	g_open = 1;
 	return 1;
 }
@@ -492,37 +615,37 @@ static void standing(float *m, const float at[3], float yaw, float scale)
 	m[15] = 1.0f;
 }
 
-int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
-	     int motion, float rate)
+/* id's character, or a free one for it; NULL when there is none */
+static struct gchar *char_of(u32 id)
 {
-	struct gchar *c = NULL, *free_slot = NULL;
-	float w[16];
+	struct gchar *free_slot = NULL;
 
-	if (!g_open)
-		return 0;
 	for (int i = 0; i < CHARS; ++i) {
 		if (g_char[i].used && g_char[i].id == id)
-			c = &g_char[i];
-		else if (!g_char[i].used && !free_slot)
+			return &g_char[i];
+		if (!g_char[i].used && !free_slot)
 			free_slot = &g_char[i];
 	}
-	if (!c) {
-		if (!free_slot)
-			return 0;
-		c = free_slot;
-		memset(c, 0, sizeof(*c));
-		c->id = id;
+	if (free_slot) {
+		free(free_slot->rows);
+		memset(free_slot, 0, sizeof(*free_slot));
+		free_slot->id = id;
 	}
-	if (!c->kind || c->kind->race != race ||
-	    memcmp(c->kind->look, look, sizeof(c->kind->look))) {
-		struct kind *k = make_kind(race, look);
+	return free_slot;
+}
 
-		if (!k)
-			return 0;
+static int place(struct gchar *c, struct kind *k, const float at[3], float yaw,
+		 int motion, float rate)
+{
+	float w[16];
+
+	if (!k)
+		return 0;
+	if (c->kind != k) {
 		c->kind = k;
 		free(c->rows);
-		c->rows = malloc(3 * g_race[race].nbones * sizeof(C3D_FVec));
-		c->time = (float)(id % 97) * 0.618034f;
+		c->rows = malloc(3 * k->r->nbones * sizeof(C3D_FVec));
+		c->time = (float)(c->id % 97) * 0.618034f;
 		c->posed = 0;
 	}
 	/* a new motion starts from its first frame */
@@ -533,10 +656,38 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 		c->time = 0.0f;
 	}
 	c->rate = rate > 0.0f ? rate : 1.0f;
-	standing(w, at, yaw, c->kind->scale);
-	mat_mul(c->root, c->kind->unrest, w);
+	standing(w, at, yaw, k->scale);
+	mat_mul(c->root, k->unrest, w);
 	c->used = 1;
 	return 1;
+}
+
+int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
+	     int motion, float rate)
+{
+	struct gchar *c = g_open ? char_of(id) : NULL;
+	struct kind *k;
+
+	if (!c)
+		return 0;
+	k = c->kind;
+	if (!k || k->race != race || memcmp(k->look, look, sizeof(k->look)))
+		k = make_kind(race, look);
+	return place(c, k, at, yaw, motion, rate);
+}
+
+int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
+		   float rate)
+{
+	struct gchar *c = g_open ? char_of(id) : NULL;
+	struct kind *k;
+
+	if (!c)
+		return 0;
+	k = c->kind;
+	if (!k || k->model != model)
+		k = model_kind(model);
+	return place(c, k, at, yaw, motion, rate);
 }
 
 void gear_remove(u32 id)
@@ -602,7 +753,7 @@ static void local_of(float *l, const float *f0, const float *f1, float a)
 
 static void pose(struct gchar *c, int blend)
 {
-	const struct race *r = &g_race[c->kind->race];
+	const struct race *r = c->kind->r;
 	const struct motion *mo = &r->motion[c->motion];
 	const float *frames = c->kind->frames[c->motion];
 	u32 nb = r->nbones, f0 = (u32)c->time, f1 = (f0 + 1) % mo->frames;
@@ -682,7 +833,7 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 
 		if (!c->used)
 			continue;
-		mo = &g_race[c->kind->race].motion[c->motion];
+		mo = &c->kind->r->motion[c->motion];
 		c->was = c->seen;
 		c->time = fmodf(c->time + dt * mo->speed * c->rate * TICKS,
 				(float)mo->frames);
@@ -725,7 +876,7 @@ static void bind_group(const struct gchar *c, const struct piece *p,
 		       const struct gear_batch *b)
 {
 	const u8 *slot = p->geo + b->soff;
-	u32 nb = g_race[c->kind->race].nbones;
+	u32 nb = c->kind->r->nbones;
 	C3D_FVec *u =
 		C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, g_u_bones, 3 * b->slots);
 	C3D_BufInfo *buf = C3D_GetBufInfo();
@@ -799,4 +950,9 @@ void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 				draw_piece(c, c->kind->piece[s], c->seen - NEAR,
 					   draws, tris);
 	}
+}
+
+u32 gear_models(void)
+{
+	return g_nmodels;
 }

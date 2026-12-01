@@ -23,8 +23,12 @@
 
 #define HDR 28
 #define MAX_PACKET 1400
-/* how often we send our position, as the game does about */
-#define SEND_EVERY_MS 400
+/*
+ * How often we send our position. The server sends what it has for us
+ * only when we send, so this is also how often the others move. As the
+ * game does, each frame.
+ */
+#define SEND_EVERY_MS 16
 /* with nothing from the server this long, the zone is gone */
 #define SILENCE_MS 15000
 
@@ -215,6 +219,71 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 }
 
 /* another player (0x00D, XiPackets world/server/0x000D) */
+/*
+ * The head 0x00D and 0x00E share (GP_SERV_POS_HEAD): the place when
+ * SendFlg's Position is set, the HideFlag when its General is
+ */
+static void read_head(struct xi_entity *e, const uint8_t *m)
+{
+	uint8_t flags = m[10];
+
+	if (flags & 0x01) {
+		e->yaw = m[11] * 6.2831853f / 256.0f;
+		e->pos[0] = rdf(m + 12);
+		e->pos[1] = rdf(m + 16);
+		e->pos[2] = rdf(m + 20);
+		e->speed = m[28];
+		e->speed_base = m[29];
+	}
+	if (flags & 0x04)
+		e->hidden = (m[32] >> 1) & 1;
+}
+
+/*
+ * An NPC or monster (0x00E, XiPackets world/server/0x000E): after the
+ * head, its SubKind (3 bits at +48), then for SubKind 1 the Look it
+ * wears, for 0 its model. They are read when SendFlg's Model is set, and
+ * until an entity has them: LandSandBoat's monster updates carry the
+ * model without setting Model.
+ */
+static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	uint16_t index = rd16(m + 8);
+	uint8_t flags = m[10], sub;
+	struct xi_entity *e;
+
+	if (n < 52 || index >= XI_ENTITIES)
+		return;
+	e = &z->entity[index];
+	if (flags & 0x20) {
+		e->seen = 0;
+		return;
+	}
+	/* another entity in the slot */
+	if (e->id != rd32(m + 4))
+		e->kind = XI_NONE;
+	e->id = rd32(m + 4);
+	e->is_player = 0;
+	e->seen = 1;
+	read_head(e, m);
+	if (!(flags & 0x10) && e->kind != XI_NONE &&
+	    !(e->kind == XI_MODEL && !e->model))
+		return;
+	sub = rd16(m + 48) & 7;
+	if (sub == 1 && n >= 50 + 18) {
+		e->kind = XI_DRESSED;
+		for (int k = 0; k < 9; ++k)
+			e->look[k] = rd16(m + 50 + 2 * k);
+		e->race = (uint8_t)(e->look[0] >> 8);
+		e->look[0] &= 0xff;
+	} else if (sub == 0) {
+		e->kind = XI_MODEL;
+		e->model = rd16(m + 50);
+	} else {
+		e->kind = XI_OTHER;
+	}
+}
+
 static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 {
 	uint16_t index = rd16(m + 8);
@@ -230,15 +299,9 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 	}
 	e->id = rd32(m + 4);
 	e->is_player = 1;
+	e->kind = XI_PLAYER;
 	e->seen = 1;
-	if (flags & 0x01) {
-		e->yaw = m[11] * 6.2831853f / 256.0f;
-		e->pos[0] = rdf(m + 12);
-		e->pos[1] = rdf(m + 16);
-		e->pos[2] = rdf(m + 20);
-		e->speed = m[28];
-		e->speed_base = m[29];
-	}
+	read_head(e, m);
 	if (flags & 0x10) {
 		for (int k = 0; k < 9; ++k)
 			e->look[k] = rd16(m + 72 + 2 * k);
@@ -306,6 +369,8 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_login(z, body + o, size);
 		else if (type == 0x00D)
 			read_player(z, body + o, size);
+		else if (type == 0x00E)
+			read_npc(z, body + o, size);
 		else if (type == 0x00B && !read_logout(z, body + o))
 			return 0;
 		o += size;

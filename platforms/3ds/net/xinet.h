@@ -97,11 +97,23 @@ int xi_select(struct xi_login *l, int which, char *err, size_t errn);
 
 #define XI_ENTITIES 2048
 
+/* what an entity is (xi_entity's kind) */
+enum {
+	XI_NONE,
+	XI_PLAYER, /* 0x00D */
+	XI_DRESSED, /* 0x00E SubKind 1: an NPC in player gear (race, Look) */
+	XI_MODEL, /* 0x00E SubKind 0: an NPC or monster of one model */
+	XI_OTHER, /* 0x00E's other kinds: doors, ships, and the like */
+};
+
 struct xi_entity {
 	uint32_t id;
 	uint8_t seen; /* 1 while the server keeps sending it */
 	uint8_t race;
 	uint8_t is_player;
+	uint8_t kind;
+	uint8_t hidden; /* Flags1's HideFlag: not to be drawn */
+	uint16_t model; /* XI_MODEL's */
 	uint16_t look[9];
 	float pos[3]; /* x, height, z */
 	float yaw; /* radians */

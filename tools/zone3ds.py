@@ -7,8 +7,10 @@ The pack is what platforms/3ds/zone_main.c draws. It holds:
     PICA200 (RGB565, or RGBA4 when a texture has alpha)
   - the zone's triangles in world space, in square cells on the ground
     plane. Each cell has two lists of batches: the near models' and the
-    far models'. A batch is one texture and material, with shared
-    vertices and 16-bit indices.
+    far models'. A model with no far version is in both, once: a cell's
+    batches are the near models' alone, then those in both, then the
+    far models' alone, so that each list is a run of them. A batch is
+    one texture and material, with shared vertices and 16-bit indices.
   - where the game's camera was
 
 Packs are made from your own game files. Keep them on your own console.
@@ -339,21 +341,26 @@ def vertices(data, world, tri):
     return tuple(out)
 
 
+# the batches of a cell: the near models' alone, the models with no far
+# version (in both lists), and the far models' alone
+NEAR, BOTH, FAR = 0, 1, 2
+
+
 class Zone:
-    """Batches by (cell, far) and (texture, material), and cell boxes."""
+    """Batches by (cell, part) and (texture, material), and cell boxes."""
 
     def __init__(self, cell_size):
         self.cell_size = cell_size
         self.lists = {}
         self.boxes = {}
 
-    def add(self, far, key, verts):
+    def add(self, part, key, verts):
         p = [v[0] for v in verts]
         if p[0] == p[1] or p[1] == p[2] or p[0] == p[2]:
             return 0
         cell = (int(sum(q[0] for q in p) / 3 // self.cell_size),
                 int(sum(q[2] for q in p) / 3 // self.cell_size))
-        runs = self.lists.setdefault((cell, far), {}).setdefault(key, [])
+        runs = self.lists.setdefault((cell, part), {}).setdefault(key, [])
         if not runs or runs[-1].full():
             runs.append(Batch())
         runs[-1].add(verts)
@@ -362,24 +369,28 @@ class Zone:
                             [max(hi[i], *(q[i] for q in p)) for i in range(3)])
         return 1
 
-    def gather(self, instances, vbs, far):
-        """Every instance's near model, or its far one (else its near)."""
-        tris = 0
+    def gather(self, instances, vbs):
+        """Every instance's models: its near and far ones, or its only one
+        once for both lists. The triangles near and far."""
+        tris = [0, 0, 0]
         for world, iflags, near_subs, far_subs in instances:
-            for vb, tex, prim, count, sflags in (
-                    far_subs if far and far_subs else near_subs):
-                key = (tex, material(iflags, sflags))
-                for tri in triangles(prim, count):
-                    tris += self.add(far, key,
-                                     vertices(vbs[vb], world, tri))
-        return tris
+            if far_subs:
+                parts = ((NEAR, near_subs), (FAR, far_subs))
+            else:
+                parts = ((BOTH, near_subs),)
+            for part, subs in parts:
+                for vb, tex, prim, count, sflags in subs:
+                    key = (tex, material(iflags, sflags))
+                    for tri in triangles(prim, count):
+                        tris[part] += self.add(
+                            part, key, vertices(vbs[vb], world, tri))
+        return tris[NEAR] + tris[BOTH], tris[BOTH] + tris[FAR]
 
 
 def convert(dump, out, cell_size):
     view, textures, vbs, instances = read_dump(dump)
     zone = Zone(cell_size)
-    near_tris = zone.gather(instances, vbs, False)
-    far_tris = zone.gather(instances, vbs, True)
+    near_tris, far_tris = zone.gather(instances, vbs)
 
     tex_blob, tex_table = bytearray(), []
     for fmt, w, h, levels, data in textures:
@@ -388,10 +399,10 @@ def convert(dump, out, cell_size):
         tex_blob += bytes(-len(tex_blob) % 128)
     geo, cell_table, batch_table = bytearray(), [], []
     for cell in sorted(zone.boxes):
-        lists = []
-        for far in (False, True):
-            first = len(batch_table)
-            keyed = zone.lists.get((cell, far), {})
+        starts = []
+        for part in (NEAR, BOTH, FAR):
+            starts.append(len(batch_table))
+            keyed = zone.lists.get((cell, part), {})
             # opaque first, blended last
             for key in sorted(keyed, key=lambda k: (k[1] & 2, k[0])):
                 for b in keyed[key]:
@@ -405,7 +416,10 @@ def convert(dump, out, cell_size):
                     batch_table.append((key[0], key[1], len(b.verts),
                                         len(ib) // 2, voff, ioff,
                                         *org, scale, *uvs, *uvo))
-            lists += [first, len(batch_table) - first]
+        # in a row: the near list is the first two parts, the far the last
+        end = len(batch_table)
+        lists = [starts[NEAR], starts[FAR] - starts[NEAR], starts[BOTH],
+                 end - starts[BOTH]]
         lo, hi = zone.boxes[cell]
         cell_table.append((lo, hi, lists))
 
