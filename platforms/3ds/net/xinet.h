@@ -225,6 +225,10 @@ struct xi_zone {
 	 */
 	uint8_t spells[128], weapon_skills[64], job_abilities[64];
 	struct xi_item bag[XI_BAGS][XI_BAG_SLOTS];
+	/* each bag's size (0x01C), the slot gil has in the inventory's too */
+	uint8_t bag_size[XI_BAGS];
+	/* one more each time a bag's slot or what is worn changes */
+	uint32_t bag_changes;
 	struct xi_worn worn[16];
 	struct xi_stats stats;
 	/* the last lines of chat, line i (from 0) at i % XI_CHATS, of nchats */
@@ -282,6 +286,20 @@ void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action);
 /* As xi_zone_act, with what to use: a spell, a skill or an ability */
 void xi_zone_use(struct xi_zone *z, uint32_t id, uint16_t index, int action,
 		 uint32_t what);
+/*
+ * Uses the item in a bag's slot (0x037) on the entity id at index. The
+ * server takes items only from the inventory (bag 0), the temporary
+ * items and the wardrobes.
+ */
+void xi_zone_item(struct xi_zone *z, uint32_t id, uint16_t index, int bag,
+		  int slot);
+/*
+ * Wears the item in a bag's slot (0x050) in an equipment slot (0 main
+ * to 15 back, as struct xi_zone's worn), or with slot 0 takes off what
+ * is there. The server takes gear from the inventory (bag 0) and the
+ * wardrobes (8, 10 and up).
+ */
+void xi_zone_equip(struct xi_zone *z, int bag, int slot, int equip_slot);
 /*
  * Asks to log out (0x0E7, as /shutdown). The server answers with its
  * logout, at once or after a countdown that moving cancels, and then

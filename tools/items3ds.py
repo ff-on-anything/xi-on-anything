@@ -1,4 +1,5 @@
-"""Item names for the 3DS client, from the game's item files.
+"""Item names and what gear fits, for the 3DS client, from the game's
+item files.
 
   py -3.12 tools/items3ds.py <game folder> --out <folder>
 
@@ -13,6 +14,18 @@ text follows a few words of its own head, up to a zero.
   <out>/items.bin   "XI3I0001", the items, then each item's number (16
                     bits, 16 bits of nothing) and where its name starts,
                     by number, then the names, each ending in a zero
+
+Gear has these after its number and four more words: its level (16
+bits at +0x0E), the slots it fits (16 bits at +0x10, bit n the slot
+0x050 numbers n: main, sub, range, ammo, head, body, hands, legs, feet,
+neck, waist, two ears, two rings, back), the races (16 bits at +0x12,
+bit n race n, 0 for any) and the jobs (32 bits at +0x14, bit n job n).
+Checked against LandSandBoat's item_equipment table: 15,359 of its
+15,528 items agree, and its jobs are these shifted down a bit.
+
+  <out>/equip.bin   "XE3E0001", the items, then each item that fits a
+                    slot, by number: its number, slots, races and level
+                    (16 bits each) and jobs (32 bits)
 
 Made from your own game files. Keep them on your own console.
 """
@@ -47,8 +60,13 @@ def name_of(item):
     return None
 
 
-def names(files):
-    out = {}
+GEAR = 0x0E  # level, slots, races, then jobs
+MOST_LEVEL = 150  # past it, the words are not gear's
+
+
+def items(files):
+    """Each item's name and, for gear, (slots, races, level, jobs)."""
+    found, gear = {}, {}
     for number in FILES:
         path = files.path(number)
         if not path or not os.path.exists(path):
@@ -59,9 +77,15 @@ def names(files):
             item = data[at:at + ITEM]
             name = name_of(item)
             # an unused number's name is a dot
-            if name and name != '.':
-                out[struct.unpack_from('<I', item, 0)[0] & 0xffff] = name
-    return out
+            if not name or name == '.':
+                continue
+            key = struct.unpack_from('<I', item, 0)[0] & 0xffff
+            found[key] = name
+            level, slots, races = struct.unpack_from('<3H', item, GEAR)
+            jobs = struct.unpack_from('<I', item, GEAR + 6)[0]
+            if slots and level <= MOST_LEVEL:
+                gear[key] = (slots, races, level, jobs)
+    return found, gear
 
 
 def main():
@@ -70,7 +94,7 @@ def main():
     ap.add_argument('game')
     ap.add_argument('--out', required=True)
     args = ap.parse_args()
-    found = names(xifiles.Files(args.game))
+    found, gear = items(xifiles.Files(args.game))
     index, text = bytearray(), bytearray()
     for number in sorted(found):
         index += struct.pack('<HHI', number, 0, len(text))
@@ -78,7 +102,12 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, 'items.bin'), 'wb') as f:
         f.write(b'XI3I0001' + struct.pack('<I', len(found)) + index + text)
-    print(f'{len(found)} item names in {args.out}')
+    with open(os.path.join(args.out, 'equip.bin'), 'wb') as f:
+        f.write(b'XE3E0001' + struct.pack('<I', len(gear)))
+        for number in sorted(gear):
+            f.write(struct.pack('<4HI', number, *gear[number]))
+    print(f'{len(found)} item names, {len(gear)} pieces of gear in '
+          f'{args.out}')
 
 
 if __name__ == '__main__':

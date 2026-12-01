@@ -13,8 +13,9 @@ The client turns it into a file number by range (FFXiMain's function at
 
 The file holds the whole model: its skeleton, meshes, textures and
 motions. Each model becomes a piece as tools/gear3ds.py makes for gear,
-and a race file of its own: its skeleton, and the motions of MOTIONS,
-each in layer 0 alone. The idle stands in for a missing walk or run. A
+and a race file of its own: its skeleton, and the motions of MOTIONS.
+A monster's motion is one layer. A trust's is split in layers as a
+player's, and keeps them. The idle stands in for a missing walk or run. A
 battle motion the file does not have is written with no frames, and the
 console plays another in its place. A monster's motions are kept whole:
 the elements with a scale that tools/char3ds.py leaves out of a
@@ -46,10 +47,13 @@ RANGES = ((3500, 101739), (3000, 99907), (1500, 51795), (0, 1300))
 # the motions, in platforms/3ds/gear.h's order: idle, walk, run, the
 # battle stance, three attacks, a hit from the front, dying and dead,
 # three a player's alone (None), then casting: its start, while it lasts,
-# its end
-MOTIONS = ('idl0', 'wlk0', 'run0', 'btl0', 'at00', 'at10', 'at20', 'dfi0',
-           'ded0', 'cor0', None, None, None, 'ma00', 'ma10', 'ma20')
+# its end. A name is the motion's, then its layer's digit.
+MOTIONS = ('idl', 'wlk', 'run', 'btl', 'at0', 'at1', 'at2', 'dfi',
+           'ded', 'cor', None, None, None, 'ma0', 'ma1', 'ma2')
 STANDS_IN = 3  # the motions before this one are the idle when missing
+# Trusts (3000 and up) cast with a black or a white magic motion where a
+# monster has ma.
+CASTS = ('ma', 'mb', 'mw')
 
 
 def model_file(model):
@@ -59,32 +63,48 @@ def model_file(model):
     return None
 
 
-def empty_layer(nbones):
-    return struct.pack('<I', 1) + bytes(nbones + (-nbones % 4))
+def layers_of(motions, name):
+    """A motion's layers, as a player's are split: a trust's legs in 0,
+    its body and arms in 1, the rest in 2. A layer is kept only if it
+    moves bones the ones before it do not, so a monster's motions stay
+    whole. Layer 2 goes in the unarmed place (gear3ds.LAYERS), as the
+    console poses a model unarmed."""
+    first = motions.get(name + '0')
+    if not first:
+        return None
+    layers, moved = [first], set(first['bones'])
+    for k in (1, 2):
+        m = motions.get(f'{name}{k}')
+        if m and not moved & set(m['bones']):
+            moved |= set(m['bones'])
+            layers.append(m)
+        else:
+            layers.append(None)
+    return [layers[0], layers[1], None, layers[2]]
 
 
 def race_blob(data, skel):
-    """The model's own race file: its motions, in layer 0."""
+    """The model's own race file: its motions, in their layers."""
     motions = {n: xidat.read_mo2(data, at)
                for at, n, typ, _ in xidat.chunks(data) if typ == 0x2b}
-    idle = motions.get('idl0') or next(iter(motions.values()), None)
-    out = bytearray(b'XR3R0002')
-    out += struct.pack('<3I', len(skel), len(MOTIONS), len(gear3ds.LAYERS))
-    out += struct.pack(f'<{len(skel)}I', *(p for p, _, _, _ in skel))
-    for _, _, q, t in skel:
-        out += struct.pack('<10f', *q, *t, 1.0, 1.0, 1.0)
+    idle = layers_of(motions, 'idl')
+    if not idle and motions:
+        idle = [next(iter(motions.values()))] + [None] * 3
+    out = gear3ds.race_head(skel, len(MOTIONS))
     for k, name in enumerate(MOTIONS):
-        m = motions.get(name) if name else None
-        m = m or (idle if k < STANDS_IN else None)
-        if m is None:
+        layers = None
+        if name and name[:2] == 'ma':
+            layers = next((m for m in (layers_of(motions, c + name[2])
+                                       for c in CASTS) if m), None)
+        elif name:
+            layers = layers_of(motions, name)
+        layers = layers or (idle if k < STANDS_IN else None)
+        if layers is None:
             out += struct.pack('<If', 0 if k >= STANDS_IN else 1, 1.0)
-            out += b''.join(empty_layer(len(skel))
+            out += b''.join(gear3ds.empty_layer(len(skel))
                             for _ in gear3ds.LAYERS)
             continue
-        out += struct.pack('<If', m['frames'], m['speed'])
-        out += gear3ds.layer_blob(skel, m)
-        out += b''.join(empty_layer(len(skel))
-                        for _ in gear3ds.LAYERS[1:])
+        out += gear3ds.motion_blob(skel, layers)
     return bytes(out)
 
 

@@ -67,8 +67,18 @@ struct piece {
 struct layer {
 	u32 frames;
 	const u8 *kinds;
-	const float **bone; /* each bone's frames, NULL when not moved */
+	const u8 **bone; /* each bone's track, NULL when not moved */
 };
+
+/*
+ * A track's flags (tools/gear3ds.py): a part with its flag is there each
+ * frame, else once; SCALE_ONE has no scale, as it is 1
+ */
+#define EACH_ROTATION 1
+#define EACH_OFFSET 2
+#define EACH_SCALE 4
+#define SCALE_ONE 8
+#define RACE_MAGIC "XR3R0003"
 
 struct motion {
 	u32 frames;
@@ -179,7 +189,43 @@ static void *read_all(const char *path, size_t *size, int linear)
 	return p;
 }
 
-/* a race file's skeleton and motions, from just past its "XR3R0002" */
+static u32 track_bytes(const u8 *t, u32 frames)
+{
+	u32 flags;
+
+	memcpy(&flags, t, 4);
+	return 4 + 8 * (flags & EACH_ROTATION ? frames : 1) +
+	       12 * (flags & EACH_OFFSET ? frames : 1) +
+	       (flags & SCALE_ONE ? 0 : 12 * (flags & EACH_SCALE ? frames : 1));
+}
+
+/* frame f of a track as 10 floats: the rotation, the offset, the scale */
+static void track_frame(const u8 *t, u32 f, u32 frames, float *out)
+{
+	const s16 *q;
+	u32 flags;
+	float len = 0.0f;
+
+	memcpy(&flags, t, 4);
+	t += 4;
+	q = (const s16 *)t + 4 * (flags & EACH_ROTATION ? f : 0);
+	for (int i = 0; i < 4; ++i) {
+		out[i] = q[i] * (1.0f / 32767.0f);
+		len += out[i] * out[i];
+	}
+	len = len > 0.0f ? 1.0f / sqrtf(len) : 1.0f;
+	for (int i = 0; i < 4; ++i)
+		out[i] *= len;
+	t += 8 * (flags & EACH_ROTATION ? frames : 1);
+	memcpy(out + 4, t + 12 * (flags & EACH_OFFSET ? f : 0), 12);
+	t += 12 * (flags & EACH_OFFSET ? frames : 1);
+	if (flags & SCALE_ONE)
+		out[7] = out[8] = out[9] = 1.0f;
+	else
+		memcpy(out + 7, t + 12 * (flags & EACH_SCALE ? f : 0), 12);
+}
+
+/* a race file's skeleton and motions, from just past its RACE_MAGIC */
 static int parse_race(struct race *r, const u8 *p)
 {
 	memcpy(&r->nbones, p, 4);
@@ -206,8 +252,8 @@ static int parse_race(struct race *r, const u8 *p)
 			y->bone = calloc(r->nbones, sizeof(*y->bone));
 			for (u32 b = 0; b < r->nbones; ++b)
 				if (y->kinds[b]) {
-					y->bone[b] = (const float *)p;
-					p += 40 * y->frames;
+					y->bone[b] = p;
+					p += track_bytes(p, y->frames);
 				}
 		}
 	}
@@ -227,7 +273,7 @@ static const struct race *load_battle(int race, int kind)
 		return NULL;
 	snprintf(path, sizeof(path), "%s/battle/%d/%d.xr", g_dir, race, kind);
 	b->blob = read_all(path, &size, 0);
-	if (!b->blob || size < 20 || memcmp(b->blob, "XR3R0002", 8) ||
+	if (!b->blob || size < 20 || memcmp(b->blob, RACE_MAGIC, 8) ||
 	    !parse_race(b, b->blob + 8)) {
 		free(b->blob);
 		b->blob = NULL;
@@ -260,7 +306,7 @@ static int load_race(int race)
 		return 1;
 	snprintf(path, sizeof(path), "%s/race/%d.xr", g_dir, race);
 	r->blob = read_all(path, &size, 0);
-	if (!r->blob || size < 20 || memcmp(r->blob, "XR3R0002", 8)) {
+	if (!r->blob || size < 20 || memcmp(r->blob, RACE_MAGIC, 8)) {
 		free(r->blob);
 		r->blob = NULL;
 		return 0;
@@ -432,7 +478,7 @@ static struct model *load_model(u32 number)
 		return NULL;
 	m = calloc(1, sizeof(*m));
 	if (!read_model(m, find(g_mindex, g_nmodels, number)) ||
-	    memcmp(m->race_blob, "XR3R0002", 8) ||
+	    memcmp(m->race_blob, RACE_MAGIC, 8) ||
 	    !parse_piece(&m->piece, m->blob) ||
 	    !parse_race(&m->race, m->race_blob + 8)) {
 		if (m->blob)
@@ -522,10 +568,12 @@ static float *compose(const struct race *r, const struct motion *mo,
 			u32 ff = from && f >= from->frames ? from->frames - 1 :
 							     f;
 
-			memcpy(to,
-			       from ? from->bone[b] + 10 * ff :
-				      r->rest + 10 * b,
-			       10 * sizeof(float));
+			if (from)
+				track_frame(from->bone[b], ff, from->frames,
+					    to);
+			else
+				memcpy(to, r->rest + 10 * b,
+				       10 * sizeof(float));
 		}
 	}
 	return frames;

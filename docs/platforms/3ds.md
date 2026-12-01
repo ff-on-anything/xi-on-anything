@@ -732,6 +732,14 @@ console reads a model the first time one is seen. The largest has 120
 bones and 22 textures. NPCs in player gear (SubKind 1) are drawn from
 their race and Look, as players are.
 
+A humanoid model, a trust (3000 and up) or a town NPC, splits each
+motion in layers as a player's race files do: `idl0` moves the legs
+(14 to 24 bones), `idl1` the body and arms (about 70) and `idl2` the
+rest (10 to 12). The race file keeps layers 1 and 2 when they move
+bones that layer 0 does not, so a monster's motions are unchanged.
+Trusts have no `ma` casting motions, and cast with `mb` or `mw` (black
+or white magic).
+
 CatsEyeXI's monster updates carry the model without SendFlg's Model
 bit, so the model is read until an entity has one, not only with that
 bit.
@@ -964,7 +972,124 @@ tables 55702 (spells) and 55701 (abilities, a job ability's at 512 and
 its number), each name 40 bytes into its entry. A spell begun (`0x028`
 category 8) plays the caster's casting until it ends (4).
 
+In the main menu's items, A uses an item on us and Y on the target
+(`0x037`): the target's id at +4, its index at +12, the item's slot at
++14 and its bag at +16, from LandSandBoat's
+`src/map/packets/c2s/0x037_item_use.h`. Only the inventory's items are
+listed.
+
 On a New 3DS, 2026-12-02, on CatsEyeXI: the battle stance and attacks,
 the tabs, names over heads, and magic and abilities used from the menu.
-The main menu, the chat tabs, drawing and sheathing, dying and casting
-were built but not yet checked.
+The main menu, the chat tabs, drawing and sheathing, dying, casting and
+using items were built but not yet checked.
+
+## Packed motions
+
+A race file's motion stored ten floats a bone a frame. Most of it never
+changes: of a trust's 972 moved bones, 94% keep their offset, 93% a
+scale of 1 and half their rotation through a whole motion. Race files
+are now `XR3R0003`: each moved bone has a track that holds a part once
+when it does not change, rotations as 16-bit numbers, and no scale when
+it is 1 (`tools/gear3ds.py` has the layout). The console turns a track
+into frames when a motion first plays, as before.
+
+Over eight models' motions that is 17% of the bytes, with at most
+0.0035 degrees of rotation lost and the offsets and scales exact. The
+race files went from 1.8 to 0.8 MB, the battle files from 23 to 9.7 MB
+and `model.pak` to 1,224 MB. Every race file, battle file and
+`model.pak` has to be made again, as the console reads only the new
+layout.
+
+## Menus in the game's art
+
+The game draws its menus from layouts (chunk type 0x30) made for its
+512 by 448 screen and a D-pad, with sprites from sprite sheets (0x31) of
+its images. The English ones are `ROM/119/51.DAT`: 400 layouts, 41
+sheets and 61 images. The window themes are `ROM/0/14.DAT` to `21.DAT`.
+Drawn as they are on the bottom screen, a layout is a picture of the
+window with its words and ornaments painted in, so the viewer keeps the
+art and lays out menus of its own for the 320 by 240 touch screen.
+
+`tools/ui3ds.py` writes `ui.pak` (1.4 MB): the images as textures with
+no mip levels, the font cut to the rows English uses with each
+character's width, and the two sheets drawn with, the window theme's
+(`win00`) and the pointing hand's (`yubi`). On the console `ui.c` reads
+the sheets with `host/ui/datui.c`, as the PC's sign-in screen does, and
+has text in the game's font, the theme's window at any size, plain bars
+and the hand. It draws them into a render target of its own on the
+bottom screen with the zone's shader, only when the picture changes,
+and a texture goes to linear memory the first time it is used.
+
+X opens the main menu: a button for each page that works (Status,
+Equipment, Items, Magic, Abilities, Party, Linkshell and Map), two to a
+row, opened with A or a touch. Status shows the gauges and stats, and
+Items, Equipment, the command menu (A) with its spells and abilities,
+and the home point crystal's menu are lists of eight rows: a bar shows
+where more are, and a touch moves the cursor to a row, a second touch
+chooses it. Without `ui.pak` the text pages show as before. While a page
+shows, the console's text goes to one that no screen shows, as for the
+map, and the tab's text is made again when the last page closes: the
+pages and the console share the bottom screen's framebuffer.
+
+The Main, Chat, Party and LS tabs are pages too: the Main tab's two
+lines of how we are over its log, each log in a window with its newest
+lines at the foot, wrapped by width at a space (the font is not of one
+width, so the lines are kept whole for these pages and cut to 40
+columns only for the text), chat in its kind's colour, and the tabs'
+names along the foot, touched to change tab. A page is made at most
+once a frame, when its lines change. The Debug tab stays text, and Y
+still gives the map.
+
+On the top screen, our window (name, HP, MP and TP gauges) sits at the
+foot of the right side, as the game's party window does, and the
+target's (name, HP) above it, lit while we fight. They are the theme's
+windows over a dark shade, made each frame after the world and the
+names over heads.
+
+In every menu the D-pad held repeats after a third of a second, the
+cursor goes from the end of a list to its start and back, L and R go a
+page up and down, and each page and list keeps where its cursor was. The menus are made again only when
+a button is pressed: they had been cleared and made every frame, which
+flickered.
+
+Not yet checked on the console.
+
+## Gear and the bags
+
+`tools/items3ds.py` also writes `equip.bin`: for each of the 16,010
+pieces of gear, the slots it fits, the races and jobs that can wear it
+and its level, from the item record's words at +0x0E (level), +0x10
+(slots, bit n the slot 0x050 numbers n), +0x12 (races, bit n race n,
+0 for any) and +0x14 (jobs, bit n job n). 15,359 of the 15,528 items of
+LandSandBoat's `item_equipment` table agree; its jobs are these shifted
+down a bit.
+
+The client reads three more packets: `0x01E`, an item's new count (0
+empties its slot), so that a count drops when an item is used;
+`0x01C`, each bag's size, one more than its slots in the inventory's
+case, as gil has one; and `0x051`, the look the server gives us after
+we change what we wear, so that our model follows it. The Items page is
+made again when a bag changes. `tools/build_3ds.py net-test` signed in
+to the static server with them and read its 138 packets.
+
+On the Equipment page, A on a slot lists what can be worn in it: first
+taking off what is there, then the gear in the inventory and the
+wardrobes (bags 0, 8, 10, 11 and 12) whose slots, jobs, level and races
+allow it for our main job, level and race, what is worn there now
+marked, and what is worn in another slot with that slot's name. A wears
+it with `0x050`: the item's bag slot at +4, the equipment slot at +5,
+the bag at +6; a bag slot of 0 takes the slot's item off
+(LandSandBoat's `charutils::EquipItem`). On the Items page, A on gear
+wears it in the first slot it fits, the empty one of the two ears or
+rings first, or takes it off if it is worn. The pages are made again as
+the server answers with `0x050` and `0x051`.
+
+The server sends our stats (`0x061`) and our HP, MP and TP (`0x0DF`)
+when the client asks with `0x061` of its own, as the game does after
+`0x00C` at each zone-in (LandSandBoat's
+`charutils::SendLocalPlayerPackets`), and otherwise only as they
+change. Without the ask our job and level stayed unknown, so no gear
+was listed to wear, and HP, MP and TP read 0 until a hit or a spell.
+`0x0DF` also has our jobs and levels at +0x20, which fill them too.
+
+Not yet checked on the console.

@@ -211,12 +211,20 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 	z->status = m[31];
 	z->zone = (uint16_t)rd32(m + 0x30);
 	if (!z->logged_in) {
-		uint8_t ok[12];
+		uint8_t ok[12], ask[8];
 
 		/* the zone is loaded (0x00C) */
 		memset(ok, 0, sizeof(ok));
 		message(ok, 0x00C, sizeof(ok), 0);
 		queue(ok, sizeof(ok));
+		/*
+		 * and what we are (0x061): the server answers with our stats
+		 * (0x061) and our HP, MP and TP (0x0DF), and otherwise sends
+		 * them only as they change (charutils::SendLocalPlayerPackets)
+		 */
+		memset(ask, 0, sizeof(ask));
+		message(ask, 0x061, sizeof(ask), 0);
+		queue(ask, sizeof(ask));
 	}
 	z->logged_in = 1;
 }
@@ -384,7 +392,10 @@ static int change_zone(struct xi_zone *z)
 	return 1;
 }
 
-/* our HP, MP and TP (0x0DF, the party list's line), when it is ours */
+/*
+ * Our HP, MP and TP (0x0DF, the party list's line), when it is ours, and
+ * from +0x20 our jobs and levels, as 0x061 has them
+ */
 static void read_health(struct xi_zone *z, const uint8_t *m, size_t n)
 {
 	if (n < 24 || rd32(m + 4) != z->login->character)
@@ -393,6 +404,12 @@ static void read_health(struct xi_zone *z, const uint8_t *m, size_t n)
 	z->mp = rd32(m + 12);
 	z->tp = rd32(m + 16);
 	z->hpp = m[22];
+	if (n >= 0x24 && m[0x21]) {
+		z->stats.job = m[0x20];
+		z->stats.level = m[0x21];
+		z->stats.sub_job = m[0x22];
+		z->stats.sub_level = m[0x23];
+	}
 }
 
 /* n bits from bit at of m, the first bit the lowest of its byte */
@@ -464,6 +481,48 @@ static void read_item(struct xi_zone *z, const uint8_t *m, size_t n, int attr)
 		return;
 	z->bag[m[at + 2]][m[at + 3]].id = rd16(m + at);
 	z->bag[m[at + 2]][m[at + 3]].count = rd32(m + 4);
+	++z->bag_changes;
+}
+
+/*
+ * An item's count changed (0x01E: the count, the bag, its slot): 0 is
+ * the slot emptied
+ */
+static void read_count(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	struct xi_item *it;
+
+	if (n < 12 || m[8] >= XI_BAGS || m[9] >= XI_BAG_SLOTS)
+		return;
+	it = &z->bag[m[8]][m[9]];
+	it->count = rd32(m + 4);
+	if (!it->count)
+		it->id = 0;
+	++z->bag_changes;
+}
+
+/* each bag's size (0x01C: a byte each, from +4), the inventory's first */
+static void read_bag_sizes(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	for (int b = 0; b < XI_BAGS && 4u + b < n; ++b)
+		z->bag_size[b] = m[4 + b];
+}
+
+/*
+ * What we look like (0x051, GrapIDTbl: the race and face, then the
+ * eight pieces as 0x00D has them), after we change what we wear
+ */
+static void read_our_look(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	struct xi_entity *e;
+
+	if (n < 4 + 18 || z->self_index >= XI_ENTITIES)
+		return;
+	e = &z->entity[z->self_index];
+	for (int k = 0; k < 9; ++k)
+		e->look[k] = rd16(m + 4 + 2 * k);
+	e->race = (uint8_t)(e->look[0] >> 8);
+	e->look[0] &= 0xff;
 }
 
 /* what an equipment slot wears (0x050: the item's slot, ours, its bag) */
@@ -473,6 +532,7 @@ static void read_worn(struct xi_zone *z, const uint8_t *m, size_t n)
 		return;
 	z->worn[m[5]].slot = m[4];
 	z->worn[m[5]].bag = m[6];
+	++z->bag_changes;
 }
 
 static void read_stats(struct xi_zone *z, const uint8_t *m, size_t n)
@@ -595,6 +655,12 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_place(z, body + o, size);
 		else if (type == 0x01F || type == 0x020)
 			read_item(z, body + o, size, type == 0x020);
+		else if (type == 0x01E)
+			read_count(z, body + o, size);
+		else if (type == 0x01C)
+			read_bag_sizes(z, body + o, size);
+		else if (type == 0x051)
+			read_our_look(z, body + o, size);
 		else if (type == 0x050)
 			read_worn(z, body + o, size);
 		else if (type == 0x061)
@@ -741,6 +807,34 @@ void xi_zone_use(struct xi_zone *z, uint32_t id, uint16_t index, int action,
 void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action)
 {
 	xi_zone_use(z, id, index, action, 0);
+}
+
+void xi_zone_item(struct xi_zone *z, uint32_t id, uint16_t index, int bag,
+		  int slot)
+{
+	uint8_t m[20];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x037, sizeof(m), 0);
+	wr32(m + 4, id);
+	wr16(m + 12, index);
+	m[14] = (uint8_t)slot;
+	wr32(m + 16, (uint32_t)bag);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_equip(struct xi_zone *z, int bag, int slot, int equip_slot)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x050, sizeof(m), 0);
+	m[4] = (uint8_t)slot;
+	m[5] = (uint8_t)equip_slot;
+	m[6] = (uint8_t)bag;
+	queue(m, sizeof(m));
 }
 
 void xi_zone_line(struct xi_zone *z, const char name[4])

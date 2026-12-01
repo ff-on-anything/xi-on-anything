@@ -43,12 +43,17 @@ Piece layout ("XG3P0001"), little-endian 32-bit words:
     and bones as the batch before), vertices, indices, vertex offset,
     index offset, bone slots, where its slots' bones start
   the texture data, and the geometry as tools/char3ds.py's.
-Race layout ("XR3R0002"): bones, motions (3: idle, walk, run), layers
+Race layout ("XR3R0003"): bones, motions (3: idle, walk, run), layers
   (4), then the parents (a word a bone), the rest (10 floats a bone),
   and each motion: its frames, its speed (float), and each layer: its
   frames, a byte a bone (0 none, 1 moved, 2 moved with a scale; padded
-  to 4), then for each bone it moves its frames' 10 floats (the rotation
-  x, y, z, w, the offset, the scale).
+  to 4), then for each bone it moves a track:
+    a word of flags: 1 a rotation each frame, 2 an offset each frame,
+      4 a scale each frame. A part without its flag is there once, as
+      most bones only turn and many are still.
+    the rotations, x, y, z, w each a 16-bit number times 32767
+    the offsets, 3 floats each
+    the scales, 3 floats each, none with the flag 8 (the scale is 1).
 """
 import argparse
 import concurrent.futures
@@ -169,9 +174,56 @@ def piece(data, rest):
             bytes(geo))
 
 
+RACE_MAGIC = b'XR3R0003'
+# a track's flags: the part is there each frame, else once; or no scale,
+# as it is 1 throughout
+EACH_ROTATION, EACH_OFFSET, EACH_SCALE, SCALE_ONE = 1, 2, 4, 8
+STILL = 1e-6
+
+
+def _still(rows):
+    return all(abs(a - b) <= STILL for r in rows for a, b in zip(r, rows[0]))
+
+
+def _quantized(q):
+    return tuple(round(max(-1.0, min(1.0, c)) * 32767) for c in q)
+
+
+def track_blob(ch, frames, rest_q, rest_t):
+    """A moved bone's track (the race layout's), each part once when it
+    does not change."""
+    qs = [_quantized(xidat.quat_mul(tuple(c[f] for c in ch[0]), rest_q))
+          for f in range(frames)]
+    ts = [tuple(rest_t[i] + ch[1][i][f] for i in range(3))
+          for f in range(frames)]
+    ss = [tuple(c[f] for c in ch[2]) for f in range(frames)]
+    flags = 0
+    if any(q != qs[0] for q in qs):
+        flags |= EACH_ROTATION
+    else:
+        qs = qs[:1]
+    if not _still(ts):
+        flags |= EACH_OFFSET
+    else:
+        ts = ts[:1]
+    if all(v == 1.0 for s in ss for v in s):
+        flags |= SCALE_ONE
+        ss = []
+    elif not _still(ss):
+        flags |= EACH_SCALE
+    else:
+        ss = ss[:1]
+    out = bytearray(struct.pack('<I', flags))
+    for q in qs:
+        out += struct.pack('<4h', *q)
+    for v in ts + ss:
+        out += struct.pack('<3f', *v)
+    return bytes(out)
+
+
 def layer_blob(skel, m):
     """A motion layer: its frames, a byte a bone (0 not moved, 1 moved,
-    2 moved with a scale), then each moved bone's frames."""
+    2 moved with a scale), then each moved bone's track."""
     kinds, body = [], bytearray()
     for b, (_, _, rest_q, rest_t) in enumerate(skel):
         ch = m['bones'].get(b)
@@ -180,17 +232,13 @@ def layer_blob(skel, m):
             continue
         unit = all(abs(c[0] - 1.0) < 1e-6 for c in ch[2])
         kinds.append(1 if unit else 2)
-        for f in range(m['frames']):
-            q = xidat.quat_mul(tuple(c[f] for c in ch[0]), rest_q)
-            t = tuple(rest_t[i] + ch[1][i][f] for i in range(3))
-            s = tuple(c[f] for c in ch[2])
-            body += struct.pack('<10f', *q, *t, *s)
+        body += track_blob(ch, m['frames'], rest_q, rest_t)
     kb = bytes(kinds) + bytes(-len(kinds) % 4)
     return struct.pack('<I', m['frames']) + kb + body
 
 
 def race_head(skel, motions):
-    out = bytearray(b'XR3R0002')
+    out = bytearray(RACE_MAGIC)
     out += struct.pack('<3I', len(skel), motions, len(LAYERS))
     out += struct.pack(f'<{len(skel)}I', *(p for p, _, _, _ in skel))
     for _, _, q, t in skel:

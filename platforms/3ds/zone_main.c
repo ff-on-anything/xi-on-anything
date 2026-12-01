@@ -42,6 +42,7 @@
 #include "gear.h"
 #include "homepoint.h"
 #include "net/session.h"
+#include "ui.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
 #define DISPLAY_TRANSFER_FLAGS                                 \
@@ -65,6 +66,11 @@
  */
 u32 __ctru_heap_size = 20u << 20;
 u32 __ctru_linear_heap_size = 40u << 20;
+
+static unsigned long heap_free_kb(void)
+{
+	return (unsigned long)((__ctru_heap_size - mallinfo().uordblks) >> 10);
+}
 
 struct pack_head {
 	char magic[8];
@@ -1141,6 +1147,8 @@ static void map_on(int on)
 	}
 	if (on == g_map)
 		return;
+	if (on)
+		ui_show(0);
 	g_map = on;
 	if (g_map)
 		C3D_RenderTargetSetOutput(g_map_target, GFX_BOTTOM, GFX_LEFT,
@@ -1160,7 +1168,9 @@ static int g_tab, g_last_tab, g_main;
 
 static void on_tab(int tab)
 {
-	consoleSelect(g_tab == tab && !g_main && !g_map ? g_text : &g_hidden);
+	consoleSelect(g_tab == tab && !g_main && !g_map && !ui_shown() ?
+			      g_text :
+			      &g_hidden);
 }
 
 static void set_tab(int tab);
@@ -1181,6 +1191,9 @@ static struct xi_login g_login;
 static struct xi_huffman g_huffman;
 static u32 g_player[XI_ENTITIES]; /* the id each entity was drawn as */
 static u32 g_logged[XI_ENTITIES]; /* the id each entity was logged as */
+/* the model each was drawn with, and whether its not being drawn is logged */
+static u16 g_model_was[XI_ENTITIES];
+static u8 g_unmade[XI_ENTITIES];
 static FILE *g_log;
 
 /* a line in sdmc:/3ds/xinet/zone_log.txt, which is kept short */
@@ -1510,9 +1523,7 @@ static void zone_pack(u16 zone)
 			zone, g_head->ncell, (unsigned long)(g_geo_bytes >> 10),
 			(unsigned long)(g_head->geo_bytes >> 10),
 			(unsigned long)(linearSpaceFree() / 1024),
-			(unsigned long)((__ctru_heap_size -
-					 mallinfo().uordblks) >>
-					10));
+			heap_free_kb());
 	} else {
 		log_line("zone %u: no pack (%s)\n", zone,
 			 f ? "not read" : "not on the card");
@@ -1573,6 +1584,79 @@ static const char *name_in(const struct names *t, u16 id)
 	return "?";
 }
 
+/*
+ * What each piece of gear fits (tools/items3ds.py's equip.bin, "XE3E0001",
+ * by number): the slots (bit n slot n), races (bit n race n, 0 any),
+ * level and jobs (bit n job n)
+ */
+#define GEAR_ROW 12
+static u8 *g_gear_bin;
+static u32 g_ngear;
+
+static void load_gear(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	long size;
+
+	if (!f)
+		return;
+	fseek(f, 0, SEEK_END);
+	size = ftell(f);
+	rewind(f);
+	g_gear_bin = size >= 12 ? malloc(size) : NULL;
+	if (g_gear_bin && (fread(g_gear_bin, 1, size, f) != (size_t)size ||
+			   memcmp(g_gear_bin, "XE3E0001", 8))) {
+		free(g_gear_bin);
+		g_gear_bin = NULL;
+	}
+	fclose(f);
+	if (g_gear_bin)
+		memcpy(&g_ngear, g_gear_bin + 8, 4);
+	if (g_gear_bin && 12 + (long)g_ngear * GEAR_ROW > size)
+		g_ngear = 0;
+}
+
+/* the slots an item fits, 0 for one that is not gear */
+static u16 gear_slots(u16 id, u16 *races, u16 *level, u32 *jobs)
+{
+	u32 lo = 0, hi = g_ngear;
+
+	while (g_gear_bin && lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		const u8 *r = g_gear_bin + 12 + GEAR_ROW * mid;
+		u16 number, slots;
+
+		memcpy(&number, r, 2);
+		if (number == id) {
+			memcpy(&slots, r + 2, 2);
+			memcpy(races, r + 4, 2);
+			memcpy(level, r + 6, 2);
+			memcpy(jobs, r + 8, 4);
+			return slots;
+		}
+		if (number < id)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return 0;
+}
+
+/* whether we can wear the item in the equipment slot, as we are */
+static int we_can_wear(u16 id, int slot)
+{
+	const struct xi_stats *s = &g_zone.stats;
+	u8 race = g_zone.self_index < XI_ENTITIES ?
+			  g_zone.entity[g_zone.self_index].race :
+			  0;
+	u16 races, level;
+	u32 jobs;
+	u16 slots = gear_slots(id, &races, &level, &jobs);
+
+	return (slots >> slot & 1) && (jobs >> s->job & 1) &&
+	       level <= s->level && (!races || (races >> race & 1));
+}
+
 static const char *item_name(u16 id)
 {
 	return name_in(&g_item_names, id);
@@ -1586,6 +1670,30 @@ static const char *item_name(u16 id)
 #define LOG_ROW 5
 static char g_done[DONE_LINES][41];
 static u32 g_ndone, g_actions_seen;
+
+/*
+ * Each log's lines whole, for the pages that wrap them to their width
+ * (ui.pak): the Main tab's log, then the Chat, Party and LS tabs'
+ */
+#define HIST 40
+#define LOG_COLOUR 0xE8E8F0FFu
+static struct {
+	char text[160];
+	u32 colour;
+} g_hist[4][HIST];
+static u32 g_nhist[4];
+static int g_tab_dirty; /* a tab's page to be made again */
+static u32 g_bags_shown; /* the bag changes the Items page shows */
+
+static void hist_add(int which, const char *line, u32 colour)
+{
+	u32 k = g_nhist[which]++ % HIST;
+
+	snprintf(g_hist[which][k].text, sizeof(g_hist[which][k].text), "%s",
+		 line);
+	g_hist[which][k].colour = colour;
+	g_tab_dirty = 1;
+}
 static u32 g_foe; /* the last we hit or were hit by */
 
 static const char *name_of(u32 id)
@@ -1603,6 +1711,7 @@ static const char *name_of(u32 id)
 
 static void show_done(void)
 {
+	g_tab_dirty = 1;
 	on_tab(TAB_MAIN);
 	for (u32 k = 0; k < DONE_LINES; ++k) {
 		u32 n = g_ndone > DONE_LINES ? g_ndone - DONE_LINES + k : k;
@@ -1621,13 +1730,22 @@ static void say_done(const char *line)
 	show_done();
 }
 
-/* a line longer than the screen is wide, on as many as it takes */
-static void say_long(const char *line)
+/*
+ * A line on the Main tab's log: on the console on as many lines of its
+ * 40 columns as it takes, and whole for its page
+ */
+static void say_coloured(const char *line, u32 colour)
 {
 	size_t n = strlen(line);
 
+	hist_add(0, line, colour);
 	for (size_t at = 0; at < n; at += 40)
 		say_done(line + at);
+}
+
+static void say_long(const char *line)
+{
+	say_coloured(line, LOG_COLOUR);
 }
 
 /* monsters this near can be targeted */
@@ -1713,6 +1831,138 @@ static void fight(int on)
 static void show_menu(void);
 
 /*
+ * A list's cursor moved by the D-pad, from the last row to the first
+ * and back, or a page by L and R, with its top row kept so that the
+ * cursor shows
+ */
+static void list_move(u32 down, int n, int rows, int *at, int *top)
+{
+	if (n <= 0) {
+		*at = *top = 0;
+		return;
+	}
+	if (down & KEY_DUP)
+		*at = *at > 0 ? *at - 1 : n - 1;
+	if (down & KEY_DDOWN)
+		*at = *at + 1 < n ? *at + 1 : 0;
+	/* L and R a page up and down, stopping at the ends */
+	if (down & KEY_L)
+		*at = *at > rows ? *at - rows : 0;
+	if (down & KEY_R)
+		*at = *at + rows < n ? *at + rows : n - 1;
+	if (*at >= n)
+		*at = n - 1;
+	if (*at < *top)
+		*top = *at;
+	if (*at >= *top + rows)
+		*top = *at - rows + 1;
+}
+
+/*
+ * A list on the bottom screen in the game's art (ui.c), with ui.pak: a
+ * title and a word in its corner, a window of PAGE_ROWS rows with the
+ * cursor's lit and the hand on it, a bar where more rows are than show,
+ * and a line of what the buttons do. Each row is a left and a right text.
+ */
+#define PAGE_ROWS 8
+#define ROW_H 22
+#define LIST_X 8
+#define LIST_Y 30
+#define LIST_W 304
+#define TEXT_X (LIST_X + 30)
+#define LIT 0xFFD87038u
+#define BACKDROP 0x18203CFFu
+static int g_ui;
+
+struct row {
+	char left[64], right[32];
+	u32 colour;
+};
+
+typedef void (*row_of)(int k, struct row *r);
+
+/* the game's windows are mostly clear over the world: a backdrop here */
+static void backdrop(const char *title, const char *corner)
+{
+	ui_screen(UI_BOTTOM);
+	ui_clear();
+	ui_fill(0, 0, UI_W, UI_H, BACKDROP);
+	ui_frame(0, 0, UI_W, UI_H, 1.0f, 0);
+	ui_print(12, 8, title, UI_GOLD);
+	if (corner && corner[0])
+		ui_print(UI_W - 12 - ui_print_width(corner), 8, corner,
+			 UI_WHITE);
+}
+
+/* s, cut short with ".." to fit w pixels */
+static void fit(char *s, size_t size, float w)
+{
+	size_t n = strlen(s);
+
+	if (ui_print_width(s) <= w)
+		return;
+	while (n > 0) {
+		s[--n] = 0;
+		if (n + 3 > size)
+			continue;
+		memcpy(s + n, "..", 3);
+		if (ui_print_width(s) <= w)
+			return;
+		s[n] = 0;
+	}
+}
+
+static void page_list(const char *title, const char *corner, int n, int at,
+		      int top, row_of row, const char *empty, const char *keys)
+{
+	float bar_h = PAGE_ROWS * ROW_H - 4;
+
+	backdrop(title, corner);
+	ui_frame(LIST_X, LIST_Y, LIST_W, PAGE_ROWS * ROW_H + 8, 1.0f, 1);
+	if (!n)
+		ui_print(TEXT_X, LIST_Y + 7, empty, UI_GREY);
+	for (int r = 0; r < PAGE_ROWS && top + r < n; ++r) {
+		int k = top + r;
+		float y = LIST_Y + 4 + r * ROW_H, rw;
+		struct row w = { "", "", UI_WHITE };
+		u32 c;
+
+		row(k, &w);
+		c = k == at ? UI_GOLD : w.colour;
+		fit(w.right, sizeof(w.right), LIST_W / 2);
+		rw = ui_print_width(w.right);
+		fit(w.left, sizeof(w.left), LIST_X + LIST_W - 24 - rw - TEXT_X);
+		if (k == at)
+			ui_fill(LIST_X + 4, y, LIST_X + LIST_W - 14, y + ROW_H,
+				LIT);
+		ui_print(TEXT_X, y + 3, w.left, c);
+		ui_print(LIST_X + LIST_W - 18 - rw, y + 3, w.right, c);
+		if (k == at)
+			ui_hand(TEXT_X - 4, y, ROW_H);
+	}
+	if (n > PAGE_ROWS) {
+		float x = LIST_X + LIST_W - 11, y = LIST_Y + 6;
+
+		ui_fill(x, y, x + 4, y + bar_h, 0x00000060u);
+		ui_fill(x, y + bar_h * top / n, x + 4,
+			y + bar_h * (top + PAGE_ROWS) / n, UI_GOLD);
+	}
+	ui_print(12, 218, keys, UI_GREY);
+	ui_show(1);
+}
+
+/* the row of page_list's under a touch, or -1 */
+static int page_row_at(int px, int py, int n, int top)
+{
+	int r = (py - (LIST_Y + 4)) / ROW_H;
+
+	if (px < LIST_X || px >= LIST_X + LIST_W || py < LIST_Y + 4 ||
+	    r >= PAGE_ROWS || top + r >= n)
+		return -1;
+	return top + r;
+}
+
+/*
  * A home point crystal's menu (HP_EVENT), on rows 21 to 28: setting our
  * home point, or going to another we have been to. Its numbers: 1 when
  * travel is on, then four words of bits, the home points we have been
@@ -1725,14 +1975,53 @@ static int g_hp_at, g_hp_top, g_hp_n;
 static u8 g_hp_list[128];
 static u32 g_events_seen;
 
+static const char *const g_hp_first[] = { "Set as home point", "Travel",
+					  "Leave" };
+
+static void hp_row(int k, struct row *r)
+{
+	const struct xi_event *ev = &g_zone.event;
+	int from = ev->num[7] & 0xffff, rhapsody = !!(ev->num[7] & 0x20000);
+
+	if (g_hp_page == 1) {
+		snprintf(r->left, sizeof(r->left), "%s", g_hp_first[k]);
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "%s", hp_name(g_hp_list[k]));
+	snprintf(r->right, sizeof(r->right), "%u gil",
+		 hp_cost(from, g_hp_list[k], rhapsody));
+}
+
+/* a page of ours closed: the tab's text back, if no other page shows */
+static void page_closed(void)
+{
+	if (ui_shown() && !g_main && !g_menu && !g_hp_page)
+		set_tab(g_tab);
+}
+
 static void show_hp(void)
 {
+	const struct xi_event *ev = &g_zone.event;
+	const char *const *first = g_hp_first;
+	int from = ev->num[7] & 0xffff, rhapsody = !!(ev->num[7] & 0x20000);
+	char gil[24];
+
+	if (g_ui && g_hp_page) {
+		snprintf(gil, sizeof(gil), "%ld gil", (long)ev->num[5]);
+		page_list(g_hp_page == 1 ? "Home Point" : "Travel",
+			  g_hp_page == 2 ? gil : "",
+			  g_hp_page == 1 ? 3 : g_hp_n, g_hp_at, g_hp_top,
+			  hp_row, "Nowhere else yet.",
+			  g_hp_page == 1 ? "A: choose  B: leave" :
+					   "A: go  B: back");
+		return;
+	}
+	if (g_ui) {
+		page_closed();
+		return;
+	}
 	if (g_hp_page && g_tab != TAB_MAIN)
 		set_tab(TAB_MAIN);
-	const struct xi_event *ev = &g_zone.event;
-	static const char *const first[] = { "Set as home point", "Travel",
-					     "Leave" };
-	int from = ev->num[7] & 0xffff, rhapsody = !!(ev->num[7] & 0x20000);
 
 	on_tab(TAB_MAIN);
 	printf("\x1b[20;0H");
@@ -1770,14 +2059,10 @@ static void hp_pad(u32 down)
 	const struct xi_event *ev = &g_zone.event;
 	int n = g_hp_page == 1 ? 3 : g_hp_n;
 
-	if (down & KEY_DUP && g_hp_at > 0)
-		--g_hp_at;
-	if (down & KEY_DDOWN && g_hp_at + 1 < n)
-		++g_hp_at;
-	if (g_hp_at < g_hp_top)
-		g_hp_top = g_hp_at;
-	if (g_hp_at >= g_hp_top + HP_ROWS)
-		g_hp_top = g_hp_at - HP_ROWS + 1;
+	/* as main_pad: made again only for a button */
+	if (!down)
+		return;
+	list_move(down, n, g_ui ? PAGE_ROWS : HP_ROWS, &g_hp_at, &g_hp_top);
 	if (down & KEY_A && g_hp_page == 1) {
 		if (g_hp_at == 0) {
 			hp_reply(1);
@@ -1840,7 +2125,7 @@ static void events(void)
 	}
 	xi_zone_event_reply(&g_zone, 0, 0);
 	snprintf(line, sizeof(line), "event %u: not done here", ev->id);
-	say_done(line);
+	say_long(line);
 }
 
 /*
@@ -1857,6 +2142,7 @@ static void show_log(int which)
 {
 	u32 n = g_logs[which].n;
 
+	g_tab_dirty = 1;
 	on_tab(TAB_CHAT + which);
 	for (u32 r = 0; r < CHAT_ROWS; ++r) {
 		u32 k = n > CHAT_ROWS ? n - CHAT_ROWS + r : r;
@@ -1867,25 +2153,40 @@ static void show_log(int which)
 	on_tab(TAB_DEBUG);
 }
 
-static void add_log(int which, const char *line)
+static void add_log(int which, const char *line, u32 colour)
 {
 	size_t len = strlen(line);
 
+	hist_add(1 + which, line, colour);
 	for (size_t at = 0; at < len; at += 40)
 		snprintf(g_logs[which].line[g_logs[which].n++ % CHAT_ROWS],
 			 sizeof(g_logs[which].line[0]), "%.40s", line + at);
 	show_log(which);
 }
 
+/* the game's colours of chat by its kind: say, shout, tell... */
+static u32 chat_colour(u8 kind)
+{
+	return kind == 1  ? 0xFFA868FFu :
+	       kind == 3  ? 0xFF98D8FFu :
+	       kind == 4  ? 0x78E0FFFFu :
+	       kind == 5  ? 0x98FF98FFu :
+	       kind == 27 ? 0x98FFC8FFu :
+	       kind == 26 ? 0xFFD848FFu :
+			    UI_WHITE;
+}
+
 /* a line said, on the Main tab's log and the chat tabs it belongs to */
 static void chat_line(u8 kind, const char *line)
 {
-	say_long(line);
-	add_log(0, line);
+	u32 c = chat_colour(kind);
+
+	say_coloured(line, c);
+	add_log(0, line, c);
 	if (kind == 4)
-		add_log(1, line);
+		add_log(1, line, c);
 	if (kind == 5 || kind == 27)
-		add_log(2, line);
+		add_log(2, line, c);
 }
 
 /* the lines of chat come, with who said them and how */
@@ -1953,7 +2254,8 @@ static void battle(void)
 
 		/*
 		 * a melee round (1) or a monster's skill (11); a spell begun
-		 * (8, "starts casting" 327, else stopped) and finished (4)
+		 * (8, "starts casting" 3 on itself or 327 on another, else
+		 * stopped) and finished (4)
 		 */
 		if (a->category == 1)
 			played = gear_play(a->actor,
@@ -1961,7 +2263,8 @@ static void battle(void)
 		else if (a->category == 11)
 			played = gear_play(a->actor, GEAR_ATTACK3);
 		else if (a->category == 8)
-			played = casting(a->actor, a->message == 327);
+			played = casting(a->actor,
+					 a->message == 3 || a->message == 327);
 		else if (a->category == 4 && casting(a->actor, 0) >= 0)
 			played = gear_play(a->actor, GEAR_CAST_END);
 		if (hit && a->target)
@@ -2017,6 +2320,7 @@ static void show_health(void)
 {
 	const struct xi_entity *foe = NULL;
 
+	g_tab_dirty = 1;
 	on_tab(TAB_MAIN);
 	if (we_are_dead())
 		printf("\x1b[2;0Hyou are dead: A, A returns home\x1b[K\n");
@@ -2142,8 +2446,13 @@ static void net_frame(float dt)
 			++g_modelled;
 
 		if (!here) {
-			if (g_player[i])
+			if (g_player[i]) {
 				gear_remove(g_player[i]);
+				log_line(
+					"%u: gone: seen %u hide %u kind %u model %u, %lu KB heap free\n",
+					i, e->seen, e->hidden, e->kind,
+					e->model, heap_free_kb());
+			}
 			g_player[i] = 0;
 			g_shown_ok[i] = 0;
 			g_still[i] = STILL;
@@ -2194,6 +2503,21 @@ static void net_frame(float dt)
 			log_line("%u: %s, %lu KB linear free\n", i,
 				 ok ? "drawn" : "not made",
 				 (unsigned long)(linearSpaceFree() / 1024));
+		/* one drawn before and not now, or its model changed: once */
+		if (!log && g_player[i] == e->id &&
+		    (!ok || e->model != g_model_was[i]) && !g_unmade[i]) {
+			g_unmade[i] = 1;
+			log_line(
+				"%u: %s: kind %u model %u (was %u) motion %d, %lu KB heap, %lu KB linear free\n",
+				i, ok ? "model changed" : "not drawn now",
+				e->kind, e->model, g_model_was[i], motion,
+				heap_free_kb(),
+				(unsigned long)(linearSpaceFree() / 1024));
+		}
+		if (log || ok)
+			g_model_was[i] = e->model;
+		if (log)
+			g_unmade[i] = 0;
 		/* dying, drawing the weapon to fight, sheathing it after */
 		if (ok && g_player[i] == e->id && status != g_status[i]) {
 			if (dead && g_status[i] != 2 && g_status[i] != 3)
@@ -2308,12 +2632,65 @@ static void say_line(void)
 
 /*
  * The main menu (X, the game's Main Menu), over the whole bottom screen:
- * our status, the inventory, what we wear. While it shows, the other
- * text goes to the console no screen shows, as for the map.
+ * its first page, then our status, the inventory, what we wear. While it
+ * shows, the other text goes to the console no screen shows, as for the
+ * map. Each page keeps where its cursor was.
  */
-enum { MAIN_SHUT, MAIN_TOP, MAIN_STATUS, MAIN_ITEMS, MAIN_WORN };
+enum {
+	MAIN_SHUT,
+	MAIN_TOP,
+	MAIN_STATUS,
+	MAIN_ITEMS,
+	MAIN_WORN,
+	MAIN_PICK, /* what to wear in a slot */
+	MAINS
+};
 #define MAIN_ROWS 24
 static int g_main_at, g_main_top;
+static int g_page_at[MAINS], g_page_top[MAINS];
+
+/*
+ * With ui.pak the first page is our own, in the game's art (ui.c): a
+ * button for each page it opens, two to a row, for the D-pad or a touch.
+ * Without it, a list of text.
+ */
+enum {
+	CMD_STATUS,
+	CMD_EQUIPMENT,
+	CMD_ITEMS,
+	CMD_MAGIC,
+	CMD_ABILITIES,
+	CMD_PARTY,
+	CMD_LINKSHELL,
+	CMD_MAP,
+	CMDS
+};
+static const char *const g_cmd_name[CMDS] = {
+	"Status",    "Equipment", "Items",     "Magic",
+	"Abilities", "Party",	  "Linkshell", "Map",
+};
+#define CMD_COLS 2
+#define CMD_X 10
+#define CMD_Y 34
+#define CMD_W 146
+#define CMD_H 40
+#define CMD_STEP_X 154
+#define CMD_STEP_Y 46
+static int g_cmd;
+static void open_list(int magic);
+
+static void page_enter(int page)
+{
+	g_main = page;
+	g_main_at = g_page_at[page];
+	g_main_top = g_page_top[page];
+}
+
+static void page_leave(void)
+{
+	g_page_at[g_main] = g_main_at;
+	g_page_top[g_main] = g_main_top;
+}
 
 static const char *const g_jobs[] = {
 	"",    "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD",
@@ -2384,14 +2761,13 @@ static void main_items(void)
 	}
 }
 
+static const char *const g_slot_name[16] = {
+	"Main", "Sub",	"Range", "Ammo", "Head", "Body", "Hands", "Legs",
+	"Feet", "Neck", "Waist", "Ear",	 "Ear",	 "Ring", "Ring",  "Back",
+};
+
 static void main_worn(void)
 {
-	static const char *const slot[16] = {
-		"Main",	 "Sub",	 "Range", "Ammo", "Head",  "Body",
-		"Hands", "Legs", "Feet",  "Neck", "Waist", "Ear",
-		"Ear",	 "Ring", "Ring",  "Back",
-	};
-
 	printf("Equipment\n\n");
 	for (int k = 0; k < 16; ++k) {
 		const struct xi_worn *w = &g_zone.worn[k];
@@ -2400,15 +2776,349 @@ static void main_worn(void)
 				&g_zone.bag[w->bag][w->slot] :
 				NULL;
 
-		printf("%-6s %.32s\n", slot[k],
+		printf("%-6s %.32s\n", g_slot_name[k],
 		       it && it->id ? item_name(it->id) : "-");
 	}
+}
+
+static void cmd_place(int i, int *x, int *y)
+{
+	*x = CMD_X + (i % CMD_COLS) * CMD_STEP_X;
+	*y = CMD_Y + (i / CMD_COLS) * CMD_STEP_Y;
+}
+
+/* our jobs and levels ("WAR75/NIN37"), or "" before the server says */
+static void jobs_text(char *out, size_t size)
+{
+	const struct xi_stats *s = &g_zone.stats;
+
+	out[0] = 0;
+	if (s->level)
+		snprintf(out, size, "%s%u/%s%u", job_name(s->job), s->level,
+			 job_name(s->sub_job), s->sub_level);
+}
+
+/* the first page with ui.pak: our job and level over the buttons */
+static void show_cmds(void)
+{
+	char jobs[32];
+
+	jobs_text(jobs, sizeof(jobs));
+	backdrop("Main Menu", jobs);
+	for (int i = 0; i < CMDS; ++i) {
+		int x, y;
+
+		cmd_place(i, &x, &y);
+		ui_frame(x, y, CMD_W, CMD_H, 1.0f, i == g_cmd);
+		if (i == g_cmd)
+			ui_fill(x + 3, y + 3, x + CMD_W - 3, y + CMD_H - 3,
+				LIT);
+		ui_print(x + 36, y + 12, g_cmd_name[i],
+			 i == g_cmd ? UI_GOLD : UI_WHITE);
+		if (i == g_cmd)
+			ui_hand(x + 32, y, CMD_H);
+	}
+	ui_print(12, 218, "A: open  B: close  or touch one", UI_GREY);
+	ui_show(1);
+}
+
+/* our HP: the server's, else from its percent of the most */
+static long our_hp(void)
+{
+	return g_zone.hp ? (long)g_zone.hp :
+			   (long)g_zone.stats.hp_max * g_zone.hpp / 100;
+}
+
+#define HP_COLOUR 0xE8705AFFu
+#define MP_COLOUR 0x70D068FFu
+#define TP_COLOUR 0x78B0F0FFu
+#define TP_MOST 3000
+
+/* a gauge w wide at x, y, part of it full */
+static void gauge(float x, float y, float w, float h, long part, long most,
+		  u32 colour)
+{
+	float full = most > 0 ? w * (part > most ? most : part) / most : 0;
+
+	ui_fill(x, y, x + w, y + h, 0x00000080u);
+	if (full > 0)
+		ui_fill(x, y, x + full, y + h, colour);
+}
+
+/* a label and its value at the right of a column, x to x + w */
+static void labelled(float x, float y, float w, const char *label,
+		     const char *value)
+{
+	ui_print(x, y, label, UI_GREY);
+	ui_print(x + w - ui_print_width(value), y, value, UI_WHITE);
+}
+
+static void page_status(void)
+{
+	static const char *const stat[7] = { "STR", "DEX", "VIT", "AGI",
+					     "INT", "MND", "CHR" };
+	const struct xi_stats *s = &g_zone.stats;
+	char jobs[32], v[32];
+
+	jobs_text(jobs, sizeof(jobs));
+	backdrop("Status", jobs);
+	ui_frame(LIST_X, LIST_Y, LIST_W, 184, 1.0f, 1);
+	snprintf(v, sizeof(v), "%ld/%ld", our_hp(), (long)s->hp_max);
+	labelled(20, 40, 132, "HP", v);
+	gauge(20, 58, 132, 4, our_hp(), s->hp_max, HP_COLOUR);
+	snprintf(v, sizeof(v), "%ld/%ld", (long)g_zone.mp, (long)s->mp_max);
+	labelled(20, 66, 132, "MP", v);
+	gauge(20, 84, 132, 4, (long)g_zone.mp, s->mp_max, MP_COLOUR);
+	snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.tp);
+	labelled(20, 92, 132, "TP", v);
+	gauge(20, 110, 132, 4, (long)g_zone.tp, TP_MOST, TP_COLOUR);
+	snprintf(v, sizeof(v), "%d", s->attack);
+	labelled(20, 126, 132, "Attack", v);
+	snprintf(v, sizeof(v), "%d", s->defence);
+	labelled(20, 148, 132, "Defence", v);
+	snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.bag[0][0].count);
+	labelled(20, 170, 132, "Gil", v);
+	for (int i = 0; i < 7; ++i) {
+		snprintf(v, sizeof(v), s->bonus[i] ? "%u%+d" : "%u", s->base[i],
+			 s->bonus[i]);
+		labelled(172, 40 + 22 * i, 128, stat[i], v);
+	}
+	ui_print(12, 218, "B: back  X: close", UI_GREY);
+	ui_show(1);
+}
+
+#define WORN_COLOUR 0xA0D8FFFFu
+
+static void item_row(int k, struct row *r)
+{
+	u8 slots[XI_BAG_SLOTS];
+	const struct xi_item *it;
+
+	inventory(slots);
+	it = &g_zone.bag[0][slots[k]];
+	snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+	if (it->count > 1)
+		snprintf(r->right, sizeof(r->right), "x%lu",
+			 (unsigned long)it->count);
+	if (worn_slot(0, slots[k]))
+		r->colour = WORN_COLOUR;
+}
+
+static void worn_row(int k, struct row *r)
+{
+	const struct xi_worn *w = &g_zone.worn[k];
+	const struct xi_item *it = w->slot && w->bag < XI_BAGS &&
+						   w->slot < XI_BAG_SLOTS ?
+					   &g_zone.bag[w->bag][w->slot] :
+					   NULL;
+
+	snprintf(r->left, sizeof(r->left), "%s",
+		 it && it->id ? item_name(it->id) : "-");
+	snprintf(r->right, sizeof(r->right), "%s", g_slot_name[k]);
+	if (!it || !it->id)
+		r->colour = UI_GREY;
+}
+
+static void page_items(void)
+{
+	u8 slots[XI_BAG_SLOTS];
+	int n = inventory(slots);
+	char count[16];
+
+	snprintf(count, sizeof(count), "%d/%d", n,
+		 g_zone.bag_size[0] ? g_zone.bag_size[0] - 1 : 80);
+	page_list("Items", count, n, g_main_at, g_main_top, item_row,
+		  "No items.", "A: use or wear  Y: on target  B: back");
+}
+
+static void page_worn(void)
+{
+	page_list("Equipment", "", 16, g_main_at, g_main_top, worn_row, "",
+		  "A: change  B: back  X: close");
+}
+
+/*
+ * The pieces we could wear in an equipment slot (Equipment's A): first
+ * taking off what is there, then the gear in the inventory and the
+ * wardrobes that the slot, our main job, level and race allow
+ */
+#define PICKS (5 * XI_BAG_SLOTS + 1)
+#define PICK_REMOVE 0xff
+static const u8 g_gear_bags[] = { 0, 8, 10, 11, 12 };
+static struct {
+	u8 bag, slot;
+} g_pick[PICKS];
+static int g_npick, g_pick_slot;
+
+/* the equipment slot an item in a bag is worn in, or -1 */
+static int worn_in(int bag, int slot)
+{
+	for (int k = 0; k < 16; ++k)
+		if (g_zone.worn[k].slot && g_zone.worn[k].bag == bag &&
+		    g_zone.worn[k].slot == slot)
+			return k;
+	return -1;
+}
+
+static void list_picks(void)
+{
+	g_npick = 0;
+	g_pick[g_npick].bag = PICK_REMOVE;
+	g_pick[g_npick++].slot = 0;
+	for (u32 b = 0; b < ARRAY_SIZE(g_gear_bags); ++b)
+		for (int i = 1; i < XI_BAG_SLOTS && g_npick < PICKS; ++i) {
+			u8 bag = g_gear_bags[b];
+
+			if (!g_zone.bag[bag][i].id ||
+			    !we_can_wear(g_zone.bag[bag][i].id, g_pick_slot))
+				continue;
+			g_pick[g_npick].bag = bag;
+			g_pick[g_npick++].slot = (u8)i;
+		}
+}
+
+/* what the picks were made of, to the log */
+static void log_picks(void)
+{
+	const struct xi_stats *s = &g_zone.stats;
+	int logged = 0;
+	u8 race = g_zone.self_index < XI_ENTITIES ?
+			  g_zone.entity[g_zone.self_index].race :
+			  0;
+
+	log_line(
+		"picks for slot %d: job %u level %u race %u, %lu gear, %d picks\n",
+		g_pick_slot, s->job, s->level, race, (unsigned long)g_ngear,
+		g_npick - 1);
+	for (u32 b = 0; b < ARRAY_SIZE(g_gear_bags); ++b)
+		for (int i = 1; i < XI_BAG_SLOTS && logged < 24; ++i) {
+			u16 id = g_zone.bag[g_gear_bags[b]][i].id, races = 0;
+			u16 level = 0, slots;
+			u32 jobs = 0;
+
+			if (!id)
+				continue;
+			slots = gear_slots(id, &races, &level, &jobs);
+			log_line(
+				"  %u/%d: %u slots %x races %x level %u jobs %lx\n",
+				g_gear_bags[b], i, id, slots, races, level,
+				(unsigned long)jobs);
+			++logged;
+		}
+}
+
+static void pick_row(int k, struct row *r)
+{
+	int at;
+
+	if (g_pick[k].bag == PICK_REMOVE) {
+		snprintf(r->left, sizeof(r->left), "Remove");
+		r->colour = UI_GREY;
+		return;
+	}
+	at = worn_in(g_pick[k].bag, g_pick[k].slot);
+	snprintf(r->left, sizeof(r->left), "%s",
+		 item_name(g_zone.bag[g_pick[k].bag][g_pick[k].slot].id));
+	if (at == g_pick_slot) {
+		snprintf(r->right, sizeof(r->right), "Now");
+	} else if (at >= 0) {
+		snprintf(r->right, sizeof(r->right), "%s", g_slot_name[at]);
+		r->colour = WORN_COLOUR;
+	} else if (g_pick[k].bag) {
+		snprintf(r->right, sizeof(r->right), "Wardrobe");
+	}
+}
+
+static void page_pick(void)
+{
+	const char *why = !g_ngear	      ? "No gear data (equip.bin)" :
+			  !g_zone.stats.level ? "Job and level not known yet" :
+						"Nothing else fits";
+
+	list_picks();
+	page_list(g_slot_name[g_pick_slot], g_npick > 1 ? "" : why, g_npick,
+		  g_main_at, g_main_top, pick_row, "",
+		  "A: wear  B: back  X: close");
+}
+
+/* the picks for the slot at the Equipment page's cursor, it on what is worn */
+static void pick_enter(void)
+{
+	const struct xi_worn *w;
+
+	page_leave();
+	g_pick_slot = g_main_at;
+	w = &g_zone.worn[g_pick_slot];
+	g_main = MAIN_PICK;
+	g_main_at = g_main_top = 0;
+	list_picks();
+	log_picks();
+	for (int k = 1; k < g_npick && w->slot; ++k)
+		if (g_pick[k].bag == w->bag && g_pick[k].slot == w->slot)
+			g_main_at = k;
+	list_move(0, g_npick, PAGE_ROWS, &g_main_at, &g_main_top);
+}
+
+/* the pick at the cursor worn, or what is there taken off, and back */
+static void pick_wear(void)
+{
+	if (g_main_at < g_npick) {
+		if (g_pick[g_main_at].bag == PICK_REMOVE)
+			xi_zone_equip(&g_zone, 0, 0, g_pick_slot);
+		else
+			xi_zone_equip(&g_zone, g_pick[g_main_at].bag,
+				      g_pick[g_main_at].slot, g_pick_slot);
+		log_line("equip %d from %u/%u\n", g_pick_slot,
+			 g_pick[g_main_at].bag, g_pick[g_main_at].slot);
+	}
+	page_enter(MAIN_WORN);
+}
+
+/*
+ * Gear from the Items page: taken off if worn, else worn in the first
+ * slot it fits, the empty one of a pair of ears or rings first. 0 when
+ * it is not gear we can wear.
+ */
+static int item_wear(int slot)
+{
+	u16 id = g_zone.bag[0][slot].id;
+	int at = worn_in(0, slot), to = -1;
+
+	if (at >= 0) {
+		xi_zone_equip(&g_zone, 0, 0, at);
+		return 1;
+	}
+	/* ears are slots 11 and 12, rings 13 and 14 */
+	for (int k = 0; k < 16; ++k)
+		if (we_can_wear(id, k) &&
+		    (to < 0 || ((k == 12 || k == 14) && k == to + 1 &&
+				g_zone.worn[to].slot && !g_zone.worn[k].slot)))
+			to = k;
+	if (to < 0)
+		return 0;
+	xi_zone_equip(&g_zone, 0, slot, to);
+	log_line("equip %d from 0/%d\n", to, slot);
+	return 1;
 }
 
 static void show_main(void)
 {
 	static const char *const top[] = { "Status", "Items", "Equipment" };
 
+	if (g_ui) {
+		if (g_main == MAIN_TOP)
+			show_cmds();
+		else if (g_main == MAIN_STATUS)
+			page_status();
+		else if (g_main == MAIN_ITEMS)
+			page_items();
+		else if (g_main == MAIN_WORN)
+			page_worn();
+		else
+			page_pick();
+		return;
+	}
+	ui_show(0);
 	consoleSelect(g_text);
 	consoleClear();
 	if (g_main == MAIN_TOP) {
@@ -2422,7 +3132,9 @@ static void show_main(void)
 	} else {
 		main_worn();
 	}
-	printf("\x1b[27;0HA: open  B: back  X: close");
+	printf(g_main == MAIN_ITEMS ?
+		       "\x1b[27;0HA: use  Y: on target  B: back  X: close" :
+		       "\x1b[27;0HA: open  B: back  X: close");
 	on_tab(TAB_DEBUG);
 }
 
@@ -2430,51 +3142,138 @@ static void open_main(void)
 {
 	if (g_tab == TAB_MAP)
 		set_tab(TAB_MAIN);
-	g_main = MAIN_TOP;
-	g_main_at = g_main_top = 0;
+	g_menu = 0;
+	page_enter(MAIN_TOP);
 	show_main();
 }
 
 static void shut_main(void)
 {
+	page_leave();
 	g_main = MAIN_SHUT;
 	set_tab(g_tab);
+}
+
+/* a button of the first page: its page, list or tab */
+static void cmd_open(void)
+{
+	if (g_cmd == CMD_STATUS || g_cmd == CMD_ITEMS ||
+	    g_cmd == CMD_EQUIPMENT) {
+		page_leave();
+		page_enter(g_cmd == CMD_STATUS ? MAIN_STATUS :
+			   g_cmd == CMD_ITEMS  ? MAIN_ITEMS :
+						 MAIN_WORN);
+	} else if (g_cmd == CMD_MAGIC || g_cmd == CMD_ABILITIES) {
+		shut_main();
+		open_list(g_cmd == CMD_MAGIC);
+	} else {
+		shut_main();
+		set_tab(g_cmd == CMD_PARTY     ? TAB_PARTY :
+			g_cmd == CMD_LINKSHELL ? TAB_LS :
+						 TAB_MAP);
+	}
+}
+
+/* the first page's D-pad: round its rows and across its columns */
+static void cmd_pad(u32 down)
+{
+	int col = g_cmd % CMD_COLS, row = g_cmd / CMD_COLS;
+	int rows = CMDS / CMD_COLS;
+
+	if (down & KEY_DUP)
+		row = (row + rows - 1) % rows;
+	if (down & KEY_DDOWN)
+		row = (row + 1) % rows;
+	if (down & KEY_DLEFT)
+		col = (col + CMD_COLS - 1) % CMD_COLS;
+	if (down & KEY_DRIGHT)
+		col = (col + 1) % CMD_COLS;
+	g_cmd = row * CMD_COLS + col;
+	if (down & KEY_A)
+		cmd_open();
+}
+
+/* a touch of the first page: the button under it, opened */
+static void cmd_touch(int px, int py)
+{
+	for (int i = 0; i < CMDS; ++i) {
+		int x, y;
+
+		cmd_place(i, &x, &y);
+		if (px >= x && px < x + CMD_W && py >= y && py < y + CMD_H) {
+			g_cmd = i;
+			cmd_open();
+			if (g_main)
+				show_main();
+			return;
+		}
+	}
+}
+
+/* the item at slot, on us, or with on_target on the target if there is one */
+static void item_use(int slot, int on_target)
+{
+	int us = !on_target || g_target < 0;
+	u32 who = us ? g_login.character : g_zone.entity[g_target].id;
+	u16 index = us ? g_zone.self_index : (u16)g_target;
+
+	xi_zone_item(&g_zone, who, index, 0, slot);
+	log_line("item %u on %08lx\n", g_zone.bag[0][slot].id, who);
 }
 
 static void main_pad(u32 down)
 {
 	u8 slots[XI_BAG_SLOTS];
-	int n = g_main == MAIN_TOP   ? 3 :
-		g_main == MAIN_ITEMS ? inventory(slots) :
-				       0;
+	int n;
 
-	if (down & KEY_X) {
+	/* it comes each frame: the page is made again only for a button */
+	if (!down)
+		return;
+	if (g_main == MAIN_PICK)
+		list_picks();
+	n = g_main == MAIN_TOP		? 3 :
+	    g_main == MAIN_ITEMS	? inventory(slots) :
+	    g_ui && g_main == MAIN_WORN ? 16 :
+	    g_main == MAIN_PICK		? g_npick :
+					  0;
+	if (down & KEY_X || (g_ui && g_main == MAIN_TOP && down & KEY_B)) {
 		shut_main();
 		return;
 	}
-	if (down & KEY_DUP && g_main_at > 0)
-		--g_main_at;
-	if (down & KEY_DDOWN && g_main_at + 1 < n)
-		++g_main_at;
-	if (g_main_at < g_main_top)
-		g_main_top = g_main_at;
-	if (g_main_at >= g_main_top + MAIN_ROWS)
-		g_main_top = g_main_at - MAIN_ROWS + 1;
+	if (g_ui && g_main == MAIN_TOP) {
+		cmd_pad(down);
+		if (g_main)
+			show_main();
+		return;
+	}
+	list_move(down, n, g_ui ? PAGE_ROWS : MAIN_ROWS, &g_main_at,
+		  &g_main_top);
 	if (down & KEY_A && g_main == MAIN_TOP) {
-		g_main = MAIN_STATUS + g_main_at;
-		g_main_at = g_main_top = 0;
+		int page = MAIN_STATUS + g_main_at;
+
+		page_leave();
+		page_enter(page);
+	} else if (down & KEY_A && g_main == MAIN_WORN && g_ui) {
+		pick_enter();
+	} else if (down & KEY_A && g_main == MAIN_PICK) {
+		pick_wear();
+	} else if (down & (KEY_A | KEY_Y) && g_main == MAIN_ITEMS &&
+		   g_main_at < n) {
+		/* gear is worn or taken off with A, anything else used */
+		if (!(down & KEY_A) || !item_wear(slots[g_main_at]))
+			item_use(slots[g_main_at], !!(down & KEY_Y));
+	} else if (down & KEY_B && g_main == MAIN_PICK) {
+		page_enter(MAIN_WORN);
 	} else if (down & KEY_B && g_main == MAIN_TOP) {
 		shut_main();
 		return;
 	} else if (down & KEY_B) {
-		g_main_at = g_main - MAIN_STATUS;
-		g_main_top = 0;
-		g_main = MAIN_TOP;
+		page_leave();
+		page_enter(MAIN_TOP);
 	}
 	show_main();
 }
 
-/* the command menu on rows 21 and 22, when it is open */
 /*
  * The command menu (A), on the Main tab's rows 20 to 27: what can be
  * done, then a list of the spells, job abilities or weapon skills we
@@ -2493,6 +3292,21 @@ enum {
 static int g_menu_list; /* 0 for the first page, else DO_MAGIC... */
 static int g_menu_at, g_menu_top, g_menu_n;
 static u16 g_menu_ids[1024];
+/* where each list's cursor was */
+static int g_list_at[DO_SKILL + 1], g_list_top[DO_SKILL + 1];
+
+static int known(int what, u16 *ids);
+
+/* a list of the first page's, its cursor where it was */
+static void list_enter(int what)
+{
+	g_menu_list = what;
+	g_menu_n = known(what, g_menu_ids);
+	g_menu_at = g_list_at[what];
+	g_menu_top = g_list_top[what];
+	list_move(0, g_menu_n, g_ui ? PAGE_ROWS : MENU_ROWS, &g_menu_at,
+		  &g_menu_top);
+}
 
 static int menu_top(u8 *what)
 {
@@ -2550,11 +3364,56 @@ static const char *known_name(int what, u16 id)
 					  what == DO_ABILITY ? 512 + id : id);
 }
 
+static void menu_row(int k, struct row *r)
+{
+	u8 top[5];
+
+	if (g_menu_list) {
+		snprintf(r->left, sizeof(r->left), "%s",
+			 known_name(g_menu_list, g_menu_ids[k]));
+		return;
+	}
+	menu_top(top);
+	snprintf(r->left, sizeof(r->left), "%s", do_name(top[k]));
+}
+
+/* the command menu as a page of ours: the target's name and HP above */
+static void page_menu(int n)
+{
+	static const char *const list_name[] = {
+		[DO_MAGIC] = "Magic",
+		[DO_ABILITY] = "Abilities",
+		[DO_SKILL] = "Weapon Skills",
+	};
+	const struct xi_entity *t = g_target >= 0 ? &g_zone.entity[g_target] :
+						    NULL;
+	char title[32], hp[16] = "";
+
+	if (g_menu_list)
+		snprintf(title, sizeof(title), "%s", list_name[g_menu_list]);
+	else
+		snprintf(title, sizeof(title), "%s",
+			 t ? (t->name[0] ? t->name : "Target") : "Commands");
+	if (t)
+		snprintf(hp, sizeof(hp), "HP %u%%", t->hpp);
+	page_list(title, hp, g_menu_list ? g_menu_n : n, g_menu_at, g_menu_top,
+		  menu_row, "None known.",
+		  g_menu_list ? "A: on target  Y: on you  B: back" :
+				"A: choose  B: back");
+}
+
 static void show_menu(void)
 {
 	u8 top[5];
 	int n = menu_top(top);
 
+	if (g_ui) {
+		if (g_menu)
+			page_menu(n);
+		else
+			page_closed();
+		return;
+	}
 	/* a menu shows over the map's place: the text back */
 	if (g_menu && g_tab != TAB_MAIN)
 		set_tab(TAB_MAIN);
@@ -2606,14 +3465,15 @@ static void menu_pad(u32 down)
 	u8 top[5];
 	int n = g_menu_list ? g_menu_n : menu_top(top);
 
-	if (down & KEY_DUP && g_menu_at > 0)
-		--g_menu_at;
-	if (down & KEY_DDOWN && g_menu_at + 1 < n)
-		++g_menu_at;
-	if (g_menu_at < g_menu_top)
-		g_menu_top = g_menu_at;
-	if (g_menu_at >= g_menu_top + MENU_ROWS)
-		g_menu_top = g_menu_at - MENU_ROWS + 1;
+	/* as main_pad: made again only for a button */
+	if (!down)
+		return;
+	list_move(down, n, g_ui ? PAGE_ROWS : MENU_ROWS, &g_menu_at,
+		  &g_menu_top);
+	if (g_menu_list) {
+		g_list_at[g_menu_list] = g_menu_at;
+		g_list_top[g_menu_list] = g_menu_top;
+	}
 	if (down & KEY_B) {
 		if (g_menu_list)
 			g_menu_at = g_menu_top = g_menu_list = 0;
@@ -2638,13 +3498,19 @@ static void menu_pad(u32 down)
 				    (u16)g_target, XI_TALK);
 			g_menu = 0;
 		} else {
-			g_menu_list = what;
-			g_menu_n = known(what, g_menu_ids);
-			g_menu_at = g_menu_top = 0;
+			list_enter(what);
 		}
 	}
 	show_menu();
 	show_health();
+}
+
+/* the command menu at once at the spells or the job abilities we know */
+static void open_list(int magic)
+{
+	g_menu = 1;
+	list_enter(magic ? DO_MAGIC : DO_ABILITY);
+	show_menu();
 }
 
 /* the tabs' names on the last row, the one showing lit, a rule above */
@@ -2661,12 +3527,160 @@ static void show_tabs(void)
 		       TAB_WIDTH, name[t]);
 }
 
+/*
+ * The Main, Chat, Party and LS tabs as pages of ours (ui.pak): the Main
+ * tab's two lines of how we are over its log, the others' log under
+ * their names, each log in a window with its newest lines at the foot,
+ * wrapped to its width, and the tabs' names along the foot of the
+ * screen, touched to change tab. The Debug tab stays text, the map its
+ * own.
+ */
+#define TABS_Y 216
+#define TAB_BUTTON_W (UI_W / TABS)
+#define LOG_ROW_H 17
+#define LOG_ROWS_MAX 16
+#define WRAP_ROWS 8
+
+static int tab_page(int tab)
+{
+	return tab == TAB_MAIN || (tab >= TAB_CHAT && tab <= TAB_LS);
+}
+
+/*
+ * The rows a line takes w pixels wide, broken at a space where one
+ * fits: where each starts and how long it is
+ */
+static int wrap(const char *s, float w, int *start, int *len, int max)
+{
+	int n = 0, at = 0;
+
+	while (s[at] && n < max) {
+		float x = 0.0f;
+		int k = 0, space = -1;
+
+		while (s[at + k] && x + ui_char_width(s[at + k]) <= w) {
+			if (s[at + k] == ' ')
+				space = k;
+			x += ui_char_width(s[at + k++]);
+		}
+		if (s[at + k] && space > 0)
+			k = space;
+		if (!k)
+			k = 1;
+		start[n] = at;
+		len[n++] = k;
+		at += k;
+		while (s[at] == ' ')
+			++at;
+	}
+	return n;
+}
+
+/* a log's newest lines, wrapped, filling rows from the foot up */
+static void draw_log(int which, float x, float y, float w, int rows)
+{
+	struct {
+		u32 line;
+		int start, len;
+	} row[LOG_ROWS_MAX];
+	int nrow = 0;
+
+	for (u32 back = 0; back < HIST && back < g_nhist[which] &&
+			   nrow < rows && nrow < LOG_ROWS_MAX;
+	     ++back) {
+		u32 k = (g_nhist[which] - 1 - back) % HIST;
+		int start[WRAP_ROWS], len[WRAP_ROWS];
+		int n = wrap(g_hist[which][k].text, w, start, len, WRAP_ROWS);
+
+		for (int i = n - 1; i >= 0 && nrow < rows; --i) {
+			row[nrow].line = k;
+			row[nrow].start = start[i];
+			row[nrow++].len = len[i];
+		}
+	}
+	for (int r = 0; r < nrow; ++r) {
+		char text[160];
+
+		snprintf(text, sizeof(text), "%.*s", row[r].len,
+			 g_hist[which][row[r].line].text + row[r].start);
+		ui_print(x, y + (rows - 1 - r) * LOG_ROW_H, text,
+			 g_hist[which][row[r].line].colour);
+	}
+}
+
+/* the Main tab's two lines: what is targeted, then our HP, MP and TP */
+static void health_lines(char *first, char *second, size_t size)
+{
+	if (we_are_dead())
+		snprintf(first, size, "You are dead: A, A returns home");
+	else if (g_target >= 0)
+		snprintf(first, size, "%s %.15s %u%%, %.1f away",
+			 g_engaged ? "Fighting" : "Target",
+			 g_zone.entity[g_target].name[0] ?
+				 g_zone.entity[g_target].name :
+				 "a monster",
+			 g_zone.entity[g_target].hpp, distance_to(g_target));
+	else
+		snprintf(first, size, "A: target  L: autorun  R: say");
+	snprintf(second, size, "HP %ld  MP %lu  TP %lu", our_hp(),
+		 (unsigned long)g_zone.mp, (unsigned long)g_zone.tp);
+}
+
+static void show_tab_page(void)
+{
+	static const char *const name[TABS] = { "Main",	 "Map", "Chat",
+						"Party", "LS",	"Debug" };
+	static const char *const title[] = { "Chat", "Party", "Linkshell" };
+	char first[64], second[64];
+	float top;
+
+	g_tab_dirty = 0;
+	ui_screen(UI_BOTTOM);
+	ui_clear();
+	ui_fill(0, 0, UI_W, UI_H, BACKDROP);
+	if (g_tab == TAB_MAIN) {
+		health_lines(first, second, sizeof(first));
+		ui_print(10, 6, first, UI_WHITE);
+		ui_print(10, 24, second, UI_GREY);
+		top = 44;
+	} else {
+		ui_print(10, 6, title[g_tab - TAB_CHAT], UI_GOLD);
+		top = 26;
+	}
+	ui_frame(4, top, UI_W - 8, TABS_Y - 2 - top, 1.0f, 0);
+	draw_log(g_tab == TAB_MAIN ? 0 : 1 + g_tab - TAB_CHAT, 12, top + 5,
+		 UI_W - 24, (int)((TABS_Y - 12 - top) / LOG_ROW_H));
+	for (int t = 0; t < TABS; ++t) {
+		float x = t * TAB_BUTTON_W;
+
+		ui_frame(x + 1, TABS_Y + 1, TAB_BUTTON_W - 2, UI_H - TABS_Y - 2,
+			 1.0f, t == g_tab);
+		if (t == g_tab)
+			ui_fill(x + 4, TABS_Y + 4, x + TAB_BUTTON_W - 4,
+				UI_H - 4, LIT);
+		ui_print(x + (TAB_BUTTON_W - ui_print_width(name[t])) / 2,
+			 TABS_Y + 3, name[t], t == g_tab ? UI_GOLD : UI_WHITE);
+	}
+	ui_show(1);
+}
+
 static void set_tab(int tab)
 {
 	if (tab != TAB_MAP)
 		g_last_tab = tab;
 	g_tab = tab;
 	map_on(tab == TAB_MAP);
+	/* a tab of ours shows now, or once the page over it closes */
+	if (g_ui && tab_page(tab)) {
+		if (!g_main && !g_menu && !g_hp_page)
+			show_tab_page();
+		else
+			g_tab_dirty = 1;
+		on_tab(TAB_DEBUG);
+		return;
+	}
+	if (g_ui && !g_main && tab != TAB_MAP)
+		ui_show(0);
 	if (tab != TAB_MAP && !g_main) {
 		consoleSelect(g_text);
 		consoleClear();
@@ -2693,6 +3707,10 @@ static void set_tab(int tab)
  */
 static void pad(u32 down)
 {
+	/* in a menu, the D-pad held goes on (hidSetRepeatParameters) */
+	if (g_hp_page || g_main || g_menu)
+		down |= hidKeysDownRepeat() &
+			(KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT);
 	if (g_hp_page) {
 		hp_pad(down);
 		return;
@@ -2736,6 +3754,56 @@ static void pad(u32 down)
 	}
 }
 
+/*
+ * A touch of a page of ours: a row is the cursor's, and touched again,
+ * chosen, as A chooses it
+ */
+static void ui_touch(int px, int py)
+{
+	u8 top[5], slots[XI_BAG_SLOTS];
+	int k;
+
+	if (!g_main && !g_menu && !g_hp_page) {
+		if (py >= TABS_Y)
+			set_tab(px / TAB_BUTTON_W < TABS ? px / TAB_BUTTON_W :
+							   TABS - 1);
+	} else if (g_main == MAIN_TOP) {
+		cmd_touch(px, py);
+	} else if (g_main == MAIN_ITEMS || g_main == MAIN_WORN ||
+		   g_main == MAIN_PICK) {
+		k = page_row_at(px, py,
+				g_main == MAIN_ITEMS ? inventory(slots) :
+				g_main == MAIN_WORN  ? 16 :
+						       g_npick,
+				g_main_top);
+		if (k >= 0 && k == g_main_at) {
+			main_pad(KEY_A);
+		} else if (k >= 0) {
+			g_main_at = k;
+			show_main();
+		}
+	} else if (g_hp_page) {
+		k = page_row_at(px, py, g_hp_page == 1 ? 3 : g_hp_n, g_hp_top);
+		if (k >= 0 && k == g_hp_at) {
+			hp_pad(KEY_A);
+		} else if (k >= 0) {
+			g_hp_at = k;
+			show_hp();
+		}
+	} else if (g_menu) {
+		k = page_row_at(px, py, g_menu_list ? g_menu_n : menu_top(top),
+				g_menu_top);
+		if (k >= 0 && k == g_menu_at) {
+			menu_pad(KEY_A);
+		} else if (k >= 0) {
+			g_menu_at = k;
+			if (g_menu_list)
+				g_list_at[g_menu_list] = k;
+			show_menu();
+		}
+	}
+}
+
 static void keys(u32 down)
 {
 	if (g_net && g_walking)
@@ -2750,7 +3818,9 @@ static void keys(u32 down)
 		/* signed in, the tabs' row, and elsewhere on the Debug tab: */
 		int debug = !g_net || g_tab == TAB_DEBUG;
 
-		if (g_net && t.py >= 28 * 8)
+		if (ui_shown())
+			ui_touch(t.px, t.py);
+		else if (g_net && t.py >= 28 * 8 && !g_main)
 			set_tab(tab < TABS ? tab : TABS - 1);
 		else if (debug && t.py < 40)
 			ask_zone();
@@ -2786,6 +3856,84 @@ static void keys(u32 down)
 	}
 }
 
+/*
+ * Over the world on the top screen, as the game's own windows are: ours
+ * at the foot of its right side (name, HP, MP and TP) and the target's
+ * above it, lit while we fight it. Made each frame, as the world under
+ * them is drawn each frame.
+ */
+#define HUD_X 244
+#define HUD_W 150
+#define HUD_Y 176
+#define HUD_H 58
+#define TARGET_H 40
+#define HUD_SHADE 0x10182890u
+
+static void hud_window(float x, float y, float h, int lit)
+{
+	ui_fill(x + 2, y + 2, x + HUD_W - 2, y + h - 2, HUD_SHADE);
+	ui_frame(x, y, HUD_W, h, 1.0f, lit);
+}
+
+static u32 name_colour(int i)
+{
+	const struct xi_entity *e = &g_zone.entity[i];
+
+	return crystal(e)   ? 0x50E6FFFFu :
+	       e->is_player ? 0x8CBEFFFFu :
+	       e->monster   ? 0xFF6E5AFFu :
+			      0x8CFF8CFFu;
+}
+
+static void hud(void)
+{
+	const struct xi_stats *s = &g_zone.stats;
+	const struct xi_entity *me = g_zone.self_index < XI_ENTITIES ?
+					     &g_zone.entity[g_zone.self_index] :
+					     NULL;
+	float x = HUD_X, y = HUD_Y, w;
+	char name[24], v[24];
+
+	ui_screen(UI_TOP);
+	ui_clear();
+	hud_window(x, y, HUD_H, 0);
+	snprintf(v, sizeof(v), "%ld", our_hp());
+	w = ui_print_width(v);
+	ui_print(x + HUD_W - 8 - w, y + 4, v, UI_WHITE);
+	snprintf(name, sizeof(name), "%s", me ? me->name : "");
+	fit(name, sizeof(name), HUD_W - 24 - w);
+	ui_print(x + 8, y + 4, name, UI_WHITE);
+	gauge(x + 8, y + 22, HUD_W - 16, 4, our_hp(), s->hp_max, HP_COLOUR);
+	gauge(x + 8, y + 28, HUD_W - 16, 3, (long)g_zone.mp, s->mp_max,
+	      MP_COLOUR);
+	gauge(x + 8, y + 33, HUD_W - 16, 3, (long)g_zone.tp, TP_MOST,
+	      TP_COLOUR);
+	snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.mp);
+	w = ui_print(x + 8, y + 38, "MP", UI_GREY);
+	ui_print(x + 8 + w + 4, y + 38, v, UI_WHITE);
+	snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.tp);
+	w = ui_print_width(v);
+	ui_print(x + HUD_W - 8 - w, y + 38, v, UI_WHITE);
+	ui_print(x + HUD_W - 12 - w - ui_print_width("TP"), y + 38, "TP",
+		 UI_GREY);
+
+	if (g_target >= 0) {
+		const struct xi_entity *t = &g_zone.entity[g_target];
+
+		y -= TARGET_H + 4;
+		hud_window(x, y, TARGET_H, g_engaged);
+		snprintf(v, sizeof(v), "%u%%", t->hpp);
+		w = ui_print_width(v);
+		ui_print(x + HUD_W - 8 - w, y + 4, v, UI_WHITE);
+		snprintf(name, sizeof(name), "%s",
+			 t->name[0] ? t->name : "Target");
+		fit(name, sizeof(name), HUD_W - 24 - w);
+		ui_print(x + 8, y + 4, name, name_colour(g_target));
+		gauge(x + 8, y + 26, HUD_W - 16, 5, t->hpp, 100, HP_COLOUR);
+	}
+	ui_screen(UI_BOTTOM);
+}
+
 int main(void)
 {
 	bool fast = false;
@@ -2802,6 +3950,8 @@ int main(void)
 	C3D_Mtx proj, view;
 
 	gfxInitDefault();
+	/* the D-pad held in a menu: after a third of a second, 12 a second */
+	hidSetRepeatParameters(20, 5);
 	g_text = consoleInit(GFX_BOTTOM, NULL);
 	/* the console the text goes to while the map shows: drawn nowhere */
 	g_hidden = *g_text;
@@ -2844,6 +3994,10 @@ int main(void)
 		load_names(&g_item_names, "sdmc:/3ds/xinet/items.bin");
 		load_names(&g_spell_names, "sdmc:/3ds/xinet/spells.bin");
 		load_names(&g_ability_names, "sdmc:/3ds/xinet/abilities.bin");
+		load_gear("sdmc:/3ds/xinet/equip.bin");
+		g_ui = ui_open("sdmc:/3ds/xinet/ui.pak", g_u_proj, g_u_view,
+			       g_u_uv);
+		log_line("ui %s\n", g_ui ? "open" : "not open");
 		if (!g_net)
 			gear_crowd();
 		else
@@ -2903,8 +4057,28 @@ int main(void)
 		render(target, &proj, &view, &cells, &batches, &tris);
 		if (g_net && g_chars_on)
 			names(target, &view);
+		if (g_ui && g_net && g_tab_dirty && tab_page(g_tab) &&
+		    !g_main && !g_menu && !g_hp_page)
+			show_tab_page();
+		/* the pages of what we hold and wear, as the server changes */
+		if (g_ui &&
+		    (g_main == MAIN_ITEMS || g_main == MAIN_WORN ||
+		     g_main == MAIN_PICK) &&
+		    g_zone.bag_changes != g_bags_shown) {
+			g_bags_shown = g_zone.bag_changes;
+			show_main();
+		}
+		if (g_ui && g_net && g_placed) {
+			hud();
+			ui_render_top(target);
+			g_comb = -1;
+		}
 		if (g_map && g_frame % MAP_EVERY == 0)
 			render_map();
+		if (ui_shown()) {
+			ui_render();
+			g_comb = -1;
+		}
 		fit_budget(tris + g_ctris);
 		u64 t3 = svcGetSystemTick();
 
@@ -2936,7 +4110,7 @@ int main(void)
 			       g_chars_on ? "on" : "off",
 			       anim_far_on ? "on" : "off", g_cdraws, g_ctris);
 			log_line(
-				"z%u %.1f fps, %lu cells %lu tris, scale %.2f, GPU %.1f, pose %.1f begin %.1f draw %.1f end %.1f ms, read %lu KB, %lu KB in, %lu KB free\n",
+				"z%u %.1f fps, %lu cells %lu tris, scale %.2f, GPU %.1f, pose %.1f begin %.1f draw %.1f end %.1f ms, read %lu KB, %lu KB in, %lu KB linear, %lu KB heap free\n",
 				g_pack_zone < 0 ? 0 : g_pack_zone,
 				1000.0f * frames / ms, cells, tris, g_scale,
 				C3D_GetDrawingTime(),
@@ -2946,7 +4120,8 @@ int main(void)
 				part[2] * 1000.0f / SYSCLOCK_ARM11 / frames,
 				(unsigned long)(g_asked_bytes >> 10),
 				(unsigned long)(g_geo_bytes >> 10),
-				(unsigned long)(linearSpaceFree() >> 10));
+				(unsigned long)(linearSpaceFree() >> 10),
+				heap_free_kb());
 			g_asked_bytes = 0;
 			if (g_net) {
 				printf(NET_STATUS, g_zone.zone,

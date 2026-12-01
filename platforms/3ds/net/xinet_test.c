@@ -163,6 +163,10 @@ int main(int argc, char **argv)
 			printf(" %x", e->look[k]);
 		printf("\n");
 	}
+	printf("we are job %u level %u / %u %u: HP %lu of %ld, MP %lu, TP %lu\n",
+	       z.stats.job, z.stats.level, z.stats.sub_job, z.stats.sub_level,
+	       (unsigned long)z.hp, (long)z.stats.hp_max, (unsigned long)z.mp,
+	       (unsigned long)z.tp);
 	printf("%u packets from the zone server, %u our key could not open%s\n",
 	       z.received, z.unreadable,
 	       z.logged_in ? "" : "; never in the zone");
