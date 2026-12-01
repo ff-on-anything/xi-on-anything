@@ -250,21 +250,42 @@ void xi_conn_close(struct xi_conn *c)
 	c->fd = -1;
 }
 
-intptr_t xi_udp_open(uint32_t ip, uint16_t port)
+intptr_t xi_udp_open(uint32_t ip, uint16_t port, uint16_t local)
 {
-	struct sockaddr_in a;
+	struct sockaddr_in a, from;
 	intptr_t fd;
 
 	if (!started())
 		return -1;
 	fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 	address(&a, ip, port);
-	if (fd < 0 || connect((int)fd, (struct sockaddr *)&a, sizeof(a))) {
+	address(&from, 0, local);
+	if (fd < 0 ||
+	    (local && bind((int)fd, (struct sockaddr *)&from, sizeof(from))) ||
+	    connect((int)fd, (struct sockaddr *)&a, sizeof(a))) {
 		if (fd >= 0)
 			sock_close((int)fd);
 		return -1;
 	}
 	return fd;
+}
+
+int xi_udp_retarget(intptr_t fd, uint32_t ip, uint16_t port)
+{
+	struct sockaddr_in a;
+
+	address(&a, ip, port);
+	return !connect((int)fd, (struct sockaddr *)&a, sizeof(a));
+}
+
+uint16_t xi_udp_port(intptr_t fd)
+{
+	struct sockaddr_in a;
+	socklen_t n = sizeof(a);
+
+	if (getsockname((int)fd, (struct sockaddr *)&a, &n))
+		return 0;
+	return ntohs(a.sin_port);
 }
 
 int xi_udp_send(intptr_t fd, const void *p, size_t n)

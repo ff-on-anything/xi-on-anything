@@ -12,8 +12,25 @@
  * there, and the character shader; 1, or 0 with nothing done
  */
 int gear_open(const char *dir);
-/* the motions a character plays (tools/gear3ds.py's MOTIONS) */
-enum { GEAR_IDLE, GEAR_WALK, GEAR_RUN, GEAR_MOTIONS };
+/*
+ * The motions a character plays: a player race's idle, walk and run
+ * (tools/gear3ds.py's MOTIONS), and a model's battle motions too
+ * (tools/model3ds.py's). A motion a kind does not have plays its idle,
+ * or its first attack for another attack.
+ */
+enum {
+	GEAR_IDLE,
+	GEAR_WALK,
+	GEAR_RUN,
+	GEAR_BATTLE,
+	GEAR_ATTACK,
+	GEAR_ATTACK2,
+	GEAR_ATTACK3,
+	GEAR_HIT,
+	GEAR_DIE,
+	GEAR_DEAD,
+	GEAR_MOTIONS
+};
 
 /*
  * Puts a character where it stands, playing a motion at rate times its
@@ -29,7 +46,17 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
  */
 int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 		   float rate);
+/*
+ * Plays a motion once over the one gear_set gives (an attack, a hit,
+ * dying), then goes back to it; 0 when the character has no such motion
+ */
+int gear_play(u32 id, int motion);
 void gear_remove(u32 id);
+/*
+ * Every character, and every piece, model and texture they were made of,
+ * freed: at a zone change, once the GPU is done with them
+ */
+void gear_clear(void);
 /* how many models model.pak holds: 0 when it is not there */
 u32 gear_models(void);
 /* how many characters there are, and how many kinds of them */

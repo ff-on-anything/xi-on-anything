@@ -13,10 +13,12 @@ The client turns it into a file number by range (FFXiMain's function at
 
 The file holds the whole model: its skeleton, meshes, textures and
 motions. Each model becomes a piece as tools/gear3ds.py makes for gear,
-and a race file of its own: its skeleton, and its idle, walk and run
-(idl0, wlk0, run0; the idle where the others are missing), each in
-layer 0 alone. A monster's motions are kept whole: the elements with a
-scale that tools/char3ds.py leaves out of a player's are its own.
+and a race file of its own: its skeleton, and the motions of MOTIONS,
+each in layer 0 alone. The idle stands in for a missing walk or run. A
+battle motion the file does not have is written with no frames, and the
+console plays another in its place. A monster's motions are kept whole:
+the elements with a scale that tools/char3ds.py leaves out of a
+player's are its own.
 
   <out>/model.pak   "XMPK0001", the count and a zero word, then each
                     model's number, where it starts and its bytes (by
@@ -41,6 +43,11 @@ import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 MODELS = 4500
 # (first model, the file number of the first model) for each range
 RANGES = ((3500, 101739), (3000, 99907), (1500, 51795), (0, 1300))
+# the motions, in platforms/3ds/gear.h's order: idle, walk, run, the
+# battle stance, three attacks, a hit from the front, dying and dead
+MOTIONS = ('idl0', 'wlk0', 'run0', 'btl0', 'at00', 'at10', 'at20', 'dfi0',
+           'ded0', 'cor0')
+STANDS_IN = 3  # the motions before this one are the idle when missing
 
 
 def model_file(model):
@@ -55,20 +62,19 @@ def empty_layer(nbones):
 
 
 def race_blob(data, skel):
-    """The model's own race file: idle, walk and run, in layer 0."""
+    """The model's own race file: its motions, in layer 0."""
     motions = {n: xidat.read_mo2(data, at)
                for at, n, typ, _ in xidat.chunks(data) if typ == 0x2b}
     idle = motions.get('idl0') or next(iter(motions.values()), None)
     out = bytearray(b'XR3R0002')
-    out += struct.pack('<3I', len(skel), len(gear3ds.MOTIONS),
-                       len(gear3ds.LAYERS))
+    out += struct.pack('<3I', len(skel), len(MOTIONS), len(gear3ds.LAYERS))
     out += struct.pack(f'<{len(skel)}I', *(p for p, _, _, _ in skel))
     for _, _, q, t in skel:
         out += struct.pack('<10f', *q, *t, 1.0, 1.0, 1.0)
-    for name in gear3ds.MOTIONS:
-        m = motions.get(name + '0') or idle
+    for k, name in enumerate(MOTIONS):
+        m = motions.get(name) or (idle if k < STANDS_IN else None)
         if m is None:
-            out += struct.pack('<If', 1, 1.0)
+            out += struct.pack('<If', 0 if k >= STANDS_IN else 1, 1.0)
             out += b''.join(empty_layer(len(skel))
                             for _ in gear3ds.LAYERS)
             continue

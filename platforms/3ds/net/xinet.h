@@ -113,13 +113,40 @@ struct xi_entity {
 	uint8_t is_player;
 	uint8_t kind;
 	uint8_t hidden; /* Flags1's HideFlag: not to be drawn */
+	uint8_t monster; /* Flags1's MonsterFlag: one to fight */
 	uint16_t model; /* XI_MODEL's */
 	uint16_t look[9];
 	float pos[3]; /* x, height, z */
 	float yaw; /* radians */
 	/* how fast it moves (units a second, times 10) and its motions play */
 	uint8_t speed, speed_base;
+	/* its HP in percent, and what it does: 0 nothing, 1 fights, 3 dead */
+	uint8_t hpp, status;
 	char name[16];
+};
+
+/*
+ * What an entity did (0x028): its category (1 an attack, 4 a spell, 6
+ * a job ability, 11 a monster's skill...), and for its first target the
+ * first result's message (1 a hit, 15 a miss...) and value (the damage)
+ */
+struct xi_action {
+	uint32_t actor, target;
+	uint8_t category;
+	uint16_t message;
+	uint32_t value;
+};
+
+#define XI_ACTIONS 16
+
+/*
+ * An event the server began (0x032, or 0x034 with numbers): an NPC's
+ * menu or talk, which runs until we end it (xi_zone_event_reply)
+ */
+struct xi_event {
+	uint32_t npc;
+	uint16_t index, zone, id;
+	int32_t num[8];
 };
 
 struct xi_zone {
@@ -153,6 +180,18 @@ struct xi_zone {
 	float yaw;
 	uint8_t speed, speed_base; /* as xi_entity's */
 	uint16_t self_index;
+	/* our HP, MP and TP, and our HP in percent (0x0DF) */
+	uint32_t hp, mp, tp;
+	uint8_t hpp;
+	uint8_t status; /* as xi_entity's: 3 when we are dead */
+	/* the last actions, action i (from 0) at i % XI_ACTIONS, of nactions */
+	struct xi_action actions[XI_ACTIONS];
+	uint32_t nactions;
+	/* the last event, and the events begun in all */
+	struct xi_event event;
+	uint32_t events;
+	/* the times the server put us somewhere in the zone (0x065) */
+	uint32_t moved;
 	struct xi_entity entity[XI_ENTITIES];
 	/* packets the server sent, and those our key could not open */
 	uint32_t received, unreadable;
@@ -174,6 +213,21 @@ int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
 int xi_zone_poll(struct xi_zone *z, int wait_ms);
 /* Says a line of chat (0x0B5), with our next packet */
 void xi_zone_say(struct xi_zone *z, const char *text);
+/*
+ * Asks to go through a zone line (0x05E), by its name (4 characters,
+ * tools/lines3ds.py), from where we are: the server answers with a zone
+ * change, or turns us back
+ */
+void xi_zone_line(struct xi_zone *z, const char name[4]);
+/*
+ * Answers the event (0x05B): its update (an option chosen, the event
+ * going on) when update is 1, else its end
+ */
+void xi_zone_event_reply(struct xi_zone *z, uint32_t option, int update);
+/* actions on an entity (0x01A) */
+enum { XI_TALK = 0, XI_ATTACK = 2, XI_DISENGAGE = 4, XI_HOME_POINT = 11 };
+/* Acts on the entity id at index: to disengage, on our own */
+void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action);
 /*
  * Asks to log out (0x0E7, as /shutdown). The server answers with its
  * logout, at once or after a countdown that moving cancels, and then

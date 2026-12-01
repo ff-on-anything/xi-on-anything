@@ -19,6 +19,11 @@
  * (ask_zone()), of the rest of its left half turns the characters' far
  * versions on and off, of its right half changes the draw distance. The
  * bottom screen shows the frame's cost.
+ *
+ * Signed in, walking our character, the buttons are the game's (pad()):
+ * the circle pad runs, the C-stick looks, A confirms, B cancels, the
+ * D-pad goes from target to target, L autoruns, R opens the keyboard
+ * to say a line, SELECT hides the numbers, START logs out.
  */
 #include <3ds.h>
 #include <citro3d.h>
@@ -34,6 +39,7 @@
 #include "anim.h"
 #include "chars.h"
 #include "gear.h"
+#include "homepoint.h"
 #include "net/session.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
@@ -50,8 +56,13 @@
  */
 #define VERTEX 16
 
-u32 __ctru_heap_size = 12u << 20;
-u32 __ctru_linear_heap_size = 48u << 20;
+/*
+ * The heap holds the models' motions and the characters' frames; linear
+ * memory, for the GPU, the zone's textures and the cells near (as many
+ * as fit) and the characters' meshes
+ */
+u32 __ctru_heap_size = 20u << 20;
+u32 __ctru_linear_heap_size = 40u << 20;
 
 struct pack_head {
 	char magic[8];
@@ -388,12 +399,14 @@ static int load_pack(const char *path)
 	}
 	tex_bytes = head.geo_start - head.tex_start;
 	g_pack = malloc(head.tex_start);
-	tex = malloc(tex_bytes);
+	/* the textures pass through linear memory, where they go */
+	tex = linearAlloc(tex_bytes);
 	if (!g_pack || !tex || fseek(f, 0, SEEK_SET) ||
 	    fread(g_pack, 1, head.tex_start, f) != head.tex_start ||
 	    fread(tex, 1, tex_bytes, f) != tex_bytes) {
 		printf("zone pack %s: not read\n", path);
-		free(tex);
+		if (tex)
+			linearFree(tex);
 		free(g_pack);
 		g_pack = NULL;
 		fclose(f);
@@ -406,7 +419,7 @@ static int load_pack(const char *path)
 	g_tex = calloc(g_head->ntex, sizeof(*g_tex));
 	for (u32 i = 0; i < g_head->ntex; ++i)
 		load_texture(i, tex);
-	free(tex);
+	linearFree(tex);
 	find_cells();
 	g_geo_file = f;
 	printf("zone: %lu cells, %lu batches, %lu textures, %lu KB\n",
@@ -529,6 +542,10 @@ static void move(float dt)
  */
 static float g_me[3], g_me_yaw;
 static int g_walking, g_me_moving;
+/* the entity we target (its index, -1 for none), and whether we fight it */
+static int g_target = -1, g_engaged;
+/* the command menu open, autorun, the bottom screen's numbers hidden */
+static int g_menu, g_autorun, g_hide;
 /* when START asked to log out (0 if not), and the server's logout */
 static u64 g_logout_ms;
 static int g_leave;
@@ -573,7 +590,6 @@ static float ground(float x, float y, float z);
 static void walk(float dt)
 {
 	circlePosition cp, cs;
-	u32 held = hidKeysHeld();
 	float f[3], look = 1.6f * dt;
 
 	hidCircleRead(&cp);
@@ -582,15 +598,12 @@ static void walk(float dt)
 		g_yaw += g_up * look * cs.dx / 150.0f;
 	if (abs(cs.dy) > 15)
 		g_pitch += look * cs.dy / 150.0f;
-	if (held & KEY_X)
-		g_pitch += look;
-	if (held & KEY_B)
-		g_pitch -= look;
-	if (held & KEY_Y)
-		g_yaw -= g_up * look;
-	if (held & KEY_A)
-		g_yaw += g_up * look;
 	g_pitch = fmaxf(-1.2f, fminf(1.2f, g_pitch));
+	/* autorun: straight ahead, until the stick is pushed */
+	if (g_autorun && (abs(cp.dx) > 15 || abs(cp.dy) > 15))
+		g_autorun = 0;
+	else if (g_autorun)
+		cp.dy = 150;
 	/*
 	 * running while the stick is pushed, standing when let go, and
 	 * while logging out, which moving cancels
@@ -614,6 +627,12 @@ static void walk(float dt)
 		}
 		g_me_yaw = atan2f(-vz, vx);
 		memcpy(g_zone.pos, g_me, sizeof(g_me));
+		g_zone.yaw = g_me_yaw;
+	} else if (g_engaged && g_target >= 0) {
+		/* facing what we fight: the server hits only what we face */
+		const float *t = g_zone.entity[g_target].pos;
+
+		g_me_yaw = atan2f(-(t[2] - g_me[2]), t[0] - g_me[0]);
 		g_zone.yaw = g_me_yaw;
 	}
 	/* the camera behind, looking at the character's chest */
@@ -799,6 +818,8 @@ static void fit_budget(u32 tris)
 		g_scale = fminf(1.0f, g_scale * 1.02f);
 }
 
+static void standins(const C3D_Mtx *view);
+
 static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		   const C3D_Mtx *pview, u32 *cells, u32 *batches, u32 *tris)
 {
@@ -857,8 +878,200 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 			C3D_BindProgram(&g_prog);
 			set_attributes();
 			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
+			set_pass(0);
+			standins(&view);
 			g_comb = -1;
 		}
+	}
+}
+
+/*
+ * The map on the bottom screen (Y, the game's Map): the zone seen from
+ * just above our character's head, so that roofs and ceilings are left
+ * out, north up, and a marker for each character. It is
+ * drawn every MAP_EVERY frames, from the far models. While it shows, the
+ * text goes to a console of its own that no screen shows.
+ */
+#define MAP_HALF 24.0f /* half the map's height, in units */
+#define MAP_ABOVE 4.0f /* how far above our feet it is seen from */
+#define MAP_RANGE 50.0f /* the cells drawn on it, this near the camera */
+#define MAP_EVERY 3
+#define MAP_TRANSFER_FLAGS                                     \
+	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | \
+	 GX_TRANSFER_RAW_COPY(0) |                             \
+	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) |        \
+	 GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB565) |      \
+	 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+/* the markers' colours, as the GPU's constant takes them: 0xAABBGGRR */
+#define MAP_ME 0xFFFFFFFF
+#define MAP_PLAYER 0xFFFFA040
+#define MAP_NPC 0xFF40E040
+#define MAP_MONSTER 0xFF3030F0
+#define MAP_TARGET 0xFF00FFFF
+#define MAP_CRYSTAL 0xFFFFE020
+
+static C3D_RenderTarget *g_map_target;
+static PrintConsole *g_text, g_hidden;
+static int g_map;
+static u8 *g_marker; /* a triangle pointing along x, as zone vertices */
+
+/* a few vertices of one colour, at a place, turned and scaled */
+static void shape(const C3D_Mtx *view, const u8 *vertices, int n,
+		  const float at[3], float yaw, float size, u32 colour)
+{
+	C3D_BufInfo *buf = C3D_GetBufInfo();
+	C3D_TexEnv *env = C3D_GetTexEnv(0);
+	C3D_Mtx mv = *view;
+
+	Mtx_Translate(&mv, at[0], at[1], at[2], true);
+	Mtx_RotateY(&mv, yaw, true);
+	Mtx_Scale(&mv, size, size, size);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, &mv);
+	C3D_TexEnvInit(env);
+	C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+	C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+	C3D_TexEnvColor(env, colour);
+	BufInfo_Init(buf);
+	BufInfo_Add(buf, vertices, VERTEX, 3, 0x210);
+	C3D_DrawArrays(GPU_TRIANGLES, 0, n);
+}
+
+static void marker(const C3D_Mtx *view, const float at[3], float yaw,
+		   float size, u32 colour)
+{
+	shape(view, g_marker, 3, at, yaw, size, colour);
+}
+
+/*
+ * A home point's crystal is an effect, which is not drawn here: a
+ * turning diamond stands in for it, by the NPC's name
+ */
+static int crystal(const struct xi_entity *e)
+{
+	return !strncmp(e->name, "Home Point", 10) ||
+	       !strncmp(e->name, "HomePoint", 9);
+}
+
+static void standins(const C3D_Mtx *view)
+{
+	static u8 *diamond;
+	/* its top and bottom, then the four round its middle */
+	static const short tip[6][3] = {
+		{ 0, 2, 0 }, { 0, -2, 0 }, { 1, 0, 0 },
+		{ 0, 0, 1 }, { -1, 0, 0 }, { 0, 0, -1 },
+	};
+	float spin = (float)(osGetTime() % 4000) * 6.2831853f / 4000.0f;
+
+	if (!diamond) {
+		short (*v)[8] = linearAlloc(24 * 16);
+
+		if (!v)
+			return;
+		memset(v, 0, 24 * 16);
+		for (int k = 0; k < 8; ++k) {
+			int side = k >> 1;
+			int corner[3] = { k & 1, 2 + side, 2 + (side + 1) % 4 };
+
+			for (int c = 0; c < 3; ++c)
+				memcpy(v[3 * k + c], tip[corner[c]], 6);
+		}
+		GSPGPU_FlushDataCache(v, 24 * 16);
+		diamond = (u8 *)v;
+	}
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		float at[3] = { e->pos[0], e->pos[1] + 1.6f * g_up, e->pos[2] };
+
+		if (e->seen && !e->hidden && crystal(e))
+			shape(view, diamond, 24, at, spin, 0.4f, MAP_CRYSTAL);
+	}
+}
+
+static void render_map(void)
+{
+	C3D_Mtx proj, view, vp;
+	float w = MAP_HALF * 320.0f / 240.0f;
+	C3D_FVec eye, at, up;
+	u32 tris = 0;
+
+	eye = FVec3_New(g_me[0], g_me[1] + MAP_ABOVE * g_up, g_me[2]);
+	at = FVec3_New(g_me[0], g_me[1] - 100.0f * g_up, g_me[2]);
+	/* north (+z) up, as the game's maps */
+	up = FVec3_New(0.0f, 0.0f, 1.0f);
+	Mtx_LookAt(&view, eye, at, up, true);
+	Mtx_OrthoTilt(&proj, -w, w, -MAP_HALF, MAP_HALF, 0.0f, 200.0f, true);
+	Mtx_Multiply(&vp, &proj, &view);
+
+	C3D_RenderTargetClear(g_map_target, C3D_CLEAR_ALL, 0x202830FF, 0);
+	C3D_FrameDrawOn(g_map_target);
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
+	g_comb = -1;
+	for (int pass = 0; pass < 2; ++pass) {
+		set_pass(pass);
+		for (u32 i = 0; i < g_head->ncell; ++i) {
+			const struct pack_cell *c = &g_cells[i];
+
+			if (g_geo[i].d > MAP_RANGE ||
+			    state_of(&g_geo[i]) != GEO_IN || !visible(&vp, c))
+				continue;
+			g_geo[i].used = g_frame;
+			for (u32 k = 0; k < c->far_count; ++k) {
+				const struct pack_batch *b =
+					&g_batches[c->far_first + k];
+
+				if (!(b->flags & B_BLEND) == !pass)
+					draw_batch(b, cell_base(i), &view,
+						   &tris);
+			}
+		}
+	}
+	/* the markers over all, ours last */
+	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+	C3D_AlphaTest(false, GPU_ALWAYS, 0);
+	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE,
+		       GPU_ZERO);
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		u32 colour = i == g_target ? MAP_TARGET :
+			     crystal(e)	   ? MAP_CRYSTAL :
+			     e->is_player  ? MAP_PLAYER :
+			     e->monster	   ? MAP_MONSTER :
+					     MAP_NPC;
+
+		if (!e->seen || e->hidden || e->kind == XI_NONE ||
+		    e->id == g_zone.login->character)
+			continue;
+		marker(&view, e->pos, e->yaw,
+		       i == g_target || crystal(e) ? 1.4f : 0.9f, colour);
+	}
+	marker(&view, g_me, g_me_yaw, 1.4f, MAP_ME);
+	g_comb = -1;
+}
+
+static void toggle_map(void)
+{
+	static const short tri[3][8] = { { 2, 0, 0, 0, 0, 0, 0, 0 },
+					 { -1, 0, 1, 0, 0, 0, 0, 0 },
+					 { -1, 0, -1, 0, 0, 0, 0, 0 } };
+
+	if (!g_map_target) {
+		g_map_target = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8,
+						      GPU_RB_DEPTH24_STENCIL8);
+		g_marker = linearAlloc(sizeof(tri));
+		if (!g_map_target || !g_marker)
+			return;
+		memcpy(g_marker, tri, sizeof(tri));
+		GSPGPU_FlushDataCache(g_marker, sizeof(tri));
+	}
+	g_map = !g_map;
+	if (g_map) {
+		consoleSelect(&g_hidden);
+		C3D_RenderTargetSetOutput(g_map_target, GFX_BOTTOM, GFX_LEFT,
+					  MAP_TRANSFER_FLAGS);
+	} else {
+		C3D_RenderTargetSetOutput(NULL, GFX_BOTTOM, GFX_LEFT, 0);
+		consoleSelect(g_text);
+		consoleClear();
 	}
 }
 
@@ -886,8 +1099,13 @@ static void log_line(const char *fmt, ...)
 	static u32 lines;
 	va_list ap;
 
-	if (!g_log)
+	/* the run before's log is kept beside this one's */
+	if (!g_log) {
+		remove("sdmc:/3ds/xinet/zone_log_prev.txt");
+		rename("sdmc:/3ds/xinet/zone_log.txt",
+		       "sdmc:/3ds/xinet/zone_log_prev.txt");
 		g_log = fopen("sdmc:/3ds/xinet/zone_log.txt", "w");
+	}
 	if (!g_log || ++lines > 8000)
 		return;
 	va_start(ap, fmt);
@@ -899,6 +1117,8 @@ static void log_line(const char *fmt, ...)
 static u32 g_players, g_dressed, g_modelled, g_models_drawn;
 static int g_net, g_placed;
 static u32 g_changes; /* the zone changes taken */
+static u64 g_waited; /* when the wait for a zone was last logged */
+static u32 g_moved; /* the times the server put us somewhere (0x065) */
 static int g_pack_zone = -1; /* the zone the pack is for */
 
 /* where each entity was told to stand, and the height it is drawn at */
@@ -921,6 +1141,8 @@ static u8 g_shown_ok[XI_ENTITIES];
  * comes, and a motion changed starts over.
  */
 static float g_still[XI_ENTITIES];
+/* each entity's status (xi_entity's) when last drawn, to see it die */
+static u8 g_status[XI_ENTITIES];
 #define STILL 0.25f
 
 /*
@@ -1098,11 +1320,82 @@ static int net_start(void)
  * read when the server puts us in a zone. The pack the viewer started
  * with stays for the first zone when there is none for it.
  */
+/*
+ * The zone lines (tools/lines3ds.py's lines.bin): walking into one asks
+ * the server to go through it, once until we are out of them all
+ */
+struct zone_line {
+	char name[4];
+	float at[3], turn, half[3];
+};
+
+static u8 *g_lines_bin;
+static const struct zone_line *g_zlines; /* this zone's */
+static u32 g_nzlines;
+static int g_in_line;
+
+static void load_lines(void)
+{
+	FILE *f = fopen("sdmc:/3ds/xinet/zones/lines.bin", "rb");
+	long size;
+
+	if (!f)
+		return;
+	fseek(f, 0, SEEK_END);
+	size = ftell(f);
+	rewind(f);
+	g_lines_bin = size > 12 ? malloc(size) : NULL;
+	if (g_lines_bin && (fread(g_lines_bin, 1, size, f) != (size_t)size ||
+			    memcmp(g_lines_bin, "XL3L0001", 8))) {
+		free(g_lines_bin);
+		g_lines_bin = NULL;
+	}
+	fclose(f);
+}
+
+static void lines_for(u16 zone)
+{
+	u32 n, *index;
+
+	g_nzlines = 0;
+	if (!g_lines_bin)
+		return;
+	memcpy(&n, g_lines_bin + 8, 4);
+	index = (u32 *)(g_lines_bin + 12);
+	for (u32 i = 0; i < n; ++i)
+		if (index[3 * i] == zone) {
+			g_zlines = (const struct zone_line *)(index + 3 * n) +
+				   index[3 * i + 1];
+			g_nzlines = index[3 * i + 2];
+		}
+}
+
+static void check_lines(void)
+{
+	int in = 0;
+
+	for (u32 i = 0; i < g_nzlines && !in; ++i) {
+		const struct zone_line *l = &g_zlines[i];
+		float dx = g_me[0] - l->at[0], dz = g_me[2] - l->at[2];
+		float c = cosf(l->turn), s = sinf(l->turn);
+
+		in = fabsf(dx * c - dz * s) <= l->half[0] &&
+		     fabsf(g_me[1] - l->at[1]) <= l->half[1] &&
+		     fabsf(dx * s + dz * c) <= l->half[2];
+		if (in && !g_in_line) {
+			xi_zone_line(&g_zone, l->name);
+			log_line("zone line %.4s\n", l->name);
+		}
+	}
+	g_in_line = in;
+}
+
 static void zone_pack(u16 zone)
 {
 	char path[64];
 	FILE *f;
 
+	lines_for(zone);
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/z%u.xz3", zone);
 	f = fopen(path, "rb");
 	if (f)
@@ -1112,36 +1405,395 @@ static void zone_pack(u16 zone)
 		return;
 	}
 	g_pack_zone = zone;
-	/* the GPU done with the last frame, which draws the old pack */
+	/*
+	 * the GPU done with the last frame, which draws the old pack and the
+	 * old zone's characters: theirs are made again as they come
+	 */
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 	C3D_FrameEnd(0);
+	gear_clear();
+	memset(g_player, 0, sizeof(g_player));
 	if (load_pack(path)) {
 		read_near(g_zone.pos[0], g_zone.pos[2]);
 		log_line(
-			"zone %u: %lu cells, %lu KB of %lu read near us, %lu KB linear free\n",
+			"zone %u: %lu cells, %lu KB of %lu read near us, %lu KB linear, %lu KB heap free\n",
 			zone, g_head->ncell, (unsigned long)(g_geo_bytes >> 10),
 			(unsigned long)(g_head->geo_bytes >> 10),
-			(unsigned long)(linearSpaceFree() / 1024));
+			(unsigned long)(linearSpaceFree() / 1024),
+			(unsigned long)((__ctru_heap_size -
+					 mallinfo().uordblks) >>
+					10));
 	} else {
 		log_line("zone %u: no pack (%s)\n", zone,
 			 f ? "not read" : "not on the card");
 	}
 }
 
+/*
+ * What was done (0x028), on the bottom screen's rows 14 to 18: an
+ * attack plays the actor's attack motion, a hit the target's
+ */
+#define DONE_LINES 5
+static char g_done[DONE_LINES][41];
+static u32 g_ndone, g_actions_seen;
+static u32 g_foe; /* the last we hit or were hit by */
+
+static const char *name_of(u32 id)
+{
+	if (id == g_login.character)
+		return "you";
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+
+		if (e->seen && e->id == id && e->name[0])
+			return e->name;
+	}
+	return "someone";
+}
+
+static void say_done(const char *line)
+{
+	/* a line of the 40 columns the screen has */
+	snprintf(g_done[g_ndone++ % DONE_LINES], sizeof(g_done[0]), "%.40s",
+		 line);
+	for (u32 k = 0; k < DONE_LINES; ++k) {
+		u32 n = g_ndone > DONE_LINES ? g_ndone - DONE_LINES + k : k;
+
+		printf("\x1b[%lu;0H%s\x1b[K\n", 14 + k,
+		       n < g_ndone ? g_done[n % DONE_LINES] : "");
+	}
+}
+
+/* monsters this near can be targeted */
+#define TARGET_REACH 30.0f
+
+static int targetable(int i)
+{
+	const struct xi_entity *e = &g_zone.entity[i];
+
+	/* a monster alive, or an NPC to talk to */
+	return e->seen && !e->hidden && !e->is_player && e->kind != XI_NONE &&
+	       e->status != 2 && e->status != 3;
+}
+
+static int monster(int i)
+{
+	return i >= 0 && g_zone.entity[i].monster;
+}
+
+static float distance_to(int i)
+{
+	const float *p = g_zone.entity[i].pos;
+	float dx = p[0] - g_me[0], dz = p[2] - g_me[2];
+
+	return sqrtf(dx * dx + dz * dz);
+}
+
+/*
+ * The next monster to target, by distance: dir 1 the nearest farther
+ * than the target, -1 the farthest nearer, going round at either end
+ */
+static void step_target(int dir)
+{
+	float now = g_target >= 0 ? distance_to(g_target) : -1.0f;
+	float best = 0.0f, end = 0.0f;
+	int pick = -1, first = -1;
+
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		float d;
+
+		if (i == g_target || !targetable(i))
+			continue;
+		d = distance_to(i);
+		if (d > TARGET_REACH)
+			continue;
+		/* the end it starts again from: the nearest, or the farthest */
+		if (first < 0 || (dir > 0 ? d < end : d > end)) {
+			end = d;
+			first = i;
+		}
+		if ((dir > 0 ? d >= now : d <= now) &&
+		    (pick < 0 || (dir > 0 ? d < best : d > best))) {
+			best = d;
+			pick = i;
+		}
+	}
+	if (g_target < 0 || pick < 0)
+		pick = first;
+	if (pick >= 0)
+		g_target = pick;
+}
+
+static int we_are_dead(void)
+{
+	return g_zone.status == 2 || g_zone.status == 3;
+}
+
+/* the target attacked (0x01A), or let go of */
+static void fight(int on)
+{
+	if (on && g_target < 0)
+		step_target(1);
+	if (on && g_target >= 0)
+		xi_zone_act(&g_zone, g_zone.entity[g_target].id, (u16)g_target,
+			    XI_ATTACK);
+	else if (!on)
+		xi_zone_act(&g_zone, g_login.character, g_zone.self_index,
+			    XI_DISENGAGE);
+	g_engaged = on && g_target >= 0;
+	log_line("%s %d\n", g_engaged ? "attack" : "disengage", g_target);
+}
+
+static void show_menu(void);
+
+/*
+ * A home point crystal's menu (HP_EVENT), on rows 21 to 28: setting our
+ * home point, or going to another we have been to. Its numbers: 1 when
+ * travel is on, then four words of bits, the home points we have been
+ * to, then our gil, and last the crystal's own index (bits 0-15) and
+ * 0x20000 when we hold Rhapsody in White.
+ */
+#define HP_ROWS 6
+static int g_hp_page; /* 0 shut, 1 its first page, 2 where to go */
+static int g_hp_at, g_hp_top, g_hp_n;
+static u8 g_hp_list[128];
+static u32 g_events_seen;
+
+static void show_hp(void)
+{
+	if (g_hp_page && g_map)
+		toggle_map();
+	const struct xi_event *ev = &g_zone.event;
+	static const char *const first[] = { "Set as home point", "Travel",
+					     "Leave" };
+	int from = ev->num[7] & 0xffff, rhapsody = !!(ev->num[7] & 0x20000);
+
+	printf("\x1b[21;0H");
+	for (int r = 0; r < HP_ROWS + 2; ++r) {
+		int k = g_hp_top + r;
+
+		if (g_hp_page == 1 && r < 3)
+			printf("%c %s", r == g_hp_at ? '>' : ' ', first[r]);
+		else if (g_hp_page == 2 && r < HP_ROWS && k < g_hp_n)
+			printf("%c %.26s %u", k == g_hp_at ? '>' : ' ',
+			       hp_name(g_hp_list[k]),
+			       hp_cost(from, g_hp_list[k], rhapsody));
+		else if (g_hp_page == 2 && r == HP_ROWS)
+			printf("%ld gil. A: go, B: back", (long)ev->num[5]);
+		else if (g_hp_page == 2 && !g_hp_n && !r)
+			printf("  nowhere else yet");
+		printf("\x1b[K\n");
+	}
+}
+
+/* the crystal answered, and its menu shut */
+static void hp_reply(u32 option)
+{
+	if (option >> 16)
+		xi_zone_event_reply(&g_zone, option, 1);
+	xi_zone_event_reply(&g_zone, option, 0);
+	log_line("home point option %08lx\n", option);
+	g_hp_page = 0;
+	show_hp();
+}
+
+static void hp_pad(u32 down)
+{
+	const struct xi_event *ev = &g_zone.event;
+	int n = g_hp_page == 1 ? 3 : g_hp_n;
+
+	if (down & KEY_DUP && g_hp_at > 0)
+		--g_hp_at;
+	if (down & KEY_DDOWN && g_hp_at + 1 < n)
+		++g_hp_at;
+	if (g_hp_at < g_hp_top)
+		g_hp_top = g_hp_at;
+	if (g_hp_at >= g_hp_top + HP_ROWS)
+		g_hp_top = g_hp_at - HP_ROWS + 1;
+	if (down & KEY_A && g_hp_page == 1) {
+		if (g_hp_at == 0) {
+			hp_reply(1);
+			return;
+		}
+		if (g_hp_at == 2) {
+			hp_reply(0);
+			return;
+		}
+		/*
+		 * the places been to, but not in this zone: getting about
+		 * the zone is the game's own event, not done here
+		 */
+		g_hp_n = 0;
+		for (int i = 0; ev->num[0] && i < hp_count() && i < 128; ++i)
+			if ((ev->num[1 + i / 32] >> (i % 32)) & 1 &&
+			    hp_zone(i) != g_zone.zone)
+				g_hp_list[g_hp_n++] = (u8)i;
+		g_hp_page = 2;
+		g_hp_at = g_hp_top = 0;
+	} else if (down & KEY_A && g_hp_page == 2 && g_hp_n) {
+		hp_reply(2u | (u32)g_hp_list[g_hp_at] << 16);
+		return;
+	}
+	if (down & KEY_B) {
+		if (g_hp_page == 2) {
+			g_hp_page = 1;
+			g_hp_at = 1;
+			g_hp_top = 0;
+		} else {
+			hp_reply(0);
+			return;
+		}
+	}
+	show_hp();
+}
+
+/*
+ * An event begun: a crystal's opens its menu. Any other is ended at
+ * once, as its talk and menus are the game's own scripts.
+ */
+static void events(void)
+{
+	const struct xi_event *ev = &g_zone.event;
+	char line[64];
+
+	if (g_zone.events == g_events_seen)
+		return;
+	g_events_seen = g_zone.events;
+	log_line(
+		"event %u from %08lx, numbers %ld %ld %ld %ld %ld %ld %ld %08lx\n",
+		ev->id, ev->npc, (long)ev->num[0], (long)ev->num[1],
+		(long)ev->num[2], (long)ev->num[3], (long)ev->num[4],
+		(long)ev->num[5], (long)ev->num[6], (unsigned long)ev->num[7]);
+	if (ev->id >= HP_EVENT && ev->id < HP_EVENT + HP_EVENTS) {
+		g_hp_page = 1;
+		g_hp_at = g_hp_top = 0;
+		show_hp();
+		return;
+	}
+	xi_zone_event_reply(&g_zone, 0, 0);
+	snprintf(line, sizeof(line), "event %u: not done here", ev->id);
+	say_done(line);
+}
+
+static void battle(void)
+{
+	u32 me = g_login.character;
+
+	/* a target dead or gone: the server stops the fight itself */
+	if (g_target >= 0 && !targetable(g_target)) {
+		g_target = -1;
+		g_engaged = 0;
+		g_menu = 0;
+		show_menu();
+	}
+
+	if (g_zone.nactions - g_actions_seen > XI_ACTIONS)
+		g_actions_seen = g_zone.nactions - XI_ACTIONS;
+	for (; g_actions_seen < g_zone.nactions; ++g_actions_seen) {
+		const struct xi_action *a =
+			&g_zone.actions[g_actions_seen % XI_ACTIONS];
+		int hit = a->message == 1 || a->message == 67;
+		char line[96];
+
+		int played = -1, flinched = -1;
+
+		/* a melee round (1) or a monster's skill (11) */
+		if (a->category == 1)
+			played = gear_play(a->actor,
+					   GEAR_ATTACK + g_actions_seen % 3);
+		else if (a->category == 11)
+			played = gear_play(a->actor, GEAR_ATTACK3);
+		if (hit && a->target)
+			flinched = gear_play(a->target, GEAR_HIT);
+		log_line("action %08lx %u/%u on %08lx: %lu, played %d %d\n",
+			 a->actor, a->category, a->message, a->target, a->value,
+			 played, flinched);
+		if (a->actor == me && a->target)
+			g_foe = a->target;
+		else if (a->target == me)
+			g_foe = a->actor;
+		if (a->category == 1 && hit)
+			snprintf(line, sizeof(line), "%s %s %s: %lu",
+				 name_of(a->actor),
+				 a->message == 67 ? "crits" : "hits",
+				 name_of(a->target), a->value);
+		else if (a->category == 1)
+			snprintf(line, sizeof(line), "%s misses %s",
+				 name_of(a->actor), name_of(a->target));
+		else
+			snprintf(line, sizeof(line), "%s: %u/%u on %s: %lu",
+				 name_of(a->actor), a->category, a->message,
+				 name_of(a->target), a->value);
+		say_done(line);
+	}
+}
+
+/* the target on row 12, our HP and the last we fought on row 13 */
+static void show_health(void)
+{
+	const struct xi_entity *foe = NULL;
+
+	if (we_are_dead())
+		printf("\x1b[12;0Hyou are dead: A, A returns home\x1b[K\n");
+	else if (g_target >= 0)
+		printf("\x1b[12;0H%s %.15s %u%%, %.1f away\x1b[K\n",
+		       g_engaged ? "fighting" : "target",
+		       g_zone.entity[g_target].name[0] ?
+			       g_zone.entity[g_target].name :
+			       "a monster",
+		       g_zone.entity[g_target].hpp, distance_to(g_target));
+	else
+		printf("\x1b[12;0HA: target, L: autorun, R: say\x1b[K\n");
+
+	for (int i = 0; g_foe && i < XI_ENTITIES; ++i)
+		if (g_zone.entity[i].seen && g_zone.entity[i].id == g_foe)
+			foe = &g_zone.entity[i];
+	printf("\x1b[13;0HHP %lu (%u%%) MP %lu TP %lu", g_zone.hp, g_zone.hpp,
+	       g_zone.mp, g_zone.tp);
+	if (foe)
+		printf(", %.12s %u%%", foe->name[0] ? foe->name : "foe",
+		       foe->hpp);
+	printf("\x1b[K\n");
+}
+
 static void net_frame(float dt)
 {
 	if (!xi_zone_poll(&g_zone, 0)) {
 		printf("\x1b[20;0Hnetwork: %s\x1b[K\n", g_zone.err);
+		log_line("network: %s\n", g_zone.err);
 		g_net = 0;
 		g_leave = g_zone.logged_out;
 		return;
 	}
 	/* a new zone: our character placed again, and the others logged */
+	/* put somewhere in the zone: our character placed again there */
+	if (g_zone.moved != g_moved) {
+		g_moved = g_zone.moved;
+		g_placed = 0;
+		g_in_line = 1;
+	}
 	if (g_zone.changes != g_changes) {
+		u32 ip = g_zone.ip;
+
+		log_line("zone change %lu: to %lu.%lu.%lu.%lu:%u\n",
+			 g_zone.changes, ip >> 24, (ip >> 16) & 255,
+			 (ip >> 8) & 255, ip & 255, g_zone.port);
 		g_changes = g_zone.changes;
 		g_placed = 0;
 		g_walking = 0;
 		memset(g_logged, 0, sizeof(g_logged));
+		memset(g_status, 0, sizeof(g_status));
+		g_foe = 0;
+		g_target = -1;
+		g_engaged = 0;
+		/* arrived: in a line there, it is not taken until left */
+		g_in_line = 1;
+	}
+	/* until the zone answers: what comes, and what our key opens */
+	if (!g_zone.logged_in && osGetTime() - g_waited >= 2000) {
+		g_waited = osGetTime();
+		log_line("waiting: %lu packets, %lu unreadable, %lu not sent\n",
+			 g_zone.received, g_zone.unreadable, g_zone.not_sent);
 	}
 	if (g_zone.logged_in && (int)g_zone.zone != g_pack_zone)
 		zone_pack(g_zone.zone);
@@ -1162,6 +1814,8 @@ static void net_frame(float dt)
 		memcpy(g_zone.pos, g_me, sizeof(g_me));
 		to_self();
 		g_placed = 1;
+		log_line("we are %u, status %u, hp %u%%\n", g_zone.self_index,
+			 g_zone.status, g_zone.hpp);
 		g_walking = 1;
 	}
 	g_players = g_dressed = g_modelled = g_models_drawn = 0;
@@ -1173,6 +1827,7 @@ static void net_frame(float dt)
 		int here = e->seen && !e->hidden &&
 			   (dressed || (e->kind == XI_MODEL && e->model));
 		int motion = GEAR_IDLE, ok;
+		int dead = e->status == 2 || e->status == 3;
 		int log = e->seen && e->kind != XI_PLAYER &&
 			  e->id != g_logged[i];
 
@@ -1194,8 +1849,14 @@ static void net_frame(float dt)
 			g_player[i] = 0;
 			g_shown_ok[i] = 0;
 			g_still[i] = STILL;
+			g_status[i] = 0;
 			continue;
 		}
+		/* standing in battle, or dead: dying first, once */
+		if (dead)
+			motion = GEAR_DEAD;
+		else if (e->status == 1)
+			motion = GEAR_BATTLE;
 		/* our own character where we walk it, not the server's word */
 		if (g_walking && e->id == g_login.character) {
 			if (e->speed) {
@@ -1203,7 +1864,7 @@ static void net_frame(float dt)
 				g_me_speed_base = e->speed_base;
 			}
 			ok = gear_set(e->id, e->race, e->look, g_me, g_me_yaw,
-				      g_me_moving ? GEAR_RUN : GEAR_IDLE,
+				      g_me_moving ? GEAR_RUN : motion,
 				      g_me_moving ?
 					      motion_rate(g_me_speed,
 							  g_me_speed_base) :
@@ -1214,7 +1875,7 @@ static void net_frame(float dt)
 				g_still[i] = 0.0f;
 			else
 				g_still[i] += dt;
-			if (g_still[i] < STILL)
+			if (g_still[i] < STILL && !dead)
 				motion = GEAR_RUN;
 			float rate =
 				motion == GEAR_RUN ?
@@ -1233,6 +1894,13 @@ static void net_frame(float dt)
 			log_line("%u: %s, %lu KB linear free\n", i,
 				 ok ? "drawn" : "not made",
 				 (unsigned long)(linearSpaceFree() / 1024));
+		if (ok && dead && g_status[i] != 2 && g_status[i] != 3 &&
+		    g_player[i] == e->id)
+			gear_play(e->id, GEAR_DIE);
+		if (ok && e->status != g_status[i])
+			log_line("%u: status %u to %u, hp %u%%, motion %d\n", i,
+				 g_status[i], e->status, e->hpp, motion);
+		g_status[i] = e->status;
 		if (ok) {
 			g_player[i] = e->id;
 			if (dressed)
@@ -1241,6 +1909,10 @@ static void net_frame(float dt)
 				++g_models_drawn;
 		}
 	}
+	if (g_placed && g_walking && !g_logout_ms)
+		check_lines();
+	battle();
+	events();
 }
 
 static void gear_crowd(void)
@@ -1302,14 +1974,96 @@ static void ask_zone(void)
 	log_line("asked for zone %s\n", text);
 }
 
+/* a line of chat said, from the keyboard (the game's Soft Keyboard) */
+static void say_line(void)
+{
+	SwkbdState kb;
+	char text[100];
+
+	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, sizeof(text) - 1);
+	swkbdSetHintText(&kb, "say");
+	if (swkbdInputText(&kb, text, sizeof(text)) == SWKBD_BUTTON_CONFIRM &&
+	    text[0])
+		xi_zone_say(&g_zone, text);
+}
+
+/* the command menu on rows 21 and 22, when it is open */
+static void show_menu(void)
+{
+	/* a menu shows over the map's place: the text back */
+	if (g_menu && g_map)
+		toggle_map();
+	if (g_menu)
+		printf("\x1b[21;0H> %s\x1b[K\n  A: choose, B: back\x1b[K\n",
+		       we_are_dead()	 ? "Return to home point" :
+		       g_engaged	 ? "Disengage" :
+		       monster(g_target) ? "Attack" :
+					   "Talk");
+	else
+		printf("\x1b[21;0H\x1b[K\n\x1b[K\n");
+}
+
+/*
+ * The game's controller functions, by the buttons' names as on the
+ * Switch: A confirms (a target, then the command menu, then its item),
+ * B cancels, the D-pad's left and right go from target to target, L is
+ * Autorun, R the Soft Keyboard, SELECT Hide Menus (the numbers here)
+ */
+static void pad(u32 down)
+{
+	if (g_hp_page) {
+		hp_pad(down);
+		return;
+	}
+	if (down & KEY_A) {
+		if (g_menu && we_are_dead()) {
+			/* dead: its one item takes us to our home point */
+			xi_zone_act(&g_zone, g_login.character,
+				    g_zone.self_index, XI_HOME_POINT);
+			log_line("home point\n");
+			g_menu = 0;
+		} else if (g_target < 0 && !we_are_dead()) {
+			step_target(1);
+		} else if (!g_menu) {
+			g_menu = 1;
+		} else if (!g_engaged && !monster(g_target)) {
+			xi_zone_act(&g_zone, g_zone.entity[g_target].id,
+				    (u16)g_target, XI_TALK);
+			g_menu = 0;
+		} else {
+			fight(!g_engaged);
+			g_menu = 0;
+		}
+	}
+	if (down & KEY_B) {
+		if (g_menu)
+			g_menu = 0;
+		else if (!g_engaged)
+			g_target = -1;
+	}
+	if ((down & (KEY_DLEFT | KEY_DRIGHT)) && !g_engaged && !g_menu &&
+	    g_target >= 0)
+		step_target(down & KEY_DRIGHT ? 1 : -1);
+	if (down & KEY_L)
+		g_autorun = !g_autorun;
+	if (down & KEY_R)
+		say_line();
+	if (down & KEY_SELECT) {
+		g_hide = !g_hide;
+		consoleClear();
+	}
+	if (down & KEY_Y)
+		toggle_map();
+	if (down & (KEY_A | KEY_B | KEY_DLEFT | KEY_DRIGHT)) {
+		show_menu();
+		show_health();
+	}
+}
+
 static void keys(u32 down)
 {
-	/*
-	 * The bottom screen's left half turns the characters' far versions
-	 * on and off, its right half changes the draw distance. Neither is
-	 * on a button, so Rosalina's menu (L, D-pad down, SELECT) changes
-	 * nothing.
-	 */
+	if (g_net && g_walking)
+		pad(down);
 	if (down & KEY_TOUCH) {
 		touchPosition t;
 
@@ -1321,6 +2075,9 @@ static void keys(u32 down)
 		else
 			g_far = g_far >= 240.0f ? 60.0f : g_far * 2.0f;
 	}
+	/* the D-pad is the game's while we walk our character */
+	if (g_net && g_walking)
+		down &= ~(u32)(KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT);
 	if (down & KEY_DUP)
 		g_speed *= 2.0f;
 	if (down & KEY_DDOWN)
@@ -1361,7 +2118,10 @@ int main(void)
 	C3D_Mtx proj, view;
 
 	gfxInitDefault();
-	consoleInit(GFX_BOTTOM, NULL);
+	g_text = consoleInit(GFX_BOTTOM, NULL);
+	/* the console the text goes to while the map shows: drawn nowhere */
+	g_hidden = *g_text;
+	g_hidden.frameBuffer = malloc(320 * 240 * sizeof(u16));
 	APT_CheckNew3DS(&fast);
 	if (fast)
 		osSetSpeedupEnable(true);
@@ -1395,6 +2155,7 @@ int main(void)
 		 (unsigned long)(linearSpaceFree() / 1024));
 	if (geared) {
 		g_net = net_start();
+		load_lines();
 		if (!g_net)
 			gear_crowd();
 	}
@@ -1448,6 +2209,8 @@ int main(void)
 		u64 t2 = svcGetSystemTick();
 
 		render(target, &proj, &view, &cells, &batches, &tris);
+		if (g_map && g_frame % MAP_EVERY == 0)
+			render_map();
 		fit_budget(tris + g_ctris);
 		u64 t3 = svcGetSystemTick();
 
@@ -1458,25 +2221,32 @@ int main(void)
 		part[2] += svcGetSystemTick() - t3;
 		ms += dt * 1000.0f;
 		if (++frames == 30) {
-			printf("\x1b[2;0H%5.1f fps  %5.1f ms a frame\x1b[K\n"
-			       "CPU %5.1f ms  GPU %5.1f ms\x1b[K\n"
-			       "%lu cells, %lu draws, %lu triangles\x1b[K\n"
-			       "draw distance %.0f, far models %.0f (%.0f%%)\x1b[K\n"
-			       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
-			       "pose %.1f begin %.1f draw %.1f end %.1f\x1b[K\n"
-			       "chars %s, far %s: %lu draws, %lu tris\x1b[K\n"
-			       "\ntouch left: far on/off, right: distance\x1b[K\n",
-			       1000.0f * frames / ms, ms / frames,
-			       C3D_GetProcessingTime(), C3D_GetDrawingTime(),
-			       cells, batches, tris, g_far, g_lod,
-			       g_scale * 100.0f, g_speed, g_pos[0], g_pos[1],
-			       g_pos[2],
-			       part[3] * 1000.0f / SYSCLOCK_ARM11 / frames,
-			       part[0] * 1000.0f / SYSCLOCK_ARM11 / frames,
-			       part[1] * 1000.0f / SYSCLOCK_ARM11 / frames,
-			       part[2] * 1000.0f / SYSCLOCK_ARM11 / frames,
-			       g_chars_on ? "on" : "off",
-			       anim_far_on ? "on" : "off", g_cdraws, g_ctris);
+			/* SELECT hides these numbers (Hide Menus) */
+			if (!g_hide)
+				printf("\x1b[2;0H%5.1f fps  %5.1f ms a frame\x1b[K\n"
+				       "CPU %5.1f ms  GPU %5.1f ms\x1b[K\n"
+				       "%lu cells, %lu draws, %lu triangles\x1b[K\n"
+				       "draw distance %.0f, far models %.0f (%.0f%%)\x1b[K\n"
+				       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
+				       "pose %.1f begin %.1f draw %.1f end %.1f\x1b[K\n"
+				       "chars %s, far %s: %lu draws, %lu tris\x1b[K\n"
+				       "\ntouch left: far on/off, right: distance\x1b[K\n",
+				       1000.0f * frames / ms, ms / frames,
+				       C3D_GetProcessingTime(),
+				       C3D_GetDrawingTime(), cells, batches,
+				       tris, g_far, g_lod, g_scale * 100.0f,
+				       g_speed, g_pos[0], g_pos[1], g_pos[2],
+				       part[3] * 1000.0f / SYSCLOCK_ARM11 /
+					       frames,
+				       part[0] * 1000.0f / SYSCLOCK_ARM11 /
+					       frames,
+				       part[1] * 1000.0f / SYSCLOCK_ARM11 /
+					       frames,
+				       part[2] * 1000.0f / SYSCLOCK_ARM11 /
+					       frames,
+				       g_chars_on ? "on" : "off",
+				       anim_far_on ? "on" : "off", g_cdraws,
+				       g_ctris);
 			log_line(
 				"z%u %.1f fps, %lu cells %lu tris, scale %.2f, GPU %.1f, pose %.1f begin %.1f draw %.1f end %.1f ms, read %lu KB, %lu KB in, %lu KB free\n",
 				g_pack_zone < 0 ? 0 : g_pack_zone,
@@ -1490,11 +2260,13 @@ int main(void)
 				(unsigned long)(g_geo_bytes >> 10),
 				(unsigned long)(linearSpaceFree() >> 10));
 			g_asked_bytes = 0;
-			if (g_net)
+			if (g_net) {
 				printf(NET_STATUS, g_zone.zone,
 				       g_players - g_dressed, g_dressed,
 				       g_models_drawn, g_modelled, g_me_speed,
 				       g_me_speed_base);
+				show_health();
+			}
 			frames = 0;
 			ms = 0.0f;
 			memset(part, 0, sizeof(part));

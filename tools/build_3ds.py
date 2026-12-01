@@ -148,7 +148,8 @@ def zone(pack, chars=None, char=None):
     objs = compile_all(cc, [('platforms/3ds/zone_main.c', net_flags),
                             ('platforms/3ds/chars.c', flags),
                             ('platforms/3ds/anim.c', flags),
-                            ('platforms/3ds/gear.c', flags)] +
+                            ('platforms/3ds/gear.c', flags),
+                            ('platforms/3ds/homepoint.c', flags)] +
                        [(s, net_flags) for s in NET + NET_3DS],
                        os.path.join(OUT, 'obj-zone'))
     elf = os.path.join(OUT, 'xizone.elf')

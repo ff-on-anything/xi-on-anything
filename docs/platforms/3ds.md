@@ -836,3 +836,80 @@ once.
 
 On a New 3DS, 2026-12-01, on the static server: START logged out and
 the viewer quit.
+
+## Fighting
+
+The server says what each entity does in `0x028`, packed in bits from
++5: the actor, the target count, the category (1 a melee round, 4 a
+spell, 6 a job ability, 11 a monster's skill) and, from bit 150, each
+target and its results, a message (1 a hit, 15 a miss, 67 a critical
+hit) and a value (the damage). Checked against the 33 action packets of
+the effects replay scene. An entity's HP percent and status (1 fighting,
+3 dead) are at +30 and +31 of its update, and a monster has bit 0 of
++32 set.
+
+`tools/model3ds.py` keeps ten motions of a model: idle, walk and run,
+then `btl0` (the battle stance), `at00` to `at20` (three attacks),
+`dfi0` (a hit), `ded0` (dying) and `cor0` (dead). One the file lacks is
+written with no frames, and the console plays another in its place.
+The console makes a motion's frames when it first plays, and plays an
+attack, a hit or dying once over the motion it stands in. A player's
+attacks are in motion files of each weapon, not read yet.
+
+Attacking is `0x01A` with the target's id and index and action 2, and
+disengaging action 4 with our own; the PC game sent the same on the
+static server, to a monster it was given. The server only lets us hit
+what we face: our character turns to its target while it fights.
+
+## The game's controls
+
+Signed in, the buttons are the game's controller functions, by their
+names as on the Switch: A confirms, B cancels, the D-pad goes from
+target to target, L is Autorun, R the Soft Keyboard (a line said),
+SELECT Hide Menus, Y the Map, START Logout. A targets the nearest
+monster or NPC, opens the command menu, then takes its item: Attack,
+Disengage, Talk, or Return to home point when we are dead (`0x01A`
+action 11).
+
+## Zone lines
+
+A zone's file (100 to 399, and 83800 to 84099 for Adoulin's) starts
+with a `RID` chunk (type 0x36): an area each 64 bytes, its centre, its
+rotation, its size and its name. The areas named `z…` that lead to
+another are the zone lines LandSandBoat names in
+`data/zones/*/zone.yaml`. `tools/lines3ds.py` writes all 825 of 200
+zones to `zones/lines.bin`. Walking into one, the console sends `0x05E`
+with its name, once until it has left them all.
+
+A zone change keeps the UDP socket: the server knows a session by its
+address and port, and one opened again is a stranger. The static server
+did not mind, so zone changes worked there and not on CatsEyeXI. The
+game sends about every 430 ms, standing or running; the console sends
+every 100 ms, where it had sent each frame.
+
+## Home point crystals
+
+Talking to a crystal (`0x01A` action 0) begins its event (`0x034`):
+8700 for a zone's first crystal, 8701 its second, and so on. Its
+numbers say where we have been, our gil and the crystal's index. The
+console shows its menu itself, from LandSandBoat's
+`scripts/globals/homepoint.lua`: `0x05B` ends it with 1 to set the home
+point, or 2 and the destination's index times 65536 to go there. Any
+other event is ended at once. The crystal is an effect, not drawn yet:
+a turning diamond stands in for it.
+
+## The map
+
+Y shows the zone on the bottom screen, from just above our character's
+head so that roofs and ceilings are left out, north up, with a marker
+for each character. It draws the far models every third frame. While
+it shows, the text goes to a console that no screen shows.
+
+At a zone change everything the characters were made of is freed, once
+the GPU is done with the last frame: linear memory had fallen from 41
+to 0.8 MB over four zones. A model's motions go to the heap and only its
+piece to linear memory; the heap is 20 MB and linear memory 40.
+
+On a New 3DS, 2026-12-02, on CatsEyeXI: monsters fought with their
+motions, zone lines between the Windurst zones, a crystal's travel to
+Mhaura and Bastok Markets, and the map.

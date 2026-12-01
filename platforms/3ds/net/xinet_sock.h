@@ -21,8 +21,15 @@ int xi_conn_send(struct xi_conn *c, const void *p, size_t n);
 long xi_conn_recv(struct xi_conn *c, void *p, size_t n, int wait_ms);
 void xi_conn_close(struct xi_conn *c);
 
-/* A UDP socket sending to ip:port; -1 when it fails */
-intptr_t xi_udp_open(uint32_t ip, uint16_t port);
+/*
+ * A UDP socket sending to ip:port, from the local port given (0: any);
+ * -1 when it fails
+ */
+intptr_t xi_udp_open(uint32_t ip, uint16_t port, uint16_t local);
+/* The socket sending to ip:port from now on, from the same local port */
+int xi_udp_retarget(intptr_t fd, uint32_t ip, uint16_t port);
+/* The local port a socket sends from, or 0 */
+uint16_t xi_udp_port(intptr_t fd);
 int xi_udp_send(intptr_t fd, const void *p, size_t n);
 /* A datagram within wait_ms: its size, 0 none, -1 broken */
 long xi_udp_recv(intptr_t fd, void *p, size_t n, int wait_ms);

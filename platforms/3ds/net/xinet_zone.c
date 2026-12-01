@@ -25,10 +25,11 @@
 #define MAX_PACKET 1400
 /*
  * How often we send our position. The server sends what it has for us
- * only when we send, so this is also how often the others move. As the
- * game does, each frame.
+ * only when we send, so this is also how often the others move. The
+ * game sends about every 430 ms, standing or running: this is more, for
+ * smoother movement, but not each frame.
  */
-#define SEND_EVERY_MS 16
+#define SEND_EVERY_MS 100
 /* with nothing from the server this long, the zone is gone */
 #define SILENCE_MS 15000
 
@@ -206,6 +207,8 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 	z->pos[2] = rdf(m + 20);
 	z->speed = m[28];
 	z->speed_base = m[29];
+	z->hpp = m[30];
+	z->status = m[31];
 	z->zone = (uint16_t)rd32(m + 0x30);
 	if (!z->logged_in) {
 		uint8_t ok[12];
@@ -235,8 +238,12 @@ static void read_head(struct xi_entity *e, const uint8_t *m)
 		e->speed = m[28];
 		e->speed_base = m[29];
 	}
-	if (flags & 0x04)
+	if (flags & 0x04) {
+		e->hpp = m[30];
+		e->status = m[31];
+		e->monster = m[32] & 1;
 		e->hidden = (m[32] >> 1) & 1;
+	}
 }
 
 /*
@@ -266,10 +273,16 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 	e->is_player = 0;
 	e->seen = 1;
 	read_head(e, m);
+	/* the name after the model, or after the Look of one dressed */
+	sub = rd16(m + 48) & 7;
+	if (flags & 0x08 && (sub == 0 || sub == 1) &&
+	    n >= (sub ? 68u : 52u) + 16) {
+		memcpy(e->name, m + (sub ? 68 : 52), 15);
+		e->name[15] = 0;
+	}
 	if (!(flags & 0x10) && e->kind != XI_NONE &&
 	    !(e->kind == XI_MODEL && !e->model))
 		return;
-	sub = rd16(m + 48) & 7;
 	if (sub == 1 && n >= 50 + 18) {
 		e->kind = XI_DRESSED;
 		for (int k = 0; k < 9; ++k)
@@ -302,6 +315,10 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 	e->kind = XI_PLAYER;
 	e->seen = 1;
 	read_head(e, m);
+	if (e->id == z->login->character && flags & 0x04) {
+		z->hpp = e->hpp;
+		z->status = e->status;
+	}
 	if (flags & 0x10) {
 		for (int k = 0; k < 9; ++k)
 			e->look[k] = rd16(m + 72 + 2 * k);
@@ -334,11 +351,12 @@ static int read_logout(struct xi_zone *z, const uint8_t *m)
 
 /*
  * The next zone: its server, with the key moved on by 2 (its last word, a
- * number), and a login there as at the first
+ * number), and a login there as at the first. The socket is kept: the
+ * server knows our session by our address and port, as the game keeps
+ * one socket.
  */
 static int change_zone(struct xi_zone *z)
 {
-	xi_udp_close(z->sock);
 	wr32(z->key + 16, rd32(z->key + 16) + 2);
 	xi_zone_cipher(&z->cipher, z->key);
 	z->ip = z->next_ip ? z->next_ip : z->ip;
@@ -348,7 +366,12 @@ static int change_zone(struct xi_zone *z)
 	memset(z->entity, 0, sizeof(z->entity));
 	g_queued = 0;
 	++z->changes;
-	z->sock = xi_udp_open(z->ip, z->port);
+	if (!xi_udp_retarget(z->sock, z->ip, z->port)) {
+		uint16_t local = xi_udp_port(z->sock);
+
+		xi_udp_close(z->sock);
+		z->sock = xi_udp_open(z->ip, z->port, local);
+	}
 	if (z->sock < 0) {
 		snprintf(z->err, sizeof(z->err), "no UDP socket to the zone");
 		return 0;
@@ -359,6 +382,86 @@ static int change_zone(struct xi_zone *z)
 		return 0;
 	}
 	return 1;
+}
+
+/* our HP, MP and TP (0x0DF, the party list's line), when it is ours */
+static void read_health(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 24 || rd32(m + 4) != z->login->character)
+		return;
+	z->hp = rd32(m + 8);
+	z->mp = rd32(m + 12);
+	z->tp = rd32(m + 16);
+	z->hpp = m[22];
+}
+
+/* n bits from bit at of m, the first bit the lowest of its byte */
+static uint32_t bits(const uint8_t *m, size_t size, uint32_t at, int n)
+{
+	uint32_t v = 0;
+
+	for (int i = 0; i < n; ++i, ++at)
+		if (at / 8 < size)
+			v |= (uint32_t)((m[at / 8] >> (at % 8)) & 1) << i;
+	return v;
+}
+
+/*
+ * An action (0x028, XiPackets world/server/0x0028), in bits from +5:
+ * the actor (32), the targets (6), results (4), the category (4), its
+ * argument (32) and more (32); from bit 150 each target: its id (32)
+ * and results (4), each result 85 bits with the message 44 bits in and
+ * the value 27 bits in (17 each, the message 10), then a bit for an
+ * added effect (37 more) and one for a reaction (34 more). Only the
+ * first target's first result is kept.
+ */
+static void read_action(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	struct xi_action *a = &z->actions[z->nactions % XI_ACTIONS];
+
+	if (n < 24)
+		return;
+	a->actor = bits(m, n, 40, 32);
+	a->category = (uint8_t)bits(m, n, 82, 4);
+	a->target = 0;
+	a->message = 0;
+	a->value = 0;
+	if (bits(m, n, 72, 6) && bits(m, n, 182, 4)) {
+		a->target = bits(m, n, 150, 32);
+		a->value = bits(m, n, 186 + 27, 17);
+		a->message = (uint16_t)bits(m, n, 186 + 44, 10);
+	}
+	++z->nactions;
+}
+
+/* an event begun (0x032; 0x034 with eight numbers before the rest) */
+static void read_event(struct xi_zone *z, const uint8_t *m, size_t n,
+		       int numbers)
+{
+	struct xi_event *e = &z->event;
+	size_t at = numbers ? 40 : 8;
+
+	if (n < at + 6)
+		return;
+	memset(e, 0, sizeof(*e));
+	e->npc = rd32(m + 4);
+	for (int i = 0; numbers && i < 8; ++i)
+		e->num[i] = (int32_t)rd32(m + 8 + 4 * i);
+	e->index = rd16(m + at);
+	e->zone = rd16(m + at + 2);
+	e->id = rd16(m + at + 4);
+	++z->events;
+}
+
+/* we are put somewhere in the zone (0x065): x, y, z, us, our heading */
+static void read_place(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 24 || rd32(m + 16) != z->login->character)
+		return;
+	for (int i = 0; i < 3; ++i)
+		z->pos[i] = rdf(m + 4 + 4 * i);
+	z->yaw = (float)(int8_t)m[23] * 6.2831853f / 256.0f;
+	++z->moved;
 }
 
 static int take(struct xi_zone *z, uint8_t *p, size_t n)
@@ -408,6 +511,14 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_player(z, body + o, size);
 		else if (type == 0x00E)
 			read_npc(z, body + o, size);
+		else if (type == 0x0DF)
+			read_health(z, body + o, size);
+		else if (type == 0x028)
+			read_action(z, body + o, size);
+		else if (type == 0x032 || type == 0x034)
+			read_event(z, body + o, size, type == 0x034);
+		else if (type == 0x065)
+			read_place(z, body + o, size);
 		else if (type == 0x00B && !read_logout(z, body + o))
 			return 0;
 		o += size;
@@ -426,7 +537,7 @@ int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
 	memcpy(z->key, l->zone_key, 20);
 	xi_zone_cipher(&z->cipher, z->key);
 	g_queued = 0;
-	z->sock = xi_udp_open(z->ip, z->port);
+	z->sock = xi_udp_open(z->ip, z->port, 0);
 	if (z->sock < 0) {
 		snprintf(z->err, sizeof(z->err), "no UDP socket to the zone");
 		return 0;
@@ -475,8 +586,11 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 			snprintf(z->err, sizeof(z->err),
 				 "packets do not go (error %d)", z->send_error);
 		else
-			snprintf(z->err, sizeof(z->err),
-				 "the zone server went quiet");
+			snprintf(
+				z->err, sizeof(z->err),
+				"the zone server went quiet (%lu in, ours #%u, theirs #%u, %d waiting)",
+				(unsigned long)z->received, z->sent, z->got,
+				g_queued);
 		return 0;
 	}
 	if (z->owe_ack || xi_ms() - z->last_send_ms >= SEND_EVERY_MS) {
@@ -496,9 +610,11 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 			++z->not_sent_in_a_row;
 			z->send_error = xi_sock_error();
 			if (xi_ms() - z->reopened_ms >= 1000) {
+				uint16_t local = xi_udp_port(z->sock);
+
 				z->reopened_ms = xi_ms();
 				xi_udp_close(z->sock);
-				z->sock = xi_udp_open(z->ip, z->port);
+				z->sock = xi_udp_open(z->ip, z->port, local);
 			}
 		} else {
 			z->not_sent_in_a_row = 0;
@@ -521,6 +637,48 @@ void xi_zone_say(struct xi_zone *z, const char *text)
 	message(m, 0x0B5, size, 0);
 	memcpy(m + 6, text, n);
 	queue(m, size);
+}
+
+void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action)
+{
+	uint8_t m[28];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x01A, sizeof(m), 0);
+	wr32(m + 4, id);
+	wr16(m + 8, index);
+	wr16(m + 10, (uint16_t)action);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_line(struct xi_zone *z, const char name[4])
+{
+	uint8_t m[24];
+
+	memset(m, 0, sizeof(m));
+	message(m, 0x05E, sizeof(m), 0);
+	memcpy(m + 4, name, 4);
+	for (int i = 0; i < 3; ++i)
+		memcpy(m + 8 + 4 * i, &z->pos[i], 4);
+	wr16(m + 20, z->self_index);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_event_reply(struct xi_zone *z, uint32_t option, int update)
+{
+	const struct xi_event *e = &z->event;
+	uint8_t m[20];
+
+	memset(m, 0, sizeof(m));
+	message(m, 0x05B, sizeof(m), 0);
+	wr32(m + 4, e->npc);
+	wr32(m + 8, option);
+	wr16(m + 12, e->index);
+	wr16(m + 14, update ? 1 : 0);
+	wr16(m + 16, e->zone);
+	wr16(m + 18, e->id);
+	queue(m, sizeof(m));
 }
 
 void xi_zone_logout(struct xi_zone *z)
