@@ -9,6 +9,7 @@ go to your own console only, never anywhere else.
   py -3.12 tools/build_3ds.py bench-pc       build/3ds/replay_pc.exe
   py -3.12 tools/build_3ds.py zone <pack> [chars] [char]
                                              build/3ds/xizone.3dsx
+  py -3.12 tools/build_3ds.py net            build/3ds/xinet.3dsx
   py -3.12 tools/build_3ds.py net-test       build/3ds/xinet_test.exe
   py -3.12 tools/build_3ds.py deploy <ip>    send it over 3dslink
 
@@ -204,6 +205,39 @@ def net_test():
     print(f'built {out}')
 
 
+# mbedtls' time and entropy on the 3DS (platforms/3ds/net/mbedtls_config.h),
+# for it and for the code that includes its headers
+NET_DIR = os.path.join(ROOT, 'platforms', '3ds', 'net').replace('\\', '/')
+TLS_3DS = ['-I' + NET_DIR,
+           '-DTF_PSA_CRYPTO_USER_CONFIG_FILE="<mbedtls_config.h>"',
+           '-DMBEDTLS_USER_CONFIG_FILE="<mbedtls_config.h>"']
+
+
+def net():
+    """The network client on the 3DS: build/3ds/xinet.3dsx
+    (platforms/3ds/net/net_main.c)."""
+    cc = ARM + 'gcc'
+    lib, inc = mbedtls(cc, ARM + 'ar', os.path.join(OUT, 'third_party'),
+                       ARCH + ['-D__3DS__', '-ffunction-sections',
+                               '-I' + os.path.join(CTRU, 'include')
+                               .replace('\\', '/')] + TLS_3DS)
+    flags = ARCH + ['-O2', '-g', '-Wall'] + OWN + inc + [
+        f.replace('"', '') for f in TLS_3DS]
+    objs = compile_all(cc, [(s, flags) for s in NET + [
+        'platforms/3ds/net/tls_3ds.c', 'platforms/3ds/net/account.c',
+        'platforms/3ds/net/net_main.c']], os.path.join(OUT, 'obj-net'))
+    elf = os.path.join(OUT, 'xinet.elf')
+    run([cc, '-specs=3dsx.specs', '-g'] + ARCH + objs + [
+        lib, '-L' + os.path.join(CTRU, 'lib'), '-lctru', '-lm', '-o', elf])
+    smdh = os.path.join(OUT, 'xinet.smdh')
+    run([os.path.join(TOOLS, 'smdhtool'), '--create', 'XI network client',
+         'Signs in to a LandSandBoat server', 'xi-on-anything',
+         os.path.join(CTRU, 'default_icon.png'), smdh])
+    out = os.path.join(OUT, 'xinet.3dsx')
+    run([os.path.join(TOOLS, '3dsxtool'), elf, out, '--smdh=' + smdh])
+    print(f'built {out}')
+
+
 def deploy(ip):
     """Sends the .3dsx to the Homebrew Launcher (press Y there first)."""
     run([os.path.join(TOOLS, '3dslink'), '-a', ip,
@@ -220,6 +254,8 @@ def main():
         bench_pc()
     elif what == 'zone' and len(sys.argv) > 2:
         zone(*sys.argv[2:5])
+    elif what == 'net':
+        net()
     elif what == 'net-test':
         net_test()
     elif what == 'deploy' and len(sys.argv) > 2:

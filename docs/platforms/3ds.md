@@ -580,3 +580,30 @@ when its sync is past 0, and sends a character's inventory ahead of the
 zone reply. All 50 packets of the zone-in decrypted.
 
 Not done: logging out, changing zones, and reading NPCs (0x00E).
+
+### On the console
+
+`tools/build_3ds.py net` builds `xinet.3dsx` (`platforms/3ds/net/net_main.c`):
+the same client, with libctru's sockets and mbedtls on the ARM11. Its
+entropy comes from the system's random service (`tls_3ds.c`). Its files
+are in `sdmc:/3ds/xinet/`:
+
+- `net.txt`: the server, the game's version and the loader version
+  (written with CatsEyeXI's the first time);
+- `compress.dat`: the zone protocol's Huffman table, a LandSandBoat
+  install's `res/compress.dat`;
+- `account.bin`: the sign-in once remembered, sealed with AES-256-GCM
+  under SHA-256 of a label and the console's friend code seed
+  (`account.c`), so it opens on no other console;
+- `log.txt`: the run's messages and, every 5 seconds in the zone, where
+  we are and who is there.
+
+The keyboard asks for the name and the password the first time. No
+button opens Rosalina's menu (L, R, SELECT, the D-pad's down): X and Y
+together forget the sign-in, START quits. A packet the socket will not
+take is lost, as UDP's are. Only 50 in a row end the zone: Rosalina's
+menu pauses the app.
+
+On a New 3DS, 2026-12-01, it signed in to CatsEyeXI with the remembered
+sign-in and stayed in zone 118 for 3 minutes, 539 packets, none
+unreadable, none lost, across Rosalina's menu.

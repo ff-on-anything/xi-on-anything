@@ -365,8 +365,21 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 		if (!z->answered)
 			send_login(z), z->last_send_ms = xi_ms();
 		else if (!send_packet(z)) {
-			snprintf(z->err, sizeof(z->err), "a packet did not go");
-			return 0;
+			/*
+			 * UDP loses packets anyway, and the next one carries
+			 * what this one did: only a socket that keeps
+			 * refusing ends the zone
+			 */
+			++z->not_sent;
+			z->send_error = xi_sock_error();
+			if (++z->not_sent_in_a_row >= 50) {
+				snprintf(z->err, sizeof(z->err),
+					 "packets do not go (error %d)",
+					 z->send_error);
+				return 0;
+			}
+		} else {
+			z->not_sent_in_a_row = 0;
 		}
 	}
 	return 1;

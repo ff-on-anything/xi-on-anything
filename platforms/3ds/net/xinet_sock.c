@@ -4,6 +4,7 @@
  * mbedtls, without checking the server's certificate: LandSandBoat servers
  * have their own, as xiloader does not check either.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -269,6 +270,15 @@ intptr_t xi_udp_open(uint32_t ip, uint16_t port)
 int xi_udp_send(intptr_t fd, const void *p, size_t n)
 {
 	return send((int)fd, (const char *)p, (int)n, 0) == (int)n;
+}
+
+int xi_sock_error(void)
+{
+#if defined(_WIN32)
+	return WSAGetLastError();
+#else
+	return errno;
+#endif
 }
 
 long xi_udp_recv(intptr_t fd, void *p, size_t n, int wait_ms)

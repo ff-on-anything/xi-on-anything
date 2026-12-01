@@ -29,3 +29,5 @@ long xi_udp_recv(intptr_t fd, void *p, size_t n, int wait_ms);
 void xi_udp_close(intptr_t fd);
 
 void xi_sleep_ms(int ms);
+/* the last socket call's error */
+int xi_sock_error(void);
