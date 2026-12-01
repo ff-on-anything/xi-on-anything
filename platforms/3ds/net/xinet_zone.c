@@ -409,7 +409,8 @@ static uint32_t bits(const uint8_t *m, size_t size, uint32_t at, int n)
 /*
  * An action (0x028, XiPackets world/server/0x0028), in bits from +5:
  * the actor (32), the targets (6), results (4), the category (4), its
- * argument (32) and more (32); from bit 150 each target: its id (32)
+ * argument (32: the spell, weapon skill or job ability of categories 4,
+ * 3 and 6) and more (32); from bit 150 each target: its id (32)
  * and results (4), each result 85 bits with the message 44 bits in and
  * the value 27 bits in (17 each, the message 10), then a bit for an
  * added effect (37 more) and one for a reaction (34 more). Only the
@@ -423,6 +424,7 @@ static void read_action(struct xi_zone *z, const uint8_t *m, size_t n)
 		return;
 	a->actor = bits(m, n, 40, 32);
 	a->category = (uint8_t)bits(m, n, 82, 4);
+	a->arg = bits(m, n, 86, 32);
 	a->target = 0;
 	a->message = 0;
 	a->value = 0;
@@ -451,6 +453,78 @@ static void read_event(struct xi_zone *z, const uint8_t *m, size_t n,
 	e->zone = rd16(m + at + 2);
 	e->id = rd16(m + at + 4);
 	++z->events;
+}
+
+/* an item in a bag (0x01F: count, item, bag, slot; 0x020 has more) */
+static void read_item(struct xi_zone *z, const uint8_t *m, size_t n, int attr)
+{
+	size_t at = attr ? 12 : 8;
+
+	if (n < at + 4 || m[at + 2] >= XI_BAGS || m[at + 3] >= XI_BAG_SLOTS)
+		return;
+	z->bag[m[at + 2]][m[at + 3]].id = rd16(m + at);
+	z->bag[m[at + 2]][m[at + 3]].count = rd32(m + 4);
+}
+
+/* what an equipment slot wears (0x050: the item's slot, ours, its bag) */
+static void read_worn(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 8 || m[5] >= 16)
+		return;
+	z->worn[m[5]].slot = m[4];
+	z->worn[m[5]].bag = m[6];
+}
+
+static void read_stats(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	struct xi_stats *s = &z->stats;
+
+	if (n < 52)
+		return;
+	s->hp_max = (int32_t)rd32(m + 4);
+	s->mp_max = (int32_t)rd32(m + 8);
+	s->job = m[12];
+	s->level = m[13];
+	s->sub_job = m[14];
+	s->sub_level = m[15];
+	for (int i = 0; i < 7; ++i) {
+		s->base[i] = rd16(m + 20 + 2 * i);
+		s->bonus[i] = (int16_t)rd16(m + 34 + 2 * i);
+	}
+	s->attack = (int16_t)rd16(m + 48);
+	s->defence = (int16_t)rd16(m + 50);
+}
+
+/* a line of chat (0x017): its kind at +4, who at +8, the text at +23 */
+static void read_chat(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	struct xi_chat *c = &z->chat[z->nchats % XI_CHATS];
+	size_t len = n > 23 ? n - 23 : 0;
+
+	if (n < 24)
+		return;
+	c->kind = m[4];
+	memcpy(c->name, m + 8, 15);
+	c->name[15] = 0;
+	if (len >= sizeof(c->text))
+		len = sizeof(c->text) - 1;
+	memcpy(c->text, m + 23, len);
+	c->text[len] = 0;
+	++z->nchats;
+}
+
+/*
+ * What we know, a bit a number: the spells (0x0AA, from +4), the weapon
+ * skills and the job abilities (0x0AC, 64 bytes each from +4)
+ */
+static void read_known(struct xi_zone *z, const uint8_t *m, size_t n, int type)
+{
+	if (type == 0x0AA && n >= 4 + sizeof(z->spells)) {
+		memcpy(z->spells, m + 4, sizeof(z->spells));
+	} else if (type == 0x0AC && n >= 4 + 128) {
+		memcpy(z->weapon_skills, m + 4, 64);
+		memcpy(z->job_abilities, m + 68, 64);
+	}
 }
 
 /* we are put somewhere in the zone (0x065): x, y, z, us, our heading */
@@ -519,6 +593,16 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_event(z, body + o, size, type == 0x034);
 		else if (type == 0x065)
 			read_place(z, body + o, size);
+		else if (type == 0x01F || type == 0x020)
+			read_item(z, body + o, size, type == 0x020);
+		else if (type == 0x050)
+			read_worn(z, body + o, size);
+		else if (type == 0x061)
+			read_stats(z, body + o, size);
+		else if (type == 0x017)
+			read_chat(z, body + o, size);
+		else if (type == 0x0AA || type == 0x0AC)
+			read_known(z, body + o, size, type);
 		else if (type == 0x00B && !read_logout(z, body + o))
 			return 0;
 		o += size;
@@ -639,7 +723,8 @@ void xi_zone_say(struct xi_zone *z, const char *text)
 	queue(m, size);
 }
 
-void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action)
+void xi_zone_use(struct xi_zone *z, uint32_t id, uint16_t index, int action,
+		 uint32_t what)
 {
 	uint8_t m[28];
 
@@ -649,7 +734,13 @@ void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action)
 	wr32(m + 4, id);
 	wr16(m + 8, index);
 	wr16(m + 10, (uint16_t)action);
+	wr32(m + 12, what);
 	queue(m, sizeof(m));
+}
+
+void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action)
+{
+	xi_zone_use(z, id, index, action, 0);
 }
 
 void xi_zone_line(struct xi_zone *z, const char name[4])

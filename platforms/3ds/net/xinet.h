@@ -133,11 +133,43 @@ struct xi_entity {
 struct xi_action {
 	uint32_t actor, target;
 	uint8_t category;
+	uint32_t arg; /* the spell, weapon skill or job ability, by number */
 	uint16_t message;
 	uint32_t value;
 };
 
 #define XI_ACTIONS 16
+
+/* our bags (0 the inventory, 1 the Mog Safe...), each item a slot */
+#define XI_BAGS 13
+#define XI_BAG_SLOTS 81
+struct xi_item {
+	uint16_t id; /* 0 for none; 65535, in the inventory's first, gil */
+	uint32_t count;
+};
+
+/* where each of our 16 equipment slots' item is: a bag and its slot */
+struct xi_worn {
+	uint8_t slot, bag; /* slot 0: nothing worn */
+};
+
+/* our jobs, levels and stats (0x061) */
+struct xi_stats {
+	int32_t hp_max, mp_max;
+	uint8_t job, level, sub_job, sub_level;
+	uint16_t base[7]; /* STR, DEX, VIT, AGI, INT, MND, CHR */
+	int16_t bonus[7];
+	int16_t attack, defence;
+};
+
+/* a line of chat (0x017): its kind (0 say, 1 shout, 3 tell, 4 party...) */
+struct xi_chat {
+	uint8_t kind;
+	char name[16];
+	char text[152];
+};
+
+#define XI_CHATS 16
 
 /*
  * An event the server began (0x032, or 0x034 with numbers): an NPC's
@@ -187,6 +219,17 @@ struct xi_zone {
 	/* the last actions, action i (from 0) at i % XI_ACTIONS, of nactions */
 	struct xi_action actions[XI_ACTIONS];
 	uint32_t nactions;
+	/*
+	 * what we know: a bit a spell (0x0AA), a weapon skill and a job
+	 * ability (0x0AC) by number
+	 */
+	uint8_t spells[128], weapon_skills[64], job_abilities[64];
+	struct xi_item bag[XI_BAGS][XI_BAG_SLOTS];
+	struct xi_worn worn[16];
+	struct xi_stats stats;
+	/* the last lines of chat, line i (from 0) at i % XI_CHATS, of nchats */
+	struct xi_chat chat[XI_CHATS];
+	uint32_t nchats;
 	/* the last event, and the events begun in all */
 	struct xi_event event;
 	uint32_t events;
@@ -225,9 +268,20 @@ void xi_zone_line(struct xi_zone *z, const char name[4]);
  */
 void xi_zone_event_reply(struct xi_zone *z, uint32_t option, int update);
 /* actions on an entity (0x01A) */
-enum { XI_TALK = 0, XI_ATTACK = 2, XI_DISENGAGE = 4, XI_HOME_POINT = 11 };
+enum {
+	XI_TALK = 0,
+	XI_ATTACK = 2,
+	XI_MAGIC = 3,
+	XI_DISENGAGE = 4,
+	XI_WEAPON_SKILL = 7,
+	XI_JOB_ABILITY = 9,
+	XI_HOME_POINT = 11,
+};
 /* Acts on the entity id at index: to disengage, on our own */
 void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action);
+/* As xi_zone_act, with what to use: a spell, a skill or an ability */
+void xi_zone_use(struct xi_zone *z, uint32_t id, uint16_t index, int action,
+		 uint32_t what);
 /*
  * Asks to log out (0x0E7, as /shutdown). The server answers with its
  * logout, at once or after a countdown that moving cancels, and then

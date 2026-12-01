@@ -13,10 +13,11 @@
  */
 int gear_open(const char *dir);
 /*
- * The motions a character plays: a player race's idle, walk and run
- * (tools/gear3ds.py's MOTIONS), and a model's battle motions too
- * (tools/model3ds.py's). A motion a kind does not have plays its idle,
- * or its first attack for another attack.
+ * The motions a character plays: a model's, as tools/model3ds.py keeps
+ * them, a player race's (tools/gear3ds.py's race files) with its battle
+ * motions from its weapon's battle file. A motion a kind does not have
+ * plays its idle, its first attack for another attack, its run for the
+ * battle run.
  */
 enum {
 	GEAR_IDLE,
@@ -29,6 +30,12 @@ enum {
 	GEAR_HIT,
 	GEAR_DIE,
 	GEAR_DEAD,
+	GEAR_DRAW, /* the weapon drawn, and sheathed: a player's */
+	GEAR_SHEATHE,
+	GEAR_BATTLE_RUN,
+	GEAR_CAST_START, /* casting: its start, while it lasts, its end */
+	GEAR_CAST,
+	GEAR_CAST_END,
 	GEAR_MOTIONS
 };
 

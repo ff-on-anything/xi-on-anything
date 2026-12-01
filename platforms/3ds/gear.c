@@ -96,6 +96,8 @@ struct kind {
 	float *frames[GEAR_MOTIONS];
 	u32 weapon[4]; /* the bones whose scaled elements are kept */
 	int armed;
+	const struct race *battle; /* a player's battle motions, or NULL */
+	int battle_read;
 	float unrest[16]; /* bone 0's first idle frame, inverted */
 	float scale;
 	int used;
@@ -128,6 +130,14 @@ static struct model *g_models;
 static u32 g_race_files[RACES + 1];
 static u32 g_gear[RACES][SLOTS][GROUPS][2];
 static struct race g_race[RACES + 1];
+/*
+ * A player's battle motions (tools/gear3ds.py's BATTLE), by its main
+ * hand's battle kind: each race's kinds a main hand model, and each race
+ * and kind's file, read when first played
+ */
+static u8 *g_bkinds[RACES + 1];
+static size_t g_nbkinds[RACES + 1];
+static struct race *g_battle[RACES + 1][256];
 static struct piece *g_pieces;
 static struct kind g_kind[KINDS];
 static struct gchar g_char[CHARS];
@@ -204,6 +214,42 @@ static int parse_race(struct race *r, const u8 *p)
 	return 1;
 }
 
+static const struct race *load_battle(int race, int kind)
+{
+	struct race *b = g_battle[race][kind];
+	char path[160];
+	size_t size = 0;
+
+	if (b)
+		return b->blob ? b : NULL;
+	b = g_battle[race][kind] = calloc(1, sizeof(*b));
+	if (!b)
+		return NULL;
+	snprintf(path, sizeof(path), "%s/battle/%d/%d.xr", g_dir, race, kind);
+	b->blob = read_all(path, &size, 0);
+	if (!b->blob || size < 20 || memcmp(b->blob, "XR3R0002", 8) ||
+	    !parse_race(b, b->blob + 8)) {
+		free(b->blob);
+		b->blob = NULL;
+		return NULL;
+	}
+	return b;
+}
+
+/* a player kind's battle motions, by its main hand: those of no kind */
+static const struct race *battle_of(struct kind *k)
+{
+	u32 model = k->look[6] & 0xfff;
+
+	if (!k->battle_read && k->race >= 1 && k->race <= RACES) {
+		k->battle_read = 1;
+		if (model < g_nbkinds[k->race])
+			k->battle =
+				load_battle(k->race, g_bkinds[k->race][model]);
+	}
+	return k->battle;
+}
+
 static int load_race(int race)
 {
 	struct race *r = &g_race[race];
@@ -219,6 +265,8 @@ static int load_race(int race)
 		r->blob = NULL;
 		return 0;
 	}
+	snprintf(path, sizeof(path), "%s/battle/%d.xk", g_dir, race);
+	g_bkinds[race] = read_all(path, &g_nbkinds[race], 0);
 	return parse_race(r, r->blob + 8);
 }
 
@@ -483,15 +531,47 @@ static float *compose(const struct race *r, const struct motion *mo,
 	return frames;
 }
 
-/* a motion's frames, made the first time; NULL when the kind has none */
-static const float *frames_of(struct kind *k, int m)
+/*
+ * A kind's motion: a model's from its race file, a player's battle
+ * motions from its battle file; NULL when it has none
+ */
+/* each motion's place in a player's battle file, plus one; 0 if not */
+static const u8 g_in_battle[GEAR_MOTIONS] = {
+	[GEAR_BATTLE] = 1,     [GEAR_ATTACK] = 2, [GEAR_ATTACK2] = 3,
+	[GEAR_ATTACK3] = 4,    [GEAR_DRAW] = 5,	  [GEAR_SHEATHE] = 6,
+	[GEAR_BATTLE_RUN] = 7,
+};
+
+static const struct motion *motion_of(struct kind *k, int m)
 {
 	const struct race *r = k->r;
 
+	if (m < 0 || m >= GEAR_MOTIONS)
+		return NULL;
+	if (k->race && g_in_battle[m]) {
+		r = battle_of(k);
+		m = g_in_battle[m] - 1;
+		if (!r)
+			return NULL;
+	}
 	if (m < 0 || m >= (int)r->nmotions || !r->motion[m].frames)
 		return NULL;
+	return &r->motion[m];
+}
+
+/*
+ * A motion's frames, made the first time; NULL when the kind has none.
+ * A player's battle motions have one last layer, the weapon's.
+ */
+static const float *frames_of(struct kind *k, int m)
+{
+	const struct motion *mo = motion_of(k, m);
+
+	if (!mo)
+		return NULL;
 	if (!k->frames[m])
-		k->frames[m] = compose(r, &r->motion[m], k->weapon, k->armed);
+		k->frames[m] = compose(k->r, mo, k->weapon,
+				       k->armed || (k->race && g_in_battle[m]));
 	return k->frames[m];
 }
 
@@ -507,6 +587,12 @@ static int playable(struct kind *k, int m)
 		[GEAR_ATTACK3] = GEAR_ATTACK,
 		[GEAR_HIT] = -1,
 		[GEAR_DIE] = -1,
+		[GEAR_DRAW] = -1,
+		[GEAR_SHEATHE] = -1,
+		[GEAR_BATTLE_RUN] = GEAR_RUN,
+		[GEAR_CAST_START] = -1,
+		[GEAR_CAST] = GEAR_BATTLE,
+		[GEAR_CAST_END] = -1,
 	};
 
 	while (m > GEAR_IDLE && !frames_of(k, m))
@@ -888,7 +974,7 @@ static void pose(struct gchar *c, int blend)
 {
 	const struct race *r = c->kind->r;
 	int m = c->once ? c->once - 1 : c->motion;
-	const struct motion *mo = &r->motion[m];
+	const struct motion *mo = motion_of(c->kind, m);
 	const float *frames = c->kind->frames[m];
 	u32 nb = r->nbones, f0 = (u32)c->time, f1 = (f0 + 1) % mo->frames;
 	float a = c->time - (float)f0, l[12];
@@ -968,7 +1054,7 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 
 		if (!c->used)
 			continue;
-		mo = &c->kind->r->motion[c->once ? c->once - 1 : c->motion];
+		mo = motion_of(c->kind, c->once ? c->once - 1 : c->motion);
 		c->was = c->seen;
 		t = c->time + dt * mo->speed * c->rate * TICKS;
 		/* a motion played once gives way to the other at its end */

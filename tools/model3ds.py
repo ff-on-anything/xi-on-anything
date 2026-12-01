@@ -44,9 +44,11 @@ MODELS = 4500
 # (first model, the file number of the first model) for each range
 RANGES = ((3500, 101739), (3000, 99907), (1500, 51795), (0, 1300))
 # the motions, in platforms/3ds/gear.h's order: idle, walk, run, the
-# battle stance, three attacks, a hit from the front, dying and dead
+# battle stance, three attacks, a hit from the front, dying and dead,
+# three a player's alone (None), then casting: its start, while it lasts,
+# its end
 MOTIONS = ('idl0', 'wlk0', 'run0', 'btl0', 'at00', 'at10', 'at20', 'dfi0',
-           'ded0', 'cor0')
+           'ded0', 'cor0', None, None, None, 'ma00', 'ma10', 'ma20')
 STANDS_IN = 3  # the motions before this one are the idle when missing
 
 
@@ -72,7 +74,8 @@ def race_blob(data, skel):
     for _, _, q, t in skel:
         out += struct.pack('<10f', *q, *t, 1.0, 1.0, 1.0)
     for k, name in enumerate(MOTIONS):
-        m = motions.get(name) or (idle if k < STANDS_IN else None)
+        m = motions.get(name) if name else None
+        m = m or (idle if k < STANDS_IN else None)
         if m is None:
             out += struct.pack('<If', 0 if k >= STANDS_IN else 1, 1.0)
             out += b''.join(empty_layer(len(skel))

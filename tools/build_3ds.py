@@ -154,8 +154,8 @@ def zone(pack, chars=None, char=None):
                        os.path.join(OUT, 'obj-zone'))
     elf = os.path.join(OUT, 'xizone.elf')
     run([cc, '-specs=3dsx.specs', '-g'] + ARCH + objs +
-        [lib, '-L' + os.path.join(CTRU, 'lib'), '-lcitro3d', '-lctru', '-lm',
-         '-o', elf])
+        [lib, '-L' + os.path.join(CTRU, 'lib'), '-lcitro2d', '-lcitro3d',
+         '-lctru', '-lm', '-o', elf])
     romfs = os.path.join(OUT, 'romfs-zone')
     shutil.rmtree(romfs, ignore_errors=True)
     os.makedirs(romfs)

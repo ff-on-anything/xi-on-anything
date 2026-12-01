@@ -66,8 +66,12 @@ import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 # a motion's layers: the layer number, and which race file it is in
 LAYERS = ((0, 0), (1, 1), (2, 3), (2, 4))
-# the motions a character plays: standing, walking, running
+# the motions a character plays: standing, walking, running, then after
+# the battle motions' places dying and dead, and after three more of them
+# casting: its start, while it lasts, its end
 MOTIONS = ('idl', 'wlk', 'run')
+LAST = ('ded', 'cor')
+CAST = ('ma0', 'ma1', 'ma2')
 CLASSES = 16
 
 
@@ -185,26 +189,152 @@ def layer_blob(skel, m):
     return struct.pack('<I', m['frames']) + kb + body
 
 
-def race_file(files, client, race):
-    """A race's skeleton and its idle, walk and run, each in layers."""
-    base_number = client.race_files[race]
-    base = read(files.path(base_number))
-    skel = skeleton_of(base)
+def race_head(skel, motions):
     out = bytearray(b'XR3R0002')
-    out += struct.pack('<3I', len(skel), len(MOTIONS), len(LAYERS))
+    out += struct.pack('<3I', len(skel), motions, len(LAYERS))
     out += struct.pack(f'<{len(skel)}I', *(p for p, _, _, _ in skel))
     for _, _, q, t in skel:
         out += struct.pack('<10f', *q, *t, 1.0, 1.0, 1.0)
+    return out
+
+
+def motion_blob(skel, layers):
+    """A motion of a race file from its layers' motions (None: empty),
+    with no frames when it has none."""
+    lead = next((m for m in layers if m), None)
+    out = struct.pack('<If', lead['frames'] if lead else 0,
+                      lead['speed'] if lead else 1.0)
+    for m in layers:
+        out += layer_blob(skel, m) if m else empty_layer(len(skel))
+    return out
+
+
+def race_file(files, client, race):
+    """A race's skeleton and its motions, each in layers: the idle, the
+    walk and the run, none in the battle motions' places (a battle file's,
+    BATTLE), dying and dead, none in three more of a battle file's, then
+    casting (CAST), as platforms/3ds/gear.h numbers them."""
+    base_number = client.race_files[race]
+    base = read(files.path(base_number))
+    skel = skeleton_of(base)
+    datas = [base if k == 0 else read(files.path(base_number + k))
+             for _, k in LAYERS]
+    out = race_head(skel, len(MOTIONS) + 5 + len(LAST) + 3 + len(CAST))
     for motion in MOTIONS:
-        layers = []
-        for layer, k in LAYERS:
-            data = base if k == 0 else read(files.path(base_number + k))
-            layers.append(char3ds.motion_named(data, f'{motion}{layer}',
-                                               base))
-        out += struct.pack('<If', layers[0]['frames'], layers[0]['speed'])
-        for m in layers:
-            out += layer_blob(skel, m)
+        out += motion_blob(skel, [
+            char3ds.motion_named(d, f'{motion}{layer}', base)
+            for d, (layer, _) in zip(datas, LAYERS)])
+    for _ in range(5):
+        out += motion_blob(skel, [None] * len(LAYERS))
+    for motion in LAST + (None, None, None) + CAST:
+        if motion is None:
+            out += motion_blob(skel, [None] * len(LAYERS))
+            continue
+        out += motion_blob(skel, [
+            _motion(d, f'{motion}{layer}') or
+            _motion(base, f'{motion}{layer}')
+            for d, (layer, _) in zip(datas, LAYERS)])
     return bytes(out)
+
+
+# A main hand's battle motions: the stance and three attacks. Each race
+# has a block of battle files right after its ranged weapons: layers 0
+# and 1 in the one numbered by the hand's battle kind, layer 2 in the one
+# 256 after. The kind is byte 3 of the weapon file's info chunk (0x45);
+# 0 there is kind 127, and no weapon kind 10. Read from the files the PC
+# game loads when it fights (FFXI_OPEN_LOG) with fourteen weapons.
+BATTLE = ('btl', 'at0', 'at1', 'at2', 'in', 'ot', 'run')
+# a battle file's drawing and sheathing of the weapon: in and ot and a
+# letter of its own (inb, ink...), in0 and ot0 first where there are more
+UNARMED, KIND_ZERO = 10, 127
+
+
+def battle_kind(data):
+    for at, _, typ, _ in xidat.chunks(data):
+        if typ == 0x45:
+            return data[at + 16 + 3] or KIND_ZERO
+    return KIND_ZERO
+
+
+def battle_kinds(files, client, race):
+    """Each main hand model's battle kind, model 0 (none) first."""
+    hand = xifiles.SLOTS.index('main')
+    models = sum(count for _, count in client.gear[race - 1][hand])
+    kinds = bytearray(models)
+    kinds[0] = UNARMED
+    for model in range(1, models):
+        number = client.gear_file(race, hand, model)
+        path = files.path(number) if number else None
+        kinds[model] = (battle_kind(read(path))
+                        if path and os.path.exists(path) else KIND_ZERO)
+    return bytes(kinds)
+
+
+def _motion(data, name):
+    for at, n, typ, _ in xidat.chunks(data):
+        if typ == 0x2b and n == name:
+            return xidat.read_mo2(data, at)
+    return None
+
+
+def empty_layer(nbones):
+    return struct.pack('<I', 1) + bytes(nbones + (-nbones % 4))
+
+
+def _named(datas, prefix):
+    """The motion whose name starts with prefix in datas, prefix + 0 first,
+    or None."""
+    names = sorted({n[:3] for d in datas
+                    for _, n, typ, _ in xidat.chunks(d)
+                    if typ == 0x2b and n.startswith(prefix)})
+    if prefix + '0' in names:
+        return prefix + '0'
+    return names[0] if names else None
+
+
+def battle_file(files, client, race, kind):
+    """A race file of one battle kind's motions (BATTLE), as race_file's
+    with layers 0 to 2 (3 left empty), or None without its files. A layer
+    the battle files lack is the race's own (a battle file has only the
+    arms of its run, run1)."""
+    ranged = client.gear[race - 1][xifiles.SLOTS.index('ranged')][0]
+    first = ranged[0] + ranged[1]
+    paths = [files.path(first + kind), files.path(first + 256 + kind)]
+    if not all(p and os.path.exists(p) for p in paths):
+        return None
+    a, b = read(paths[0]), read(paths[1])
+    base_number = client.race_files[race]
+    race_files = [read(files.path(base_number + k)) for k in (0, 1, 3)]
+    skel = skeleton_of(race_files[0])
+    out = race_head(skel, len(BATTLE))
+    for name in BATTLE:
+        if name in ('in', 'ot'):
+            name = _named((a, b), name)
+        if name is None:
+            out += motion_blob(skel, [None] * len(LAYERS))
+            continue
+        out += motion_blob(skel, [
+            _motion(own, f'{name}{layer}') or
+            _motion(race_files[layer], f'{name}{layer}')
+            for layer, own in enumerate((a, a, b))] + [None])
+    return bytes(out)
+
+
+def battle(out, files, client, races):
+    """<out>/battle/<race>.xk (a byte a main hand model, its kind) and
+    <out>/battle/<race>/<kind>.xr for each kind the models use."""
+    for race in races:
+        kinds = battle_kinds(files, client, race)
+        os.makedirs(os.path.join(out, 'battle', str(race)), exist_ok=True)
+        with open(os.path.join(out, 'battle', f'{race}.xk'), 'wb') as f:
+            f.write(kinds)
+        for kind in sorted(set(kinds)):
+            blob = battle_file(files, client, race, kind)
+            if blob:
+                with open(os.path.join(out, 'battle', str(race),
+                                       f'{kind}.xr'), 'wb') as f:
+                    f.write(blob)
+        print(f'race {race}: {len(set(kinds))} battle kinds', flush=True)
 
 
 def tables(client):
@@ -352,6 +482,7 @@ def main():
     for race in races:
         with open(os.path.join(args.out, 'race', f'{race}.xr'), 'wb') as f:
             f.write(race_file(files, client, race))
+    battle(args.out, files, client, races)
 
     jobs = []
     for number, race in sorted(numbers_of(client, races).items()):

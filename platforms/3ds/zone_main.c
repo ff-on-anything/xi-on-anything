@@ -26,6 +26,7 @@
  * to say a line, SELECT hides the numbers, START logs out.
  */
 #include <3ds.h>
+#include <citro2d.h>
 #include <citro3d.h>
 
 #include <math.h>
@@ -55,6 +56,7 @@
  * sizes of those before it.
  */
 #define VERTEX 16
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 /*
  * The heap holds the models' motions and the characters' frames; linear
@@ -544,8 +546,8 @@ static float g_me[3], g_me_yaw;
 static int g_walking, g_me_moving;
 /* the entity we target (its index, -1 for none), and whether we fight it */
 static int g_target = -1, g_engaged;
-/* the command menu open, autorun, the bottom screen's numbers hidden */
-static int g_menu, g_autorun, g_hide;
+/* the command menu open, autorun */
+static int g_menu, g_autorun;
 /* when START asked to log out (0 if not), and the server's logout */
 static u64 g_logout_ms;
 static int g_leave;
@@ -987,6 +989,79 @@ static void standins(const C3D_Mtx *view)
 	}
 }
 
+/*
+ * Names over heads on the top screen (citro2d, the system's font): of
+ * the characters within NAME_RANGE, and always of the target, with a
+ * marker over it. Positions go through the projection the top screen's
+ * is (Mtx_PerspTilt) before its turn for the screen.
+ */
+#define NAME_RANGE 20.0f
+#define NAME_HEIGHT 2.2f /* above the feet */
+static C2D_TextBuf g_names;
+
+static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
+{
+	C3D_Mtx proj, vp;
+	u32 me = g_zone.login ? g_zone.login->character : 0;
+
+	if (!g_names)
+		g_names = C2D_TextBufNew(1024);
+	if (!g_names)
+		return;
+	Mtx_Persp(&proj, C3D_AngleFromDegrees(55.0f), C3D_AspectRatioTop, 0.5f,
+		  g_far, true);
+	Mtx_Multiply(&vp, &proj, view);
+	C2D_TextBufClear(g_names);
+	C2D_Prepare();
+	C2D_SceneBegin(target);
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		float dx = e->pos[0] - g_me[0], dz = e->pos[2] - g_me[2];
+		C3D_FVec p;
+		u32 colour = i == g_target ? C2D_Color32(255, 240, 60, 255) :
+			     crystal(e)	   ? C2D_Color32(80, 230, 255, 255) :
+			     e->is_player  ? C2D_Color32(140, 190, 255, 255) :
+			     e->monster	   ? C2D_Color32(255, 110, 90, 255) :
+					     C2D_Color32(140, 255, 140, 255);
+		float x, y;
+		C2D_Text text;
+
+		if (!e->seen || e->hidden || !e->name[0] || e->id == me ||
+		    (i != g_target &&
+		     dx * dx + dz * dz > NAME_RANGE * NAME_RANGE))
+			continue;
+		p = Mtx_MultiplyFVec4(&vp,
+				      FVec4_New(e->pos[0],
+						e->pos[1] + NAME_HEIGHT * g_up,
+						e->pos[2], 1.0f));
+		if (p.w <= 0.1f)
+			continue;
+		x = (p.x / p.w + 1.0f) * 200.0f;
+		y = (1.0f - p.y / p.w) * 120.0f;
+		if (x < -50.0f || x > 450.0f || y < -20.0f || y > 260.0f)
+			continue;
+		C2D_TextParse(&text, g_names, e->name);
+		C2D_TextOptimize(&text);
+		C2D_DrawText(&text, C2D_WithColor | C2D_AlignCenter, x,
+			     y - 14.0f, 0.5f, 0.45f, 0.45f, colour);
+		if (i == g_target)
+			C2D_DrawTriangle(x - 6.0f, y - 26.0f, colour, x + 6.0f,
+					 y - 26.0f, colour, x, y - 18.0f,
+					 colour, 0.5f);
+	}
+	C2D_Flush();
+	/*
+	 * the zone's shader and its state back, for the map: its combiner
+	 * has one stage, and passes the others by
+	 */
+	C3D_BindProgram(&g_prog);
+	set_attributes();
+	C3D_CullFace(GPU_CULL_NONE);
+	for (int i = 1; i < 6; ++i)
+		C3D_TexEnvInit(C3D_GetTexEnv(i));
+	g_comb = -1;
+}
+
 static void render_map(void)
 {
 	C3D_Mtx proj, view, vp;
@@ -1048,7 +1123,8 @@ static void render_map(void)
 	g_comb = -1;
 }
 
-static void toggle_map(void)
+/* the map on the bottom screen in place of the text, or the text back */
+static void map_on(int on)
 {
 	static const short tri[3][8] = { { 2, 0, 0, 0, 0, 0, 0, 0 },
 					 { -1, 0, 1, 0, 0, 0, 0, 0 },
@@ -1063,17 +1139,31 @@ static void toggle_map(void)
 		memcpy(g_marker, tri, sizeof(tri));
 		GSPGPU_FlushDataCache(g_marker, sizeof(tri));
 	}
-	g_map = !g_map;
-	if (g_map) {
-		consoleSelect(&g_hidden);
+	if (on == g_map)
+		return;
+	g_map = on;
+	if (g_map)
 		C3D_RenderTargetSetOutput(g_map_target, GFX_BOTTOM, GFX_LEFT,
 					  MAP_TRANSFER_FLAGS);
-	} else {
+	else
 		C3D_RenderTargetSetOutput(NULL, GFX_BOTTOM, GFX_LEFT, 0);
-		consoleSelect(g_text);
-		consoleClear();
-	}
 }
+
+/*
+ * The bottom screen's tabs, named on its last row: one touched, SELECT
+ * for the next, Y for the map and back. A tab's text goes to the screen
+ * only while it shows (on_tab()), else to the console no screen shows;
+ * text of no tab goes to the Debug tab's.
+ */
+enum { TAB_MAIN, TAB_MAP, TAB_CHAT, TAB_PARTY, TAB_LS, TAB_DEBUG, TABS };
+static int g_tab, g_last_tab, g_main;
+
+static void on_tab(int tab)
+{
+	consoleSelect(g_tab == tab && !g_main && !g_map ? g_text : &g_hidden);
+}
+
+static void set_tab(int tab);
 
 /*
  * Characters put together from their race and Look (gear.c), when
@@ -1430,10 +1520,70 @@ static void zone_pack(u16 zone)
 }
 
 /*
- * What was done (0x028), on the bottom screen's rows 14 to 18: an
+ * Names by number: the items' (tools/items3ds.py's items.bin), the
+ * spells' and the abilities' (tools/skills3ds.py's). Each one's number
+ * and where its name starts, by number, then the names.
+ */
+struct names {
+	u8 *bin;
+	u32 n;
+};
+
+static struct names g_item_names, g_spell_names, g_ability_names;
+
+static void load_names(struct names *t, const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	long size;
+
+	if (!f)
+		return;
+	fseek(f, 0, SEEK_END);
+	size = ftell(f);
+	rewind(f);
+	t->bin = size > 12 ? malloc(size) : NULL;
+	if (t->bin && (fread(t->bin, 1, size, f) != (size_t)size ||
+		       memcmp(t->bin, "XI3I0001", 8))) {
+		free(t->bin);
+		t->bin = NULL;
+	}
+	fclose(f);
+	if (t->bin)
+		memcpy(&t->n, t->bin + 8, 4);
+}
+
+static const char *name_in(const struct names *t, u16 id)
+{
+	u32 lo = 0, hi = t->n;
+
+	while (t->bin && lo < hi) {
+		u32 mid = (lo + hi) / 2, at;
+		u16 number;
+
+		memcpy(&number, t->bin + 12 + 8 * mid, 2);
+		if (number == id) {
+			memcpy(&at, t->bin + 12 + 8 * mid + 4, 4);
+			return (const char *)t->bin + 12 + 8 * t->n + at;
+		}
+		if (number < id)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return "?";
+}
+
+static const char *item_name(u16 id)
+{
+	return name_in(&g_item_names, id);
+}
+
+/*
+ * What was done (0x028) and said (0x017), on the Main tab's rows 5 to 16: an
  * attack plays the actor's attack motion, a hit the target's
  */
-#define DONE_LINES 5
+#define DONE_LINES 12
+#define LOG_ROW 5
 static char g_done[DONE_LINES][41];
 static u32 g_ndone, g_actions_seen;
 static u32 g_foe; /* the last we hit or were hit by */
@@ -1451,17 +1601,33 @@ static const char *name_of(u32 id)
 	return "someone";
 }
 
+static void show_done(void)
+{
+	on_tab(TAB_MAIN);
+	for (u32 k = 0; k < DONE_LINES; ++k) {
+		u32 n = g_ndone > DONE_LINES ? g_ndone - DONE_LINES + k : k;
+
+		printf("\x1b[%lu;0H%s\x1b[K\n", LOG_ROW + k,
+		       n < g_ndone ? g_done[n % DONE_LINES] : "");
+	}
+	on_tab(TAB_DEBUG);
+}
+
 static void say_done(const char *line)
 {
 	/* a line of the 40 columns the screen has */
 	snprintf(g_done[g_ndone++ % DONE_LINES], sizeof(g_done[0]), "%.40s",
 		 line);
-	for (u32 k = 0; k < DONE_LINES; ++k) {
-		u32 n = g_ndone > DONE_LINES ? g_ndone - DONE_LINES + k : k;
+	show_done();
+}
 
-		printf("\x1b[%lu;0H%s\x1b[K\n", 14 + k,
-		       n < g_ndone ? g_done[n % DONE_LINES] : "");
-	}
+/* a line longer than the screen is wide, on as many as it takes */
+static void say_long(const char *line)
+{
+	size_t n = strlen(line);
+
+	for (size_t at = 0; at < n; at += 40)
+		say_done(line + at);
 }
 
 /* monsters this near can be targeted */
@@ -1561,14 +1727,15 @@ static u32 g_events_seen;
 
 static void show_hp(void)
 {
-	if (g_hp_page && g_map)
-		toggle_map();
+	if (g_hp_page && g_tab != TAB_MAIN)
+		set_tab(TAB_MAIN);
 	const struct xi_event *ev = &g_zone.event;
 	static const char *const first[] = { "Set as home point", "Travel",
 					     "Leave" };
 	int from = ev->num[7] & 0xffff, rhapsody = !!(ev->num[7] & 0x20000);
 
-	printf("\x1b[21;0H");
+	on_tab(TAB_MAIN);
+	printf("\x1b[20;0H");
 	for (int r = 0; r < HP_ROWS + 2; ++r) {
 		int k = g_hp_top + r;
 
@@ -1584,6 +1751,7 @@ static void show_hp(void)
 			printf("  nowhere else yet");
 		printf("\x1b[K\n");
 	}
+	on_tab(TAB_DEBUG);
 }
 
 /* the crystal answered, and its menu shut */
@@ -1675,11 +1843,97 @@ static void events(void)
 	say_done(line);
 }
 
+/*
+ * The Chat, Party and LS tabs' lines: all chat, the party's, the
+ * linkshells', each on rows 0 to CHAT_ROWS - 1
+ */
+#define CHAT_ROWS 27
+static struct {
+	char line[CHAT_ROWS][41];
+	u32 n;
+} g_logs[3];
+
+static void show_log(int which)
+{
+	u32 n = g_logs[which].n;
+
+	on_tab(TAB_CHAT + which);
+	for (u32 r = 0; r < CHAT_ROWS; ++r) {
+		u32 k = n > CHAT_ROWS ? n - CHAT_ROWS + r : r;
+
+		printf("\x1b[%lu;0H%s\x1b[K", r,
+		       k < n ? g_logs[which].line[k % CHAT_ROWS] : "");
+	}
+	on_tab(TAB_DEBUG);
+}
+
+static void add_log(int which, const char *line)
+{
+	size_t len = strlen(line);
+
+	for (size_t at = 0; at < len; at += 40)
+		snprintf(g_logs[which].line[g_logs[which].n++ % CHAT_ROWS],
+			 sizeof(g_logs[which].line[0]), "%.40s", line + at);
+	show_log(which);
+}
+
+/* a line said, on the Main tab's log and the chat tabs it belongs to */
+static void chat_line(u8 kind, const char *line)
+{
+	say_long(line);
+	add_log(0, line);
+	if (kind == 4)
+		add_log(1, line);
+	if (kind == 5 || kind == 27)
+		add_log(2, line);
+}
+
+/* the lines of chat come, with who said them and how */
+static void chats(void)
+{
+	static u32 seen;
+
+	if (g_zone.nchats - seen > XI_CHATS)
+		seen = g_zone.nchats - XI_CHATS;
+	for (; seen < g_zone.nchats; ++seen) {
+		const struct xi_chat *c = &g_zone.chat[seen % XI_CHATS];
+		const char *how = c->kind == 1	? "(shout) " :
+				  c->kind == 3	? "(tell) " :
+				  c->kind == 4	? "(party) " :
+				  c->kind == 5	? "(ls) " :
+				  c->kind == 26 ? "(yell) " :
+						  "";
+		char line[200];
+
+		snprintf(line, sizeof(line), "%s%s: %s", how, c->name, c->text);
+		chat_line(c->kind, line);
+	}
+}
+
+/*
+ * Each entity's casting, till when at the most (a spell's end comes as
+ * its own action); a start plays its first motion, then the casting
+ */
+#define CAST_MS 15000
+static u64 g_cast_until[XI_ENTITIES];
+
+static int casting(u32 id, int begun)
+{
+	for (int i = 0; i < XI_ENTITIES; ++i)
+		if (g_zone.entity[i].seen && g_zone.entity[i].id == id) {
+			g_cast_until[i] = begun ? osGetTime() + CAST_MS : 0;
+			return begun ? gear_play(id, GEAR_CAST_START) : 1;
+		}
+	return -1;
+}
+
 static void battle(void)
 {
 	u32 me = g_login.character;
 
-	/* a target dead or gone: the server stops the fight itself */
+	/* a target dead or gone, or we are: the server stops the fight */
+	if (we_are_dead())
+		g_engaged = 0;
 	if (g_target >= 0 && !targetable(g_target)) {
 		g_target = -1;
 		g_engaged = 0;
@@ -1697,12 +1951,19 @@ static void battle(void)
 
 		int played = -1, flinched = -1;
 
-		/* a melee round (1) or a monster's skill (11) */
+		/*
+		 * a melee round (1) or a monster's skill (11); a spell begun
+		 * (8, "starts casting" 327, else stopped) and finished (4)
+		 */
 		if (a->category == 1)
 			played = gear_play(a->actor,
 					   GEAR_ATTACK + g_actions_seen % 3);
 		else if (a->category == 11)
 			played = gear_play(a->actor, GEAR_ATTACK3);
+		else if (a->category == 8)
+			played = casting(a->actor, a->message == 327);
+		else if (a->category == 4 && casting(a->actor, 0) >= 0)
+			played = gear_play(a->actor, GEAR_CAST_END);
 		if (hit && a->target)
 			flinched = gear_play(a->target, GEAR_HIT);
 		log_line("action %08lx %u/%u on %08lx: %lu, played %d %d\n",
@@ -1720,11 +1981,34 @@ static void battle(void)
 		else if (a->category == 1)
 			snprintf(line, sizeof(line), "%s misses %s",
 				 name_of(a->actor), name_of(a->target));
+		/*
+		 * a spell finished (4: its number the argument; 8 began it,
+		 * its number the value), a weapon skill (3), a job ability (6)
+		 */
+		else if (a->category == 4)
+			snprintf(line, sizeof(line), "%s: %s on %s: %lu",
+				 name_of(a->actor),
+				 name_in(&g_spell_names, (u16)a->arg),
+				 name_of(a->target), a->value);
+		else if (a->category == 8)
+			snprintf(line, sizeof(line), "%s casts %s",
+				 name_of(a->actor),
+				 name_in(&g_spell_names, (u16)a->value));
+		else if (a->category == 3)
+			snprintf(line, sizeof(line), "%s: %s on %s: %lu",
+				 name_of(a->actor),
+				 name_in(&g_ability_names, (u16)a->arg),
+				 name_of(a->target), a->value);
+		else if (a->category == 6)
+			snprintf(line, sizeof(line), "%s: %s on %s",
+				 name_of(a->actor),
+				 name_in(&g_ability_names, (u16)(512 + a->arg)),
+				 name_of(a->target));
 		else
 			snprintf(line, sizeof(line), "%s: %u/%u on %s: %lu",
 				 name_of(a->actor), a->category, a->message,
 				 name_of(a->target), a->value);
-		say_done(line);
+		say_long(line);
 	}
 }
 
@@ -1733,33 +2017,37 @@ static void show_health(void)
 {
 	const struct xi_entity *foe = NULL;
 
+	on_tab(TAB_MAIN);
 	if (we_are_dead())
-		printf("\x1b[12;0Hyou are dead: A, A returns home\x1b[K\n");
+		printf("\x1b[2;0Hyou are dead: A, A returns home\x1b[K\n");
 	else if (g_target >= 0)
-		printf("\x1b[12;0H%s %.15s %u%%, %.1f away\x1b[K\n",
+		printf("\x1b[2;0H%s %.15s %u%%, %.1f away\x1b[K\n",
 		       g_engaged ? "fighting" : "target",
 		       g_zone.entity[g_target].name[0] ?
 			       g_zone.entity[g_target].name :
 			       "a monster",
 		       g_zone.entity[g_target].hpp, distance_to(g_target));
 	else
-		printf("\x1b[12;0HA: target, L: autorun, R: say\x1b[K\n");
+		printf("\x1b[2;0HA: target, L: autorun, R: say\x1b[K\n");
 
 	for (int i = 0; g_foe && i < XI_ENTITIES; ++i)
 		if (g_zone.entity[i].seen && g_zone.entity[i].id == g_foe)
 			foe = &g_zone.entity[i];
-	printf("\x1b[13;0HHP %lu (%u%%) MP %lu TP %lu", g_zone.hp, g_zone.hpp,
+	printf("\x1b[3;0HHP %lu (%u%%) MP %lu TP %lu", g_zone.hp, g_zone.hpp,
 	       g_zone.mp, g_zone.tp);
 	if (foe)
 		printf(", %.12s %u%%", foe->name[0] ? foe->name : "foe",
 		       foe->hpp);
 	printf("\x1b[K\n");
+	on_tab(TAB_DEBUG);
 }
 
 static void net_frame(float dt)
 {
 	if (!xi_zone_poll(&g_zone, 0)) {
-		printf("\x1b[20;0Hnetwork: %s\x1b[K\n", g_zone.err);
+		on_tab(TAB_MAIN);
+		printf("\x1b[18;0Hnetwork: %s\x1b[K\n", g_zone.err);
+		on_tab(TAB_DEBUG);
 		log_line("network: %s\n", g_zone.err);
 		g_net = 0;
 		g_leave = g_zone.logged_out;
@@ -1783,6 +2071,7 @@ static void net_frame(float dt)
 		g_walking = 0;
 		memset(g_logged, 0, sizeof(g_logged));
 		memset(g_status, 0, sizeof(g_status));
+		memset(g_cast_until, 0, sizeof(g_cast_until));
 		g_foe = 0;
 		g_target = -1;
 		g_engaged = 0;
@@ -1826,8 +2115,17 @@ static void net_frame(float dt)
 			      e->race >= 1 && e->race <= 8;
 		int here = e->seen && !e->hidden &&
 			   (dressed || (e->kind == XI_MODEL && e->model));
+		/*
+		 * the server does not say we fight in our own updates: we
+		 * know, from what we sent
+		 */
+		u8 status = e->id == g_login.character && g_engaged &&
+					    e->status != 2 && e->status != 3 ?
+				    1 :
+				    e->status;
 		int motion = GEAR_IDLE, ok;
-		int dead = e->status == 2 || e->status == 3;
+		int dead = status == 2 || status == 3;
+		int run = status == 1 ? GEAR_BATTLE_RUN : GEAR_RUN;
 		int log = e->seen && e->kind != XI_PLAYER &&
 			  e->id != g_logged[i];
 
@@ -1855,7 +2153,9 @@ static void net_frame(float dt)
 		/* standing in battle, or dead: dying first, once */
 		if (dead)
 			motion = GEAR_DEAD;
-		else if (e->status == 1)
+		else if (g_cast_until[i] > osGetTime())
+			motion = GEAR_CAST;
+		else if (status == 1)
 			motion = GEAR_BATTLE;
 		/* our own character where we walk it, not the server's word */
 		if (g_walking && e->id == g_login.character) {
@@ -1864,7 +2164,7 @@ static void net_frame(float dt)
 				g_me_speed_base = e->speed_base;
 			}
 			ok = gear_set(e->id, e->race, e->look, g_me, g_me_yaw,
-				      g_me_moving ? GEAR_RUN : motion,
+				      g_me_moving ? run : motion,
 				      g_me_moving ?
 					      motion_rate(g_me_speed,
 							  g_me_speed_base) :
@@ -1876,9 +2176,9 @@ static void net_frame(float dt)
 			else
 				g_still[i] += dt;
 			if (g_still[i] < STILL && !dead)
-				motion = GEAR_RUN;
+				motion = run;
 			float rate =
-				motion == GEAR_RUN ?
+				motion == run ?
 					motion_rate(e->speed, e->speed_base) :
 					1.0f;
 
@@ -1894,13 +2194,19 @@ static void net_frame(float dt)
 			log_line("%u: %s, %lu KB linear free\n", i,
 				 ok ? "drawn" : "not made",
 				 (unsigned long)(linearSpaceFree() / 1024));
-		if (ok && dead && g_status[i] != 2 && g_status[i] != 3 &&
-		    g_player[i] == e->id)
-			gear_play(e->id, GEAR_DIE);
-		if (ok && e->status != g_status[i])
+		/* dying, drawing the weapon to fight, sheathing it after */
+		if (ok && g_player[i] == e->id && status != g_status[i]) {
+			if (dead && g_status[i] != 2 && g_status[i] != 3)
+				gear_play(e->id, GEAR_DIE);
+			else if (status == 1 && !g_status[i])
+				gear_play(e->id, GEAR_DRAW);
+			else if (!status && g_status[i] == 1)
+				gear_play(e->id, GEAR_SHEATHE);
+		}
+		if (ok && status != g_status[i])
 			log_line("%u: status %u to %u, hp %u%%, motion %d\n", i,
-				 g_status[i], e->status, e->hpp, motion);
-		g_status[i] = e->status;
+				 g_status[i], status, e->hpp, motion);
+		g_status[i] = status;
 		if (ok) {
 			g_player[i] = e->id;
 			if (dressed)
@@ -1913,6 +2219,7 @@ static void net_frame(float dt)
 		check_lines();
 	battle();
 	events();
+	chats();
 }
 
 static void gear_crowd(void)
@@ -1957,6 +2264,12 @@ static int local_server(void)
 }
 
 /* the static server's !zone, for a zone number typed on the keyboard */
+/*
+ * The keyboard's touch goes on after it shuts (its OK is over the Debug
+ * tab): touches wait until that one is let go
+ */
+static int g_touch_held;
+
 static void ask_zone(void)
 {
 	SwkbdState kb;
@@ -1966,6 +2279,7 @@ static void ask_zone(void)
 		return;
 	swkbdInit(&kb, SWKBD_TYPE_NUMPAD, 2, 3);
 	swkbdSetHintText(&kb, "zone number");
+	g_touch_held = 1;
 	if (swkbdInputText(&kb, text, sizeof(text)) != SWKBD_BUTTON_CONFIRM ||
 	    !text[0])
 		return;
@@ -1978,36 +2292,404 @@ static void ask_zone(void)
 static void say_line(void)
 {
 	SwkbdState kb;
-	char text[100];
+	char text[100], line[120];
 
 	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, sizeof(text) - 1);
 	swkbdSetHintText(&kb, "say");
+	g_touch_held = 1;
 	if (swkbdInputText(&kb, text, sizeof(text)) == SWKBD_BUTTON_CONFIRM &&
-	    text[0])
+	    text[0]) {
 		xi_zone_say(&g_zone, text);
+		/* the server does not send our own lines back */
+		snprintf(line, sizeof(line), "you: %s", text);
+		chat_line(0, line);
+	}
+}
+
+/*
+ * The main menu (X, the game's Main Menu), over the whole bottom screen:
+ * our status, the inventory, what we wear. While it shows, the other
+ * text goes to the console no screen shows, as for the map.
+ */
+enum { MAIN_SHUT, MAIN_TOP, MAIN_STATUS, MAIN_ITEMS, MAIN_WORN };
+#define MAIN_ROWS 24
+static int g_main_at, g_main_top;
+
+static const char *const g_jobs[] = {
+	"",    "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD",
+	"DRK", "BST", "BRD", "RNG", "SAM", "NIN", "DRG", "SMN",
+	"BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
+};
+
+static const char *job_name(u8 job)
+{
+	return job < ARRAY_SIZE(g_jobs) ? g_jobs[job] : "?";
+}
+
+/* the inventory's slots that hold an item, the first (gil) left out */
+static int inventory(u8 *slots)
+{
+	int n = 0;
+
+	for (int i = 1; i < XI_BAG_SLOTS; ++i)
+		if (g_zone.bag[0][i].id)
+			slots[n++] = (u8)i;
+	return n;
+}
+
+static int worn_slot(int bag, int slot)
+{
+	for (int k = 0; k < 16; ++k)
+		if (g_zone.worn[k].slot && g_zone.worn[k].bag == bag &&
+		    g_zone.worn[k].slot == slot)
+			return 1;
+	return 0;
+}
+
+static void main_status(void)
+{
+	static const char *const stat[7] = { "STR", "DEX", "VIT", "AGI",
+					     "INT", "MND", "CHR" };
+	const struct xi_stats *s = &g_zone.stats;
+	long hp = g_zone.hp ? (long)g_zone.hp :
+			      (long)s->hp_max * g_zone.hpp / 100;
+
+	printf("Status\n\n");
+	printf("%s %u / %s %u\n\n", job_name(s->job), s->level,
+	       job_name(s->sub_job), s->sub_level);
+	printf("HP %ld / %ld\nMP %ld\nTP %lu\n\n", hp, (long)s->hp_max,
+	       (long)s->mp_max, (unsigned long)g_zone.tp);
+	for (int i = 0; i < 7; ++i)
+		printf("%s %4u %+d\n", stat[i], s->base[i], s->bonus[i]);
+	printf("\nAttack %d  Defence %d\n", s->attack, s->defence);
+	printf("Gil %lu\n", (unsigned long)g_zone.bag[0][0].count);
+}
+
+static void main_items(void)
+{
+	u8 slots[XI_BAG_SLOTS];
+	int n = inventory(slots);
+
+	printf("Items %d/80\n\n", n);
+	for (int r = 0; r < MAIN_ROWS && g_main_top + r < n; ++r) {
+		const struct xi_item *it =
+			&g_zone.bag[0][slots[g_main_top + r]];
+
+		printf("%c%c%.30s", g_main_top + r == g_main_at ? '>' : ' ',
+		       worn_slot(0, slots[g_main_top + r]) ? '*' : ' ',
+		       item_name(it->id));
+		if (it->count > 1)
+			printf(" x%lu", (unsigned long)it->count);
+		printf("\n");
+	}
+}
+
+static void main_worn(void)
+{
+	static const char *const slot[16] = {
+		"Main",	 "Sub",	 "Range", "Ammo", "Head",  "Body",
+		"Hands", "Legs", "Feet",  "Neck", "Waist", "Ear",
+		"Ear",	 "Ring", "Ring",  "Back",
+	};
+
+	printf("Equipment\n\n");
+	for (int k = 0; k < 16; ++k) {
+		const struct xi_worn *w = &g_zone.worn[k];
+		const struct xi_item *it =
+			w->slot && w->bag < XI_BAGS && w->slot < XI_BAG_SLOTS ?
+				&g_zone.bag[w->bag][w->slot] :
+				NULL;
+
+		printf("%-6s %.32s\n", slot[k],
+		       it && it->id ? item_name(it->id) : "-");
+	}
+}
+
+static void show_main(void)
+{
+	static const char *const top[] = { "Status", "Items", "Equipment" };
+
+	consoleSelect(g_text);
+	consoleClear();
+	if (g_main == MAIN_TOP) {
+		printf("Main menu\n\n");
+		for (int i = 0; i < 3; ++i)
+			printf("%c %s\n", i == g_main_at ? '>' : ' ', top[i]);
+	} else if (g_main == MAIN_STATUS) {
+		main_status();
+	} else if (g_main == MAIN_ITEMS) {
+		main_items();
+	} else {
+		main_worn();
+	}
+	printf("\x1b[27;0HA: open  B: back  X: close");
+	on_tab(TAB_DEBUG);
+}
+
+static void open_main(void)
+{
+	if (g_tab == TAB_MAP)
+		set_tab(TAB_MAIN);
+	g_main = MAIN_TOP;
+	g_main_at = g_main_top = 0;
+	show_main();
+}
+
+static void shut_main(void)
+{
+	g_main = MAIN_SHUT;
+	set_tab(g_tab);
+}
+
+static void main_pad(u32 down)
+{
+	u8 slots[XI_BAG_SLOTS];
+	int n = g_main == MAIN_TOP   ? 3 :
+		g_main == MAIN_ITEMS ? inventory(slots) :
+				       0;
+
+	if (down & KEY_X) {
+		shut_main();
+		return;
+	}
+	if (down & KEY_DUP && g_main_at > 0)
+		--g_main_at;
+	if (down & KEY_DDOWN && g_main_at + 1 < n)
+		++g_main_at;
+	if (g_main_at < g_main_top)
+		g_main_top = g_main_at;
+	if (g_main_at >= g_main_top + MAIN_ROWS)
+		g_main_top = g_main_at - MAIN_ROWS + 1;
+	if (down & KEY_A && g_main == MAIN_TOP) {
+		g_main = MAIN_STATUS + g_main_at;
+		g_main_at = g_main_top = 0;
+	} else if (down & KEY_B && g_main == MAIN_TOP) {
+		shut_main();
+		return;
+	} else if (down & KEY_B) {
+		g_main_at = g_main - MAIN_STATUS;
+		g_main_top = 0;
+		g_main = MAIN_TOP;
+	}
+	show_main();
 }
 
 /* the command menu on rows 21 and 22, when it is open */
+/*
+ * The command menu (A), on the Main tab's rows 20 to 27: what can be
+ * done, then a list of the spells, job abilities or weapon skills we
+ * know (0x0AA, 0x0AC), used on the target or on us
+ */
+enum {
+	DO_HOME,
+	DO_ATTACK,
+	DO_DISENGAGE,
+	DO_TALK,
+	DO_MAGIC,
+	DO_ABILITY,
+	DO_SKILL
+};
+#define MENU_ROWS 6
+static int g_menu_list; /* 0 for the first page, else DO_MAGIC... */
+static int g_menu_at, g_menu_top, g_menu_n;
+static u16 g_menu_ids[1024];
+
+static int menu_top(u8 *what)
+{
+	int n = 0;
+
+	if (we_are_dead()) {
+		what[n++] = DO_HOME;
+		return n;
+	}
+	if (monster(g_target))
+		what[n++] = g_engaged ? DO_DISENGAGE : DO_ATTACK;
+	else if (g_target >= 0)
+		what[n++] = DO_TALK;
+	what[n++] = DO_MAGIC;
+	what[n++] = DO_ABILITY;
+	if (g_engaged)
+		what[n++] = DO_SKILL;
+	return n;
+}
+
+static const char *do_name(int what)
+{
+	static const char *const name[] = {
+		"Return to home point",
+		"Attack",
+		"Disengage",
+		"Talk",
+		"Magic",
+		"Abilities",
+		"Weapon skills",
+	};
+
+	return name[what];
+}
+
+/* the numbers of what we know of one kind */
+static int known(int what, u16 *ids)
+{
+	const u8 *bits = what == DO_MAGIC   ? g_zone.spells :
+			 what == DO_ABILITY ? g_zone.job_abilities :
+					      g_zone.weapon_skills;
+	int nbits = what == DO_MAGIC ? 1024 : 512, n = 0;
+
+	for (int i = 1; i < nbits; ++i)
+		if ((bits[i / 8] >> (i % 8)) & 1)
+			ids[n++] = (u16)i;
+	return n;
+}
+
+/* a job ability's name is the ability table's 512 on */
+static const char *known_name(int what, u16 id)
+{
+	return what == DO_MAGIC ? name_in(&g_spell_names, id) :
+				  name_in(&g_ability_names,
+					  what == DO_ABILITY ? 512 + id : id);
+}
+
 static void show_menu(void)
 {
+	u8 top[5];
+	int n = menu_top(top);
+
 	/* a menu shows over the map's place: the text back */
-	if (g_menu && g_map)
-		toggle_map();
-	if (g_menu)
-		printf("\x1b[21;0H> %s\x1b[K\n  A: choose, B: back\x1b[K\n",
-		       we_are_dead()	 ? "Return to home point" :
-		       g_engaged	 ? "Disengage" :
-		       monster(g_target) ? "Attack" :
-					   "Talk");
-	else
-		printf("\x1b[21;0H\x1b[K\n\x1b[K\n");
+	if (g_menu && g_tab != TAB_MAIN)
+		set_tab(TAB_MAIN);
+	on_tab(TAB_MAIN);
+	printf("\x1b[20;0H");
+	for (int r = 0; r < MENU_ROWS + 2; ++r) {
+		int k = g_menu_top + r;
+
+		if (g_menu && !g_menu_list && r < n)
+			printf("%c %s", r == g_menu_at ? '>' : ' ',
+			       do_name(top[r]));
+		else if (g_menu && g_menu_list && r < MENU_ROWS && k < g_menu_n)
+			printf("%c %.36s", k == g_menu_at ? '>' : ' ',
+			       known_name(g_menu_list, g_menu_ids[k]));
+		else if (g_menu && g_menu_list && !g_menu_n && !r)
+			printf("  none known");
+		else if (g_menu && r == MENU_ROWS + 1)
+			printf(g_menu_list ?
+				       "A: on target  Y: on you  B: back" :
+				       "A: choose  B: back");
+		printf("\x1b[K\n");
+	}
+	on_tab(TAB_DEBUG);
+}
+
+static void open_menu(void)
+{
+	g_menu = 1;
+	g_menu_list = 0;
+	g_menu_at = g_menu_top = 0;
+}
+
+/* the spell, ability or skill chosen, on the target, or on us */
+static void menu_use(int on_us)
+{
+	int us = on_us || g_target < 0;
+	u32 who = us ? g_login.character : g_zone.entity[g_target].id;
+	u16 index = us ? g_zone.self_index : (u16)g_target;
+	int action = g_menu_list == DO_MAGIC   ? XI_MAGIC :
+		     g_menu_list == DO_ABILITY ? XI_JOB_ABILITY :
+						 XI_WEAPON_SKILL;
+
+	xi_zone_use(&g_zone, who, index, action, g_menu_ids[g_menu_at]);
+	log_line("use %d %u on %08lx\n", action, g_menu_ids[g_menu_at], who);
+}
+
+static void menu_pad(u32 down)
+{
+	u8 top[5];
+	int n = g_menu_list ? g_menu_n : menu_top(top);
+
+	if (down & KEY_DUP && g_menu_at > 0)
+		--g_menu_at;
+	if (down & KEY_DDOWN && g_menu_at + 1 < n)
+		++g_menu_at;
+	if (g_menu_at < g_menu_top)
+		g_menu_top = g_menu_at;
+	if (g_menu_at >= g_menu_top + MENU_ROWS)
+		g_menu_top = g_menu_at - MENU_ROWS + 1;
+	if (down & KEY_B) {
+		if (g_menu_list)
+			g_menu_at = g_menu_top = g_menu_list = 0;
+		else
+			g_menu = 0;
+	} else if (g_menu_list && down & (KEY_A | KEY_Y)) {
+		if (g_menu_n)
+			menu_use(!!(down & KEY_Y));
+		g_menu = 0;
+	} else if (down & KEY_A && g_menu_at < n) {
+		int what = top[g_menu_at];
+
+		if (what == DO_HOME) {
+			xi_zone_act(&g_zone, g_login.character,
+				    g_zone.self_index, XI_HOME_POINT);
+			g_menu = 0;
+		} else if (what == DO_ATTACK || what == DO_DISENGAGE) {
+			fight(what == DO_ATTACK);
+			g_menu = 0;
+		} else if (what == DO_TALK) {
+			xi_zone_act(&g_zone, g_zone.entity[g_target].id,
+				    (u16)g_target, XI_TALK);
+			g_menu = 0;
+		} else {
+			g_menu_list = what;
+			g_menu_n = known(what, g_menu_ids);
+			g_menu_at = g_menu_top = 0;
+		}
+	}
+	show_menu();
+	show_health();
+}
+
+/* the tabs' names on the last row, the one showing lit, a rule above */
+#define TAB_WIDTH 6
+static void show_tabs(void)
+{
+	static const char *const name[TABS] = { "Main",	 "Map", "Chat",
+						"Party", "LS",	"Debug" };
+
+	printf("\x1b[28;0H----------------------------------------");
+	printf("\x1b[29;0H");
+	for (int t = 0; t < TABS; ++t)
+		printf("%s%-*s\x1b[0m", t == g_tab ? "\x1b[33;1m" : "",
+		       TAB_WIDTH, name[t]);
+}
+
+static void set_tab(int tab)
+{
+	if (tab != TAB_MAP)
+		g_last_tab = tab;
+	g_tab = tab;
+	map_on(tab == TAB_MAP);
+	if (tab != TAB_MAP && !g_main) {
+		consoleSelect(g_text);
+		consoleClear();
+		show_tabs();
+		if (tab == TAB_MAIN) {
+			show_health();
+			show_done();
+			show_menu();
+			if (g_hp_page)
+				show_hp();
+		} else if (tab >= TAB_CHAT && tab <= TAB_LS) {
+			show_log(tab - TAB_CHAT);
+		}
+	}
+	on_tab(TAB_DEBUG);
 }
 
 /*
  * The game's controller functions, by the buttons' names as on the
  * Switch: A confirms (a target, then the command menu, then its item),
  * B cancels, the D-pad's left and right go from target to target, L is
- * Autorun, R the Soft Keyboard, SELECT Hide Menus (the numbers here)
+ * Autorun, R the Soft Keyboard, X the Main Menu, SELECT the next tab, Y
+ * the Map
  */
 static void pad(u32 down)
 {
@@ -2015,45 +2697,39 @@ static void pad(u32 down)
 		hp_pad(down);
 		return;
 	}
+	if (g_main) {
+		main_pad(down);
+		return;
+	}
+	if (down & KEY_X) {
+		open_main();
+		return;
+	}
+	if (g_menu) {
+		menu_pad(down);
+		return;
+	}
+	/* A targets the nearest, then opens the menu: at once with none near */
 	if (down & KEY_A) {
-		if (g_menu && we_are_dead()) {
-			/* dead: its one item takes us to our home point */
-			xi_zone_act(&g_zone, g_login.character,
-				    g_zone.self_index, XI_HOME_POINT);
-			log_line("home point\n");
-			g_menu = 0;
-		} else if (g_target < 0 && !we_are_dead()) {
+		int had = g_target >= 0 || we_are_dead();
+
+		if (!had)
 			step_target(1);
-		} else if (!g_menu) {
-			g_menu = 1;
-		} else if (!g_engaged && !monster(g_target)) {
-			xi_zone_act(&g_zone, g_zone.entity[g_target].id,
-				    (u16)g_target, XI_TALK);
-			g_menu = 0;
-		} else {
-			fight(!g_engaged);
-			g_menu = 0;
-		}
+		if (had || g_target < 0)
+			open_menu();
 	}
-	if (down & KEY_B) {
-		if (g_menu)
-			g_menu = 0;
-		else if (!g_engaged)
-			g_target = -1;
-	}
-	if ((down & (KEY_DLEFT | KEY_DRIGHT)) && !g_engaged && !g_menu &&
-	    g_target >= 0)
+	if (down & KEY_B && !g_engaged)
+		g_target = -1;
+	if ((down & (KEY_DLEFT | KEY_DRIGHT)) && !g_engaged && g_target >= 0)
 		step_target(down & KEY_DRIGHT ? 1 : -1);
 	if (down & KEY_L)
 		g_autorun = !g_autorun;
 	if (down & KEY_R)
 		say_line();
-	if (down & KEY_SELECT) {
-		g_hide = !g_hide;
-		consoleClear();
-	}
+	if (down & KEY_SELECT)
+		set_tab((g_tab + 1) % TABS);
 	if (down & KEY_Y)
-		toggle_map();
+		set_tab(g_tab == TAB_MAP ? g_last_tab : TAB_MAP);
 	if (down & (KEY_A | KEY_B | KEY_DLEFT | KEY_DRIGHT)) {
 		show_menu();
 		show_health();
@@ -2064,15 +2740,23 @@ static void keys(u32 down)
 {
 	if (g_net && g_walking)
 		pad(down);
-	if (down & KEY_TOUCH) {
+	if (g_touch_held && !(hidKeysHeld() & KEY_TOUCH))
+		g_touch_held = 0;
+	if (down & KEY_TOUCH && !g_touch_held) {
 		touchPosition t;
 
 		hidTouchRead(&t);
-		if (t.py < 40)
+		int tab = t.px / 8 / TAB_WIDTH;
+		/* signed in, the tabs' row, and elsewhere on the Debug tab: */
+		int debug = !g_net || g_tab == TAB_DEBUG;
+
+		if (g_net && t.py >= 28 * 8)
+			set_tab(tab < TABS ? tab : TABS - 1);
+		else if (debug && t.py < 40)
 			ask_zone();
-		else if (t.px < 160)
+		else if (debug && t.px < 160)
 			anim_far_on = !anim_far_on;
-		else
+		else if (debug)
 			g_far = g_far >= 240.0f ? 60.0f : g_far * 2.0f;
 	}
 	/* the D-pad is the game's while we walk our character */
@@ -2131,6 +2815,7 @@ int main(void)
 	 * about 1.4 KB of commands each, past citro3d's default buffer.
 	 */
 	C3D_Init(4u << 20);
+	C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
 	target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8,
 					GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
@@ -2156,8 +2841,13 @@ int main(void)
 	if (geared) {
 		g_net = net_start();
 		load_lines();
+		load_names(&g_item_names, "sdmc:/3ds/xinet/items.bin");
+		load_names(&g_spell_names, "sdmc:/3ds/xinet/spells.bin");
+		load_names(&g_ability_names, "sdmc:/3ds/xinet/abilities.bin");
 		if (!g_net)
 			gear_crowd();
+		else
+			set_tab(TAB_MAIN);
 	}
 	set_attributes();
 	start_camera();
@@ -2179,7 +2869,9 @@ int main(void)
 				break;
 			xi_zone_logout(&g_zone);
 			g_logout_ms = now;
-			printf("\x1b[20;0Hlogging out: START quits now\x1b[K\n");
+			on_tab(TAB_MAIN);
+			printf("\x1b[18;0Hlogging out: START quits now\x1b[K\n");
+			on_tab(TAB_DEBUG);
 		}
 		if (g_leave || (g_logout_ms && now - g_logout_ms > LOGOUT_MS))
 			break;
@@ -2209,6 +2901,8 @@ int main(void)
 		u64 t2 = svcGetSystemTick();
 
 		render(target, &proj, &view, &cells, &batches, &tris);
+		if (g_net && g_chars_on)
+			names(target, &view);
 		if (g_map && g_frame % MAP_EVERY == 0)
 			render_map();
 		fit_budget(tris + g_ctris);
@@ -2221,32 +2915,26 @@ int main(void)
 		part[2] += svcGetSystemTick() - t3;
 		ms += dt * 1000.0f;
 		if (++frames == 30) {
-			/* SELECT hides these numbers (Hide Menus) */
-			if (!g_hide)
-				printf("\x1b[2;0H%5.1f fps  %5.1f ms a frame\x1b[K\n"
-				       "CPU %5.1f ms  GPU %5.1f ms\x1b[K\n"
-				       "%lu cells, %lu draws, %lu triangles\x1b[K\n"
-				       "draw distance %.0f, far models %.0f (%.0f%%)\x1b[K\n"
-				       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
-				       "pose %.1f begin %.1f draw %.1f end %.1f\x1b[K\n"
-				       "chars %s, far %s: %lu draws, %lu tris\x1b[K\n"
-				       "\ntouch left: far on/off, right: distance\x1b[K\n",
-				       1000.0f * frames / ms, ms / frames,
-				       C3D_GetProcessingTime(),
-				       C3D_GetDrawingTime(), cells, batches,
-				       tris, g_far, g_lod, g_scale * 100.0f,
-				       g_speed, g_pos[0], g_pos[1], g_pos[2],
-				       part[3] * 1000.0f / SYSCLOCK_ARM11 /
-					       frames,
-				       part[0] * 1000.0f / SYSCLOCK_ARM11 /
-					       frames,
-				       part[1] * 1000.0f / SYSCLOCK_ARM11 /
-					       frames,
-				       part[2] * 1000.0f / SYSCLOCK_ARM11 /
-					       frames,
-				       g_chars_on ? "on" : "off",
-				       anim_far_on ? "on" : "off", g_cdraws,
-				       g_ctris);
+			on_tab(TAB_DEBUG);
+			printf("\x1b[2;0H%5.1f fps  %5.1f ms a frame\x1b[K\n"
+			       "CPU %5.1f ms  GPU %5.1f ms\x1b[K\n"
+			       "%lu cells, %lu draws, %lu triangles\x1b[K\n"
+			       "draw distance %.0f, far models %.0f (%.0f%%)\x1b[K\n"
+			       "speed %.0f, at %.1f %.1f %.1f\x1b[K\n"
+			       "pose %.1f begin %.1f draw %.1f end %.1f\x1b[K\n"
+			       "chars %s, far %s: %lu draws, %lu tris\x1b[K\n"
+			       "\ntouch left: far on/off, right: distance\x1b[K\n",
+			       1000.0f * frames / ms, ms / frames,
+			       C3D_GetProcessingTime(), C3D_GetDrawingTime(),
+			       cells, batches, tris, g_far, g_lod,
+			       g_scale * 100.0f, g_speed, g_pos[0], g_pos[1],
+			       g_pos[2],
+			       part[3] * 1000.0f / SYSCLOCK_ARM11 / frames,
+			       part[0] * 1000.0f / SYSCLOCK_ARM11 / frames,
+			       part[1] * 1000.0f / SYSCLOCK_ARM11 / frames,
+			       part[2] * 1000.0f / SYSCLOCK_ARM11 / frames,
+			       g_chars_on ? "on" : "off",
+			       anim_far_on ? "on" : "off", g_cdraws, g_ctris);
 			log_line(
 				"z%u %.1f fps, %lu cells %lu tris, scale %.2f, GPU %.1f, pose %.1f begin %.1f draw %.1f end %.1f ms, read %lu KB, %lu KB in, %lu KB free\n",
 				g_pack_zone < 0 ? 0 : g_pack_zone,

@@ -93,11 +93,15 @@ def read_mo2(data, at):
             out = []
             for c in range(count):
                 idx, default = words[first + c], floats[first + count + c]
-                if idx & 0x80000000 or idx == 0:
+                at = base + 10 + 4 * idx
+                # a channel past the data's end (in some battle files)
+                # keeps its default
+                if (idx & 0x80000000 or idx == 0 or
+                        at + 4 * frames > len(data)):
                     out.append([default] * frames)
                 else:
                     out.append(list(struct.unpack_from(
-                        f'<{frames}f', data, base + 10 + 4 * idx)))
+                        f'<{frames}f', data, at)))
             return out
         bones[words[0]] = (channels(1, 4), channels(9, 3), channels(15, 3))
     return {'frames': frames, 'speed': speed, 'bones': bones}

@@ -913,3 +913,58 @@ piece to linear memory; the heap is 20 MB and linear memory 40.
 On a New 3DS, 2026-12-02, on CatsEyeXI: monsters fought with their
 motions, zone lines between the Windurst zones, a crystal's travel to
 Mhaura and Bastok Markets, and the map.
+
+## A player's battle motions
+
+A player's stance and attacks depend on the main hand. Each race has a
+block of battle files right after its ranged weapons: the one numbered by
+the weapon's battle kind holds layers 0 and 1, the one 256 after it
+layer 2. The kind is byte 3 of the weapon file's info chunk (0x45); 0
+there is kind 127, and no weapon kind 10. Every race lays them out the
+same, with 7 to 11 kinds. Read from the files the PC game opened
+(`FFXI_OPEN_LOG`) when it fought, on the static server, with fifteen
+weapons: the server had to answer the attack with the character's
+status 1 before the game read them.
+
+`tools/gear3ds.py` writes `battle/<race>.xk` (a byte a main hand model,
+its kind) and `battle/<race>/<kind>.xr`: the stance, three attacks,
+drawing and sheathing the weapon (`in` and `ot` with a letter of the
+kind's) and the battle run (the race's `run0` and `run2` around the
+battle file's `run1`). The race files gain dying, dead and casting
+(`ma0` to `ma2`); `tools/model3ds.py`'s models gain casting too.
+
+The server does not say in our own updates that we fight: the viewer
+takes it from the attack and disengage it sends.
+
+## The bottom screen's tabs
+
+The last row names the tabs: Main (the target, HP, a log of what was
+done and said, the menus), Map, Chat, Party, LS and Debug (the frame's
+cost). A touch on the row, SELECT for the next and Y for the map change
+them. A tab's text goes to the screen only while it shows, else to a
+console no screen shows.
+
+## Menus, chat and names
+
+X opens the main menu: the status (`0x061`), the inventory (`0x01F`,
+`0x020`) and what is worn (`0x050`). `tools/items3ds.py` reads the item
+names from the item files (73 to 77, 91, 55667 to 55671 but 55669): 0xC00
+bytes an item, each byte turned right by 5 bits, its name the first
+string of a table found by its first offset, 4 + 8 times its count.
+
+Chat (`0x017`) goes to the Main tab's log and to the Chat, Party and LS
+tabs. Names over heads on the top screen are citro2d text in the
+system's font, of the characters within 20 units and always of the
+target, with a marker over it.
+
+A's command menu has Magic, Abilities and Weapon skills, from what we
+know (`0x0AA`, `0x0AC`), used with `0x01A` action 3, 9 or 7 and the
+number at +12. `tools/skills3ds.py` reads their names from the d_msg
+tables 55702 (spells) and 55701 (abilities, a job ability's at 512 and
+its number), each name 40 bytes into its entry. A spell begun (`0x028`
+category 8) plays the caster's casting until it ends (4).
+
+On a New 3DS, 2026-12-02, on CatsEyeXI: the battle stance and attacks,
+the tabs, names over heads, and magic and abilities used from the menu.
+The main menu, the chat tabs, drawing and sheathing, dying and casting
+were built but not yet checked.
