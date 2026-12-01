@@ -30,10 +30,18 @@
 #define SAME_GROUP 0x100
 /* past this, a character draws its far version (tools/charlod.py) */
 #define AFAR 10.0f
-/* where a character is this frame (g_seen) */
+/* past this, its farther version */
+#define AFARTHER 20.0f
+/*
+ * At most this many characters are drawn, the nearest, as the game itself
+ * leaves out some of a crowd
+ */
+#define MAX_DRAWN 60
+/* where a character is this frame (g_seen): its version, near first */
 #define OUT 0
 #define NEAR 1
 #define FAR_AWAY 2
+#define FARTHER 3
 
 int anim_far_on = 1;
 
@@ -47,7 +55,8 @@ struct anim_tex {
 };
 
 struct anim_char {
-	u32 first, nbatch, far_first, far_nbatch, nbones, frames;
+	/* each version's first batch and batches: near, far, farther */
+	u32 version[3][2], nbones, frames;
 	float speed, phase, root[16];
 	u32 parents_at, frames_at;
 };
@@ -76,6 +85,9 @@ static u32 *g_first_row;
 static u8 *g_seen;
 /* whether g_rows holds a pose for where the characters now stand */
 static u8 *g_posed;
+/* where each character was last frame, and its depth this frame */
+static u8 *g_was;
+static float *g_depth;
 static u32 g_tick; /* anim_pose calls */
 
 static void *read_all(const char *path, size_t *size, int linear)
@@ -138,8 +150,8 @@ int anim_load(void)
 	if (!g_pack || !bin)
 		return 0;
 	g_head = (const struct anim_head *)g_pack;
-	if (memcmp(g_head->magic, "XC3A0003", 8)) {
-		printf("not an animated character pack (XC3A0003)\n");
+	if (memcmp(g_head->magic, "XC3A0004", 8)) {
+		printf("not an animated character pack (XC3A0004)\n");
 		g_head = NULL;
 		return 0;
 	}
@@ -150,6 +162,8 @@ int anim_load(void)
 	g_first_row = calloc(g_head->nchar, sizeof(*g_first_row));
 	g_seen = calloc(g_head->nchar, 1);
 	g_posed = calloc(g_head->nchar, 1);
+	g_was = calloc(g_head->nchar, 1);
+	g_depth = calloc(g_head->nchar, sizeof(*g_depth));
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		if (g_chars[i].nbones > MAX_BONES) {
 			printf("character %lu: %lu bones, more than %d\n", i,
@@ -267,17 +281,64 @@ static void pose(const struct anim_char *c, float time, int blend,
 }
 
 /* whether a character's root is near enough and near the view */
-static int in_view(const C3D_Mtx *pv, const struct anim_char *c)
+/* which version a character draws, OUT when out of view; *w its depth */
+static int in_view(const C3D_Mtx *pv, const struct anim_char *c, float *w)
 {
 	C3D_FVec p = Mtx_MultiplyFVec4(pv, FVec4_New(c->root[12] + g_shift[0],
 						     c->root[13] + g_shift[1],
 						     c->root[14] + g_shift[2],
 						     1.0f));
 
+	*w = p.w;
 	if (p.w <= -REACH || p.w >= FAR || fabsf(p.x) >= p.w + REACH ||
 	    fabsf(p.y) >= p.w + REACH)
 		return OUT;
-	return p.w > AFAR && anim_far_on ? FAR_AWAY : NEAR;
+	if (!anim_far_on || p.w <= AFAR)
+		return NEAR;
+	return p.w > AFARTHER ? FARTHER : FAR_AWAY;
+}
+
+static int by_depth(const void *a, const void *b)
+{
+	float d = *(const float *)a - *(const float *)b;
+
+	return (d > 0.0f) - (d < 0.0f);
+}
+
+/* the characters past the nearest MAX_DRAWN in view are left out */
+static void keep_nearest(void)
+{
+	static float w[MAX_DRAWN + 1];
+	u32 n = 0;
+	float cut;
+
+	for (u32 i = 0; i < g_head->nchar; ++i)
+		n += g_seen[i] != OUT;
+	if (n <= MAX_DRAWN)
+		return;
+	/* the MAX_DRAWN nearest depths, kept sorted */
+	n = 0;
+	for (u32 i = 0; i < g_head->nchar; ++i) {
+		if (g_seen[i] == OUT)
+			continue;
+		if (n < MAX_DRAWN) {
+			w[n++] = g_depth[i];
+			if (n == MAX_DRAWN)
+				qsort(w, n, sizeof(*w), by_depth);
+		} else if (g_depth[i] < w[MAX_DRAWN - 1]) {
+			u32 k = MAX_DRAWN - 1;
+
+			while (k && w[k - 1] > g_depth[i]) {
+				w[k] = w[k - 1];
+				--k;
+			}
+			w[k] = g_depth[i];
+		}
+	}
+	cut = w[MAX_DRAWN - 1];
+	for (u32 i = 0; i < g_head->nchar; ++i)
+		if (g_seen[i] != OUT && g_depth[i] > cut)
+			g_seen[i] = OUT;
 }
 
 /* the combiner and texture last set, so a batch changes only what differs */
@@ -354,17 +415,22 @@ void anim_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 	++g_tick;
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		const struct anim_char *c = &g_chars[i];
-		int was = g_seen[i];
 
+		g_was[i] = g_seen[i];
 		g_time[i] = fmodf(g_time[i] + dt * c->speed * TICKS,
 				  (float)c->frames);
-		g_seen[i] = in_view(&pv, c);
+		g_seen[i] = in_view(&pv, c, &g_depth[i]);
+	}
+	keep_nearest();
+	for (u32 i = 0; i < g_head->nchar; ++i) {
+		const struct anim_char *c = &g_chars[i];
+
 		/*
 		 * A character far away is posed every second frame, without
 		 * blending, half of them each frame. In between it keeps its
 		 * last pose.
 		 */
-		if (g_seen[i] == FAR_AWAY && was != OUT && g_posed[i] &&
+		if (g_seen[i] > NEAR && g_was[i] != OUT && g_posed[i] &&
 		    (i + g_tick) & 1)
 			continue;
 		g_posed[i] = g_seen[i] != OUT;
@@ -395,12 +461,12 @@ void anim_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 	g_bound = NULL;
 	for (u32 i = 0; i < g_head->nchar; ++i) {
 		const struct anim_char *c = &g_chars[i];
-
-		u32 first = g_seen[i] == FAR_AWAY ? c->far_first : c->first;
-		u32 n = g_seen[i] == FAR_AWAY ? c->far_nbatch : c->nbatch;
+		u32 first, n;
 
 		if (g_seen[i] == OUT)
 			continue;
+		first = c->version[g_seen[i] - NEAR][0];
+		n = c->version[g_seen[i] - NEAR][1];
 		for (u32 k = 0; k < n; ++k) {
 			draw_batch(c, g_rows + g_first_row[i],
 				   &g_batches[first + k], tris);

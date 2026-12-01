@@ -293,12 +293,14 @@ static void cdump_resources(uint32_t nmesh)
 	}
 	/*
 	 * The entities, to tell each actor's race and equipment (Look: the
-	 * nine model ids, face to ranged) when its files are looked up.
+	 * nine model ids, face to ranged) when its files are looked up. Those
+	 * the game made no actor for are written too (actor 0): it makes
+	 * actors only for some of a crowd, and a converter can make the rest.
 	 */
 	for (uint32_t i = 0; i < CDUMP_ENTITIES; ++i) {
 		uint32_t e = xi_game_entity(i);
 
-		if (!e || !rd32(e + ENT_ACTOR))
+		if (!e)
 			continue;
 		fprintf(f,
 			"entity %u actor %08x type %u race %u at %.3f %.3f %.3f "

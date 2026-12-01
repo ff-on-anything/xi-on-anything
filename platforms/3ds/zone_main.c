@@ -397,9 +397,9 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 			}
 		}
 		/*
-		 * The characters, after the zone's opaque pass. Each part goes
-		 * to the GPU when it is made, so it draws the zone while the
-		 * characters' commands are built.
+		 * The characters, after the zone's opaque pass. citro3d keeps
+		 * each split part until C3D_FrameEnd, so the GPU starts on the
+		 * frame only when it ends.
 		 */
 		if (pass)
 			continue;

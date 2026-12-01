@@ -516,3 +516,26 @@ The draw distance and the far versions are on the bottom screen: its
 left half turns the far versions on and off, and its right half changes
 the draw distance. No button does it, so Rosalina's menu (L, D-pad down,
 SELECT) changes nothing in the view.
+
+### A crowd of 139
+
+The game makes actors for only some of a crowd, so the dump now writes
+every entity, whether it has an actor or not. The player-crowd scene
+has 139 characters of a player race (26 Hume males, 26 Hume females, 87
+Galka), 12 kinds. The first pack of all of them, on a New 3DS at draw
+distance 120:
+
+| | ms a frame | fps |
+| --- | --- | --- |
+| all far, from afar: 1,060 draws, 112,012 triangles | 31.2 (pose 3.2, draw 10.9; GPU 19.9) | 32.1 |
+| inside the crowd: 866 draws, 113,894 triangles | 34.5 (pose 4.0, draw 10.1; GPU 24.3) | 29.0 |
+
+The GPU is the limit. Starting it during the frame was tried:
+`C3D_FrameBegin` stops citro3d's command queue and only `C3D_FrameEnd`
+runs it again, so the viewer ran the queue itself after each split. That
+saved about 3 ms inside the crowd and cost as much from afar, so it was
+taken out.
+
+Each kind now has a second, farther version at 15% of its triangles,
+drawn past 20 units. At most the 60 nearest characters in view are
+drawn, as the game leaves out some of a crowd.

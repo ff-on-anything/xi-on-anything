@@ -37,19 +37,20 @@ not read from the files yet, so it is --scale, 1 for a race not given.
 
 A character's triangles go into groups of at most 28 bones, two or
 three a character, each drawn as a batch for each texture. Each kind
-also has a far version, its triangles simplified to --far-share of them
-(0.4 by default, tools/charlod.py), which the viewer draws for a
-character far away. Textures are shared by their bytes, and characters
-of the same race and Look share their batches and frames.
+also has two far versions, its triangles simplified to the shares
+--far-shares gives (0.4 and 0.15 by default, tools/charlod.py), which
+the viewer draws for a character far away and farther. Textures are
+shared by their bytes, and characters of the same race and Look share
+their batches and frames.
 
 Packs are made from your own game files. Keep them on your own console.
 
 Pack layout, little-endian:
-  "XC3A0003", ntex, nchar, nbatch, where the texture data starts, where
+  "XC3A0004", ntex, nchar, nbatch, where the texture data starts, where
   the geometry starts, its bytes, then
   each texture: as tools/zone3ds.py's
-  each character: its first batch, batches, its far version's first
-    batch and batches, bones, frames, speed and
+  each character: its first batch and batches, the same for each of its
+    two far versions, bones, frames, speed and
     first frame (floats), root[16] (floats, D3D row-major), where its
     parents start, where its frames start (from the start of the
     geometry)
@@ -83,6 +84,8 @@ IDENT = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
 # a batch's flag: a further part of the batch before it, with the same
 # vertices and bones
 SAME_GROUP = 0x100
+# the shares of the triangles the far and the farther versions keep
+FAR_SHARES = (0.4, 0.15)
 
 
 def read(path):
@@ -290,7 +293,7 @@ def groups_of(tris):
 class Pack:
     """The characters of one pack, and what they share."""
 
-    def __init__(self, game, image, far_share=0.4):
+    def __init__(self, game, image, far_shares=FAR_SHARES):
         self.game = game
         self.files = xifiles.Files(game)
         self.client = xifiles.Client(image)
@@ -299,7 +302,7 @@ class Pack:
         self.batches, self.geo = [], bytearray()
         self.kinds = {}
         self.chars = []
-        self.far_share = far_share
+        self.far_shares = far_shares
 
     def data_of(self, number):
         if number not in self.data:
@@ -362,19 +365,19 @@ class Pack:
         textures = find_textures(datas)
         index = [self.texture(textures.get(n, (0, 8, 8, b''))) for n in names]
         rest = xidat.pose(skel, [], 0, IDENT, 'motion*rest')
-        far = far_tris(tris, rest, self.far_share)
-        near_at = self.put_groups(groups_of(tris), index)
-        far_at = self.put_groups(groups_of(far), index)
+        versions = [tris] + [far_tris(tris, rest, s) for s in self.far_shares]
+        ranges = [r for v in versions
+                  for r in self.put_groups(groups_of(v), index)]
 
         parents_at = self.put(struct.pack(
             f'<{len(skel)}I', *(p for p, _, _, _ in skel)))
         frames_at = self.put(b''.join(struct.pack('<10f', *f)
                                       for f in frames_of(skel, motion)))
         rest = xidat.pose(skel, [motion], 0, IDENT, 'motion*rest')
-        self.kinds[key] = (*near_at, *far_at, len(skel), motion['frames'],
+        self.kinds[key] = (ranges, len(skel), motion['frames'],
                            motion['speed'], parents_at, frames_at,
-                           xidat.mat_inverse_rigid(rest[0]), len(tris),
-                           len(far))
+                           xidat.mat_inverse_rigid(rest[0]),
+                           [len(v) for v in versions])
         return self.kinds[key]
 
     def put_groups(self, groups, index):
@@ -390,25 +393,25 @@ class Pack:
         return first, len(self.batches) - first
 
     def add(self, race, look, at, yaw, scale, phase):
-        """A character standing at a place; returns its triangles, near
-        and far.
+        """A character standing at a place; returns its triangles in each
+        version, near first.
         """
-        (first, nbatch, far_first, far_nbatch, nbones, frames, speed,
-         parents_at, frames_at, unrest, tris, far) = self.kind(race, look)
+        (ranges, nbones, frames, speed, parents_at, frames_at, unrest,
+         tris) = self.kind(race, look)
         root = xidat.mat_mul(unrest, standing(at, yaw, scale))
-        self.chars.append((first, nbatch, far_first, far_nbatch, nbones,
-                           frames, speed, phase % 1.0 * frames, *root,
-                           parents_at, frames_at))
-        return tris, far
+        self.chars.append((*ranges, nbones, frames, speed,
+                           phase % 1.0 * frames, *root, parents_at,
+                           frames_at))
+        return tris
 
     def write(self, out):
-        head = bytearray(b'XC3A0003')
+        head = bytearray(b'XC3A0004')
         head += struct.pack('<6I', len(self.tex_table), len(self.chars),
                             len(self.batches), 0, 0, len(self.geo))
         for t in self.tex_table:
             head += struct.pack('<6I', *t)
         for c in self.chars:
-            head += struct.pack('<6I2f16f2I', *c)
+            head += struct.pack('<8I2f16f2I', *c)
         for t in self.batches:
             head += struct.pack('<8I', *t)
         tex_start = len(head) + (-len(head) % 128)
@@ -433,21 +436,22 @@ def build(args):
         chosen = [(0, args.race, args.look, args.at, args.yaw)]
     else:
         raise SystemExit('give --race and --look, --from or --crowd')
-    pack = Pack(args.game, args.image, args.far_share)
-    tris = far = 0
+    if len(args.far_shares) != 2:
+        raise SystemExit('--far-shares is two shares, far and farther')
+    pack = Pack(args.game, args.image, args.far_shares)
+    tris = [0, 0, 0]
     for number, race, look, at, yaw in chosen:
-        near_tris, far_tris_ = pack.add(race, look, at, yaw,
-                                        args.scale.get(race, 1.0),
-                                        number * 0.618034)
-        tris += near_tris
-        far += far_tris_
+        each = pack.add(race, look, at, yaw, args.scale.get(race, 1.0),
+                        number * 0.618034)
+        tris = [t + n for t, n in zip(tris, each)]
     pack.write(args.out)
     print(f'{args.out}: {len(pack.chars)} characters '
-          f'({len(pack.kinds)} kinds), {tris} triangles near, {far} far, in '
+          f'({len(pack.kinds)} kinds), {tris[0]} triangles near, '
+          f'{tris[1]} far, {tris[2]} farther, in '
           f'{len(pack.batches)} batches, {len(pack.tex_table)} textures, '
           f'{len(pack.geo) // 1024} KB of geometry, '
           f'{len(pack.tex_blob) // 1024} KB of textures')
-    return tris
+    return tris[0]
 
 
 def floats(text):
@@ -478,8 +482,8 @@ def main():
     ap.add_argument('--yaw', type=float, default=0.0)
     ap.add_argument('--scale', nargs='*', default=[], metavar='RACE=S',
                     help='a race\'s scale, 1 for a race not given')
-    ap.add_argument('--far-share', type=float, default=0.4,
-                    help='the share of triangles kept for afar')
+    ap.add_argument('--far-shares', type=floats, default=list(FAR_SHARES),
+                    help='the shares of triangles kept for far and farther')
     ap.add_argument('--image', default=xifiles.IMAGE,
                     help='the unpacked FFXiMain.dll')
     ap.add_argument('--out', required=True)

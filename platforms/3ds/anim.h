@@ -18,5 +18,5 @@ void anim_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt);
 void anim_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris);
 /* Moves the characters together so their middle is at x and z. */
 void anim_place(const float *at);
-/* whether characters past 10 units draw their far version */
+/* whether characters past 10 and 20 units draw their far versions */
 extern int anim_far_on;
