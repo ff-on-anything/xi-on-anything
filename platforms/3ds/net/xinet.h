@@ -146,6 +146,7 @@ struct xi_zone {
 	uint32_t next_ip;
 	uint16_t next_port;
 	uint32_t changes;
+	int logged_out; /* the server's logout (0x00B), to acknowledge */
 	/* where we are */
 	uint16_t zone;
 	float pos[3];
@@ -173,6 +174,12 @@ int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
 int xi_zone_poll(struct xi_zone *z, int wait_ms);
 /* Says a line of chat (0x0B5), with our next packet */
 void xi_zone_say(struct xi_zone *z, const char *text);
+/*
+ * Asks to log out (0x0E7, as /shutdown). The server answers with its
+ * logout, at once or after a countdown that moving cancels, and then
+ * xi_zone_poll returns 0 with "logged out".
+ */
+void xi_zone_logout(struct xi_zone *z);
 void xi_zone_stop(struct xi_zone *z);
 
 /* --- the platform (xinet_sock.c) --- */

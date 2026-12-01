@@ -659,8 +659,19 @@ counted as settled and wrote an empty dump.
 A weapon's bones take their parents with them. A Mithra's main hand
 hangs from bone 84, and its parent 83's scaled element places it. No
 race has a scaled bone above another, so the Galka checked against the
-game is unchanged. A ranged weapon hung from bone 0 alone is left out:
-the game puts it in place itself, and where is not known yet.
+game is unchanged. A weapon hung from bone 0 alone is left out. Every
+such file is a placeholder of three vertices: for the Hume female and
+the Mithra, 4 main hand, 627 sub and 124 ranged models. The other races
+hang the same placeholders from the bone of a skeleton point (point 126
+for the sub and most ranged ones, 127 for the main hand).
+
+A skeleton's points follow its bones in the sk2 chunk: a count (128),
+0xffff, then 26 bytes a point, its bone (16 bits) and six floats, the
+last three an offset from the bone.
+
+A real ranged weapon hangs from a bone of its own (89 to 93 for the
+Hume male), which the idle, the walk and the run scale to 0 in every
+frame. As in the game, it shows only in the motions of a ranged attack.
 
 On a New 3DS, 2026-12-01, the viewer signed in to CatsEyeXI and drew
 the character on the ground in zone 118, with its gear, at 60 fps.
@@ -812,3 +823,16 @@ least, and grow back when there is room. The cells are still read out
 to the full distance. The worst views then run at 30 fps, the rate
 below 60 with vsync: at 30% the nearest cells alone are still 130,000
 triangles.
+
+## Logging out
+
+The game's `/logout` and `/shutdown` are `0x0E7`, 8 bytes, with the
+kind at +6: 1 and 3. The server answers with `0x00B` of kind 1, at once
+in a Mog House and on the static server, else after LandSandBoat's 30 s
+countdown, which moving cancels. START sends the `/shutdown` one and
+keeps our character standing. The viewer acknowledges the server's
+logout and quits. A second START, or 40 s with no answer, quits at
+once.
+
+On a New 3DS, 2026-12-01, on the static server: START logged out and
+the viewer quit.

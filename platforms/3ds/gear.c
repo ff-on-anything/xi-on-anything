@@ -477,8 +477,8 @@ static struct kind *make_kind(int race, const u16 look[SLOTS])
 		if (!k->piece[slot])
 			continue;
 		/*
-		 * a weapon hung from bone 0 alone (a ranged one) the game
-		 * puts in its place itself, which is not known yet: left out
+		 * a weapon hung from bone 0 alone is a placeholder of three
+		 * vertices, which the game does not show: left out
 		 */
 		if (slot >= 6 && k->piece[slot]->bones[0] == 1 &&
 		    !k->piece[slot]->bones[1] && !k->piece[slot]->bones[2] &&

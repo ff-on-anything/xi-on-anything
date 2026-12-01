@@ -316,15 +316,15 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 
 /*
  * A logout or a zone change (0x00B: its kind at +4, 2 for a zone change,
- * then the next zone server's address at +8 and port at +12). A logout
- * ends the zone. A zone change is taken up by xi_zone_poll, once this
- * packet is acknowledged.
+ * then the next zone server's address at +8 and port at +12). Both are
+ * taken up by xi_zone_poll, once this packet is acknowledged: a logout
+ * ends the zone.
  */
 static int read_logout(struct xi_zone *z, const uint8_t *m)
 {
 	if (m[4] != 2) {
-		snprintf(z->err, sizeof(z->err), "the server logged us out");
-		return 0;
+		z->logged_out = 1;
+		return 1;
 	}
 	z->next_ip = (uint32_t)m[8] << 24 | m[9] << 16 | m[10] << 8 | m[11];
 	z->next_port = (uint16_t)rd32(m + 12);
@@ -458,6 +458,12 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 				return 0;
 		}
 	} while (wait_ms ? xi_ms() < until : n > 0);
+	/* a logout acknowledged, which ends the zone */
+	if (z->logged_out) {
+		send_packet(z);
+		snprintf(z->err, sizeof(z->err), "logged out");
+		return 0;
+	}
 	/* the zone change acknowledged with the old key, then the next zone */
 	if (z->changing) {
 		send_packet(z);
@@ -515,6 +521,18 @@ void xi_zone_say(struct xi_zone *z, const char *text)
 	message(m, 0x0B5, size, 0);
 	memcpy(m + 6, text, n);
 	queue(m, size);
+}
+
+void xi_zone_logout(struct xi_zone *z)
+{
+	uint8_t m[8];
+
+	(void)z;
+	/* the kind at +6: 1 for /logout, 3 for /shutdown */
+	memset(m, 0, sizeof(m));
+	message(m, 0x0E7, sizeof(m), 0);
+	m[6] = 3;
+	queue(m, sizeof(m));
 }
 
 void xi_zone_stop(struct xi_zone *z)

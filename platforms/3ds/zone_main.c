@@ -13,8 +13,9 @@
  * Controls: circle pad moves, C-stick (or ABXY) looks, L and R go down
  * and up, D-pad up and down change speed, D-pad left and right change the
  * far models' distance, ZL turns the characters on and off, ZR brings the
- * animated characters (anim.c) in front of the camera, START quits. A
- * touch of the bottom screen's top strip asks a local server for a zone
+ * animated characters (anim.c) in front of the camera, START logs out
+ * (a second START quits at once). A touch of the bottom screen's top
+ * strip asks a local server for a zone
  * (ask_zone()), of the rest of its left half turns the characters' far
  * versions on and off, of its right half changes the draw distance. The
  * bottom screen shows the frame's cost.
@@ -528,6 +529,10 @@ static void move(float dt)
  */
 static float g_me[3], g_me_yaw;
 static int g_walking, g_me_moving;
+/* when START asked to log out (0 if not), and the server's logout */
+static u64 g_logout_ms;
+static int g_leave;
+#define LOGOUT_MS 40000
 static struct xi_zone g_zone;
 
 /*
@@ -586,8 +591,11 @@ static void walk(float dt)
 	if (held & KEY_A)
 		g_yaw += g_up * look;
 	g_pitch = fmaxf(-1.2f, fminf(1.2f, g_pitch));
-	/* running while the stick is pushed, standing when let go */
-	g_me_moving = abs(cp.dx) > 15 || abs(cp.dy) > 15;
+	/*
+	 * running while the stick is pushed, standing when let go, and
+	 * while logging out, which moving cancels
+	 */
+	g_me_moving = !g_logout_ms && (abs(cp.dx) > 15 || abs(cp.dy) > 15);
 	if (g_me_moving) {
 		float dx = cp.dx / 150.0f, dy = cp.dy / 150.0f;
 		float vx = sinf(g_yaw) * dy + g_up * cosf(g_yaw) * dx;
@@ -1125,6 +1133,7 @@ static void net_frame(float dt)
 	if (!xi_zone_poll(&g_zone, 0)) {
 		printf("\x1b[20;0Hnetwork: %s\x1b[K\n", g_zone.err);
 		g_net = 0;
+		g_leave = g_zone.logged_out;
 		return;
 	}
 	/* a new zone: our character placed again, and the others logged */
@@ -1400,7 +1409,18 @@ int main(void)
 		last = now;
 		hidScanInput();
 		down = hidKeysDown();
-		if (down & KEY_START)
+		/*
+		 * START logs out first, and a second START, or a server
+		 * that does not answer, quits at once
+		 */
+		if (down & KEY_START) {
+			if (!g_net || !g_zone.logged_in || g_logout_ms)
+				break;
+			xi_zone_logout(&g_zone);
+			g_logout_ms = now;
+			printf("\x1b[20;0Hlogging out: START quits now\x1b[K\n");
+		}
+		if (g_leave || (g_logout_ms && now - g_logout_ms > LOGOUT_MS))
 			break;
 		keys(down);
 		g_dt = dt > 0.1f ? 0.1f : dt;
