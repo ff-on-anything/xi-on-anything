@@ -12,8 +12,8 @@
  * Controls: circle pad moves, C-stick (or ABXY) looks, L and R go down
  * and up, D-pad up and down change speed, D-pad left and right change the
  * far models' distance, SELECT changes the draw distance, ZL turns the
- * characters (chars.c) on and off, ZR brings the animated character
- * (anim.c) in front of the camera, START quits. The bottom screen shows
+ * characters on and off, ZR brings the animated characters (anim.c)
+ * in front of the camera, START quits. The bottom screen shows
  * the frame's cost.
  */
 #include <3ds.h>
@@ -82,7 +82,7 @@ static float g_far = 120.0f, g_lod = 64.0f, g_speed = 8.0f;
 static int g_chars_on = 1;
 static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
-static float g_dt; /* this frame's seconds, for the animated character */
+static float g_dt; /* this frame's seconds, for the animated characters */
 
 static void *read_all(const char *path, size_t *size, int linear)
 {
@@ -427,12 +427,12 @@ static void keys(u32 down)
 	if (down & KEY_ZL)
 		g_chars_on = !g_chars_on;
 	if (down & KEY_ZR) {
-		/* the animated character, three units ahead of the camera */
+		/* the animated characters, around a point ten units ahead */
 		float f[3], at[3];
 
 		forward(f);
 		for (int i = 0; i < 3; ++i)
-			at[i] = g_pos[i] + 3.0f * f[i];
+			at[i] = g_pos[i] + 10.0f * f[i];
 		anim_place(at);
 	}
 }

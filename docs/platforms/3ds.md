@@ -434,3 +434,22 @@ with a scale (1.2 and 1.35 for the Galka's). Motion elements with a
 scale are kept on those bones and left out elsewhere. On a New 3DS,
 2026-12-01, an armed Galka built from its race and Look drew with its
 weapons on its back and played its idle.
+
+## An animated crowd
+
+`tools/char3ds.py --crowd <res>` builds every entity of a player race in
+a dump into one pack. Textures are shared by their bytes. Characters of
+the same race and Look share their batches and frames. Each character's
+idle starts at its own frame. `anim.c` poses and draws only the
+characters near enough and in view.
+
+On a New 3DS, 2026-12-01, the player-crowd scene's 46 characters (12
+kinds) all played their idle. Their gear and weapons were in place.
+
+| | ms a frame | fps |
+| --- | --- | --- |
+| whole crowd in view: 1,823 draws, 92,680 triangles | 43.0 (CPU 24.6, GPU 18.3) | 23.3 |
+
+Each batch holds at most 28 bones, so a character comes to about 40
+batches. Each batch is a draw that uploads its bones again, and that
+is most of the CPU's time.

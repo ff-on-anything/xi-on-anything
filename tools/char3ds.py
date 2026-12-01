@@ -1,9 +1,11 @@
-"""One animated character for the 3DS viewer, built from the game's files.
+"""Animated characters for the 3DS viewer, built from the game's files.
 
   py -3.12 tools/char3ds.py <game folder> --race 8 \\
       --look 0x8,0x101d,0x201d,0x301d,0x401d,0x501d,0x6161,0x7021,0 \\
-      [--at x,y,z] [--yaw r] [--scale s] --out <out.xc3>
+      [--at x,y,z] [--yaw r] [--scale 8=0.96] --out <out.xc3>
   py -3.12 tools/char3ds.py <game folder> --from <chars.res> <entity> \\
+      --out <out.xc3>
+  py -3.12 tools/char3ds.py <game folder> --crowd <chars.res> \\
       --out <out.xc3>
 
 A character is a race and a Look, as the game's entity holds them
@@ -11,7 +13,8 @@ A character is a race and a Look, as the game's entity holds them
 from those files (tools/xidat.py): each slot's meshes and textures, and
 the race's skeleton and idle. --from takes the race, the Look, the place
 and the heading from an entity in a character dump's .res file
-(host/scene_chars_dump.inc).
+(host/scene_chars_dump.inc), and --crowd takes every entity there of a
+player race.
 
 Each mesh's hide byte hides material classes of the others, as the game
 does (scene.c hide_set), so the file's hidden triangles are left out.
@@ -23,22 +26,28 @@ An element whose scale is not 1 is kept only on a bone a weapon hangs
 from, where it places and sizes the weapon. Elsewhere it is left out:
 the game poses those bones itself. Each frame of the pack is every
 bone's local rotation (the motion's times the rest), offset and scale;
-the viewer interpolates
-between frames and builds the matrices.
+the viewer interpolates between frames and builds the matrices. Each
+character's idle starts at its own frame, so a crowd does not move as
+one.
 
-Where the character stands: bone 0 is at the place, turned pi/2 - yaw
+Where a character stands: bone 0 is at the place, turned pi/2 - yaw
 about the vertical, as the game puts it. The game also scales some
 races' characters (Galka by 0.96 on the replay scenes); that scale is
-not read from the files yet, so it is --scale, 1 by default.
+not read from the files yet, so it is --scale, 1 for a race not given.
+
+Textures are shared by their bytes, and characters of the same race and
+Look share their batches and frames.
 
 Packs are made from your own game files. Keep them on your own console.
 
 Pack layout, little-endian:
-  "XC3A0001", ntex, nbatch, nbones, frames, speed (float), root[16]
-  (floats, D3D row-major), where the texture data starts, where the
-  geometry starts, its bytes, where the parents start, where the frames
-  start (both from the start of the geometry), then
+  "XC3A0002", ntex, nchar, nbatch, where the texture data starts, where
+  the geometry starts, its bytes, then
   each texture: as tools/zone3ds.py's
+  each character: its first batch, batches, bones, frames, speed and
+    first frame (floats), root[16] (floats, D3D row-major), where its
+    parents start, where its frames start (from the start of the
+    geometry)
   each batch: texture (~0 none), flags (as tools/chars3ds.py's),
     vertices, indices, vertex offset, index offset, bone slots, where its
     slots' bones start (bytes, from the start of the geometry)
@@ -63,6 +72,7 @@ import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 # a mesh's hide byte, and the material classes it hides (scene.c)
 HIDES = {2: (1,), 3: (1, 2), 4: (1, 2, 3), 5: (1, 2, 3, 8, 4),
          6: (1, 2, 3, 8), 0x12: (5,), 0x22: (7,), 0x32: (6,)}
+IDENT = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
 
 
 def read(path):
@@ -70,18 +80,28 @@ def read(path):
         return f.read()
 
 
-def from_entity(res_path, number):
-    """An entity's race, Look, place and yaw, from a dump's .res file."""
+def entities(res_path):
+    """Every entity in a dump's .res file: number, race, Look, place, yaw."""
     with open(res_path, encoding='utf-8') as f:
         lines = f.read().splitlines()
+    out = []
     for i, line in enumerate(lines):
         m = re.match(r'entity (\d+) .* race (\d+) at (\S+) (\S+) (\S+) '
                      r'yaw (\S+)', line)
-        if m and int(m.group(1)) == number:
+        if m:
             look = bytes.fromhex(''.join(lines[i + 1].split()[2:]))
-            return (int(m.group(2)), list(struct.unpack('<9H', look)),
-                    [float(m.group(k)) for k in (3, 4, 5)],
-                    float(m.group(6)))
+            out.append((int(m.group(1)), int(m.group(2)),
+                        list(struct.unpack('<9H', look)),
+                        [float(m.group(k)) for k in (3, 4, 5)],
+                        float(m.group(6))))
+    return out
+
+
+def from_entity(res_path, number):
+    """An entity's race, Look, place and yaw, from a dump's .res file."""
+    for e in entities(res_path):
+        if e[0] == number:
+            return e[1:]
     raise SystemExit(f'no entity {number} in {res_path}')
 
 
@@ -195,120 +215,166 @@ def batches_of(found):
                     tris += 1
                 if cur.tris:
                     batches.append(cur)
-    return names, batches, tris, hidden
+    return names, batches, tris
 
 
-def write_pack(out, textures, names, batches, skel, motion, root):
-    tex_blob, tex_table = bytearray(), []
-    for name in names:
-        fmt, w, h, texels = textures.get(name, (0, 8, 8, b''))
-        conv = zone3ds.convert_texture(fmt, w, h, texels)
-        tex_table.append((conv[0], conv[1], conv[2], conv[3], len(tex_blob),
-                          len(conv[4])))
-        tex_blob += conv[4]
-        tex_blob += bytes(-len(tex_blob) % 128)
-    geo, table = bytearray(), []
-    for b in batches:
-        vb, ib, slots = b.pack()
-        voff = len(geo)
-        geo += vb
-        geo += bytes(-len(geo) % 16)
-        ioff = len(geo)
-        geo += ib
-        geo += bytes(-len(geo) % 16)
-        soff = len(geo)
-        geo += slots
-        geo += bytes(-len(geo) % 16)
-        table.append((b.tex, b.flags, len(b.verts), len(ib) // 2, voff, ioff,
-                      len(b.slots), soff))
-    parents_at = len(geo)
-    geo += struct.pack(f'<{len(skel)}I', *(p for p, _, _, _ in skel))
-    geo += bytes(-len(geo) % 16)
-    frames_at = len(geo)
-    for f in frames_of(skel, motion):
-        geo += struct.pack('<10f', *f)
+class Pack:
+    """The characters of one pack, and what they share."""
 
-    head = bytearray(b'XC3A0001')
-    head += struct.pack('<4If', len(tex_table), len(table), len(skel),
-                        motion['frames'], motion['speed'])
-    head += struct.pack('<16f', *root)
-    head += struct.pack('<5I', 0, 0, len(geo), parents_at, frames_at)
-    for t in tex_table:
-        head += struct.pack('<6I', *t)
-    for t in table:
-        head += struct.pack('<8I', *t)
-    tex_start = len(head) + (-len(head) % 128)
-    struct.pack_into('<2I', head, 92, tex_start, tex_start + len(tex_blob))
-    with open(out, 'wb') as f:
-        f.write(head + bytes(-len(head) % 128))
-        f.write(tex_blob)
-        f.write(geo)
-    return len(table)
+    def __init__(self, game, image):
+        self.game = game
+        self.files = xifiles.Files(game)
+        self.client = xifiles.Client(image)
+        self.data = {}
+        self.tex_keys, self.tex_table, self.tex_blob = {}, [], bytearray()
+        self.batches, self.geo = [], bytearray()
+        self.kinds = {}
+        self.chars = []
+
+    def data_of(self, number):
+        if number not in self.data:
+            path = self.files.path(number)
+            if not path or not os.path.exists(path):
+                raise SystemExit(f'file {number} is not in {self.game}')
+            self.data[number] = read(path)
+        return self.data[number]
+
+    def texture(self, entry):
+        """The texture's index, converting it the first time it is seen."""
+        if entry not in self.tex_keys:
+            conv = zone3ds.convert_texture(*entry)
+            self.tex_keys[entry] = len(self.tex_table)
+            self.tex_table.append((conv[0], conv[1], conv[2], conv[3],
+                                   len(self.tex_blob), len(conv[4])))
+            self.tex_blob += conv[4]
+            self.tex_blob += bytes(-len(self.tex_blob) % 128)
+        return self.tex_keys[entry]
+
+    def put(self, data):
+        at = len(self.geo)
+        self.geo += data
+        self.geo += bytes(-len(self.geo) % 16)
+        return at
+
+    def kind(self, race, look):
+        """The batches and frames of a race and Look, made once."""
+        key = (race, tuple(look))
+        if key in self.kinds:
+            return self.kinds[key]
+        race_files, gear = xifiles.character(self.client, race, look)
+        base = self.data_of(race_files[0])
+        skel = next((xidat.read_sk2(base, at)
+                     for at, _, typ, _ in xidat.chunks(base) if typ == 0x29),
+                    None)
+        if not skel:
+            raise SystemExit(f'race file {race_files[0]} has no skeleton')
+        found, datas, weapon_bones = [], [], set()
+        for slot, number in zip(xifiles.SLOTS, gear):
+            if number is None:
+                continue
+            data = self.data_of(number)
+            datas.append(data)
+            meshes = [xidat.read_os2(data, at)
+                      for at, _, typ, _ in xidat.chunks(data) if typ == 0x2a]
+            if not meshes:
+                print(f'{slot}: file {number} has no mesh')
+            if slot in ('main', 'sub', 'ranged'):
+                weapon_bones |= {v[k][0] for m in meshes
+                                 for v in m['verts'] for k in (4, 5)}
+            found += meshes
+        armed = look[xifiles.SLOTS.index('main')] & 0xfff
+        motion = merged_motion([
+            motion_named(base, 'idl0'),
+            motion_named(self.data_of(race_files[1]), 'idl1'),
+            motion_named(self.data_of(race_files[3 if armed else 4]),
+                         'idl2')], weapon_bones)
+        names, batches, tris = batches_of(found)
+        textures = find_textures(datas)
+        index = [self.texture(textures.get(n, (0, 8, 8, b''))) for n in names]
+
+        first = len(self.batches)
+        for b in batches:
+            vb, ib, slots = b.pack()
+            voff, ioff, soff = self.put(vb), self.put(ib), self.put(slots)
+            self.batches.append((index[b.tex], b.flags, len(b.verts),
+                                 len(ib) // 2, voff, ioff, len(b.slots),
+                                 soff))
+        parents_at = self.put(struct.pack(
+            f'<{len(skel)}I', *(p for p, _, _, _ in skel)))
+        frames_at = self.put(b''.join(struct.pack('<10f', *f)
+                                      for f in frames_of(skel, motion)))
+        rest = xidat.pose(skel, [motion], 0, IDENT, 'motion*rest')
+        self.kinds[key] = (first, len(batches), len(skel), motion['frames'],
+                           motion['speed'], parents_at, frames_at,
+                           xidat.mat_inverse_rigid(rest[0]), tris)
+        return self.kinds[key]
+
+    def add(self, race, look, at, yaw, scale, phase):
+        """A character standing at a place; returns its triangles."""
+        (first, nbatch, nbones, frames, speed, parents_at, frames_at,
+         unrest, tris) = self.kind(race, look)
+        root = xidat.mat_mul(unrest, standing(at, yaw, scale))
+        self.chars.append((first, nbatch, nbones, frames, speed,
+                           phase % 1.0 * frames, *root, parents_at,
+                           frames_at))
+        return tris
+
+    def write(self, out):
+        head = bytearray(b'XC3A0002')
+        head += struct.pack('<6I', len(self.tex_table), len(self.chars),
+                            len(self.batches), 0, 0, len(self.geo))
+        for t in self.tex_table:
+            head += struct.pack('<6I', *t)
+        for c in self.chars:
+            head += struct.pack('<4I2f16f2I', *c)
+        for t in self.batches:
+            head += struct.pack('<8I', *t)
+        tex_start = len(head) + (-len(head) % 128)
+        struct.pack_into('<2I', head, 20, tex_start,
+                         tex_start + len(self.tex_blob))
+        with open(out, 'wb') as f:
+            f.write(head + bytes(-len(head) % 128))
+            f.write(self.tex_blob)
+            f.write(self.geo)
 
 
 def build(args):
-    if args.entity:
-        race, look, at, yaw = from_entity(args.entity[0],
-                                          int(args.entity[1]))
+    if args.crowd:
+        chosen = [e for e in entities(args.crowd)
+                  if 1 <= e[1] <= xifiles.RACES]
+        if not chosen:
+            raise SystemExit(f'no entity of a player race in {args.crowd}')
+    elif args.entity:
+        number = int(args.entity[1])
+        chosen = [(number, *from_entity(args.entity[0], number))]
+    elif args.race is not None and args.look is not None:
+        chosen = [(0, args.race, args.look, args.at, args.yaw)]
     else:
-        if args.race is None or args.look is None:
-            raise SystemExit('give --race and --look, or --from')
-        race, look, at, yaw = args.race, args.look, args.at, args.yaw
-    files = xifiles.Files(args.game)
-    race_files, gear = xifiles.character(xifiles.Client(args.image), race,
-                                         look)
-
-    def data_of(number):
-        path = files.path(number)
-        if not path or not os.path.exists(path):
-            raise SystemExit(f'file {number} is not in {args.game}')
-        return read(path)
-
-    base = data_of(race_files[0])
-    skel = next((xidat.read_sk2(base, at_)
-                 for at_, _, typ, _ in xidat.chunks(base) if typ == 0x29),
-                None)
-    if not skel:
-        raise SystemExit(f'race file {race_files[0]} has no skeleton')
-    found, datas, weapon_bones = [], [], set()
-    for slot, number in zip(xifiles.SLOTS, gear):
-        if number is None:
-            continue
-        data = data_of(number)
-        datas.append(data)
-        meshes = [xidat.read_os2(data, at_)
-                  for at_, _, typ, _ in xidat.chunks(data) if typ == 0x2a]
-        if not meshes:
-            print(f'{slot}: file {number} has no mesh')
-        if slot in ('main', 'sub', 'ranged'):
-            weapon_bones |= {v[k][0] for m in meshes for v in m['verts']
-                             for k in (4, 5)}
-        found += meshes
-
-    armed = look[xifiles.SLOTS.index('main')] & 0xfff
-    motion = merged_motion([
-        motion_named(base, 'idl0'),
-        motion_named(data_of(race_files[1]), 'idl1'),
-        motion_named(data_of(race_files[3 if armed else 4]), 'idl2')],
-                           weapon_bones)
-    names, batches, tris, hidden = batches_of(found)
-    textures = find_textures(datas)
-
-    ident = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
-    rest = xidat.pose(skel, [motion], 0, ident, 'motion*rest')
-    root = xidat.mat_mul(xidat.mat_inverse_rigid(rest[0]),
-                         standing(at, yaw, args.scale))
-    nbatch = write_pack(args.out, textures, names, batches, skel, motion,
-                        root)
-    frames = motion['frames']
-    print(f'{args.out}: race {race}, {len(found)} meshes, {tris} triangles '
-          f'in {nbatch} batches, {len(names)} textures '
-          f'({sum(n in textures for n in names)} found), {len(skel)} bones, '
-          f'{frames} frames; hidden classes {sorted(hidden)}')
+        raise SystemExit('give --race and --look, --from or --crowd')
+    pack = Pack(args.game, args.image)
+    tris = 0
+    for number, race, look, at, yaw in chosen:
+        tris += pack.add(race, look, at, yaw, args.scale.get(race, 1.0),
+                         number * 0.618034)
+    pack.write(args.out)
+    print(f'{args.out}: {len(pack.chars)} characters '
+          f'({len(pack.kinds)} kinds), {tris} triangles in '
+          f'{len(pack.batches)} batches, {len(pack.tex_table)} textures, '
+          f'{len(pack.geo) // 1024} KB of geometry, '
+          f'{len(pack.tex_blob) // 1024} KB of textures')
+    return tris
 
 
 def floats(text):
     return [float(x) for x in text.split(',')]
+
+
+def race_scales(items):
+    out = {}
+    for item in items:
+        race, scale = item.split('=')
+        out[int(race)] = float(scale)
+    return out
 
 
 def main():
@@ -320,14 +386,19 @@ def main():
                     help='face,head,body,hands,legs,feet,main,sub,ranged')
     ap.add_argument('--from', dest='entity', nargs=2,
                     metavar=('RES', 'ENTITY'))
+    ap.add_argument('--crowd', metavar='RES',
+                    help='every entity of a player race in a dump')
     ap.add_argument('--at', type=floats, default=[0.0, 0.0, 0.0],
                     help='x,y,z')
     ap.add_argument('--yaw', type=float, default=0.0)
-    ap.add_argument('--scale', type=float, default=1.0)
+    ap.add_argument('--scale', nargs='*', default=[], metavar='RACE=S',
+                    help='a race\'s scale, 1 for a race not given')
     ap.add_argument('--image', default=xifiles.IMAGE,
                     help='the unpacked FFXiMain.dll')
     ap.add_argument('--out', required=True)
-    build(ap.parse_args())
+    args = ap.parse_args()
+    args.scale = race_scales(args.scale)
+    build(args)
 
 
 if __name__ == '__main__':
