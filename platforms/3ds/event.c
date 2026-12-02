@@ -37,6 +37,7 @@
 #define ZONE_WORDS 96
 #define CALLS 8
 #define TEXT 1024
+#define ROWS 32 /* rows of a list of 0xD4's */
 #define CHOICES 32
 #define REPLIES 4
 /* ops a frame: a script that loops waiting on something not done here */
@@ -69,6 +70,13 @@ static struct {
 	int ncalls;
 	int32_t local[LOCALS];
 	int text_open, ask_open, picked, waiting, wait_frames;
+	/* a number asked for (0x71): its digits, and the one given */
+	int number_open, digits;
+	long given;
+	/* each row's value in a list of 0xD4's */
+	int32_t row[ROWS];
+	/* the item whose details show (0x93) */
+	int item;
 	char text[TEXT];
 	uint32_t speaker;
 	/* the choices shown, and the script's number for each */
@@ -453,9 +461,17 @@ static uint32_t actor(uint32_t id)
 	return id;
 }
 
+/*
+ * A line's number k: the server's eight (Work_Zone 2 to 9), then on from
+ * 8 the 0x1700 area's, where scripts keep what they work out
+ */
 static long event_number(int k)
 {
-	return k + 2 < ZONE_WORDS ? g_zone_w[k + 2] : 0;
+	if (k < 0)
+		return 0;
+	if (k < 8)
+		return g_zone_w[k + 2];
+	return k - 8 < ZONE_WORDS ? g_z1700[k - 8] : 0;
 }
 
 static void show_line(int message, uint32_t speaker)
@@ -464,6 +480,9 @@ static void show_line(int message, uint32_t speaker)
 	int n = read_line(message, raw, sizeof(raw));
 
 	g_ev.text[0] = 0;
+#ifdef EV_TRACE
+	fprintf(stderr, "  line %d\n", message);
+#endif
 	if (n > 0)
 		decode(raw, n, event_number, g_ev.text, sizeof(g_ev.text));
 	g_ev.speaker = speaker;
@@ -649,7 +668,7 @@ static int length(void)
 	case 0xCC:
 		return BY_MODE(m, 4, 10, 10, 14, 10, [0x10] = 6, 4, [0x20] = 4);
 	case 0xD4:
-		return BY_MODE(m, 2, 8, 8, 6, 6, 12, 12);
+		return BY_MODE(m, 2, 8, 8, 8, 6, 12, 12);
 	case 0xD8:
 		return BY_MODE(m, 6, 6, 8, 8, 8, 12);
 	default:
@@ -868,6 +887,10 @@ static int step(void)
 	uint8_t op = code8(0);
 	int n;
 
+#ifdef EV_TRACE
+	fprintf(stderr, "  %04x: %02x %02x %02x %02x\n", g_ev.pc, op, code8(1),
+		code8(2), code8(3));
+#endif
 	if (op_value(op) || op_bits(op))
 		return 1;
 	switch (op) {
@@ -904,6 +927,21 @@ static int step(void)
 	case 0x24:
 		show_choices(word(1), word(3), (uint32_t)word(5));
 		break;
+	case 0xD4:
+		/*
+		 * a list of choices with a value for each row: 0x03 sets row
+		 * (operand at +2) to the operand at +4, 0x02 opens the list as
+		 * 0x24 opens its choices, one byte on
+		 */
+		if (code8(1) == 0x03) {
+			long row = word(2);
+
+			if (row >= 0 && row < ROWS)
+				g_ev.row[row] = word(4);
+		} else if (code8(1) == 0x02) {
+			show_choices(word(2), word(4), (uint32_t)word(6));
+		}
+		break;
 	case 0x25:
 	case 0x7F:
 		if (g_ev.ask_open && !g_ev.picked)
@@ -917,15 +955,44 @@ static int step(void)
 				return 0;
 			}
 			g_zone_w[0] = g_ev.number[g_ev.picked - 1];
+#ifdef EV_TRACE
+			fprintf(stderr, "  picked %d of %d: %ld\n", g_ev.picked,
+				g_ev.nchoices, (long)g_zone_w[0]);
+#endif
 		}
 		break;
 	case 0x26:
 	case 0x58:
 		g_ev.pc += 1;
 		return 0;
+	case 0x71:
+		/*
+		 * a number asked for: 0x10 (its operand at +2 one less than
+		 * the window's limit, 8 digits), 0x12 (the digits at +4) or
+		 * 0x30 open the window; 0x11, 0x13 or 0x31 wait for it and
+		 * keep it in the operand at +2
+		 */
+		if (code8(1) == 0x10 || code8(1) == 0x12 || code8(1) == 0x30) {
+			g_ev.digits = code8(1) == 0x12 ? (int)word(4) : 8;
+			if (g_ev.digits < 1 || g_ev.digits > 9)
+				g_ev.digits = 8;
+			g_ev.given = 0;
+			g_ev.number_open = 1;
+			g_ev.state = EV_NUMBER;
+		} else if (code8(1) == 0x11 || code8(1) == 0x13 ||
+			   code8(1) == 0x31) {
+			if (g_ev.number_open)
+				return 0;
+			set_word(2, g_ev.given < 0 ? 0 : g_ev.given);
+		}
+		break;
 	case 0x43:
+		/*
+		 * an update asks the server with Work_Zone[1], which scripts
+		 * build bit by bit (0x40) just before; the end sends [0]
+		 */
 		if (code8(1) == 0) {
-			reply((uint32_t)g_zone_w[0], 1);
+			reply((uint32_t)g_zone_w[1], 1);
 			g_ev.waiting = 1;
 			g_ev.wait_frames = 0;
 		} else if (code8(1) == 1 && g_ev.waiting) {
@@ -943,6 +1010,22 @@ static int step(void)
 			op_table_call();
 			return 1;
 		}
+		/*
+		 * 0: the operand at +4 is the one of a table's, at the
+		 * script's address at +2, that the operand at +6 numbers
+		 */
+		if (code8(1) == 0) {
+			uint32_t pc = g_ev.pc;
+			int32_t k = word(6), v;
+
+			g_ev.pc = code16(2);
+			v = k >= 0 && k < 256 ? word((uint32_t)(2 * k)) : 0;
+			g_ev.pc = pc;
+			set_word(4, v);
+		}
+		break;
+	case 0x93:
+		g_ev.item = word(1);
 		break;
 	case 0xBE:
 		set_word(1, (int32_t)g_ev.npc);
@@ -1041,6 +1124,24 @@ int ev_run(void)
 	return g_ev.state;
 }
 
+void ev_abort(void)
+{
+	if (g_ev.state == EV_OFF)
+		return;
+	g_zone_w[0] = 254;
+	finish();
+}
+
+int ev_item(void)
+{
+	return g_ev.state == EV_OFF ? 0 : g_ev.item;
+}
+
+int ev_waiting(void)
+{
+	return g_ev.state == EV_RUN && g_ev.waiting;
+}
+
 int ev_state(void)
 {
 	return g_ev.state;
@@ -1080,6 +1181,20 @@ void ev_next(void)
 	if (g_ev.state != EV_TEXT)
 		return;
 	g_ev.text_open = 0;
+	g_ev.state = EV_RUN;
+}
+
+int ev_number_digits(void)
+{
+	return g_ev.digits;
+}
+
+void ev_give_number(long number)
+{
+	if (g_ev.state != EV_NUMBER)
+		return;
+	g_ev.given = number;
+	g_ev.number_open = 0;
 	g_ev.state = EV_RUN;
 }
 

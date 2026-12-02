@@ -16,6 +16,7 @@ enum ev_state {
 	EV_RUN, /* running, or waiting on the server */
 	EV_TEXT, /* a line shows until the player goes on */
 	EV_ASK, /* choices show until the player picks one */
+	EV_NUMBER, /* a number is asked for, as how many to buy */
 };
 
 /* The zone's files, from dir: 1 when its scripts are there. */
@@ -38,6 +39,12 @@ int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8]);
 int ev_run(void);
 int ev_state(void);
 
+/* The item whose details the script shows (0x93), or 0 */
+int ev_item(void);
+
+/* 1 while the script waits for the server's answer to an update */
+int ev_waiting(void);
+
 /* The server's new numbers, and its answer to an update of ours. */
 void ev_numbers(const int32_t num[8]);
 void ev_answered(void);
@@ -52,9 +59,19 @@ uint32_t ev_speaker(void);
  */
 const char *ev_choice(const char **list, int *n, int *at);
 
+/* Ends the event at once, as cancelling it does (254 to the server) */
+void ev_abort(void);
+
 /* The player goes on from a line, or picks choice k (-1 for none) */
 void ev_next(void);
 void ev_pick(int k);
+
+/*
+ * While EV_NUMBER: the most digits the number may have, and the number
+ * the player gives (-1 when they give none)
+ */
+int ev_number_digits(void);
+void ev_give_number(long number);
 
 /*
  * What to send the server now (0x05B), if anything: the option, and 1

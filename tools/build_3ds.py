@@ -152,6 +152,8 @@ def zone(pack, chars=None, char=None):
                             ('platforms/3ds/homepoint.c', flags),
                             ('platforms/3ds/event.c', flags),
                             ('platforms/3ds/collide.c', flags),
+                            ('platforms/3ds/sky.c', flags),
+                            ('platforms/3ds/audio.c', flags),
                             ('platforms/3ds/ui.c', flags),
                             ('host/ui/datui.c', flags)] +
                        [(s, net_flags) for s in NET + NET_3DS],

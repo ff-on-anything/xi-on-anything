@@ -1,6 +1,7 @@
 """Converts a zone dump (host/zone_dump.c) into a pack for the 3DS viewer.
 
   py -3.12 tools/zone3ds.py <zone_XXXXXXXX.xizd> <out.xz3> [--cell 32]
+                            [--game <folder> --zone N]
 
 The pack is what platforms/3ds/zone_main.c draws. It holds:
   - textures, decoded from D3D formats, with mip levels, tiled for the
@@ -12,6 +13,13 @@ The pack is what platforms/3ds/zone_main.c draws. It holds:
     far models' alone, so that each list is a run of them. A batch is
     one texture and material, with shared vertices and 16-bit indices.
   - where the game's camera was
+  - with --game and --zone, the zone's doors: each leaf of a door the
+    server opens and shuts, apart from the cells, to be turned on its
+    hinge. The zone file's object list (its 0x1C chunk, unscrambled as
+    tools/collision3ds.py does) names a door's leaves: an object whose
+    4 letters at +52 start with "_" is one, where its +16 (x, y, z)
+    says, which matches the instance there; a name ending in "-r" is a
+    right leaf, which turns the other way.
 
 Packs are made from your own game files. Keep them on your own console.
 
@@ -26,14 +34,21 @@ Pack layout, little-endian:
   each batch: texture (~0 none), flags (1 alpha test, 2 blended,
     4 clamped), vertices, indices, vertex offset, index offset, then
     floats: origin[3], position scale, uv scale[2], uv offset[2]
+  "XZ3P0003" goes on: after the batches, the doors' leaves: how many,
+    then each one's tag (4 letters), hinge (x, y, z), which way it
+    turns (1 or -1), its first batch and how many (batches no cell
+    lists, whose geometry is the last, together)
   then the texture data and the geometry. A vertex is 16 bytes: x, y, z
   and an unused fourth, then u, v, as 16-bit integers (origin plus scale
   times them), then RGBA bytes. Offsets are from the start of their
   data.
 """
 import argparse
+import os
 import struct
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 DXT1, DXT2, DXT3, DXT4, DXT5 = (struct.unpack('<I', s)[0] for s in (
     b'DXT1', b'DXT2', b'DXT3', b'DXT4', b'DXT5'))
@@ -387,9 +402,81 @@ class Zone:
         return tris[NEAR] + tris[BOTH], tris[BOTH] + tris[FAR]
 
 
-def convert(dump, out, cell_size):
+NODE, NODE_SIZE, TAG, PLACE = 0x20, 0x64, 52, 16
+NEAR_ENOUGH = 0.1
+
+
+def door_leaves(game, zone_number):
+    """(tag, x, y, z, turn) of each leaf of the zone's doors."""
+    # pylint: disable=import-outside-toplevel
+    import collision3ds
+    import xidat
+    import xifiles
+    files = xifiles.Files(game)
+    path = collision3ds.zone_file(files, zone_number)
+    if not path or not os.path.exists(path):
+        return []
+    with open(path, 'rb') as f:
+        data = f.read()
+    with open(xifiles.IMAGE, 'rb') as f:
+        keys = collision3ds.key_table(f.read())
+    leaves = []
+    for at, _, kind, size in xidat.chunks(data):
+        if kind != 0x1C:
+            continue
+        b = collision3ds.unscramble(data[at + 16:at + size], keys)
+        nodes = struct.unpack_from('<I', b, 4)[0] & 0xFFFFFF
+        for i in range(nodes):
+            n = b[NODE + i * NODE_SIZE:NODE + (i + 1) * NODE_SIZE]
+            if len(n) < NODE_SIZE or n[TAG:TAG + 1] != b'_':
+                continue
+            name = n[:16].split(b'\0')[0].strip()
+            x, y, z = struct.unpack_from('<3f', n, PLACE)
+            leaves.append((bytes(n[TAG:TAG + 4]), x, y, z,
+                           -1.0 if name.endswith(b'-r') else 1.0))
+    return leaves
+
+
+def leaf_of(world, leaves):
+    for k, (_, x, y, z, _) in enumerate(leaves):
+        if (abs(world[12] - x) < NEAR_ENOUGH and
+                abs(world[13] - y) < NEAR_ENOUGH and
+                abs(world[14] - z) < NEAR_ENOUGH):
+            return k
+    return -1
+
+
+def leaf_batches(instance, vbs):
+    """A leaf's near model, in batches by texture and material."""
+    world, iflags, near_subs, _ = instance
+    keyed = {}
+    for vb, tex, prim, count, sflags in near_subs:
+        key = (tex, material(iflags, sflags))
+        runs = keyed.setdefault(key, [])
+        for tri in triangles(prim, count):
+            verts = vertices(vbs[vb], world, tri)
+            p = [v[0] for v in verts]
+            if p[0] == p[1] or p[1] == p[2] or p[0] == p[2]:
+                continue
+            if not runs or runs[-1].full():
+                runs.append(Batch())
+            runs[-1].add(verts)
+    return keyed
+
+
+def convert(dump, out, cell_size, leaves=()):
     view, textures, vbs, instances = read_dump(dump)
     zone = Zone(cell_size)
+    doors = {}
+    if leaves:
+        kept = []
+        for inst in instances:
+            k = leaf_of(inst[0], leaves)
+            if k >= 0 and k not in doors:
+                doors[k] = leaf_batches(inst, vbs)
+            else:
+                kept.append(inst)
+        instances = kept
     near_tris, far_tris = zone.gather(instances, vbs)
 
     tex_blob, tex_table = bytearray(), []
@@ -422,9 +509,27 @@ def convert(dump, out, cell_size):
                  end - starts[BOTH]]
         lo, hi = zone.boxes[cell]
         cell_table.append((lo, hi, lists))
+    door_table = []
+    for k in sorted(doors):
+        first = len(batch_table)
+        for key in sorted(doors[k], key=lambda q: (q[1] & 2, q[0])):
+            for b in doors[k][key]:
+                vb, ib, org, scale, uvs, uvo = b.pack()
+                voff = len(geo)
+                geo += vb
+                geo += bytes(-len(geo) % 16)
+                ioff = len(geo)
+                geo += ib
+                geo += bytes(-len(geo) % 16)
+                batch_table.append((key[0], key[1], len(b.verts),
+                                    len(ib) // 2, voff, ioff,
+                                    *org, scale, *uvs, *uvo))
+        tag, x, y, z, turn = leaves[k]
+        door_table.append((tag, x, y, z, turn, first,
+                           len(batch_table) - first))
 
     cam, fwd, up = camera(view)
-    head = bytearray(b'XZ3P0002')
+    head = bytearray(b'XZ3P0003' if leaves else b'XZ3P0002')
     head += struct.pack('<9f', *cam, *fwd, *up)
     head += struct.pack('<6I', len(tex_table), len(cell_table),
                         len(batch_table), 0, 0, len(geo))
@@ -434,6 +539,10 @@ def convert(dump, out, cell_size):
         head += struct.pack('<6f4I', *lo, *hi, *lists)
     for b in batch_table:
         head += struct.pack('<6I8f', *b)
+    if leaves:
+        head += struct.pack('<I', len(door_table))
+        for d in door_table:
+            head += struct.pack('<4s4f2I', *d)
     tex_start = len(head) + (-len(head) % 128)
     struct.pack_into('<2I', head, 56, tex_start, tex_start + len(tex_blob))
     with open(out, 'wb') as f:
@@ -443,7 +552,7 @@ def convert(dump, out, cell_size):
     print(f'{out}: {near_tris} triangles near, {far_tris} far, '
           f'{len(cell_table)} cells, {len(batch_table)} batches, '
           f'{len(tex_table)} textures ({len(tex_blob) >> 10} KB), '
-          f'geometry {len(geo) >> 10} KB')
+          f'geometry {len(geo) >> 10} KB, {len(door_table)} door leaves')
 
 
 def main():
@@ -453,9 +562,13 @@ def main():
     ap.add_argument('out')
     ap.add_argument('--cell', type=float, default=32.0,
                     help='cell size on the ground, in game units')
+    ap.add_argument('--game', help='the game folder, for the doors')
+    ap.add_argument('--zone', type=int, help="the dump's zone")
     a = ap.parse_args()
+    leaves = door_leaves(a.game, a.zone) if a.game and a.zone is not None \
+        else []
     with open(a.dump, 'rb') as f:
-        convert(f.read(), a.out, a.cell)
+        convert(f.read(), a.out, a.cell, leaves)
 
 
 if __name__ == '__main__':

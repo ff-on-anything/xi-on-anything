@@ -8,7 +8,9 @@ radians), its size (3 floats), its name (4 bytes), the name of the line
 it leads to, and the zone it is in (16 bits). An area whose name starts
 with z and that leads to a line is a zone line: walking into it, the
 client sends its name (0x05E), and the server moves us on. LandSandBoat
-names the same lines in data/zones/*/zone.yaml.
+names the same lines in data/zones/*/zone.yaml. A line whose name starts
+with zmr or zms goes into our Mog House; its zone number is the
+Residential Area's, so it is filed under the town whose file holds it.
 
 The zone files are those numbered 100 to 399 and 83800 to 84099. A
 zone may have its areas in more than one.
@@ -33,7 +35,11 @@ import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 FILES = list(range(100, 400)) + list(range(83800, 84100))
 
 
-def lines_of(data):
+def file_zone(number):
+    return number - 100 if number < 83800 else number - 83800 + 256
+
+
+def lines_of(data, own):
     """Each zone line in a file's RID chunks: (zone, name, centre, turn,
     size, the other rotations)."""
     out = []
@@ -46,6 +52,8 @@ def lines_of(data):
                 continue
             v = struct.unpack_from('<9f', data, o)
             zone = struct.unpack_from('<H', data, o + 44)[0]
+            if name[:3] in (b'zmr', b'zms'):
+                zone = own
             out.append((zone, name, v[0:3], v[4], v[6:9], (v[3], v[5])))
     return out
 
@@ -64,12 +72,11 @@ def main():
         if not path or not os.path.exists(path):
             continue
         with open(path, 'rb') as f:
-            head = f.read(256)
-        if b'RID\0' not in head:
-            continue
-        with open(path, 'rb') as f:
             data = f.read()
-        for zone, name, at, turn, size, other in lines_of(data):
+        if b'RID\0' not in data:
+            continue
+        for zone, name, at, turn, size, other in lines_of(
+                data, file_zone(number)):
             lines = zones.setdefault(zone, {})
             if name in lines:
                 continue

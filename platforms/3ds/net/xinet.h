@@ -143,6 +143,15 @@ struct xi_action {
 /* our bags (0 the inventory, 1 the Mog Safe...), each item a slot */
 #define XI_BAGS 13
 #define XI_BAG_SLOTS 81
+/* a shop's item (0x03C): its price, and its place in the shop's list */
+struct xi_shop_item {
+	uint32_t price;
+	uint16_t item;
+	uint8_t index;
+};
+
+#define XI_SHOP_ITEMS 128
+
 struct xi_item {
 	uint16_t id; /* 0 for none; 65535, in the inventory's first, gil */
 	uint32_t count;
@@ -229,6 +238,19 @@ struct xi_zone {
 	uint16_t next_port;
 	uint32_t changes;
 	int logged_out; /* the server's logout (0x00B), to acknowledge */
+	/*
+	 * The game's clock at zone-in (0x00A): Earth seconds since Vana'diel's
+	 * epoch, which runs 25 times as fast, and xi_ms() when it came
+	 */
+	uint32_t vana_seconds;
+	uint64_t vana_ms;
+	/*
+	 * The zone's music by what goes on (XI_MUSIC_DAY...): from zone-in
+	 * (0x00A, the first five from +0x56), changed by 0x05F
+	 */
+	uint16_t music[8];
+	/* in our Mog House: the zone-in's login state (+0x80) is 1 */
+	int in_mog_house;
 	/* where we are */
 	uint16_t zone;
 	float pos[3];
@@ -248,6 +270,18 @@ struct xi_zone {
 	 */
 	uint8_t spells[128], weapon_skills[64], job_abilities[64];
 	struct xi_item bag[XI_BAGS][XI_BAG_SLOTS];
+	/*
+	 * A shop: its list (0x03C, in parts), one more each time it opens
+	 * (0x03E); the price it offers for what we would sell (0x03D) and
+	 * the inventory slot of it; what we last bought (0x03F)
+	 */
+	struct xi_shop_item shop[XI_SHOP_ITEMS];
+	uint16_t nshop;
+	uint32_t shop_opens;
+	uint32_t appraisals, appraise_price;
+	uint8_t appraise_slot;
+	uint32_t bought, bought_count;
+	uint16_t bought_index;
 	/* each bag's size (0x01C), the slot gil has in the inventory's too */
 	uint8_t bag_size[XI_BAGS];
 	/* one more each time a bag's slot or what is worn changes */
@@ -321,6 +355,43 @@ void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action);
 /* As xi_zone_act, with what to use: a spell, a skill or an ability */
 void xi_zone_use(struct xi_zone *z, uint32_t id, uint16_t index, int action,
 		 uint32_t what);
+/*
+ * Hands the NPC id at index (0x036) how many of what is in each of n
+ * inventory slots, XI_TRADE_SLOTS at the most; slot 0 is gil. The NPC
+ * answers as it does when talked to, with an event or a line.
+ */
+enum {
+	XI_MUSIC_DAY,
+	XI_MUSIC_NIGHT,
+	XI_MUSIC_SOLO_BATTLE,
+	XI_MUSIC_PARTY_BATTLE,
+	XI_MUSIC_MOUNT,
+	XI_MUSIC_DEATH,
+	XI_MUSIC_MOG_HOUSE,
+	XI_MUSIC_FISHING
+};
+#define XI_TRADE_SLOTS 8
+void xi_zone_trade(struct xi_zone *z, uint32_t id, uint16_t index,
+		   const uint8_t *slot, const uint32_t *count, int n);
+/*
+ * Moves count of what is in a bag's slot to another bag (0x029), into
+ * the slot to_slot, or wherever there is room with XI_ANY_SLOT. The
+ * bags: 0 the inventory, 1 the Mog Safe, 2 the Storage, 4 the Locker,
+ * 5 the Satchel, 6 the Sack, 7 the Case.
+ */
+#define XI_ANY_SLOT 82
+void xi_zone_move(struct xi_zone *z, uint32_t count, uint8_t from_bag,
+		  uint8_t from_slot, uint8_t to_bag, uint8_t to_slot);
+/* Buys count of the shop's item at index in its list (0x083). */
+void xi_zone_shop_buy(struct xi_zone *z, uint16_t index, uint32_t count);
+/*
+ * Asks what the shop gives for count of item in an inventory slot
+ * (0x084); the price comes in z->appraise_price. xi_zone_shop_sell then
+ * sells it (0x085).
+ */
+void xi_zone_shop_appraise(struct xi_zone *z, uint8_t slot, uint16_t item,
+			   uint32_t count);
+void xi_zone_shop_sell(struct xi_zone *z);
 /*
  * Uses the item in a bag's slot (0x037) on the entity id at index. The
  * server takes items only from the inventory (bag 0), the temporary

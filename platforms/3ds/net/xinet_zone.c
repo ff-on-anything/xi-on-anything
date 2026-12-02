@@ -210,6 +210,14 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 	z->hpp = m[30];
 	z->status = m[31];
 	z->zone = (uint16_t)rd32(m + 0x30);
+	if (n >= 0x40) {
+		z->vana_seconds = rd32(m + 0x3C);
+		z->vana_ms = xi_ms();
+	}
+	if (n >= 0x60)
+		for (int i = 0; i < 5; ++i)
+			z->music[i] = rd16(m + 0x56 + 2 * i);
+	z->in_mog_house = n >= 0x84 && rd32(m + 0x80) == 1;
 	if (!z->logged_in) {
 		uint8_t ok[12], ask[8];
 
@@ -275,8 +283,10 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 		return;
 	}
 	/* another entity in the slot */
-	if (e->id != rd32(m + 4))
+	if (e->id != rd32(m + 4)) {
 		e->kind = XI_NONE;
+		e->name[0] = 0;
+	}
 	e->id = rd32(m + 4);
 	e->is_player = 0;
 	e->seen = 1;
@@ -651,6 +661,52 @@ static void read_chat(struct xi_zone *z, const uint8_t *m, size_t n)
  * What we know, a bit a number: the spells (0x0AA, from +4), the weapon
  * skills and the job abilities (0x0AC, 64 bytes each from +4)
  */
+/*
+ * A shop's list (0x03C), up to 19 items a part: the first's place in the
+ * list at +4, then from +8, 12 bytes each, a price (32 bits), an item
+ * (16 bits) and its place in the list (8 bits)
+ */
+static void read_shop_list(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	uint16_t first;
+
+	if (n < 8)
+		return;
+	first = rd16(m + 4);
+	if (!first)
+		z->nshop = 0;
+	for (size_t at = 8; at + 12 <= n; at += 12) {
+		struct xi_shop_item *it;
+
+		if (z->nshop >= XI_SHOP_ITEMS)
+			break;
+		it = &z->shop[z->nshop++];
+		it->price = rd32(m + at);
+		it->item = rd16(m + at + 4);
+		it->index = m[at + 6];
+	}
+}
+
+/* the price for what we would sell (0x03D, its type 0) and its slot */
+static void read_appraisal(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 10 || m[9])
+		return;
+	z->appraise_price = rd32(m + 4);
+	z->appraise_slot = m[8];
+	++z->appraisals;
+}
+
+/* what we bought (0x03F): its place in the shop's list and how many */
+static void read_bought(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 12)
+		return;
+	z->bought_index = rd16(m + 4);
+	z->bought_count = rd32(m + 8);
+	++z->bought;
+}
+
 static void read_known(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 {
 	if (type == 0x0AA && n >= 4 + sizeof(z->spells)) {
@@ -751,6 +807,16 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_stats(z, body + o, size);
 		else if (type == 0x017)
 			read_chat(z, body + o, size);
+		else if (type == 0x05F && size >= 8 && body[o + 4] < 8)
+			z->music[body[o + 4]] = rd16(body + o + 6);
+		else if (type == 0x03C)
+			read_shop_list(z, body + o, size);
+		else if (type == 0x03E)
+			++z->shop_opens;
+		else if (type == 0x03D)
+			read_appraisal(z, body + o, size);
+		else if (type == 0x03F)
+			read_bought(z, body + o, size);
 		else if (type == 0x0AA || type == 0x0AC)
 			read_known(z, body + o, size, type);
 		else if (type == 0x00B && !read_logout(z, body + o))
@@ -891,6 +957,91 @@ void xi_zone_use(struct xi_zone *z, uint32_t id, uint16_t index, int action,
 void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action)
 {
 	xi_zone_use(z, id, index, action, 0);
+}
+
+/*
+ * 0x029: how many at +4, the bags from and to at +8 and +9, the slots
+ * from and to at +0x0A and +0x0B
+ */
+void xi_zone_move(struct xi_zone *z, uint32_t count, uint8_t from_bag,
+		  uint8_t from_slot, uint8_t to_bag, uint8_t to_slot)
+{
+	uint8_t m[12];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x029, sizeof(m), 0);
+	wr32(m + 4, count);
+	m[8] = from_bag;
+	m[9] = to_bag;
+	m[0x0A] = from_slot;
+	m[0x0B] = to_slot;
+	queue(m, sizeof(m));
+}
+
+/* 0x083: how many at +4, the place in the shop's list at +0x0A */
+void xi_zone_shop_buy(struct xi_zone *z, uint16_t index, uint32_t count)
+{
+	uint8_t m[16];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x083, sizeof(m), 0);
+	wr32(m + 4, count);
+	wr16(m + 0x0A, index);
+	queue(m, sizeof(m));
+}
+
+/* 0x084: how many at +4, the item at +8, its inventory slot at +0x0A */
+void xi_zone_shop_appraise(struct xi_zone *z, uint8_t slot, uint16_t item,
+			   uint32_t count)
+{
+	uint8_t m[12];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x084, sizeof(m), 0);
+	wr32(m + 4, count);
+	wr16(m + 8, item);
+	m[0x0A] = slot;
+	queue(m, sizeof(m));
+}
+
+/* 0x085: the item the shop last priced, sold; its flag at +4 must be 1 */
+void xi_zone_shop_sell(struct xi_zone *z)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x085, sizeof(m), 0);
+	wr16(m + 4, 1);
+	queue(m, sizeof(m));
+}
+
+/*
+ * 0x036, GP_CLI_COMMAND_ITEM_TRANSFER: the NPC, ten counts from +8 and
+ * ten inventory slots from +0x30, the NPC's index at +0x3A and how many
+ * of the ten are filled at +0x3C
+ */
+void xi_zone_trade(struct xi_zone *z, uint32_t id, uint16_t index,
+		   const uint8_t *slot, const uint32_t *count, int n)
+{
+	uint8_t m[64];
+
+	(void)z;
+	if (n < 1 || n > XI_TRADE_SLOTS)
+		return;
+	memset(m, 0, sizeof(m));
+	message(m, 0x036, sizeof(m), 0);
+	wr32(m + 4, id);
+	for (int k = 0; k < n; ++k) {
+		wr32(m + 8 + 4 * k, count[k]);
+		m[0x30 + k] = slot[k];
+	}
+	wr16(m + 0x3A, index);
+	m[0x3C] = (uint8_t)n;
+	queue(m, sizeof(m));
 }
 
 void xi_zone_item(struct xi_zone *z, uint32_t id, uint16_t index, int bag,

@@ -15,6 +15,12 @@ text follows a few words of its own head, up to a zero.
                     bits, 16 bits of nothing) and where its name starts,
                     by number, then the names, each ending in a zero
 
+The fifth string is the item's description, or a piece of gear's
+stats. An 0xEF before a byte from 0x1F to 0x26 is an element's mark,
+written here as the element's name.
+
+  <out>/descs.bin   "XI3I0001" and as items.bin, each item's description
+
 Gear has these after its number and four more words: its level (16
 bits at +0x0E), the slots it fits (16 bits at +0x10, bit n the slot
 0x050 numbers n: main, sub, range, ammo, head, body, hands, legs, feet,
@@ -45,6 +51,47 @@ def unturn(data):
     return bytes(((b >> 5) | (b << 3)) & 0xff for b in data)
 
 
+ELEMENTS = ('Fire', 'Ice', 'Wind', 'Earth', 'Lightning', 'Water', 'Light',
+            'Dark')
+DESCRIPTION = 4
+
+
+def strings(item):
+    """The item's strings, by their place in its table; None for numbers."""
+    for at in range(8, 400, 4):
+        count = struct.unpack_from('<I', item, at)[0]
+        if not 1 <= count <= 12 or \
+                struct.unpack_from('<I', item, at + 4)[0] != 4 + 8 * count:
+            continue
+        out = []
+        for k in range(count):
+            off, kind = struct.unpack_from('<II', item, at + 4 + 8 * k)
+            if kind:
+                out.append(None)
+                continue
+            text = at + off
+            while text < len(item) and item[text] < 0x20:
+                text += 1
+            end = item.find(0, text)
+            out.append(item[text:end] if end > text else b'')
+        return out
+    return []
+
+
+def readable(raw):
+    """A description's bytes as text, its elements' marks as names."""
+    out, k = [], 0
+    while k < len(raw):
+        if raw[k] == 0xEF and k + 1 < len(raw) and \
+                0x1F <= raw[k + 1] <= 0x26:
+            out.append(ELEMENTS[raw[k + 1] - 0x1F])
+            k += 2
+            continue
+        out.append(raw[k:k + 1].decode('latin-1'))
+        k += 1
+    return ''.join(out).strip()
+
+
 def name_of(item):
     """An item's name, or None."""
     for at in range(8, 400, 4):
@@ -65,8 +112,9 @@ MOST_LEVEL = 150  # past it, the words are not gear's
 
 
 def items(files):
-    """Each item's name and, for gear, (slots, races, level, jobs)."""
-    found, gear = {}, {}
+    """Each item's name, description and, for gear, (slots, races,
+    level, jobs)."""
+    found, gear, descs = {}, {}, {}
     for number in FILES:
         path = files.path(number)
         if not path or not os.path.exists(path):
@@ -81,11 +129,23 @@ def items(files):
                 continue
             key = struct.unpack_from('<I', item, 0)[0] & 0xffff
             found[key] = name
+            texts = strings(item)
+            if len(texts) > DESCRIPTION and texts[DESCRIPTION]:
+                descs[key] = readable(texts[DESCRIPTION])
             level, slots, races = struct.unpack_from('<3H', item, GEAR)
             jobs = struct.unpack_from('<I', item, GEAR + 6)[0]
             if slots and level <= MOST_LEVEL:
                 gear[key] = (slots, races, level, jobs)
-    return found, gear
+    return found, gear, descs
+
+
+def write_names(path, found):
+    index, text = bytearray(), bytearray()
+    for number in sorted(found):
+        index += struct.pack('<HHI', number, 0, len(text))
+        text += found[number].encode('latin-1') + b'\0'
+    with open(path, 'wb') as f:
+        f.write(b'XI3I0001' + struct.pack('<I', len(found)) + index + text)
 
 
 def main():
@@ -94,14 +154,10 @@ def main():
     ap.add_argument('game')
     ap.add_argument('--out', required=True)
     args = ap.parse_args()
-    found, gear = items(xifiles.Files(args.game))
-    index, text = bytearray(), bytearray()
-    for number in sorted(found):
-        index += struct.pack('<HHI', number, 0, len(text))
-        text += found[number].encode('latin-1') + b'\0'
+    found, gear, descs = items(xifiles.Files(args.game))
     os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, 'items.bin'), 'wb') as f:
-        f.write(b'XI3I0001' + struct.pack('<I', len(found)) + index + text)
+    write_names(os.path.join(args.out, 'items.bin'), found)
+    write_names(os.path.join(args.out, 'descs.bin'), descs)
     with open(os.path.join(args.out, 'equip.bin'), 'wb') as f:
         f.write(b'XE3E0001' + struct.pack('<I', len(gear)))
         for number in sorted(gear):
