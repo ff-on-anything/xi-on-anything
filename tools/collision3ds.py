@@ -1,0 +1,225 @@
+"""Each zone's collision mesh, for the 3DS client to walk on.
+
+  py -3.12 tools/collision3ds.py <game folder> --out <folder> [--zones N...]
+
+The game does not walk on the zone's drawn model. Its zone file (100 +
+the zone, or 83800 + zone - 256) has a ZoneDef chunk (type 0x1C) holding
+an invisible triangle mesh, and the client moves a sphere for the body
+against it: standing on what is under it, stopped by what it runs into.
+
+The chunk is scrambled: from byte 8, runs of 16 to 23 bytes are xor'd
+with 0xFF or left, as a key from a table in the client steps through
+them (the table is found by its first bytes in the client image), and
+the first 16 bytes of each of the nodes after +0x20 (0x64 bytes each)
+are xor'd with 0x55.
+
+Then, as LandSandBoat's navmesh builder and xi-tools read it: the first
+non-zero word from +8 points at the collision's head, whose word at
++0x10 points at a grid of words, (+0x0C) * 10 by (+0x0D) * 10 of them.
+A grid word points at a list ending in a zero: a word of where it is,
+then pairs of a transform (16 floats, column-major, to world) and a
+mesh. A mesh is where its vertices are (3 floats each), its normals and
+its triangles, the triangles' count (16 bits) and flags (16 bits, 1:
+the camera sees through its walls). A triangle is four 16-bit words: its
+three vertices in their low 14 bits, then its normal; bit 0x4000 of its
+third word is the game's wall bit.
+
+Written for the 3DS, in cells CELL units square:
+
+  <out>/zones/<zone>.col
+    "XC3C0001", x and z of the first cell's corner (floats), CELL
+    (float), cells across and down (16 bits each), the triangles in all
+    (32 bits); then each cell, row by row: where its triangles start
+    (32 bits, from the file's start) and how many (32 bits); then each
+    cell's triangles: the cell's height (float) and then its triangles,
+    nine 16-bit numbers (x, y, z three times, in 1/32 units from the
+    cell's corner and height) and a 16-bit flag word (1: the camera
+    sees through it)
+
+A triangle goes in each cell its box covers.
+
+Made from your own game files. Keep them on your own console.
+"""
+import argparse
+import math
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import xidat  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+
+KEY_SIG = bytes([0xE2, 0xE5, 0x06, 0xA9, 0xED, 0x26, 0xF4, 0x42,
+                 0x15, 0xF4, 0x81, 0x7F])
+CELL = 16.0
+UNIT = 32.0
+MAGIC = b'XC3C0001'
+ZONES = 300
+CAMERA_SEES_THROUGH = 1
+
+
+def key_table(image):
+    at = image.find(KEY_SIG)
+    if at < 0:
+        raise SystemExit('no collision key table in the client image')
+    return image[at:at + 256]
+
+
+def unscramble(block, keys):
+    b = bytearray(block)
+    if len(b) < 0x20 or b[3] < 0x1B:
+        return b
+    end = min(struct.unpack_from('<I', b, 0)[0] & 0xFFFFFF, len(b))
+    key, step, at = keys[b[7] ^ 0xFF], 0, 8
+    while at < end:
+        run = ((key >> 4) & 7) + 16
+        if key & 1 and at + run < end:
+            for i in range(at, at + run):
+                b[i] ^= 0xFF
+        step += 1
+        key += step
+        at += run
+    nodes = struct.unpack_from('<I', b, 4)[0] & 0xFFFFFF
+    for i in range(nodes):
+        for j in range(16):
+            if 0x20 + i * 0x64 + j < len(b):
+                b[0x20 + i * 0x64 + j] ^= 0x55
+    return b
+
+
+def word(b, at):
+    return struct.unpack_from('<I', b, at)[0] if 0 <= at <= len(b) - 4 \
+        else 0
+
+
+def mesh_triangles(b, transform, mesh):
+    """A placed mesh's triangles in the world: ((p0, p1, p2), flags)."""
+    m = struct.unpack_from('<16f', b, transform)
+    verts, norms, tris, count, flags = struct.unpack_from('<IIIhh', b, mesh)
+    nverts = (norms - verts) // 12
+    if nverts <= 0 or count <= 0:
+        return []
+    points = []
+    for i in range(nverts):
+        x, y, z = struct.unpack_from('<3f', b, verts + 12 * i)
+        points.append((m[0] * x + m[4] * y + m[8] * z + m[12],
+                       m[1] * x + m[5] * y + m[9] * z + m[13],
+                       m[2] * x + m[6] * y + m[10] * z + m[14]))
+    out = []
+    for i in range(count):
+        w = struct.unpack_from('<4H', b, tris + 8 * i)
+        idx = [v & 0x3FFF for v in w[:3]]
+        if max(idx) >= nverts:
+            continue
+        see_through = flags & 1 and w[2] & 0x4000
+        out.append((tuple(points[k] for k in idx),
+                    CAMERA_SEES_THROUGH if see_through else 0))
+    return out
+
+
+def triangles(b):
+    """Every collision triangle of an unscrambled ZoneDef, once."""
+    at = 8
+    while at < 0x20 and not word(b, at):
+        at += 4
+    head = word(b, at)
+    if not 0 < head < len(b):
+        return []
+    grid = word(b, head + 0x10)
+    if not 0 < grid < len(b):
+        return []
+    width, height = b[0x0C] * 10, b[0x0D] * 10
+    placed, out = set(), []
+    for cell in range(width * height):
+        at = word(b, grid + 4 * cell)
+        if not 0 < at < len(b):
+            continue
+        entry = []
+        while word(b, at):
+            entry.append(word(b, at))
+            at += 4
+        for k in range(1, len(entry) - 1, 2):
+            pair = (entry[k], entry[k + 1])
+            if pair in placed or not all(0 < v < len(b) for v in pair):
+                continue
+            placed.add(pair)
+            out += mesh_triangles(b, *pair)
+    return out
+
+
+def write(path, tris):
+    xs = [p[0] for t, _ in tris for p in t]
+    zs = [p[2] for t, _ in tris for p in t]
+    x0, z0 = math.floor(min(xs) / CELL) * CELL, \
+        math.floor(min(zs) / CELL) * CELL
+    across = int((max(xs) - x0) // CELL) + 1
+    down = int((max(zs) - z0) // CELL) + 1
+    cells = [[] for _ in range(across * down)]
+    for t, flags in tris:
+        cx = [int((p[0] - x0) // CELL) for p in t]
+        cz = [int((p[2] - z0) // CELL) for p in t]
+        for z in range(min(cz), max(cz) + 1):
+            for x in range(min(cx), max(cx) + 1):
+                cells[z * across + x].append((t, flags))
+    head = MAGIC + struct.pack('<3f2HI', x0, z0, CELL, across, down,
+                               len(tris))
+    index, body = bytearray(), bytearray()
+    start = len(head) + 8 * len(cells)
+    for k, cell in enumerate(cells):
+        index += struct.pack('<2I', start + len(body), len(cell))
+        if not cell:
+            continue
+        cx, cz = x0 + (k % across) * CELL, z0 + (k // across) * CELL
+        base = min(p[1] for t, _ in cell for p in t)
+        body += struct.pack('<f', base)
+        for t, flags in cell:
+            q = []
+            for p in t:
+                q += [round((p[0] - cx) * UNIT), round((p[1] - base) * UNIT),
+                      round((p[2] - cz) * UNIT)]
+            q = [max(-32768, min(32767, v)) for v in q]
+            body += struct.pack('<9hH', *q, flags)
+    with open(path, 'wb') as f:
+        f.write(head + index + body)
+
+
+def zone_file(files, zone):
+    return files.path(100 + zone if zone < 256 else 83800 + zone - 256)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__.split('\n', maxsplit=1)[0])
+    ap.add_argument('game')
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--zones', nargs='*', type=int, default=[])
+    args = ap.parse_args()
+    files = xifiles.Files(args.game)
+    with open(xifiles.IMAGE, 'rb') as f:
+        keys = key_table(f.read())
+    out = os.path.join(args.out, 'zones')
+    os.makedirs(out, exist_ok=True)
+    total = 0
+    for zone in args.zones or range(ZONES):
+        path = zone_file(files, zone)
+        if not path or not os.path.exists(path):
+            continue
+        with open(path, 'rb') as f:
+            data = f.read()
+        tris = []
+        for at, _, kind, size in xidat.chunks(data):
+            if kind == 0x1C:
+                tris += triangles(unscramble(data[at + 16:at + size], keys))
+        if not tris:
+            continue
+        dst = os.path.join(out, f'{zone}.col')
+        write(dst, tris)
+        total += os.path.getsize(dst)
+        print(f'zone {zone}: {len(tris)} triangles, '
+              f'{os.path.getsize(dst) / 1e6:.1f} MB')
+    print(f'{total / 1e6:.1f} MB in {out}')
+
+
+if __name__ == '__main__':
+    main()

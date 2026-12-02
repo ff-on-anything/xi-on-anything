@@ -1,0 +1,82 @@
+/*
+ * The game's event scripts, run as the PC client runs them (event.c):
+ * what an NPC says, the choices it offers and what goes back to the
+ * server. A zone's scripts and its lines are the zone's event and
+ * dialogue files, which tools/events3ds.py copies to the card.
+ *
+ * The viewer starts an event when the server begins one, calls
+ * ev_run() each frame, shows ev_text() or ev_choice() while the script
+ * waits on the player, and sends what ev_reply() gives.
+ */
+#pragma once
+#include <stdint.h>
+
+enum ev_state {
+	EV_OFF, /* no event, or it ended */
+	EV_RUN, /* running, or waiting on the server */
+	EV_TEXT, /* a line shows until the player goes on */
+	EV_ASK, /* choices show until the player picks one */
+};
+
+/* The zone's files, from dir: 1 when its scripts are there. */
+int ev_zone(const char *dir, int zone);
+
+/*
+ * Who we are, for the scripts that ask: our id, name, main job and
+ * level, and race (1 to 8)
+ */
+void ev_player(uint32_t id, const char *name, int job, int level, int race);
+
+/*
+ * Starts event id of the NPC's (its id and index; ours for the zone's
+ * own events) with the server's eight numbers. 1 when its script was
+ * found, 0 when the viewer must end it itself.
+ */
+int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8]);
+
+/* Runs the script until it waits. Its state. */
+int ev_run(void);
+int ev_state(void);
+
+/* The server's new numbers, and its answer to an update of ours. */
+void ev_numbers(const int32_t num[8]);
+void ev_answered(void);
+
+/* The line that shows: its text, lines split by '\n', and who says it */
+const char *ev_text(void);
+uint32_t ev_speaker(void);
+
+/*
+ * The choices that show: the question, and the choices (*n of them) as
+ * lines from *list, split by '\n'; *at is the one first lit
+ */
+const char *ev_choice(const char **list, int *n, int *at);
+
+/* The player goes on from a line, or picks choice k (-1 for none) */
+void ev_next(void);
+void ev_pick(int k);
+
+/*
+ * What to send the server now (0x05B), if anything: the option, and 1
+ * for an update or 0 for the end. 1 when there is something.
+ */
+int ev_reply(uint32_t *option, int *update);
+
+/*
+ * A line of the zone's dialogue file as text, with its numbers num[0
+ * to 3] (an NPC's 0x02A): for the lines NPCs say outside an event
+ */
+void ev_line(int message, const int32_t num[4], char *out, int size);
+
+/* Names an entity by id, for a line's speaker: the viewer's */
+const char *ev_name_of(uint32_t id);
+
+/* the tables a line names things from */
+enum {
+	EV_ITEMS = 0x24,
+	EV_KEY_ITEMS = 0x33,
+	EV_ZONES = 0x38,
+};
+
+/* Names thing number of a table (EV_ITEMS...), or "": the viewer's */
+const char *ev_name_in(int table, long number);

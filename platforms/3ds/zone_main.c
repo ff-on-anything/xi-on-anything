@@ -39,6 +39,8 @@
 
 #include "anim.h"
 #include "chars.h"
+#include "collide.h"
+#include "event.h"
 #include "gear.h"
 #include "homepoint.h"
 #include "net/session.h"
@@ -552,6 +554,8 @@ static float g_me[3], g_me_yaw;
 static int g_walking, g_me_moving;
 /* the entity we target (its index, -1 for none), and whether we fight it */
 static int g_target = -1, g_engaged;
+static int we_are_dead(void);
+static void show_health(void);
 /* the command menu open, autorun */
 static int g_menu, g_autorun;
 /* when START asked to log out (0 if not), and the server's logout */
@@ -581,11 +585,45 @@ static float motion_rate(u8 speed, u8 base)
 	return speed && base ? (float)speed / base : 1.0f;
 }
 #define MAX_STEP 2.0f
-/* the camera this far behind, and the point it looks at this high */
+/*
+ * the camera this far behind at first, and the point it looks at this
+ * high; L held and the C-stick up and down bring it from NEAREST to
+ * FARTHEST; it stays CLEAR above the ground under it
+ */
 #define FOLLOW 4.5f
+#define NEAREST 1.5f
+#define FARTHEST 12.0f
+#define CLEAR 0.4f
 #define CHEST 1.2f
+/*
+ * ground rising more than CLIMB in the FAR_AHEAD after us is too steep
+ * to walk up: stairs rise about as much as they go, cliffs more. Nor is
+ * a rise of more than a little onto a face steeper than STEEPEST (its
+ * normal's up part) in the AHEAD after us.
+ */
+#define AHEAD 0.5f
+/* with the collision mesh: the most a step goes up, and the knee's height */
+#define STEP_UP 0.6f
+#define KNEE 0.8f
+/* how far ahead a stair's next tread is looked for */
+#define STAIR_AHEAD 0.5f
+#define STAIR_SLOPE 1.2f
+#define FAR_AHEAD 1.0f
+#define CLIMB 1.4f
+#define STEEPEST 0.5f
+/* walls stop us this far off, and are not walls this near a door */
+#define BODY 0.5f
+#define DOOR_REACH 3.0f
+/* a closed door (status 9; 8 is open) fills this much of its doorway */
+#define DOOR_WIDTH 1.2f
+#define DOOR_CLOSED 9
+static float g_follow = FOLLOW;
+static int g_zoomed; /* L was held to zoom, so its letting go is not autorun */
 
 static float ground(float x, float y, float z);
+static float ray(const float a[3], const float b[3]);
+static int near_door(float x, float z);
+static float g_flat;
 
 /*
  * The circle pad walks the character the way the camera looks, the
@@ -595,6 +633,101 @@ static float ground(float x, float y, float z);
  * (its worldAngle). Left and right take up's sign, as in move(): FFXI's
  * up is -y, which mirrors them.
  */
+/*
+ * A step to x, y, z, heading dx, dz, that the zone stops: a wall at
+ * chest height within BODY of it (but by a door, which may be open), or
+ * ground ahead steeper than stairs. Going down is the MAX_STEP's alone.
+ */
+static int shut_door(float x, float y, float z);
+static void log_line(const char *fmt, ...);
+
+/* where a step was stopped, once a place: to find what stops us */
+static void block_log(const char *why, float x, float z, int k, float rise)
+{
+	static float at[2];
+
+	if (fabsf(x - at[0]) + fabsf(z - at[1]) < 2.0f)
+		return;
+	at[0] = x;
+	at[1] = z;
+	log_line("stopped (%s) at %.1f %.1f %.1f, %d ahead rise %.2f\n", why, x,
+		 g_me[1], z, k, rise);
+}
+
+/*
+ * A step at x, z onto ground h steeper than a floor is let on stairs
+ * but not up or down a cliff. Both are steep in places, but stairs rise
+ * no more than STAIR_SLOPE on the whole: the ground ahead of them is
+ * looked at twice, STAIR_AHEAD and twice that further on.
+ */
+static int cliff(float x, float z, float dx, float dz, float h)
+{
+	float w = h;
+
+	if (col_floor(x, g_me[1], z, STEP_UP, 0, &w) && fabsf(w - h) < 0.05f)
+		return 0;
+	for (int k = 1; k <= 2; ++k) {
+		float d = k * STAIR_AHEAD, most = d * STAIR_SLOPE;
+
+		if (!col_floor(x + dx * d, h, z + dz * d, most + 0.1f, 1, &w) ||
+		    fabsf(w - h) > most) {
+			block_log("cliff", x, z, k, (w - h) * g_up);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int blocked(float x, float y, float z, float dx, float dz)
+{
+	float a[3] = { g_me[0], g_me[1] + CHEST * g_up, g_me[2] };
+	float b[3] = { x + dx * BODY, y + CHEST * g_up, z + dz * BODY };
+
+	/*
+	 * the game's collision mesh: no floor within a step up is a wall
+	 * or a cliff, and so is what the body meets at the knee or chest
+	 */
+	if (col_ready()) {
+		float h, knee = KNEE * g_up;
+
+		if (!col_floor(x, g_me[1], z, STEP_UP, 1, &h)) {
+			block_log("no floor", x, z, 0, 0.0f);
+			return 1;
+		}
+		if (shut_door(x, h, z) || cliff(x, z, dx, dz, h))
+			return 1;
+		a[1] = g_me[1] + knee;
+		b[1] = h + knee;
+		if (col_ray(a, b, 0) < 1.0f) {
+			block_log("knee", x, z, 0, (h - g_me[1]) * g_up);
+			return 1;
+		}
+		a[1] = g_me[1] + CHEST * g_up;
+		b[1] = h + CHEST * g_up;
+		if (col_ray(a, b, 0) < 1.0f) {
+			block_log("chest", x, z, 0, (h - g_me[1]) * g_up);
+			return 1;
+		}
+		return 0;
+	}
+	float rise =
+		(ground(g_me[0] + dx * AHEAD, g_me[1], g_me[2] + dz * AHEAD) -
+		 g_me[1]) *
+		g_up;
+	float far_rise;
+
+	if (rise > 0.2f && g_flat < STEEPEST)
+		return 1;
+	far_rise = (ground(g_me[0] + dx * FAR_AHEAD, g_me[1],
+			   g_me[2] + dz * FAR_AHEAD) -
+		    g_me[1]) *
+		   g_up;
+	if (far_rise > CLIMB)
+		return 1;
+	(void)y;
+	return !near_door(x, z) && ray(a, b) < 1.0f;
+}
+
 static void walk(float dt)
 {
 	circlePosition cp, cs;
@@ -602,10 +735,34 @@ static void walk(float dt)
 
 	hidCircleRead(&cp);
 	hidCstickRead(&cs);
-	if (abs(cs.dx) > 15)
-		g_yaw += g_up * look * cs.dx / 150.0f;
-	if (abs(cs.dy) > 15)
-		g_pitch += look * cs.dy / 150.0f;
+	if (hidKeysHeld() & KEY_L) {
+		if (abs(cs.dy) > 15) {
+			g_follow -= 6.0f * dt * cs.dy / 150.0f;
+			g_follow = fmaxf(NEAREST, fminf(FARTHEST, g_follow));
+			g_zoomed = 1;
+		}
+	} else {
+		float was = g_pitch;
+
+		if (abs(cs.dx) > 15)
+			g_yaw += g_up * look * cs.dx / 150.0f;
+		if (abs(cs.dy) > 15)
+			g_pitch += look * cs.dy / 150.0f;
+		g_pitch = fmaxf(-1.2f, fminf(1.2f, g_pitch));
+		/*
+		 * looking up lowers the camera: into the ground, it stops
+		 * there. Looking down lifts it, so that is always let.
+		 */
+		forward(f);
+		if (g_pitch > was) {
+			float y = g_me[1] - g_follow * f[1] + CHEST * g_up;
+			float h = ground(g_me[0] - g_follow * f[0], g_me[1],
+					 g_me[2] - g_follow * f[2]);
+
+			if ((y - h) * g_up < CLEAR)
+				g_pitch = was;
+		}
+	}
 	g_pitch = fmaxf(-1.2f, fminf(1.2f, g_pitch));
 	/* autorun: straight ahead, until the stick is pushed */
 	if (g_autorun && (abs(cp.dx) > 15 || abs(cp.dy) > 15))
@@ -616,7 +773,8 @@ static void walk(float dt)
 	 * running while the stick is pushed, standing when let go, and
 	 * while logging out, which moving cancels
 	 */
-	g_me_moving = !g_logout_ms && (abs(cp.dx) > 15 || abs(cp.dy) > 15);
+	g_me_moving = !g_logout_ms && !we_are_dead() &&
+		      (abs(cp.dx) > 15 || abs(cp.dy) > 15);
 	if (g_me_moving) {
 		float dx = cp.dx / 150.0f, dy = cp.dy / 150.0f;
 		float vx = sinf(g_yaw) * dy + g_up * cosf(g_yaw) * dx;
@@ -628,7 +786,10 @@ static void walk(float dt)
 		x = g_me[0] + vx / n * step;
 		z = g_me[2] + vz / n * step;
 		y = ground(x, g_me[1], z);
-		if (fabsf(y - g_me[1]) <= MAX_STEP) {
+		if (col_ready())
+			col_floor(x, g_me[1], z, STEP_UP, 1, &y);
+		if (fabsf(y - g_me[1]) <= MAX_STEP &&
+		    !blocked(x, y, z, vx / n, vz / n)) {
 			g_me[0] = x;
 			g_me[1] = y;
 			g_me[2] = z;
@@ -646,8 +807,27 @@ static void walk(float dt)
 	/* the camera behind, looking at the character's chest */
 	forward(f);
 	for (int i = 0; i < 3; ++i)
-		g_pos[i] = g_me[i] - FOLLOW * f[i];
+		g_pos[i] = g_me[i] - g_follow * f[i];
 	g_pos[1] += CHEST * g_up;
+	/* in front of what stands between it and us */
+	{
+		float chest[3] = { g_me[0], g_me[1] + CHEST * g_up, g_me[2] };
+		float k = col_ready() ? col_ray(chest, g_pos, 1) :
+					ray(chest, g_pos);
+
+		if (k < 1.0f) {
+			k = fmaxf(0.1f, k * g_follow - CLEAR) / g_follow;
+			for (int i = 0; i < 3; ++i)
+				g_pos[i] = chest[i] + (g_pos[i] - chest[i]) * k;
+		}
+	}
+	/* never under the ground it is over */
+	{
+		float h = ground(g_pos[0], g_me[1], g_pos[2]);
+
+		if ((g_pos[1] - h) * g_up < CLEAR)
+			g_pos[1] = h + CLEAR * g_up;
+	}
 }
 
 /* a cell's box against the frustum, in clip space; 1 if it may be seen */
@@ -1002,7 +1182,9 @@ static void standins(const C3D_Mtx *view)
  * is (Mtx_PerspTilt) before its turn for the screen.
  */
 #define NAME_RANGE 20.0f
-#define NAME_HEIGHT 2.2f /* above the feet */
+#define NAME_HEIGHT 2.2f /* above the feet, when its model is not posed */
+/* above or below us by more, on another floor: no name */
+#define NAME_FLOOR 4.0f
 static C2D_TextBuf g_names;
 
 static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
@@ -1032,14 +1214,18 @@ static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
 		float x, y;
 		C2D_Text text;
 
+		float top;
+
 		if (!e->seen || e->hidden || !e->name[0] || e->id == me ||
 		    (i != g_target &&
-		     dx * dx + dz * dz > NAME_RANGE * NAME_RANGE))
+		     (dx * dx + dz * dz > NAME_RANGE * NAME_RANGE ||
+		      fabsf(e->pos[1] - g_me[1]) > NAME_FLOOR)))
 			continue;
-		p = Mtx_MultiplyFVec4(&vp,
-				      FVec4_New(e->pos[0],
-						e->pos[1] + NAME_HEIGHT * g_up,
-						e->pos[2], 1.0f));
+		top = gear_top(e->id);
+		top = top ? top + 0.3f * (top > 0 ? 1.0f : -1.0f) :
+			    NAME_HEIGHT * g_up;
+		p = Mtx_MultiplyFVec4(&vp, FVec4_New(e->pos[0], e->pos[1] + top,
+						     e->pos[2], 1.0f));
 		if (p.w <= 0.1f)
 			continue;
 		x = (p.x / p.w + 1.0f) * 200.0f;
@@ -1246,6 +1432,8 @@ static u8 g_shown_ok[XI_ENTITIES];
 static float g_still[XI_ENTITIES];
 /* each entity's status (xi_entity's) when last drawn, to see it die */
 static u8 g_status[XI_ENTITIES];
+/* doors and such, which are not drawn */
+static u8 g_other_status[XI_ENTITIES];
 #define STILL 0.25f
 
 /*
@@ -1325,6 +1513,25 @@ static int over(float p[3][3], float x, float z, float *h)
 	return 1;
 }
 
+/* how flat the last ground() found is: 1 level, 0 a wall */
+static float g_flat = 1.0f;
+
+/* the up part of triangle p's unit normal, either way up */
+static float flatness(float p[3][3])
+{
+	float u[3], v[3], n[3], l;
+
+	for (int j = 0; j < 3; ++j) {
+		u[j] = p[1][j] - p[0][j];
+		v[j] = p[2][j] - p[0][j];
+	}
+	n[0] = u[1] * v[2] - u[2] * v[1];
+	n[1] = u[2] * v[0] - u[0] * v[2];
+	n[2] = u[0] * v[1] - u[1] * v[0];
+	l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+	return l > 0.0f ? fabsf(n[1]) / l : 1.0f;
+}
+
 /* the surface nearest the height y over x, z of one batch */
 static void batch_ground(const struct pack_batch *b, const u8 *geo, float x,
 			 float y, float z, float *best, float *gap)
@@ -1342,6 +1549,7 @@ static void batch_ground(const struct pack_batch *b, const u8 *geo, float x,
 		if (over(p, x, z, &h) && fabsf(h - y) < *gap) {
 			*gap = fabsf(h - y);
 			*best = h;
+			g_flat = flatness(p);
 		}
 	}
 }
@@ -1350,6 +1558,12 @@ static float ground(float x, float y, float z)
 {
 	float best = y, gap = 1e30f;
 
+	g_flat = 1.0f;
+	/* the game's own collision mesh, when the card has it */
+	if (col_ready()) {
+		col_floor(x, y, z, MAX_STEP, 1, &best);
+		return best;
+	}
 	for (u32 i = 0; i < g_head->ncell; ++i) {
 		const struct pack_cell *c = &g_cells[i];
 
@@ -1368,20 +1582,128 @@ static float ground(float x, float y, float z)
 	return best;
 }
 
-/* the camera beside our character at head height, looking at it */
+/*
+ * The first of a batch's triangles the segment a to a + d crosses, as a
+ * part of d in *hit (Moller and Trumbore's test)
+ */
+static void batch_ray(const struct pack_batch *b, const u8 *geo,
+		      const float a[3], const float d[3], float *hit)
+{
+	const s16 *v = (const s16 *)(geo + b->voff);
+	const u16 *ix = (const u16 *)(geo + b->ioff);
+
+	for (u32 t = 0; t + 2 < b->indices; t += 3) {
+		float p[3][3], e1[3], e2[3], q[3], r[3], o[3], det, u, w, k;
+
+		for (int n = 0; n < 3; ++n)
+			for (int j = 0; j < 3; ++j)
+				p[n][j] = b->org[j] +
+					  b->scale * v[8 * ix[t + n] + j];
+		for (int j = 0; j < 3; ++j) {
+			e1[j] = p[1][j] - p[0][j];
+			e2[j] = p[2][j] - p[0][j];
+			o[j] = a[j] - p[0][j];
+		}
+		q[0] = d[1] * e2[2] - d[2] * e2[1];
+		q[1] = d[2] * e2[0] - d[0] * e2[2];
+		q[2] = d[0] * e2[1] - d[1] * e2[0];
+		det = e1[0] * q[0] + e1[1] * q[1] + e1[2] * q[2];
+		if (fabsf(det) < 1e-9f)
+			continue;
+		u = (o[0] * q[0] + o[1] * q[1] + o[2] * q[2]) / det;
+		if (u < 0.0f || u > 1.0f)
+			continue;
+		r[0] = o[1] * e1[2] - o[2] * e1[1];
+		r[1] = o[2] * e1[0] - o[0] * e1[2];
+		r[2] = o[0] * e1[1] - o[1] * e1[0];
+		w = (d[0] * r[0] + d[1] * r[1] + d[2] * r[2]) / det;
+		if (w < 0.0f || u + w > 1.0f)
+			continue;
+		k = (e2[0] * r[0] + e2[1] * r[1] + e2[2] * r[2]) / det;
+		if (k >= 0.0f && k < *hit)
+			*hit = k;
+	}
+}
+
+/*
+ * How far from a to b the zone's solid surfaces let a line go, from 0
+ * to 1: the near models of the cells whose boxes it passes through
+ */
+static float ray(const float a[3], const float b[3])
+{
+	float d[3], lo[3], hi[3], hit = 1.0f;
+
+	for (int j = 0; j < 3; ++j) {
+		d[j] = b[j] - a[j];
+		lo[j] = fminf(a[j], b[j]);
+		hi[j] = fmaxf(a[j], b[j]);
+	}
+	for (u32 i = 0; i < g_head->ncell; ++i) {
+		const struct pack_cell *c = &g_cells[i];
+
+		if (hi[0] < c->lo[0] || lo[0] > c->hi[0] || hi[1] < c->lo[1] ||
+		    lo[1] > c->hi[1] || hi[2] < c->lo[2] || lo[2] > c->hi[2] ||
+		    state_of(&g_geo[i]) != GEO_IN)
+			continue;
+		for (u32 k = 0; k < c->near_count; ++k) {
+			const struct pack_batch *b =
+				&g_batches[c->near_first + k];
+
+			if (!(b->flags & B_BLEND))
+				batch_ray(b, cell_base(i), a, d, &hit);
+		}
+	}
+	return hit;
+}
+
+/*
+ * A closed door that x, y, z steps into. The mesh has the doorway open,
+ * so the door's place stands in for it. Steps away from it are let.
+ */
+static int shut_door(float x, float y, float z)
+{
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		float dx = e->pos[0] - x, dz = e->pos[2] - z;
+		float mx = e->pos[0] - g_me[0], mz = e->pos[2] - g_me[2];
+		float d = dx * dx + dz * dz;
+
+		if (e->seen && e->kind == XI_OTHER &&
+		    e->status == DOOR_CLOSED && fabsf(e->pos[1] - y) < 3.0f &&
+		    d < DOOR_WIDTH * DOOR_WIDTH && d < mx * mx + mz * mz)
+			return 1;
+	}
+	return 0;
+}
+
+/* a door (an entity of XI_OTHER's, named so) within reach of x, z */
+static int near_door(float x, float z)
+{
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		float dx = e->pos[0] - x, dz = e->pos[2] - z;
+
+		if (e->seen && e->kind == XI_OTHER &&
+		    dx * dx + dz * dz < DOOR_REACH * DOOR_REACH)
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * The camera behind our character, looking the way it faces. The
+ * facing is (cos h, -sin h) in x, z, the camera's (sin yaw, cos yaw).
+ */
 static void camera_at(const float *at)
 {
-	float d[3], n;
+	float f[3];
 
-	g_pos[0] = at[0] + 1.5f;
-	g_pos[1] = at[1] + 1.8f * g_up;
-	g_pos[2] = at[2] + 1.5f;
-	d[0] = at[0] - g_pos[0];
-	d[1] = at[1] + 1.0f * g_up - g_pos[1];
-	d[2] = at[2] - g_pos[2];
-	n = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-	g_yaw = atan2f(d[0], d[2]);
-	g_pitch = asinf(d[1] / n * g_up);
+	g_yaw = atan2f(cosf(g_me_yaw), -sinf(g_me_yaw));
+	g_pitch = -0.3f;
+	forward(f);
+	for (int i = 0; i < 3; ++i)
+		g_pos[i] = at[i] - g_follow * f[i];
+	g_pos[1] += CHEST * g_up;
 }
 
 /* the camera to our character, once the server has said where it is */
@@ -1493,12 +1815,17 @@ static void check_lines(void)
 	g_in_line = in;
 }
 
+static void load_npc_names(u16 zone);
+
 static void zone_pack(u16 zone)
 {
 	char path[64];
 	FILE *f;
 
 	lines_for(zone);
+	load_npc_names(zone);
+	log_line("zone %u: %s\n", zone,
+		 ev_zone("sdmc:/3ds/xinet", zone) ? "events" : "no events");
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/z%u.xz3", zone);
 	f = fopen(path, "rb");
 	if (f)
@@ -1518,6 +1845,10 @@ static void zone_pack(u16 zone)
 	memset(g_player, 0, sizeof(g_player));
 	if (load_pack(path)) {
 		read_near(g_zone.pos[0], g_zone.pos[2]);
+		log_line("zone %u: %s\n", zone,
+			 col_zone("sdmc:/3ds/xinet", zone, g_up) ?
+				 "collision" :
+				 "no collision");
 		log_line(
 			"zone %u: %lu cells, %lu KB of %lu read near us, %lu KB linear, %lu KB heap free\n",
 			zone, g_head->ncell, (unsigned long)(g_geo_bytes >> 10),
@@ -1696,8 +2027,54 @@ static void hist_add(int which, const char *line, u32 colour)
 }
 static u32 g_foe; /* the last we hit or were hit by */
 
+/*
+ * The zone's NPCs' names (tools/events3ds.py's <zone>.npc), for those
+ * the server has not named yet: 32 bytes each, the name then the id
+ */
+#define NPC_RECORD 32
+static u8 *g_npc_names;
+static u32 g_nnpc_names;
+
+static void load_npc_names(u16 zone)
+{
+	char path[64];
+	FILE *f;
+	long size;
+
+	free(g_npc_names);
+	g_npc_names = NULL;
+	g_nnpc_names = 0;
+	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/%u.npc", zone);
+	f = fopen(path, "rb");
+	if (!f)
+		return;
+	fseek(f, 0, SEEK_END);
+	size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	g_npc_names = size > 0 ? malloc(size) : NULL;
+	if (g_npc_names && fread(g_npc_names, size, 1, f) == 1)
+		g_nnpc_names = size / NPC_RECORD;
+	fclose(f);
+}
+
+static const char *npc_name(u32 id)
+{
+	for (u32 k = 0; k < g_nnpc_names; ++k) {
+		u8 *r = g_npc_names + k * NPC_RECORD;
+
+		if ((r[28] | r[29] << 8 | r[30] << 16 | (u32)r[31] << 24) ==
+		    id) {
+			r[27] = 0;
+			return (const char *)r;
+		}
+	}
+	return NULL;
+}
+
 static const char *name_of(u32 id)
 {
+	const char *name;
+
 	if (id == g_login.character)
 		return "you";
 	for (int i = 0; i < XI_ENTITIES; ++i) {
@@ -1706,7 +2083,16 @@ static const char *name_of(u32 id)
 		if (e->seen && e->id == id && e->name[0])
 			return e->name;
 	}
-	return "someone";
+	name = npc_name(id);
+	return name && name[0] ? name : "someone";
+}
+
+/* an entity's name: the server's, else the zone's list's (doors) */
+static const char *shown_name(const struct xi_entity *e)
+{
+	const char *name = e->name[0] ? e->name : npc_name(e->id);
+
+	return name && name[0] ? name : "Target";
 }
 
 static void show_done(void)
@@ -1806,6 +2192,33 @@ static void step_target(int dir)
 		pick = first;
 	if (pick >= 0)
 		g_target = pick;
+}
+
+/*
+ * Us and our party (0x0DD, trusts too) in turn, as the D-pad's up and
+ * down go through them: dir 1 down the list, -1 up it
+ */
+static void step_party(int dir)
+{
+	int list[XI_MEMBERS + 1], n = 0, at = -1;
+
+	if (g_zone.self_index < XI_ENTITIES)
+		list[n++] = g_zone.self_index;
+	for (int i = 0; i < g_zone.nmembers; ++i) {
+		const struct xi_member *p = &g_zone.member[i];
+
+		if (p->id != g_login.character && p->index < XI_ENTITIES &&
+		    p->zone == g_zone.zone && g_zone.entity[p->index].seen &&
+		    g_zone.entity[p->index].id == p->id)
+			list[n++] = p->index;
+	}
+	if (!n)
+		return;
+	for (int k = 0; k < n; ++k)
+		if (list[k] == g_target)
+			at = k;
+	at = at < 0 ? 0 : (at + dir + n) % n;
+	g_target = list[at];
 }
 
 static int we_are_dead(void)
@@ -1974,6 +2387,8 @@ static int g_hp_page; /* 0 shut, 1 its first page, 2 where to go */
 static int g_hp_at, g_hp_top, g_hp_n;
 static u8 g_hp_list[128];
 static u32 g_events_seen;
+/* an event's choices on the bottom screen (event.c), and its cursor */
+static int g_ev_page, g_ev_at, g_ev_top;
 
 static const char *const g_hp_first[] = { "Set as home point", "Travel",
 					  "Leave" };
@@ -1995,7 +2410,7 @@ static void hp_row(int k, struct row *r)
 /* a page of ours closed: the tab's text back, if no other page shows */
 static void page_closed(void)
 {
-	if (ui_shown() && !g_main && !g_menu && !g_hp_page)
+	if (ui_shown() && !g_main && !g_menu && !g_hp_page && !g_ev_page)
 		set_tab(g_tab);
 }
 
@@ -2100,9 +2515,193 @@ static void hp_pad(u32 down)
 	show_hp();
 }
 
+/* our own entity, or NULL */
+static const struct xi_entity *me(void)
+{
+	return g_zone.self_index < XI_ENTITIES ?
+		       &g_zone.entity[g_zone.self_index] :
+		       NULL;
+}
+
+const char *ev_name_of(uint32_t id)
+{
+	if (id == g_login.character && me() && me()->name[0])
+		return me()->name;
+	return name_of(id);
+}
+
+const char *ev_name_in(int table, long number)
+{
+	/* 0x25 names items too, in the lines that count them */
+	if ((table == EV_ITEMS || table == EV_ITEMS + 1) && number > 0 &&
+	    number < 0x10000)
+		return name_in(&g_item_names, (u16)number);
+	return "";
+}
+
+static void chat_line(u8 kind, const char *line);
+
+static u32 g_ev_nums, g_ev_answers;
+static int g_ev_shown = EV_OFF;
+static char g_ev_logged[1024];
+
+/* the event's choices, as rows: line k of ev_choice()'s list */
+static void ev_row(int k, struct row *r)
+{
+	const char *list, *s;
+	int n, at;
+
+	ev_choice(&list, &n, &at);
+	s = list;
+	for (int i = 0; i < k && s; ++i) {
+		s = strchr(s, '\n');
+		if (s)
+			++s;
+	}
+	if (!s)
+		return;
+	while (*s == ' ')
+		++s;
+	snprintf(r->left, sizeof(r->left), "%.*s",
+		 (int)(strchr(s, '\n') ? strchr(s, '\n') - s : strlen(s)), s);
+}
+
+static void show_ev_page(void)
+{
+	const char *list;
+	int n, at;
+
+	ev_choice(&list, &n, &at);
+	if (g_ui) {
+		page_list(ev_speaker() ? ev_name_of(ev_speaker()) : "Choose",
+			  "", n, g_ev_at, g_ev_top, ev_row, "",
+			  "A: choose  B: cancel");
+		return;
+	}
+	on_tab(TAB_MAIN);
+	printf("\x1b[20;0H");
+	for (int r = 0; r < HP_ROWS + 2; ++r) {
+		struct row w = { "", "", 0 };
+
+		if (g_ev_top + r < n)
+			ev_row(g_ev_top + r, &w);
+		printf("%c %.36s\x1b[K\n", g_ev_top + r == g_ev_at ? '>' : ' ',
+		       w.left);
+	}
+	on_tab(TAB_DEBUG);
+}
+
+/* the script's state shown: its choices page opened or shut */
+static void ev_shown(int state)
+{
+	int n;
+	const char *list;
+
+	if (state == g_ev_shown)
+		return;
+	g_ev_shown = state;
+	if (state == EV_ASK) {
+		ev_choice(&list, &n, &g_ev_at);
+		g_ev_top = g_ev_at >= PAGE_ROWS ? g_ev_at - PAGE_ROWS + 1 : 0;
+		g_ev_page = 1;
+		show_ev_page();
+	} else if (g_ev_page) {
+		g_ev_page = 0;
+		page_closed();
+		if (!g_ui)
+			set_tab(g_tab);
+	}
+}
+
 /*
- * An event begun: a crystal's opens its menu. Any other is ended at
- * once, as its talk and menus are the game's own scripts.
+ * The event's script, each frame: the server's numbers and answers in,
+ * its replies out
+ */
+static void run_event(void)
+{
+	u32 option;
+	int update;
+
+	if (ev_state() == EV_OFF && g_ev_shown == EV_OFF)
+		return;
+	if (g_zone.event_nums != g_ev_nums) {
+		g_ev_nums = g_zone.event_nums;
+		ev_numbers(g_zone.event_num);
+	}
+	if (g_zone.event_answers != g_ev_answers) {
+		g_ev_answers = g_zone.event_answers;
+		ev_answered();
+	}
+	ev_run();
+	if (ev_state() == EV_TEXT && strcmp(ev_text(), g_ev_logged)) {
+		char line[600];
+
+		snprintf(g_ev_logged, sizeof(g_ev_logged), "%s", ev_text());
+		snprintf(line, sizeof(line), "%s%s%s",
+			 ev_speaker() ? ev_name_of(ev_speaker()) : "",
+			 ev_speaker() ? ": " : "", ev_text());
+		for (char *c = line; *c; ++c)
+			if (*c == '\n')
+				*c = ' ';
+		chat_line(0, line);
+	}
+	while (ev_reply(&option, &update)) {
+		xi_zone_event_reply(&g_zone, option, update);
+		log_line("event %u %s, option %lu\n", g_zone.event.id,
+			 update ? "update" : "end", (unsigned long)option);
+	}
+	ev_shown(ev_state());
+}
+
+/* the line that shows, page by page, and the choices: the game's buttons */
+static int g_talk_page;
+
+static void ev_pad(u32 down)
+{
+	const char *list;
+	int n, at;
+
+	if (!down)
+		return;
+	if (ev_state() == EV_TEXT && down & (KEY_A | KEY_B)) {
+		/* without ui.pak, the line is in the log: on at once */
+		if (!g_ui)
+			ev_next();
+		++g_talk_page;
+		return;
+	}
+	if (ev_state() != EV_ASK)
+		return;
+	ev_choice(&list, &n, &at);
+	list_move(down, n, PAGE_ROWS, &g_ev_at, &g_ev_top);
+	if (down & KEY_A)
+		ev_pick(g_ev_at);
+	else if (down & KEY_B)
+		ev_pick(-1);
+	else
+		show_ev_page();
+	if (down & (KEY_A | KEY_B))
+		run_event();
+}
+
+static int start_event(const struct xi_event *ev)
+{
+	const struct xi_entity *m = me();
+
+	ev_player(g_login.character, m ? m->name : "", g_zone.stats.job,
+		  g_zone.stats.level, m ? m->race : 0);
+	g_ev_nums = g_zone.event_nums;
+	g_ev_answers = g_zone.event_answers;
+	g_talk_page = 0;
+	if (!ev_start(ev->npc, ev->index, ev->id, ev->num))
+		return 0;
+	run_event();
+	return 1;
+}
+
+/*
+ * An event begun: a crystal's opens its menu, any other runs its
+ * script (event.c). One with no script found is ended at once.
  */
 static void events(void)
 {
@@ -2123,6 +2722,9 @@ static void events(void)
 		show_hp();
 		return;
 	}
+	if (start_event(ev))
+		return;
+	log_line("event %u: no script\n", ev->id);
 	xi_zone_event_reply(&g_zone, 0, 0);
 	snprintf(line, sizeof(line), "event %u: not done here", ev->id);
 	say_long(line);
@@ -2212,6 +2814,64 @@ static void chats(void)
 }
 
 /*
+ * What NPCs said outside an event, waiting over the world in turn
+ * (talk_window) until A reads each through or B lets them all go
+ */
+#define SAID_LINES 8
+#define FIRST_NPC 0x01000000 /* ids below are players' */
+static struct said {
+	char text[512], by[24];
+} g_said[SAID_LINES];
+static u32 g_said_first, g_said_end;
+static int g_said_page, g_said_pages;
+
+static void talks(void)
+{
+	static u32 seen;
+
+	if (g_zone.ntalks - seen > XI_TALKS)
+		seen = g_zone.ntalks - XI_TALKS;
+	for (; seen < g_zone.ntalks; ++seen) {
+		const struct xi_talk *t = &g_zone.talk[seen % XI_TALKS];
+		struct said *s = &g_said[g_said_end % SAID_LINES];
+		char line[600];
+
+		ev_line(t->message, t->num, s->text, sizeof(s->text));
+		if (!s->text[0])
+			snprintf(s->text, sizeof(s->text), "(line %u)",
+				 t->message);
+		snprintf(s->by, sizeof(s->by), "%s",
+			 t->named ? ev_name_of(t->npc) : "");
+		snprintf(line, sizeof(line), "%s%s%s", s->by,
+			 s->by[0] ? ": " : "", s->text);
+		for (char *c = line; *c; ++c)
+			if (*c == '\n' || *c == '\v')
+				*c = ' ';
+		chat_line(0, line);
+		log_line("talk %08lx %u: %s\n", t->npc, t->message, line);
+		/* the server's own notices come as from us: the log's alone */
+		if (t->npc < FIRST_NPC)
+			continue;
+		if (++g_said_end - g_said_first > SAID_LINES)
+			g_said_first = g_said_end - SAID_LINES;
+	}
+}
+
+/* A: the shown line's next page, or the next line; B: none */
+static int said_pad(u32 down)
+{
+	if (g_said_first == g_said_end || !(down & (KEY_A | KEY_B)))
+		return 0;
+	if (down & KEY_A && g_said_page + 1 < g_said_pages) {
+		++g_said_page;
+		return 1;
+	}
+	g_said_first = down & KEY_B ? g_said_end : g_said_first + 1;
+	g_said_page = 0;
+	return 1;
+}
+
+/*
  * Each entity's casting, till when at the most (a spell's end comes as
  * its own action); a start plays its first motion, then the casting
  */
@@ -2228,14 +2888,36 @@ static int casting(u32 id, int begun)
 	return -1;
 }
 
+/* us or a party member's, as targets the D-pad's up and down reach */
+static int in_party(int i)
+{
+	if (i == g_zone.self_index)
+		return 1;
+	for (int k = 0; k < g_zone.nmembers; ++k)
+		if (g_zone.member[k].index == i &&
+		    g_zone.entity[i].id == g_zone.member[k].id &&
+		    g_zone.entity[i].seen)
+			return 1;
+	return 0;
+}
+
 static void battle(void)
 {
+	static int was_dead;
 	u32 me = g_login.character;
 
 	/* a target dead or gone, or we are: the server stops the fight */
 	if (we_are_dead())
 		g_engaged = 0;
-	if (g_target >= 0 && !targetable(g_target)) {
+	if (we_are_dead() != was_dead) {
+		was_dead = we_are_dead();
+		say_long(was_dead ? "You were defeated. A, A: return home." :
+				    "You are back on your feet.");
+		add_log(0, was_dead ? "You were defeated." : "You got up.",
+			LOG_COLOUR);
+		show_health();
+	}
+	if (g_target >= 0 && !targetable(g_target) && !in_party(g_target)) {
 		g_target = -1;
 		g_engaged = 0;
 		g_menu = 0;
@@ -2412,6 +3094,7 @@ static void net_frame(float dt)
 		g_walking = 1;
 	}
 	g_players = g_dressed = g_modelled = g_models_drawn = 0;
+	gear_focus(g_me);
 	for (int i = 0; i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
 		/* players, dressed NPCs and models: what gear.c draws */
@@ -2436,14 +3119,20 @@ static void net_frame(float dt)
 		if (log) {
 			g_logged[i] = e->id;
 			log_line(
-				"%u: %08lx kind %u model %u race %u hide %u %.1f %.1f %.1f\n",
+				"%u: %08lx kind %u model %u race %u hide %u status %u %.1f %.1f %.1f %s\n",
 				i, e->id, e->kind, e->model, e->race, e->hidden,
-				e->pos[0], e->pos[1], e->pos[2]);
+				e->status, e->pos[0], e->pos[1], e->pos[2],
+				name_of(e->id));
 		}
 		if (e->seen && !e->hidden && e->kind == XI_DRESSED)
 			++g_dressed;
 		else if (e->seen && !e->hidden && e->kind == XI_MODEL)
 			++g_modelled;
+		if (e->kind == XI_OTHER && !log &&
+		    e->status != g_other_status[i])
+			log_line("%u: %s: status %u to %u\n", i, name_of(e->id),
+				 g_other_status[i], e->status);
+		g_other_status[i] = e->status;
 
 		if (!here) {
 			if (g_player[i]) {
@@ -2543,6 +3232,8 @@ static void net_frame(float dt)
 		check_lines();
 	battle();
 	events();
+	run_event();
+	talks();
 	chats();
 }
 
@@ -3393,7 +4084,7 @@ static void page_menu(int n)
 		snprintf(title, sizeof(title), "%s", list_name[g_menu_list]);
 	else
 		snprintf(title, sizeof(title), "%s",
-			 t ? (t->name[0] ? t->name : "Target") : "Commands");
+			 t ? shown_name(t) : "Commands");
 	if (t)
 		snprintf(hp, sizeof(hp), "HP %u%%", t->hpp);
 	page_list(title, hp, g_menu_list ? g_menu_n : n, g_menu_at, g_menu_top,
@@ -3439,11 +4130,31 @@ static void show_menu(void)
 	on_tab(TAB_DEBUG);
 }
 
+/*
+ * The command chosen last (a DO_ value, attacking and letting go as
+ * one), where the menu opens again; -1 for none yet
+ */
+static int g_menu_last = -1;
+
+static int same_command(int a, int b)
+{
+	int fight_a = a == DO_ATTACK || a == DO_DISENGAGE;
+	int fight_b = b == DO_ATTACK || b == DO_DISENGAGE;
+
+	return a == b || (fight_a && fight_b);
+}
+
 static void open_menu(void)
 {
+	u8 top[5];
+	int n = menu_top(top);
+
 	g_menu = 1;
 	g_menu_list = 0;
 	g_menu_at = g_menu_top = 0;
+	for (int k = 0; k < n; ++k)
+		if (same_command(top[k], g_menu_last))
+			g_menu_at = k;
 }
 
 /* the spell, ability or skill chosen, on the target, or on us */
@@ -3486,6 +4197,7 @@ static void menu_pad(u32 down)
 	} else if (down & KEY_A && g_menu_at < n) {
 		int what = top[g_menu_at];
 
+		g_menu_last = what;
 		if (what == DO_HOME) {
 			xi_zone_act(&g_zone, g_login.character,
 				    g_zone.self_index, XI_HOME_POINT);
@@ -3494,6 +4206,8 @@ static void menu_pad(u32 down)
 			fight(what == DO_ATTACK);
 			g_menu = 0;
 		} else if (what == DO_TALK) {
+			log_line("talk to %u: %s\n", g_target,
+				 name_of(g_zone.entity[g_target].id));
 			xi_zone_act(&g_zone, g_zone.entity[g_target].id,
 				    (u16)g_target, XI_TALK);
 			g_menu = 0;
@@ -3672,7 +4386,7 @@ static void set_tab(int tab)
 	map_on(tab == TAB_MAP);
 	/* a tab of ours shows now, or once the page over it closes */
 	if (g_ui && tab_page(tab)) {
-		if (!g_main && !g_menu && !g_hp_page)
+		if (!g_main && !g_menu && !g_hp_page && !g_ev_page)
 			show_tab_page();
 		else
 			g_tab_dirty = 1;
@@ -3708,9 +4422,16 @@ static void set_tab(int tab)
 static void pad(u32 down)
 {
 	/* in a menu, the D-pad held goes on (hidSetRepeatParameters) */
-	if (g_hp_page || g_main || g_menu)
+	if (g_hp_page || g_main || g_menu || g_ev_page)
 		down |= hidKeysDownRepeat() &
 			(KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT);
+	/* an event waiting on us takes the buttons */
+	if (ev_state() == EV_TEXT || ev_state() == EV_ASK) {
+		ev_pad(down);
+		return;
+	}
+	if (!g_hp_page && !g_main && !g_menu && said_pad(down))
+		return;
 	if (g_hp_page) {
 		hp_pad(down);
 		return;
@@ -3738,17 +4459,24 @@ static void pad(u32 down)
 	}
 	if (down & KEY_B && !g_engaged)
 		g_target = -1;
-	if ((down & (KEY_DLEFT | KEY_DRIGHT)) && !g_engaged && g_target >= 0)
+	if ((down & (KEY_DLEFT | KEY_DRIGHT)) && !g_engaged)
 		step_target(down & KEY_DRIGHT ? 1 : -1);
-	if (down & KEY_L)
-		g_autorun = !g_autorun;
+	if ((down & (KEY_DUP | KEY_DDOWN)) && !g_engaged)
+		step_party(down & KEY_DDOWN ? 1 : -1);
+	/* L let go, when it was not held to zoom: autorun */
+	if (hidKeysUp() & KEY_L) {
+		if (!g_zoomed)
+			g_autorun = !g_autorun;
+		g_zoomed = 0;
+	}
 	if (down & KEY_R)
 		say_line();
 	if (down & KEY_SELECT)
 		set_tab((g_tab + 1) % TABS);
 	if (down & KEY_Y)
 		set_tab(g_tab == TAB_MAP ? g_last_tab : TAB_MAP);
-	if (down & (KEY_A | KEY_B | KEY_DLEFT | KEY_DRIGHT)) {
+	if (down &
+	    (KEY_A | KEY_B | KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)) {
 		show_menu();
 		show_health();
 	}
@@ -3763,7 +4491,7 @@ static void ui_touch(int px, int py)
 	u8 top[5], slots[XI_BAG_SLOTS];
 	int k;
 
-	if (!g_main && !g_menu && !g_hp_page) {
+	if (!g_main && !g_menu && !g_hp_page && !g_ev_page) {
 		if (py >= TABS_Y)
 			set_tab(px / TAB_BUTTON_W < TABS ? px / TAB_BUTTON_W :
 							   TABS - 1);
@@ -3781,6 +4509,18 @@ static void ui_touch(int px, int py)
 		} else if (k >= 0) {
 			g_main_at = k;
 			show_main();
+		}
+	} else if (g_ev_page) {
+		const char *list;
+		int n, at;
+
+		ev_choice(&list, &n, &at);
+		k = page_row_at(px, py, n, g_ev_top);
+		if (k >= 0 && k == g_ev_at) {
+			ev_pad(KEY_A);
+		} else if (k >= 0) {
+			g_ev_at = k;
+			show_ev_page();
 		}
 	} else if (g_hp_page) {
 		k = page_row_at(px, py, g_hp_page == 1 ? 3 : g_hp_n, g_hp_top);
@@ -3885,6 +4625,110 @@ static u32 name_colour(int i)
 			      0x8CFF8CFFu;
 }
 
+/*
+ * What is said, in a window across the foot of the top screen as the
+ * game's: who says it, then TALK_LINES lines a page, wrapped to fit
+ */
+#define TALK_LINES 4
+#define TALK_LINE_H 15
+#define TALK_W (UI_TOP_W - 8)
+#define TALK_H (24 + TALK_LINES * TALK_LINE_H)
+#define TALK_MOST 48
+static char g_wrapped[TALK_MOST][96], g_wrapped_of[1024];
+static int g_nwrapped;
+
+/* s in lines of at most w pixels, broken at spaces and at '\n' */
+static void wrap_talk(const char *s, float w)
+{
+	char line[96];
+	int n = 0;
+
+	if (!strcmp(s, g_wrapped_of))
+		return;
+	snprintf(g_wrapped_of, sizeof(g_wrapped_of), "%s", s);
+	g_nwrapped = 0;
+	line[0] = 0;
+	while (g_nwrapped < TALK_MOST) {
+		const char *end = s + strcspn(s, "\n ");
+		char word[96];
+
+		snprintf(word, sizeof(word), "%.*s", (int)(end - s), s);
+		if (n && ui_print_width(line) + ui_char_width(' ') +
+					 ui_print_width(word) >
+				 w) {
+			snprintf(g_wrapped[g_nwrapped++], 96, "%s", line);
+			n = 0;
+			line[0] = 0;
+		}
+		n += snprintf(line + n, sizeof(line) - n, "%s%s", n ? " " : "",
+			      word);
+		if (n >= (int)sizeof(line))
+			n = sizeof(line) - 1;
+		if (!*end || *end == '\n') {
+			if (g_nwrapped < TALK_MOST)
+				snprintf(g_wrapped[g_nwrapped++], 96, "%s",
+					 line);
+			n = 0;
+			line[0] = 0;
+			if (!*end)
+				break;
+		}
+		s = end + 1;
+	}
+}
+
+/* 1 when a line shows, drawn over the world */
+static int talk_window(void)
+{
+	const char *text, *list, *by = "";
+	int n, at, page = 0, pages;
+	float y = UI_H - TALK_H - 4;
+
+	if (ev_state() == EV_TEXT) {
+		text = ev_text();
+		page = g_talk_page;
+		if (ev_speaker())
+			by = ev_name_of(ev_speaker());
+	} else if (ev_state() == EV_ASK) {
+		text = ev_choice(&list, &n, &at);
+		if (ev_speaker())
+			by = ev_name_of(ev_speaker());
+	} else if (g_said_first != g_said_end) {
+		text = g_said[g_said_first % SAID_LINES].text;
+		by = g_said[g_said_first % SAID_LINES].by;
+		page = g_said_page;
+	} else {
+		return 0;
+	}
+	wrap_talk(text, TALK_W - 20);
+	pages = (g_nwrapped + TALK_LINES - 1) / TALK_LINES;
+	if (ev_state() == EV_TEXT && page >= pages) {
+		/* the last page read: the script goes on */
+		g_talk_page = 0;
+		ev_next();
+		return 1;
+	}
+	if (page >= pages)
+		page = pages ? pages - 1 : 0;
+	if (ev_state() != EV_TEXT && ev_state() != EV_ASK)
+		g_said_pages = pages;
+	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
+	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
+	if (by[0])
+		ui_print(14, y + 4, by, UI_GOLD);
+	for (int k = 0; k < TALK_LINES; ++k) {
+		int line = page * TALK_LINES + k;
+
+		if (line < g_nwrapped)
+			ui_print(14, y + 20 + k * TALK_LINE_H, g_wrapped[line],
+				 UI_WHITE);
+	}
+	if (ev_state() != EV_ASK)
+		ui_print(TALK_W - 10, y + TALK_H - 18,
+			 page + 1 < pages ? "v" : "A", UI_GREY);
+	return 1;
+}
+
 static void hud(void)
 {
 	const struct xi_stats *s = &g_zone.stats;
@@ -3896,6 +4740,10 @@ static void hud(void)
 
 	ui_screen(UI_TOP);
 	ui_clear();
+	if (talk_window()) {
+		ui_screen(UI_BOTTOM);
+		return;
+	}
 	hud_window(x, y, HUD_H, 0);
 	snprintf(v, sizeof(v), "%ld", our_hp());
 	w = ui_print_width(v);
@@ -3925,8 +4773,7 @@ static void hud(void)
 		snprintf(v, sizeof(v), "%u%%", t->hpp);
 		w = ui_print_width(v);
 		ui_print(x + HUD_W - 8 - w, y + 4, v, UI_WHITE);
-		snprintf(name, sizeof(name), "%s",
-			 t->name[0] ? t->name : "Target");
+		snprintf(name, sizeof(name), "%s", shown_name(t));
 		fit(name, sizeof(name), HUD_W - 24 - w);
 		ui_print(x + 8, y + 4, name, name_colour(g_target));
 		gauge(x + 8, y + 26, HUD_W - 16, 5, t->hpp, 100, HP_COLOUR);
@@ -4058,7 +4905,7 @@ int main(void)
 		if (g_net && g_chars_on)
 			names(target, &view);
 		if (g_ui && g_net && g_tab_dirty && tab_page(g_tab) &&
-		    !g_main && !g_menu && !g_hp_page)
+		    !g_main && !g_menu && !g_hp_page && !g_ev_page)
 			show_tab_page();
 		/* the pages of what we hold and wear, as the server changes */
 		if (g_ui &&

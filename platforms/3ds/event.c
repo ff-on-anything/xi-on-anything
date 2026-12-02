@@ -1,0 +1,1121 @@
+/*
+ * The game's event scripts (event.h), run as the PC client's own
+ * interpreter runs them, as far as talk and choices need.
+ *
+ * A zone's event file is a count of blocks and their sizes, then the
+ * blocks. A block is one NPC's (by its id; 0x7FFFFFF0 the zone's own,
+ * run on us): its id, the count of its events, where each starts in
+ * its code, each one's number, a table of 32-bit constants, and the
+ * code's size and the code. An event is found by its number, or the
+ * number 0xFFFE that takes any.
+ *
+ * The code is bytes: an opcode, then its operands, little-endian. Most
+ * operands are 16-bit addresses of values (word below): constants from
+ * the table, the event's own 80 words, the zone's words (the server's
+ * eight numbers are words 2 to 9, the choice made is word 0), or facts
+ * about us or the NPC. Jumps are to an offset in the block's code.
+ *
+ * Only what talk and choices need is done here: the arithmetic, the
+ * jumps, the lines and choices, waiting on the player and telling the
+ * server. Camera work, motions, sound and the rest are stepped over by
+ * their lengths. These are as atom0s's notes on the client describe
+ * them (github.com/atom0s/XiEvents).
+ *
+ * A zone's dialogue file is a size (or'd with 0x10000000), then every
+ * byte xor 0x80: offsets of its entries (the first, over 4, the count)
+ * from just after the size, then the entries, each running to the next.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "event.h"
+
+#define ZONE_ACTOR 0x7FFFFFF0u
+#define ANY_EVENT 0xFFFE
+#define LOCALS 80
+#define ZONE_WORDS 96
+#define CALLS 8
+#define TEXT 1024
+#define CHOICES 32
+#define REPLIES 4
+/* ops a frame: a script that loops waiting on something not done here */
+#define OPS_A_FRAME 4000
+/* frames to wait on the server before going on without it */
+#define SERVER_FRAMES 300
+
+static FILE *g_evt, *g_msg;
+static uint32_t g_blocks, *g_block_at, *g_block_size;
+static uint32_t g_lines, *g_line_at, g_msg_size;
+
+static struct {
+	uint32_t id, level, job, race;
+	char name[20];
+} g_me;
+
+/* the zone's words, kept from event to event in the zone */
+static int32_t g_zone_w[ZONE_WORDS], g_memo[ZONE_WORDS], g_z1700[ZONE_WORDS];
+
+static struct {
+	int state;
+	uint8_t *block;
+	const uint8_t *code;
+	uint32_t code_size, nconst;
+	const uint8_t *consts;
+	uint32_t npc;
+	uint16_t index, id;
+	uint32_t pc;
+	uint16_t calls[CALLS];
+	int ncalls;
+	int32_t local[LOCALS];
+	int text_open, ask_open, picked, waiting, wait_frames;
+	char text[TEXT];
+	uint32_t speaker;
+	/* the choices shown, and the script's number for each */
+	char choices[TEXT];
+	int nchoices, at, number[CHOICES];
+} g_ev;
+
+static struct {
+	uint32_t option;
+	int update;
+} g_reply[REPLIES];
+static int g_nreplies;
+
+static uint32_t rd32(const uint8_t *p)
+{
+	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void close_zone(void)
+{
+	if (g_evt)
+		fclose(g_evt);
+	if (g_msg)
+		fclose(g_msg);
+	g_evt = g_msg = NULL;
+	free(g_block_at);
+	free(g_block_size);
+	free(g_line_at);
+	g_block_at = g_block_size = g_line_at = NULL;
+	g_blocks = g_lines = 0;
+}
+
+static int read_blocks(void)
+{
+	uint8_t w[4];
+	uint32_t at;
+
+	if (fread(w, 4, 1, g_evt) != 1)
+		return 0;
+	g_blocks = rd32(w);
+	if (g_blocks > 4096)
+		return 0;
+	g_block_at = malloc(4 * g_blocks + 4);
+	g_block_size = malloc(4 * g_blocks + 4);
+	if (!g_block_at || !g_block_size)
+		return 0;
+	at = 4 + 4 * g_blocks;
+	for (uint32_t i = 0; i < g_blocks; ++i) {
+		if (fread(w, 4, 1, g_evt) != 1)
+			return 0;
+		g_block_size[i] = rd32(w);
+		g_block_at[i] = at;
+		at += g_block_size[i];
+	}
+	return 1;
+}
+
+static int read_lines(void)
+{
+	uint8_t w[8];
+
+	if (fread(w, 8, 1, g_msg) != 1)
+		return 0;
+	g_msg_size = rd32(w) & 0x0FFFFFFF;
+	for (int i = 4; i < 8; ++i)
+		w[i] ^= 0x80;
+	g_lines = rd32(w + 4) / 4;
+	if (!g_lines || g_lines > 0x40000)
+		return 0;
+	g_line_at = malloc(4 * g_lines + 4);
+	if (!g_line_at || fseek(g_msg, 4, SEEK_SET) ||
+	    fread(g_line_at, 4, g_lines, g_msg) != g_lines)
+		return 0;
+	for (uint32_t i = 0; i < g_lines; ++i)
+		g_line_at[i] = rd32((uint8_t *)&g_line_at[i]) ^ 0x80808080u;
+	g_line_at[g_lines] = g_msg_size;
+	return 1;
+}
+
+int ev_zone(const char *dir, int zone)
+{
+	char path[160];
+
+	close_zone();
+	memset(g_zone_w, 0, sizeof(g_zone_w));
+	memset(g_memo, 0, sizeof(g_memo));
+	memset(g_z1700, 0, sizeof(g_z1700));
+	g_ev.state = EV_OFF;
+	snprintf(path, sizeof(path), "%s/zones/%d.msg", dir, zone);
+	g_msg = fopen(path, "rb");
+	if (g_msg && !read_lines()) {
+		fclose(g_msg);
+		g_msg = NULL;
+	}
+	snprintf(path, sizeof(path), "%s/zones/%d.evt", dir, zone);
+	g_evt = fopen(path, "rb");
+	if (g_evt && !read_blocks()) {
+		fclose(g_evt);
+		g_evt = NULL;
+	}
+	return g_evt && g_msg;
+}
+
+void ev_player(uint32_t id, const char *name, int job, int level, int race)
+{
+	g_me.id = id;
+	g_me.job = job;
+	g_me.level = level;
+	g_me.race = race;
+	snprintf(g_me.name, sizeof(g_me.name), "%s", name ? name : "");
+}
+
+/* entry n of the dialogue file, raw, into out; its length or -1 */
+static int read_line(int n, uint8_t *out, int size)
+{
+	uint32_t at, len;
+
+	if (!g_msg || n < 0 || (uint32_t)n >= g_lines)
+		return -1;
+	at = g_line_at[n];
+	len = g_line_at[n + 1] - at;
+	if (at >= g_msg_size || len > g_msg_size - at)
+		return -1;
+	if (len > (uint32_t)size)
+		len = size;
+	if (fseek(g_msg, 4 + at, SEEK_SET) || fread(out, 1, len, g_msg) != len)
+		return -1;
+	for (uint32_t i = 0; i < len; ++i)
+		out[i] ^= 0x80;
+	return (int)len;
+}
+
+/* --- the text of a line --- */
+
+struct out {
+	char *p;
+	int n, size;
+};
+
+static void put(struct out *o, const char *s)
+{
+	while (*s && o->n + 1 < o->size)
+		o->p[o->n++] = *s++;
+	o->p[o->n] = 0;
+}
+
+static void putc_(struct out *o, char c)
+{
+	char s[2] = { c, 0 };
+
+	put(o, s);
+}
+
+/*
+ * One of the words in [a/b/c] at s (its '[' at s[0]) by k: put when
+ * k is in range, and s moved past the ']'
+ */
+static int pick_word(const uint8_t *s, int i, int n, long k, struct out *o)
+{
+	long w = 0;
+
+	if (i >= n || s[i] != '[')
+		return i;
+	for (++i; i < n && s[i] != ']'; ++i) {
+		if (s[i] == '/')
+			++w;
+		else if (w == k && s[i] >= 0x20 && s[i] < 0x7F)
+			putc_(o, (char)s[i]);
+	}
+	return i < n ? i + 1 : i;
+}
+
+static const char *const g_elements[8] = { "Fire",  "Ice",	 "Wind",
+					   "Earth", "Lightning", "Water",
+					   "Light", "Dark" };
+
+/* the 0x7F codes' lengths, as the client's choice window steps them */
+static int code_7f_length(uint8_t c)
+{
+	switch (c) {
+	case 0x34:
+	case 0x35:
+	case 0x36:
+	case 0x80:
+	case 0x84:
+	case 0x86:
+	case 0x8C:
+	case 0x92:
+		return 3;
+	case 0x38:
+		return 4;
+	default:
+		return 2;
+	}
+}
+
+/*
+ * A line's bytes to text: '\n' between its lines, and '\v' where its
+ * choices start. num(k) gives number k for the 0x0A and 0x0C codes.
+ */
+static void decode(const uint8_t *s, int n, long (*num)(int k), char *out,
+		   int size)
+{
+	struct out o = { out, 0, size };
+	char v[16];
+
+	out[0] = 0;
+	for (int i = 0; i < n;) {
+		uint8_t b = s[i];
+
+		if (b == 0x00) {
+			/* the end of the entry, or an argument */
+			if (i + 1 >= n || s[i + 1] == 0x07)
+				break;
+			++i;
+		} else if (b == 0x07) {
+			putc_(&o, '\n');
+			++i;
+		} else if (b == 0x0B) {
+			putc_(&o, '\v');
+			++i;
+		} else if (b == 0x0A && i + 1 < n) {
+			snprintf(v, sizeof(v), "%ld", num(s[i + 1]));
+			put(&o, v);
+			i += 2;
+		} else if (b == 0x0C && i + 1 < n) {
+			i = pick_word(s, i + 2, n, num(s[i + 1]), &o);
+		} else if (b == 0x01 && i + 1 < n) {
+			/*
+			 * a name: its table, then 0x82 and 0x80 + k for the
+			 * name numbered by number k
+			 */
+			int len = s[i + 1];
+
+			if (len == 5 && i + 6 < n && s[i + 3] == 0x82)
+				put(&o,
+				    ev_name_in(s[i + 2], num(s[i + 4] & 0x7F)));
+			i += 2 + len;
+		} else if ((b == 0x18 || b == 0x1C) && i + 1 < n) {
+			put(&o, g_me.name);
+			i += 2;
+		} else if (b >= 0x0E && b < 0x20 && i + 1 < n) {
+			/* colours and other names, an argument each */
+			i += 2;
+		} else if (b < 0x20) {
+			++i;
+		} else if (b == 0x7F && i + 1 < n) {
+			uint8_t c = s[i + 1];
+
+			i += code_7f_length(c);
+			/* sir or madam (races 2, 4, 6, 7), then one or many */
+			if (c == 0x85)
+				i = pick_word(s, i, n,
+					      g_me.race == 2 ||
+						      g_me.race == 4 ||
+						      g_me.race == 6 ||
+						      g_me.race == 7,
+					      &o);
+			else if (c == 0x92 && i - 1 < n)
+				i = pick_word(s, i, n, num(s[i - 1]) != 1, &o);
+		} else if (b == 0xEF && i + 1 < n) {
+			if (s[i + 1] >= 0x1F && s[i + 1] <= 0x26)
+				put(&o, g_elements[s[i + 1] - 0x1F]);
+			i += 2;
+		} else if (b < 0x80) {
+			putc_(&o, (char)b);
+			++i;
+		} else if (b == 0x81 && i + 1 < n) {
+			/* the double-byte punctuation English lines use */
+			uint8_t c = s[i + 1];
+
+			putc_(&o, c == 0x69 ? '(' :
+				  c == 0x6A ? ')' :
+				  c == 0x46 ? ':' :
+				  c == 0x40 ? ' ' :
+					      '-');
+			i += 2;
+		} else if (b == 0x87 && i + 1 < n) {
+			putc_(&o, '"');
+			i += 2;
+		} else if ((b >= 0x80 && b <= 0x9F) || b >= 0xE0) {
+			putc_(&o, b == 0x85 ? '?' : ' ');
+			i += 2;
+		} else {
+			++i;
+		}
+	}
+}
+
+/* --- the script --- */
+
+static uint16_t code16(uint32_t at)
+{
+	at += g_ev.pc;
+	return at + 1 < g_ev.code_size ?
+		       (uint16_t)(g_ev.code[at] | g_ev.code[at + 1] << 8) :
+		       0;
+}
+
+static uint32_t code32(uint32_t at)
+{
+	at += g_ev.pc;
+	return at + 3 < g_ev.code_size ? rd32(g_ev.code + at) : 0;
+}
+
+static uint8_t code8(uint32_t at)
+{
+	at += g_ev.pc;
+	return at < g_ev.code_size ? g_ev.code[at] : 0;
+}
+
+/* the word at address v, when it is one a script may change, or NULL */
+static int32_t *place(uint32_t v)
+{
+	if (v < LOCALS)
+		return &g_ev.local[v];
+	if (v >= 0x1000 && v < 0x1000 + ZONE_WORDS)
+		return &g_zone_w[v - 0x1000];
+	if (v >= 0x1100 && v < 0x1100 + ZONE_WORDS)
+		return &g_memo[v - 0x1100];
+	if (v >= 0x1700 && v < 0x1700 + ZONE_WORDS)
+		return &g_z1700[v - 0x1700];
+	return NULL;
+}
+
+static int32_t word_at(uint32_t at, int shift)
+{
+	uint32_t v = (uint32_t)(code16(at) + shift) & 0xFFFF;
+	int32_t *p;
+
+	if (v & 0x8000) {
+		v &= 0x7FFF;
+		return v < g_ev.nconst ? (int32_t)rd32(g_ev.consts + 4 * v) : 0;
+	}
+	p = place(v);
+	if (p)
+		return *p;
+	switch (v) {
+	case 0x7F0A:
+		return (int32_t)g_ev.npc;
+	case 0x7F06:
+	case 0x7F86:
+		return (int32_t)g_me.job;
+	case 0x7F07:
+	case 0x7F87:
+		return (int32_t)g_me.race;
+	case 0x7F08:
+	case 0x7F88:
+		return (int32_t)g_me.level;
+	case 0x7F8A:
+		return (int32_t)g_me.id;
+	default:
+		return 0;
+	}
+}
+
+static int32_t word(uint32_t at)
+{
+	return word_at(at, 0);
+}
+
+static void set_word_at(uint32_t at, int shift, int32_t value)
+{
+	int32_t *p = place((uint32_t)(code16(at) + shift) & 0xFFFF);
+
+	if (p)
+		*p = value;
+}
+
+static void set_word(uint32_t at, int32_t value)
+{
+	set_word_at(at, 0, value);
+}
+
+/* the ids scripts give for us and for the event's NPC */
+static uint32_t actor(uint32_t id)
+{
+	if (id == 0x7FFFFFC0u || id == 0x7FFFFFF0u || id == 0x7FFFFFF9u)
+		return g_me.id;
+	if (id == 0x7FFFFFF8u)
+		return g_ev.npc;
+	return id;
+}
+
+static long event_number(int k)
+{
+	return k + 2 < ZONE_WORDS ? g_zone_w[k + 2] : 0;
+}
+
+static void show_line(int message, uint32_t speaker)
+{
+	uint8_t raw[TEXT];
+	int n = read_line(message, raw, sizeof(raw));
+
+	g_ev.text[0] = 0;
+	if (n > 0)
+		decode(raw, n, event_number, g_ev.text, sizeof(g_ev.text));
+	g_ev.speaker = speaker;
+	g_ev.text_open = 1;
+	g_ev.state = EV_TEXT;
+}
+
+/* choices from the line: hidden has a bit set for each not shown */
+static void show_choices(int message, int32_t first, uint32_t hidden)
+{
+	uint8_t raw[TEXT];
+	char all[TEXT], *c, *line;
+	int n = read_line(message, raw, sizeof(raw)), k = 0;
+	struct out o = { g_ev.choices, 0, sizeof(g_ev.choices) };
+
+	all[0] = 0;
+	if (n > 0)
+		decode(raw, n, event_number, all, sizeof(all));
+	c = strchr(all, '\v');
+	if (c)
+		*c++ = 0;
+	n = (int)strlen(all);
+	while (n > 0 && all[n - 1] == '\n')
+		all[--n] = 0;
+	snprintf(g_ev.text, sizeof(g_ev.text), "%s", all);
+	g_ev.choices[0] = 0;
+	g_ev.nchoices = g_ev.at = 0;
+	for (line = c; line && *line && g_ev.nchoices < CHOICES; ++k) {
+		char *end = strchr(line, '\n');
+
+		if (end)
+			*end = 0;
+		if (!((hidden >> (k & 31)) & 1)) {
+			if (k == first)
+				g_ev.at = g_ev.nchoices;
+			if (o.n)
+				putc_(&o, '\n');
+			put(&o, line);
+			g_ev.number[g_ev.nchoices++] = k;
+		}
+		line = end ? end + 1 : NULL;
+	}
+	g_ev.speaker = g_ev.npc;
+	g_ev.ask_open = 1;
+	g_ev.picked = 0;
+	g_ev.state = EV_ASK;
+}
+
+static void reply(uint32_t option, int update)
+{
+	if (g_nreplies == REPLIES)
+		return;
+	g_reply[g_nreplies].option = option;
+	g_reply[g_nreplies].update = update;
+	++g_nreplies;
+}
+
+static void finish(void)
+{
+	reply((uint32_t)g_zone_w[0], 0);
+	g_ev.state = EV_OFF;
+	free(g_ev.block);
+	g_ev.block = NULL;
+}
+
+/* lengths of the opcodes that have one length, 0 for the others */
+static const uint8_t g_length[0xDA] = {
+	[0x00] = 1,  [0x01] = 3,  [0x02] = 8,  [0x03] = 5,  [0x04] = 3,
+	[0x05] = 3,  [0x06] = 3,  [0x07] = 5,  [0x08] = 5,  [0x09] = 5,
+	[0x0A] = 5,  [0x0B] = 3,  [0x0C] = 3,  [0x0D] = 5,  [0x0E] = 5,
+	[0x0F] = 5,  [0x10] = 5,  [0x11] = 5,  [0x12] = 3,  [0x13] = 5,
+	[0x14] = 5,  [0x15] = 5,  [0x16] = 7,  [0x17] = 7,  [0x18] = 7,
+	[0x19] = 5,  [0x1A] = 3,  [0x1B] = 1,  [0x1C] = 3,  [0x1D] = 3,
+	[0x1E] = 5,  [0x20] = 2,  [0x21] = 1,  [0x22] = 2,  [0x23] = 1,
+	[0x24] = 7,  [0x25] = 1,  [0x26] = 1,  [0x27] = 7,  [0x28] = 7,
+	[0x29] = 7,  [0x2A] = 6,  [0x2B] = 7,  [0x2C] = 13, [0x2D] = 13,
+	[0x2E] = 1,  [0x2F] = 6,  [0x30] = 1,  [0x32] = 3,  [0x33] = 2,
+	[0x34] = 3,  [0x35] = 3,  [0x36] = 7,  [0x37] = 9,  [0x38] = 3,
+	[0x39] = 3,  [0x3A] = 7,  [0x3B] = 11, [0x3C] = 7,  [0x3D] = 7,
+	[0x3E] = 7,  [0x3F] = 7,  [0x40] = 9,  [0x41] = 9,  [0x42] = 1,
+	[0x43] = 2,  [0x44] = 5,  [0x45] = 17, [0x48] = 3,  [0x49] = 7,
+	[0x4A] = 9,  [0x4B] = 7,  [0x4C] = 1,  [0x4D] = 1,  [0x4E] = 6,
+	[0x4F] = 3,  [0x50] = 13, [0x51] = 13, [0x52] = 15, [0x53] = 13,
+	[0x54] = 13, [0x55] = 15, [0x56] = 5,  [0x57] = 3,  [0x58] = 1,
+	[0x5B] = 15, [0x5D] = 5,  [0x5E] = 5,  [0x61] = 2,  [0x62] = 17,
+	[0x63] = 3,  [0x64] = 11, [0x65] = 11, [0x66] = 15, [0x67] = 5,
+	[0x68] = 1,  [0x69] = 4,  [0x6A] = 7,  [0x6B] = 9,  [0x6C] = 9,
+	[0x6D] = 7,  [0x6E] = 7,  [0x6F] = 1,  [0x70] = 1,  [0x73] = 11,
+	[0x74] = 2,  [0x76] = 5,  [0x77] = 5,  [0x78] = 1,  [0x7B] = 5,
+	[0x7C] = 6,  [0x7D] = 3,  [0x7E] = 6,  [0x7F] = 1,  [0x80] = 5,
+	[0x81] = 6,  [0x82] = 7,  [0x83] = 3,  [0x84] = 1,  [0x85] = 1,
+	[0x86] = 6,  [0x87] = 2,  [0x88] = 2,  [0x89] = 3,  [0x8A] = 1,
+	[0x8B] = 25, [0x8D] = 5,  [0x8E] = 1,  [0x8F] = 1,  [0x90] = 1,
+	[0x91] = 3,  [0x92] = 6,  [0x93] = 3,  [0x94] = 6,  [0x95] = 3,
+	[0x96] = 1,  [0x97] = 5,  [0x98] = 1,  [0x99] = 5,  [0x9A] = 1,
+	[0x9B] = 1,  [0x9C] = 3,  [0x9E] = 2,  [0x9F] = 17, [0xA0] = 15,
+	[0xA1] = 15, [0xA2] = 15, [0xA3] = 15, [0xA4] = 2,  [0xA5] = 2,
+	[0xA8] = 6,  [0xA9] = 3,  [0xAA] = 17, [0xAD] = 12, [0xAF] = 8,
+	[0xB0] = 12, [0xB1] = 4,  [0xB5] = 4,  [0xB8] = 27, [0xB9] = 8,
+	[0xBA] = 13, [0xBB] = 17, [0xBC] = 15, [0xBD] = 15, [0xBE] = 3,
+	[0xC0] = 3,  [0xC1] = 5,  [0xC3] = 7,  [0xC4] = 11, [0xC5] = 17,
+	[0xC6] = 15, [0xC7] = 15, [0xC8] = 7,  [0xC9] = 1,  [0xCD] = 17,
+	[0xCE] = 15, [0xCF] = 15, [0xD0] = 17, [0xD1] = 15, [0xD2] = 15,
+	[0xD3] = 6,  [0xD5] = 17, [0xD6] = 15, [0xD7] = 15, [0xD9] = 2,
+};
+
+/* a length by the byte after the opcode: modes[mode], or by default */
+static int by_mode(uint8_t mode, const uint8_t *modes, int n, int by_default)
+{
+	return mode < n && modes[mode] ? modes[mode] : by_default;
+}
+
+#define BY_MODE(mode, by_default, ...)                  \
+	by_mode(mode, (const uint8_t[]){ __VA_ARGS__ }, \
+		sizeof((const uint8_t[]){ __VA_ARGS__ }), by_default)
+
+/* the opcode at pc's length, or 0 when it is not known */
+static int length(void)
+{
+	uint8_t op = code8(0), m = code8(1);
+
+	if (op < sizeof(g_length) && g_length[op])
+		return g_length[op];
+	switch (op) {
+	case 0x1F:
+	case 0x5A:
+		return m == 0 ? 8 : 2;
+	case 0x31:
+	case 0x47:
+		return m == 0 ? 10 : 2;
+	case 0x46:
+		return m == 2 ? 4 : 2;
+	case 0x59:
+		return BY_MODE(m, 4, 4, 8, 4, 8, 8, 7, 6, 4, 8);
+	case 0x5C:
+		return m & 0x80 || m == 0xA0 || m == 0xA1 ? 6 : 4;
+	case 0x5F:
+		return BY_MODE(m, 2, 2, 2, 6, 16, 16, 18, 18, 14);
+	case 0x60:
+		return BY_MODE(m, 2, 4, 4, 6);
+	case 0x71:
+		return BY_MODE(m, 2, 2, 2, 2, 4, [0x10] = 4, 4, 6,
+			       4, [0x20] = 16, 2, [0x30] = 4, 4, 6, [0x40] = 4,
+			       8, [0x50] = 4, 2, 4, 2, 10, 4);
+	case 0x72:
+		return m == 0 ? 10 : 4;
+	case 0x75:
+		return BY_MODE(m, 6, 4, 2, 8);
+	case 0x79:
+		return m == 1 ? 12 : 10;
+	case 0x7A:
+		return BY_MODE(m, 2, 6, 7, 6, 2, 8, 6);
+	case 0x8C:
+		return BY_MODE(m, 2, 8, 2, 12, 10, 10, 14);
+	case 0x9D:
+		return BY_MODE(m, 6, 8, 8, 6, 8, 8, 8, 8, 6, 23, 9, 10, 10, 8,
+			       10, 8, 10, 10);
+	case 0xA6:
+		return m == 2 ? 4 : 2;
+	case 0xA7:
+	case 0xB2:
+		return m == 1 ? 4 : 2;
+	case 0xAB:
+		return m == 0x11 || m == 0x14 ? 4 : 2;
+	case 0xAC:
+		return BY_MODE(m, 4, 4, 4, 6, 6, 8);
+	case 0xAE:
+		return BY_MODE(m, 6, 6, 8, 8, 8, 8, 10, 6, 10, 10);
+	case 0xB3:
+		return BY_MODE(m, 2, 4, 14, 2, 4, 4, 18, 4, 4, 2, 4);
+	case 0xB4:
+		return BY_MODE(m, 2, 20, 6, 6, 2, 6, 3, 3, 4, 2, 4, 4, 2, 4, 2,
+			       2);
+	case 0xB6:
+		return BY_MODE(m, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 20, 4, 14,
+			       16, 4, 2, 4);
+	case 0xB7:
+		return m == 0 ? 10 : 8;
+	case 0xBF:
+		return m == 0 ? 8 : 10;
+	case 0xC2:
+		return BY_MODE(m, 2, 2, 4, 6);
+	case 0xCC:
+		return BY_MODE(m, 4, 10, 10, 14, 10, [0x10] = 6, 4, [0x20] = 4);
+	case 0xD4:
+		return BY_MODE(m, 2, 8, 8, 6, 6, 12, 12);
+	case 0xD8:
+		return BY_MODE(m, 6, 6, 8, 8, 8, 12);
+	default:
+		return 0;
+	}
+}
+
+/* 0x02: compare two values; jump to its third operand or go on */
+static void op_if(void)
+{
+	int32_t a = word(1), b = word(3);
+	int jump;
+
+	switch (code8(5) & 0x0F) {
+	case 0:
+		jump = a != b;
+		break;
+	case 1:
+	case 7:
+		jump = a == b;
+		break;
+	case 2:
+		jump = a <= b;
+		break;
+	case 3:
+		jump = a >= b;
+		break;
+	case 4:
+		jump = a < b;
+		break;
+	case 5:
+		jump = a > b;
+		break;
+	case 6:
+	case 9:
+		jump = (a & b) == 0;
+		break;
+	case 8:
+		jump = (a | b) == 0;
+		break;
+	case 10:
+		jump = (~a & b) == 0;
+		break;
+	default:
+		jump = 1;
+	}
+	g_ev.pc = jump ? code16(6) : g_ev.pc + 8;
+}
+
+/* a bit mask of bits first to last */
+static uint32_t bits(int32_t first, int32_t last)
+{
+	uint32_t mask = 0;
+
+	for (int x = 0; x < 32; ++x)
+		if (first <= x && last >= x)
+			mask |= 1u << x;
+	return mask;
+}
+
+static void call(uint32_t to, uint32_t back)
+{
+	if (g_ev.ncalls == CALLS) {
+		g_ev.pc = back;
+		return;
+	}
+	g_ev.calls[g_ev.ncalls++] = (uint16_t)back;
+	g_ev.pc = to;
+}
+
+/* 0x00 to 0x1B: values and jumps. 1 when the op was one of these */
+static int op_value(uint8_t op)
+{
+	int32_t a = word(1), b = word(3);
+
+	switch (op) {
+	case 0x01:
+		g_ev.pc = code16(1);
+		return 1;
+	case 0x02:
+		op_if();
+		return 1;
+	case 0x03:
+		set_word(1, b);
+		break;
+	case 0x05:
+	case 0x06:
+		set_word(1, op == 0x05);
+		break;
+	case 0x07:
+		set_word(1, a + b);
+		break;
+	case 0x08:
+		set_word(1, a - b);
+		break;
+	case 0x09:
+		set_word(1, a | (int32_t)(1u << (b & 31)));
+		break;
+	case 0x0A:
+		set_word(1, a & ~(int32_t)(1u << (b & 31)));
+		break;
+	case 0x0B:
+	case 0x0C:
+		set_word(1, op == 0x0B ? a + 1 : a - 1);
+		break;
+	case 0x0D:
+		set_word(1, a & b);
+		break;
+	case 0x0E:
+		set_word(1, a | b);
+		break;
+	case 0x0F:
+		set_word(1, a ^ b);
+		break;
+	case 0x10:
+		set_word(1, (int32_t)((uint32_t)a << (b & 31)));
+		break;
+	case 0x11:
+		set_word(1, (int32_t)((uint32_t)a >> (b & 31)));
+		break;
+	case 0x12:
+		set_word(1, rand());
+		break;
+	case 0x13:
+		set_word(1, b + 1 > 0 ? rand() % (b + 1) : 0);
+		break;
+	case 0x14:
+		set_word(1, a * b);
+		break;
+	case 0x15:
+		set_word(1, a && b ? a / b : 0);
+		break;
+	case 0x19:
+		set_word(1, b);
+		set_word(3, a);
+		break;
+	case 0x1A:
+		call(code16(1), g_ev.pc + 3);
+		return 1;
+	default:
+		return 0;
+	}
+	g_ev.pc += g_length[op];
+	return 1;
+}
+
+/* 0x3C to 0x41: bits in arrays of words */
+static int op_bits(uint8_t op)
+{
+	int32_t v = word(3);
+
+	switch (op) {
+	case 0x3C:
+	case 0x3D:
+		if (v >> 5 < word(5)) {
+			int32_t w = word_at(1, v >> 5);
+			uint32_t bit = 1u << (v & 31);
+
+			set_word_at(1, v >> 5,
+				    op == 0x3C ? (int32_t)((uint32_t)w | bit) :
+						 (int32_t)((uint32_t)w & ~bit));
+		}
+		break;
+	case 0x3E:
+		if ((uint32_t)word_at(1, v >> 5) & 1u << (v & 31))
+			g_ev.pc += 7;
+		else
+			g_ev.pc = code16(5);
+		return 1;
+	case 0x3F: {
+		int32_t d = word(5);
+
+		set_word(1, v && d ? v % d : 0);
+		break;
+	}
+	case 0x40: {
+		int32_t first = word(1);
+		uint32_t mask = bits(first, v);
+
+		set_word(5, (int32_t)(~mask & (uint32_t)word(5)) |
+				    (int32_t)(mask &
+					      ((uint32_t)word(7) << first)));
+		break;
+	}
+	case 0x41: {
+		int32_t first = word(1);
+
+		set_word(7, (int32_t)((bits(first, v) & (uint32_t)word(5)) >>
+				      first));
+		break;
+	}
+	default:
+		return 0;
+	}
+	g_ev.pc += g_length[op];
+	return 1;
+}
+
+/* 0x9D 7: a call through a table of offsets, by a value */
+static void op_table_call(void)
+{
+	uint32_t table = code16(2), k = (uint32_t)word(4), at = table + 2 * k;
+
+	if (at + 1 < g_ev.code_size)
+		call(g_ev.code[at] | g_ev.code[at + 1] << 8, g_ev.pc + 6);
+	else
+		g_ev.pc += 6;
+}
+
+/*
+ * One opcode: 1 to go on, 0 when the script waits (for the player, the
+ * server, or the next frame)
+ */
+static int step(void)
+{
+	uint8_t op = code8(0);
+	int n;
+
+	if (op_value(op) || op_bits(op))
+		return 1;
+	switch (op) {
+	case 0x00:
+	case 0x21:
+		finish();
+		return 0;
+	case 0x1B:
+		if (!g_ev.ncalls) {
+			finish();
+			return 0;
+		}
+		g_ev.pc = g_ev.calls[--g_ev.ncalls];
+		return 1;
+	case 0x1D:
+		show_line(word(1), g_ev.npc);
+		break;
+	case 0x2B:
+		show_line(word(5), actor(code32(1)));
+		break;
+	case 0x48:
+		show_line(word(1), 0);
+		break;
+	case 0x49:
+		show_line(word(5), 0);
+		break;
+	case 0xB0:
+		show_line(word(10), code8(1) ? actor(code32(2)) : g_ev.npc);
+		break;
+	case 0x23:
+		if (g_ev.text_open)
+			return 0;
+		break;
+	case 0x24:
+		show_choices(word(1), word(3), (uint32_t)word(5));
+		break;
+	case 0x25:
+	case 0x7F:
+		if (g_ev.ask_open && !g_ev.picked)
+			return 0;
+		if (g_ev.ask_open) {
+			g_ev.ask_open = 0;
+			g_ev.state = EV_RUN;
+			if (g_ev.picked < 0) {
+				g_zone_w[0] = 254;
+				finish();
+				return 0;
+			}
+			g_zone_w[0] = g_ev.number[g_ev.picked - 1];
+		}
+		break;
+	case 0x26:
+	case 0x58:
+		g_ev.pc += 1;
+		return 0;
+	case 0x43:
+		if (code8(1) == 0) {
+			reply((uint32_t)g_zone_w[0], 1);
+			g_ev.waiting = 1;
+			g_ev.wait_frames = 0;
+		} else if (code8(1) == 1 && g_ev.waiting) {
+			return 0;
+		}
+		break;
+	case 0x44:
+		/* the entity is there: go on */
+		break;
+	case 0x9C:
+		set_word(1, 2);
+		break;
+	case 0x9D:
+		if (code8(1) == 7) {
+			op_table_call();
+			return 1;
+		}
+		break;
+	case 0xBE:
+		set_word(1, (int32_t)g_ev.npc);
+		break;
+	default:
+		break;
+	}
+	n = length();
+	if (!n) {
+		/* not an opcode: the script is not read right, so end it */
+		finish();
+		return 0;
+	}
+	g_ev.pc += n;
+	return 1;
+}
+
+/* the NPC's block, read from the file; 1 with its event found */
+static int find_event(uint32_t actor_id, uint16_t id)
+{
+	uint8_t head[8];
+	uint32_t events, at, any = 0xFFFFFFFF, found = 0xFFFFFFFF;
+	uint8_t *b = NULL;
+
+	for (uint32_t i = 0; i < g_blocks && !b; ++i) {
+		if (g_block_size[i] < 16 ||
+		    fseek(g_evt, g_block_at[i], SEEK_SET) ||
+		    fread(head, 4, 1, g_evt) != 1 || rd32(head) != actor_id)
+			continue;
+		b = malloc(g_block_size[i]);
+		if (!b || fseek(g_evt, g_block_at[i], SEEK_SET) ||
+		    fread(b, g_block_size[i], 1, g_evt) != 1) {
+			free(b);
+			return 0;
+		}
+		at = g_block_size[i];
+		events = rd32(b + 4);
+		if (8 + 4 * events + 4 > at)
+			break;
+		for (uint32_t k = 0; k < events; ++k) {
+			uint16_t e = b[8 + 2 * events + 2 * k] |
+				     b[9 + 2 * events + 2 * k] << 8;
+
+			if (e == id && found == 0xFFFFFFFF)
+				found = k;
+			if (e == ANY_EVENT && any == 0xFFFFFFFF)
+				any = k;
+		}
+		if (found == 0xFFFFFFFF)
+			found = any;
+		g_ev.nconst = rd32(b + 8 + 4 * events);
+		g_ev.consts = b + 12 + 4 * events;
+		if (found == 0xFFFFFFFF ||
+		    12 + 4 * events + 4 * g_ev.nconst + 4 > at)
+			break;
+		g_ev.code_size = rd32(b + 12 + 4 * events + 4 * g_ev.nconst);
+		g_ev.code = b + 16 + 4 * events + 4 * g_ev.nconst;
+		if (16 + 4 * events + 4 * g_ev.nconst + g_ev.code_size > at)
+			break;
+		g_ev.pc = b[8 + 2 * found] | b[9 + 2 * found] << 8;
+		g_ev.block = b;
+		return 1;
+	}
+	free(b);
+	return 0;
+}
+
+int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8])
+{
+	free(g_ev.block);
+	memset(&g_ev, 0, sizeof(g_ev));
+	if (!g_evt)
+		return 0;
+	g_ev.npc = npc;
+	g_ev.index = index;
+	g_ev.id = id;
+	if (!find_event(npc == g_me.id ? ZONE_ACTOR : npc, id) &&
+	    !find_event(npc, id))
+		return 0;
+	g_zone_w[0] = g_zone_w[1] = 0;
+	for (int i = 0; i < 8; ++i)
+		g_zone_w[2 + i] = num[i];
+	g_ev.state = EV_RUN;
+	return 1;
+}
+
+int ev_run(void)
+{
+	if (g_ev.state == EV_OFF)
+		return EV_OFF;
+	if (g_ev.waiting && ++g_ev.wait_frames > SERVER_FRAMES)
+		g_ev.waiting = 0;
+	for (int i = 0; i < OPS_A_FRAME && g_ev.state != EV_OFF; ++i)
+		if (!step())
+			break;
+	return g_ev.state;
+}
+
+int ev_state(void)
+{
+	return g_ev.state;
+}
+
+void ev_numbers(const int32_t num[8])
+{
+	for (int i = 0; i < 8; ++i)
+		g_zone_w[2 + i] = num[i];
+}
+
+void ev_answered(void)
+{
+	g_ev.waiting = 0;
+}
+
+const char *ev_text(void)
+{
+	return g_ev.text;
+}
+
+uint32_t ev_speaker(void)
+{
+	return g_ev.speaker;
+}
+
+const char *ev_choice(const char **list, int *n, int *at)
+{
+	*list = g_ev.choices;
+	*n = g_ev.nchoices;
+	*at = g_ev.at;
+	return g_ev.text;
+}
+
+void ev_next(void)
+{
+	if (g_ev.state != EV_TEXT)
+		return;
+	g_ev.text_open = 0;
+	g_ev.state = EV_RUN;
+}
+
+void ev_pick(int k)
+{
+	if (g_ev.state != EV_ASK)
+		return;
+	g_ev.picked = k < 0 || k >= g_ev.nchoices ? -1 : k + 1;
+	g_ev.state = EV_RUN;
+}
+
+int ev_reply(uint32_t *option, int *update)
+{
+	if (!g_nreplies)
+		return 0;
+	*option = g_reply[0].option;
+	*update = g_reply[0].update;
+	memmove(g_reply, g_reply + 1, sizeof(g_reply[0]) * --g_nreplies);
+	return 1;
+}
+
+static const int32_t *g_line_num;
+
+static long line_number(int k)
+{
+	return k < 4 && g_line_num ? g_line_num[k] : 0;
+}
+
+void ev_line(int message, const int32_t num[4], char *out, int size)
+{
+	uint8_t raw[TEXT];
+	int n = read_line(message, raw, sizeof(raw));
+
+	out[0] = 0;
+	g_line_num = num;
+	if (n > 0)
+		decode(raw, n, line_number, out, size);
+	g_line_num = NULL;
+}

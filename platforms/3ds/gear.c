@@ -60,6 +60,7 @@ struct piece {
 	const struct gear_batch *batch;
 	const u8 *geo;
 	struct piece *next;
+	u32 drawn; /* the frame it was last drawn in */
 	/* the textures, shared (a gear file has three, a model up to 22) */
 	u16 tex[PIECE_TEXTURES]; /* each one's place in g_tex, plus one */
 };
@@ -324,10 +325,15 @@ static u16 texture(const struct gear_tex *t, const u8 *data)
 	u32 room;
 	bool ok;
 
-	for (u32 i = 0; i < g_ntex; ++i)
-		if (g_tex[i].hash == t->hash)
+	u32 at = g_ntex;
+
+	for (u32 i = 0; i < g_ntex; ++i) {
+		if (g_tex[i].tex && g_tex[i].hash == t->hash)
 			return (u16)(i + 1);
-	if (g_ntex == ARRAY_SIZE(g_tex))
+		if (!g_tex[i].tex && at == g_ntex)
+			at = i;
+	}
+	if (at == ARRAY_SIZE(g_tex))
 		return 0;
 	tex = calloc(1, sizeof(*tex));
 	ok = t->levels > 1 ? C3D_TexInitMipmap(tex, t->width, t->height, fmt) :
@@ -343,9 +349,11 @@ static u16 texture(const struct gear_tex *t, const u8 *data)
 	if (t->levels > 1)
 		C3D_TexSetFilterMipmap(tex, GPU_LINEAR);
 	C3D_TexSetWrap(tex, GPU_REPEAT, GPU_REPEAT);
-	g_tex[g_ntex].hash = t->hash;
-	g_tex[g_ntex++].tex = tex;
-	return (u16)g_ntex;
+	g_tex[at].hash = t->hash;
+	g_tex[at].tex = tex;
+	if (at == g_ntex)
+		++g_ntex;
+	return (u16)(at + 1);
 }
 
 /* a piece's parts, from its "XG3P0001" in linear memory */
@@ -658,7 +666,153 @@ static struct kind *free_kind(void)
 	return NULL;
 }
 
-static struct kind *make_kind(int race, const u16 look[SLOTS])
+/*
+ * The linear memory a new kind of character leaves free; the zone's
+ * cells stream in what is left, and would be dropped where they show
+ * (zone_main.c's make_room). Past it, what no one shows is freed, then
+ * the characters farther from g_focus than the new one are let go.
+ */
+#define KIND_FLOOR (10u << 20)
+/* frames the GPU may still be drawing a piece in after it is let go */
+#define GPU_FRAMES 3
+/* so two as near as each other do not take each other's place */
+#define NEARER 2.0f
+
+static float g_focus[3];
+static int g_swept = 1; /* nothing let go since the last sweep */
+
+static int kind_in_use(const struct kind *k)
+{
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].kind == k)
+			return 1;
+	return 0;
+}
+
+static int piece_in_use(const struct piece *p)
+{
+	for (int i = 0; i < KINDS; ++i)
+		for (int s = 0; g_kind[i].used && s < SLOTS; ++s)
+			if (g_kind[i].piece[s] == p)
+				return 1;
+	return 0;
+}
+
+/* 1 to keep p, which no kind uses: the GPU may draw it yet */
+static int still_drawn(const struct piece *p, int *left)
+{
+	if (p->drawn + GPU_FRAMES <= g_tick)
+		return 0;
+	*left = 1;
+	return 1;
+}
+
+static int tex_in_use(u16 t)
+{
+	for (const struct piece *p = g_pieces; p; p = p->next)
+		for (u32 i = 0; i < p->ntex && i < PIECE_TEXTURES; ++i)
+			if (p->tex[i] == t)
+				return 1;
+	for (const struct model *m = g_models; m; m = m->next)
+		for (u32 i = 0; i < m->piece.ntex && i < PIECE_TEXTURES; ++i)
+			if (m->piece.tex[i] == t)
+				return 1;
+	return 0;
+}
+
+/* the kinds no character shows, and what only they used, freed */
+static void sweep(void)
+{
+	int left = 0;
+
+	if (g_swept)
+		return;
+	for (int i = 0; i < KINDS; ++i) {
+		struct kind *k = &g_kind[i];
+
+		if (!k->used || kind_in_use(k))
+			continue;
+		for (int m = 0; m < GEAR_MOTIONS; ++m)
+			free(k->frames[m]);
+		memset(k, 0, sizeof(*k));
+	}
+	for (struct piece **at = &g_pieces; *at;) {
+		struct piece *p = *at;
+
+		if (piece_in_use(p) || still_drawn(p, &left)) {
+			at = &p->next;
+			continue;
+		}
+		*at = p->next;
+		linearFree(p->blob);
+		free(p);
+	}
+	for (struct model **at = &g_models; *at;) {
+		struct model *m = *at;
+
+		if (piece_in_use(&m->piece) || still_drawn(&m->piece, &left)) {
+			at = &m->next;
+			continue;
+		}
+		*at = m->next;
+		free_layers(&m->race);
+		linearFree(m->blob);
+		free(m->race_blob);
+		free(m);
+	}
+	for (u32 i = 0; i < g_ntex; ++i)
+		if (g_tex[i].tex && !tex_in_use((u16)(i + 1))) {
+			C3D_TexDelete(g_tex[i].tex);
+			free(g_tex[i].tex);
+			g_tex[i].tex = NULL;
+		}
+	/* pieces the GPU had then: swept again later */
+	g_swept = !left;
+}
+
+static float far_from_focus(const float *at)
+{
+	float dx = at[0] - g_focus[0], dz = at[2] - g_focus[2];
+
+	return dx * dx + dz * dz;
+}
+
+/* room for a new kind, for a character standing where at says, or 0 */
+static int room_for_kind(const float *at)
+{
+	float d = far_from_focus(at);
+
+	sweep();
+	while (linearSpaceFree() < KIND_FLOOR) {
+		struct gchar *far = NULL;
+		float most = (sqrtf(d) + NEARER) * (sqrtf(d) + NEARER);
+
+		for (int i = 0; i < CHARS; ++i) {
+			float e;
+
+			if (!g_char[i].used)
+				continue;
+			e = far_from_focus(g_char[i].root + 12);
+			if (e > most) {
+				most = e;
+				far = &g_char[i];
+			}
+		}
+		if (!far)
+			return 0;
+		far->used = 0;
+		g_swept = 0;
+		sweep();
+	}
+	return 1;
+}
+
+void gear_focus(const float at[3])
+{
+	memcpy(g_focus, at, sizeof(g_focus));
+}
+
+static struct kind *make_kind(int race, const u16 look[SLOTS], const float *at)
 {
 	struct kind *k = NULL;
 	struct race *r;
@@ -669,7 +823,7 @@ static struct kind *make_kind(int race, const u16 look[SLOTS])
 		if (g_kind[i].used && g_kind[i].race == race &&
 		    !memcmp(g_kind[i].look, look, sizeof(g_kind[i].look)))
 			return &g_kind[i];
-	if (race < 1 || race > RACES || !load_race(race))
+	if (!room_for_kind(at) || race < 1 || race > RACES || !load_race(race))
 		return NULL;
 	k = free_kind();
 	if (!k)
@@ -728,7 +882,7 @@ static struct kind *make_kind(int race, const u16 look[SLOTS])
  * A model's kind. Its motions keep every element, the scaled ones too: a
  * monster's are its own, where a player's belong to its weapons.
  */
-static struct kind *model_kind(int model)
+static struct kind *model_kind(int model, const float *at)
 {
 	struct model *m;
 	struct kind *k;
@@ -736,6 +890,8 @@ static struct kind *model_kind(int model)
 	for (int i = 0; i < KINDS; ++i)
 		if (g_kind[i].used && g_kind[i].model == model)
 			return &g_kind[i];
+	if (!room_for_kind(at))
+		return NULL;
 	m = load_model((u32)model);
 	k = m ? free_kind() : NULL;
 	if (!k)
@@ -886,7 +1042,7 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 		return 0;
 	k = c->kind;
 	if (!k || k->race != race || memcmp(k->look, look, sizeof(k->look)))
-		k = make_kind(race, look);
+		k = make_kind(race, look, at);
 	return place(c, k, at, yaw, motion, rate);
 }
 
@@ -900,8 +1056,29 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 		return 0;
 	k = c->kind;
 	if (!k || k->model != model)
-		k = model_kind(model);
+		k = model_kind(model, at);
 	return place(c, k, at, yaw, motion, rate);
+}
+
+float gear_top(u32 id)
+{
+	float top = 0.0f;
+
+	for (int i = 0; i < CHARS; ++i) {
+		const struct gchar *c = &g_char[i];
+
+		if (!c->used || c->id != id || !c->kind || !c->rows ||
+		    !c->posed)
+			continue;
+		for (u32 k = 0; k < c->kind->r->nbones; ++k) {
+			float h = c->rows[3 * k + 1].w - c->root[13];
+
+			if (fabsf(h) > fabsf(top))
+				top = h;
+		}
+		break;
+	}
+	return top;
 }
 
 int gear_play(u32 id, int motion)
@@ -951,8 +1128,10 @@ void gear_clear(void)
 		free(p);
 	}
 	for (u32 i = 0; i < g_ntex; ++i) {
-		C3D_TexDelete(g_tex[i].tex);
+		if (g_tex[i].tex)
+			C3D_TexDelete(g_tex[i].tex);
 		free(g_tex[i].tex);
+		g_tex[i].tex = NULL;
 	}
 	g_ntex = 0;
 }
@@ -960,8 +1139,10 @@ void gear_clear(void)
 void gear_remove(u32 id)
 {
 	for (int i = 0; i < CHARS; ++i)
-		if (g_char[i].used && g_char[i].id == id)
+		if (g_char[i].used && g_char[i].id == id) {
 			g_char[i].used = 0;
+			g_swept = 0;
+		}
 }
 
 void gear_counts(u32 *characters, u32 *kinds)
@@ -1163,11 +1344,13 @@ static void bind_group(const struct gchar *c, const struct piece *p,
 	BufInfo_Add(buf, p->geo + b->voff, VERTEX, 4, 0x3210);
 }
 
-static void draw_piece(const struct gchar *c, const struct piece *p,
-		       int version, u32 *draws, u32 *tris)
+static void draw_piece(const struct gchar *c, struct piece *p, int version,
+		       u32 *draws, u32 *tris)
 {
 	const struct gear_batch *b = p->batch, *leader = NULL;
 	int bound = 0;
+
+	p->drawn = g_tick;
 
 	for (int v = 0; v < version; ++v)
 		b += p->count[v];

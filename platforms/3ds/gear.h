@@ -57,8 +57,18 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
  * Plays a motion once over the one gear_set gives (an attack, a hit,
  * dying), then goes back to it; 0 when the character has no such motion
  */
+/*
+ * How far its highest bone is above (or, upside down, below) its feet,
+ * as last posed: 0 when it is not posed
+ */
+float gear_top(u32 id);
 int gear_play(u32 id, int motion);
 void gear_remove(u32 id);
+/*
+ * Where we are: short of memory, the characters farthest from it are
+ * let go first, for nearer ones.
+ */
+void gear_focus(const float at[3]);
 /*
  * Every character, and every piece, model and texture they were made of,
  * freed: at a zone change, once the GPU is done with them

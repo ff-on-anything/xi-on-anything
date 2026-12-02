@@ -181,6 +181,29 @@ struct xi_event {
 	int32_t num[8];
 };
 
+/*
+ * A line an NPC says (0x036, or 0x02A with numbers): an entry of the
+ * zone's dialogue file. Its speaker's name goes first unless named is 0.
+ */
+struct xi_talk {
+	uint32_t npc;
+	uint16_t index, message;
+	uint8_t named;
+	int32_t num[4];
+};
+
+#define XI_TALKS 8
+
+/* a party member (0x0DD), trusts as well */
+struct xi_member {
+	uint32_t id;
+	uint16_t index, zone;
+	uint8_t hpp, mpp;
+	char name[17];
+};
+
+#define XI_MEMBERS 18
+
 struct xi_zone {
 	const struct xi_login *login;
 	const struct xi_huffman *huffman;
@@ -237,6 +260,18 @@ struct xi_zone {
 	/* the last event, and the events begun in all */
 	struct xi_event event;
 	uint32_t events;
+	/*
+	 * the event's new numbers (0x05C), and the times they came; the
+	 * times the server took an update of ours (0x052)
+	 */
+	int32_t event_num[8];
+	uint32_t event_nums, event_answers;
+	/* the last NPC lines, line i (from 0) at i % XI_TALKS, of ntalks */
+	struct xi_talk talk[XI_TALKS];
+	uint32_t ntalks;
+	/* the party as the server last sent each member, in that order */
+	struct xi_member member[XI_MEMBERS];
+	int nmembers;
 	/* the times the server put us somewhere in the zone (0x065) */
 	uint32_t moved;
 	struct xi_entity entity[XI_ENTITIES];

@@ -472,6 +472,80 @@ static void read_event(struct xi_zone *z, const uint8_t *m, size_t n,
 	++z->events;
 }
 
+/* the event's numbers again (0x05C), after an update of ours */
+static void read_event_numbers(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 36)
+		return;
+	for (int i = 0; i < 8; ++i)
+		z->event_num[i] = (int32_t)rd32(m + 4 + 4 * i);
+	++z->event_nums;
+}
+
+/* an NPC's line: 0x036 (id, index, message) or 0x02A (four numbers first) */
+static void read_talk(struct xi_zone *z, const uint8_t *m, size_t n,
+		      int numbers)
+{
+	struct xi_talk *t = &z->talk[z->ntalks % XI_TALKS];
+	size_t at = numbers ? 24 : 8;
+	uint16_t message;
+
+	if (n < at + 4)
+		return;
+	memset(t, 0, sizeof(*t));
+	t->npc = rd32(m + 4);
+	for (int i = 0; numbers && i < 4; ++i)
+		t->num[i] = (int32_t)rd32(m + 8 + 4 * i);
+	t->index = rd16(m + at);
+	message = rd16(m + at + 2);
+	/* the top bit: without the speaker's name */
+	t->message = message & 0x7FFF;
+	t->named = !(message & 0x8000);
+	++z->ntalks;
+}
+
+/*
+ * Our own status (0x037, GP_SERV_SERVERSTATUS): our id after 32 bytes
+ * of status icons, our HP percent in the flags after it, then
+ * server_status: 3 when we are dead, 0 again when we get up
+ */
+static void read_own_status(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 49 || rd32(m + 36) != z->login->character)
+		return;
+	z->hpp = m[42];
+	z->status = m[48];
+	if (z->self_index < XI_ENTITIES) {
+		z->entity[z->self_index].status = m[48];
+		z->entity[z->self_index].hpp = m[42];
+	}
+}
+
+/* a party member (0x0DD): kept by id, a new one at the end */
+static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	struct xi_member *p = NULL;
+	uint32_t id;
+
+	if (n < 56)
+		return;
+	id = rd32(m + 4);
+	for (int i = 0; i < z->nmembers && !p; ++i)
+		if (z->member[i].id == id)
+			p = &z->member[i];
+	if (!p && z->nmembers == XI_MEMBERS)
+		return;
+	if (!p)
+		p = &z->member[z->nmembers++];
+	p->id = id;
+	p->index = rd16(m + 24);
+	p->hpp = m[29];
+	p->mpp = m[30];
+	p->zone = rd16(m + 32);
+	memcpy(p->name, m + 40, 16);
+	p->name[16] = 0;
+}
+
 /* an item in a bag (0x01F: count, item, bag, slot; 0x020 has more) */
 static void read_item(struct xi_zone *z, const uint8_t *m, size_t n, int attr)
 {
@@ -651,6 +725,16 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_action(z, body + o, size);
 		else if (type == 0x032 || type == 0x034)
 			read_event(z, body + o, size, type == 0x034);
+		else if (type == 0x05C)
+			read_event_numbers(z, body + o, size);
+		else if (type == 0x052)
+			++z->event_answers;
+		else if (type == 0x037)
+			read_own_status(z, body + o, size);
+		else if (type == 0x0DD)
+			read_member(z, body + o, size);
+		else if (type == 0x036 || type == 0x02A)
+			read_talk(z, body + o, size, type == 0x02A);
 		else if (type == 0x065)
 			read_place(z, body + o, size);
 		else if (type == 0x01F || type == 0x020)
