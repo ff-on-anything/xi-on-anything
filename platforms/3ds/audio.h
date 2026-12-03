@@ -15,8 +15,9 @@ void audio_music(int number);
 
 /*
  * Plays sound effect number (dir/se/<number>.spw) once, beside the music
- * and the other effects playing. 0 when it plays, else why not: the
- * AUDIO_ values.
+ * and the other effects playing. It is read and decoded on a thread of
+ * its own, so the caller never waits on the card: 0 when it is asked
+ * for, else why not: the AUDIO_ values.
  */
 int audio_effect(int number);
 

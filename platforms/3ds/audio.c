@@ -28,6 +28,10 @@ static Thread g_thread;
 static int g_quit;
 static LightLock g_lock;
 static int g_wanted, g_playing;
+/* the effects' loader (audio_effect) and what wakes it */
+static Thread g_loader;
+static LightEvent g_ask_event;
+static void load(void *arg);
 
 static ndspWaveBuf g_wave[BUFFERS];
 static s16 *g_pcm;
@@ -175,6 +179,8 @@ static void run(void *arg)
 
 int audio_open(const char *dir)
 {
+	s32 prio = 0x30;
+
 	if (g_open)
 		return 1;
 	if (R_FAILED(ndspInit()))
@@ -196,6 +202,9 @@ int audio_open(const char *dir)
 		ndspExit();
 		return 0;
 	}
+	LightEvent_Init(&g_ask_event, RESET_ONESHOT);
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	g_loader = threadCreate(load, NULL, 16 * 1024, prio + 1, -2, false);
 	g_open = 1;
 	return 1;
 }
@@ -234,6 +243,16 @@ static struct effect {
 static ndspWaveBuf g_effect_wave[EFFECT_CHANNELS];
 static u32 g_effect_tick;
 static int g_next_channel;
+
+/*
+ * The effects asked for, waiting for the loader: a hit asks for several
+ * at once, and reading one from the card takes long enough to be seen
+ * if the game's thread did it. The loader runs below the game's
+ * priority on its core, in the time the game waits for the screen.
+ */
+#define ASKED 16
+static int g_asked[ASKED];
+static u32 g_asked_in, g_asked_out;
 
 static int decode_effect(struct effect *e, const u8 *d, size_t size)
 {
@@ -355,19 +374,37 @@ void audio_volume(float music, float effects)
 		ndspChnSetMix(CHANNEL, mix);
 }
 
+static void play_effect(int number);
+
 int audio_effect(int number)
+{
+	if (!g_open)
+		return AUDIO_OFF;
+	if (g_effect_volume <= 0.0f)
+		return 0;
+	if (!g_loader) {
+		play_effect(number);
+		return 0;
+	}
+	LightLock_Lock(&g_lock);
+	/* a full queue drops this one: the hit's other sounds still play */
+	if (g_asked_in - g_asked_out < ASKED)
+		g_asked[g_asked_in++ % ASKED] = number;
+	LightLock_Unlock(&g_lock);
+	LightEvent_Signal(&g_ask_event);
+	return 0;
+}
+
+/* the loader's: an effect read, decoded and played */
+static void play_effect(int number)
 {
 	struct effect *e;
 	int c, why = 0;
 	float mix[12] = { g_effect_volume, g_effect_volume };
 
-	if (!g_open)
-		return AUDIO_OFF;
-	if (g_effect_volume <= 0.0f)
-		return 0;
 	e = effect_of(number, &why);
 	if (!e)
-		return why;
+		return;
 	c = g_next_channel;
 	g_next_channel = (g_next_channel + 1) % EFFECT_CHANNELS;
 	ndspChnWaveBufClear(FIRST_EFFECT + c);
@@ -382,7 +419,25 @@ int audio_effect(int number)
 	g_effect_wave[c].data_vaddr = e->pcm;
 	g_effect_wave[c].nsamples = e->frames;
 	ndspChnWaveBufAdd(FIRST_EFFECT + c, &g_effect_wave[c]);
-	return 0;
+}
+
+static void load(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&g_quit, __ATOMIC_ACQUIRE)) {
+		int number = 0, have;
+
+		LightEvent_Wait(&g_ask_event);
+		do {
+			LightLock_Lock(&g_lock);
+			have = g_asked_out != g_asked_in;
+			if (have)
+				number = g_asked[g_asked_out++ % ASKED];
+			LightLock_Unlock(&g_lock);
+			if (have)
+				play_effect(number);
+		} while (have);
+	}
 }
 
 void audio_close(void)
@@ -392,6 +447,12 @@ void audio_close(void)
 	__atomic_store_n(&g_quit, 1, __ATOMIC_RELEASE);
 	threadJoin(g_thread, U64_MAX);
 	threadFree(g_thread);
+	if (g_loader) {
+		LightEvent_Signal(&g_ask_event);
+		threadJoin(g_loader, U64_MAX);
+		threadFree(g_loader);
+		g_loader = NULL;
+	}
 	stop_file();
 	ndspExit();
 	linearFree(g_pcm);
