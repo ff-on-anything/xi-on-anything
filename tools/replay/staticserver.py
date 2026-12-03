@@ -103,14 +103,16 @@ DEFAULT_CHAR = {
     # synthesis change it (a synthesis makes one of its first ingredient)
     'items': [],
     # other players beside the character, to see them drawn: each
-    # {"name", "race", "face", "dx", "dz"} in the character's gear
+    # {"name", "race", "face", "dx", "dz"} in the character's gear, and
+    # "party": {"hp", "mp", "tp", "hpp", "mpp"} for one in the party
     'others': [],
     # NPCs of one model beside the character: each {"model", "name",
     # "dx", "dz", "monster"}; a monster is one to fight and cast at
     'npcs': [],
     # spells the character casts by itself at the first monster of npcs,
     # one each "every" seconds, round and round: {"spells": [[spell,
-    # animation], ...], "every": 10}
+    # animation], ...], "every": 10}. An entry of four is a weapon skill
+    # or job ability: [category (3 or 6), its number, animation, message]
     'autocast': {},
     # the character engaged with the first monster of npcs, a melee
     # round each "every" seconds while it is not casting, round the
@@ -907,8 +909,15 @@ class ZoneSession:
         target = 0x01000000 | (0x300 + monsters[0])
 
         def loop(k=0):
-            spell, anim = auto['spells'][k % len(auto['spells'])]
-            self.cast(spell, anim, target)
+            entry = auto['spells'][k % len(auto['spells'])]
+            if len(entry) == 4:
+                category, number, anim, message = entry
+                me = self.srv.char['char_id']
+                self.queue.append(action_packet(
+                    me, category, number, target if category == 3 else me,
+                    anim, message, 50 if category == 3 else 0))
+            else:
+                self.cast(entry[0], entry[1], target)
             timer = threading.Timer(auto.get('every', 10), loop, (k + 1,))
             timer.daemon = True
             timer.start()
@@ -1171,7 +1180,21 @@ class ZoneSession:
             struct.pack_into('<9H', b, 0x44, *looks)
             b[0x56:0x66] = cstr(o.get('name', f'Other{k}'), 16)
             out.append(sub(0x00D, b))
+            if o.get('party'):
+                out.append(self.party_line(k, o))
         return out
+
+    def party_line(self, k, o):
+        """0x0DD: other player k in the party, its HP, MP and TP."""
+        p = o['party']
+        b = bytearray(0x3C)
+        struct.pack_into('<4I', b, 0, 0x00100001 + k, p.get('hp', 1000),
+                         p.get('mp', 500), p.get('tp', 0))
+        struct.pack_into('<H', b, 0x14, TARGID + 1 + k)
+        b[0x19], b[0x1A] = p.get('hpp', 100), p.get('mpp', 100)
+        struct.pack_into('<H', b, 0x1C, self.zone)
+        b[0x24:0x34] = cstr(o.get('name', f'Other{k}'), 16)
+        return sub(0x0DD, b)
 
     def char_sync(self):
         """0x067 kind 2: the character's own entry"""

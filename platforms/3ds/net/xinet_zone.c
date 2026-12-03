@@ -555,6 +555,9 @@ static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 	if (!p)
 		p = &z->member[z->nmembers++];
 	p->id = id;
+	p->hp = rd32(m + 8);
+	p->mp = rd32(m + 12);
+	p->tp = rd32(m + 16);
 	p->index = rd16(m + 24);
 	p->hpp = m[29];
 	p->mpp = m[30];
@@ -1024,7 +1027,7 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 	return 1;
 }
 
-void xi_zone_say(struct xi_zone *z, const char *text)
+void xi_zone_say(struct xi_zone *z, int kind, const char *text)
 {
 	uint8_t m[128];
 	size_t n = strlen(text), size;
@@ -1032,10 +1035,11 @@ void xi_zone_say(struct xi_zone *z, const char *text)
 	(void)z;
 	if (n > sizeof(m) - 8)
 		n = sizeof(m) - 8;
-	/* the kind (0, say) at +4, then the text and its zero */
+	/* the kind at +4, then the text and its zero */
 	size = (6 + n + 1 + 3) & ~(size_t)3;
 	memset(m, 0, sizeof(m));
 	message(m, 0x0B5, size, 0);
+	m[4] = (uint8_t)kind;
 	memcpy(m + 6, text, n);
 	queue(m, size);
 }

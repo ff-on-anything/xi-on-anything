@@ -1,7 +1,7 @@
 """Spell effects recorded from the PC client, for the 3DS client.
 
   py -3.12 tools/fxrec3ds.py <recordings> --out <folder> [--show N]
-  py -3.12 tools/fxrec3ds.py <recordings> --out <folder> --sounds <dir>
+  py -3.12 tools/fxrec3ds.py <recordings> --out <folder> --sounds <dirs>
   py -3.12 tools/fxrec3ds.py <recordings> --out <folder> --models
 
 The PC client records with FFXI_FXREC (runtime/portable/winapi/d3d8.c):
@@ -24,7 +24,11 @@ frames before the cast did not draw.
 
 Each recording is played FPS frames a second on the 3DS: its frames
 are taken FPS a second of the time recorded, from the first that draws
-to the last. The part before the cast ends (meta.json's before + cast
+to the last. One bigger than BUDGET keeps every other frame, at half
+the rate, until it fits or plays MIN_FPS a second: the 3DS reads a
+recording whole into a heap of a few megabytes.
+
+The part before the cast ends (meta.json's before + cast
 seconds in) is the casting's, shown on the caster; the rest is shown
 on the target. Positions are made relative to where the target stood
 (meta.json's pos), in FFXI's axes, as the 3DS world's. A recording
@@ -76,6 +80,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 FPS = 20
+BUDGET, MIN_FPS = 1536 * 1024, 5
 AFTER = 7.0  # seconds recorded after the cast ends (record_spells)
 SOUND_TWICE = 100  # ms: the same sound again this soon is the same one
 D3DBLEND_ONE = 2
@@ -85,6 +90,10 @@ ATEST, ADDED, BLENDED, ALPHA_4X = 1, 2, 4, 8
 # LINE_STEPS) in bits 8 to 15; ends this near snap to the caster or target
 ON_LINE, LINE_STEPS, LINE_SNAP = 16, 20, 0.1
 MELEE_SNAP = 0.35
+# a draw farther than this from the caster and the target is not placed in
+# the world: a character drawn again in a space of its own (a job
+# ability's glow), left out
+FAR = 20.0
 # a sprite the PC turned to its camera, which looked along the line: its
 # face across the line (FACING_ALONG of it, in its plane's normal)
 FACES_CAMERA, FACING_ALONG = 32, 0.85
@@ -249,6 +258,17 @@ def upright(corners):
     return out
 
 
+def far_off(corners, places):
+    """Whether a draw's middle is farther than FAR from every place, or
+    is nowhere (a corner not a number)."""
+    n = len(corners)
+    mid = [sum(c[0][k] for c in corners) / n for k in range(3)]
+    if not all(math.isfinite(v) for v in mid):
+        return True
+    return all(sum((mid[k] - p[k]) ** 2 for k in range(3)) > FAR * FAR
+               for p in places)
+
+
 def line_place(corners, origin, line):
     """Where a draw's middle is along the line: 0 the caster, 1 the
     target."""
@@ -309,6 +329,8 @@ def convert(folder, model=False, melee=False):
             a = math.atan2(dz, dx)
             line = (dx, dy, dz, dx * dx + dy * dy + dz * dz,
                     math.cos(a), math.sin(a))
+    places = [(ox, oy, oz)] + ([meta['target_pos'][:3]]
+                               if meta.get('target_pos') else [])
     textures, tex_index, out = [], {}, []
     # a melee hit's parts, by texture: where their middle is, over all
     parts = {}
@@ -326,6 +348,8 @@ def convert(folder, model=False, melee=False):
             part = len(out)
         groups = {}
         for d in frames[k][1]:
+            if far_off(d['corners'], places):
+                continue
             tex = d['tex']
             if tex and tex not in tex_index:
                 path = os.path.join(folder, f'tex_{tex:08x}.bin')
@@ -366,11 +390,23 @@ def convert(folder, model=False, melee=False):
 
 
 def write(path, textures, frames, part):
+    """The recording at path, its rate halved while it is over BUDGET."""
+    fps = FPS
+    body = pack_rfx(textures, frames, part, fps)
+    while len(body) > BUDGET and fps // 2 >= MIN_FPS:
+        frames, part, fps = frames[::2], part // 2, fps // 2
+        body = pack_rfx(textures, frames, part, fps)
+    with open(path, 'wb') as f:
+        f.write(body)
+    return fps
+
+
+def pack_rfx(textures, frames, part, fps):
     body = bytearray(b'XR3F0001' + struct.pack('<I', len(textures)))
     for fmt, w, h, data in textures:
         f, tw, th, levels, texels = zone3ds.convert_texture(fmt, w, h, data)
         body += struct.pack('<5I', f, tw, th, levels, len(texels)) + texels
-    body += struct.pack('<3I', FPS, len(frames), part)
+    body += struct.pack('<3I', fps, len(frames), part)
     for groups in frames:
         batches = []
         for (tex, flags), tris in groups.items():
@@ -389,8 +425,7 @@ def write(path, textures, frames, part):
                                 flags, len(b.verts), len(ib) // 2, *org,
                                 scale, *uvs, *uvo)
             body += vb + ib + bytes(-len(ib) % 4)
-    with open(path, 'wb') as f:
-        f.write(body)
+    return body
 
 
 def read_sounds(folder):
@@ -417,10 +452,12 @@ def read_sounds(folder):
     return [(ms - lands, se) for ms, se in sounds if ms >= lands]
 
 
-def write_sounds(recordings, path):
-    """Every recording's sounds in one table; how many animations have some."""
+def write_sounds(folders, path):
+    """Every recording's sounds in one table, from folders of recordings;
+    how many animations have some."""
     table = []
-    for folder in sorted(glob.glob(os.path.join(recordings, '*'))):
+    for folder in sorted(f for recordings in folders
+                         for f in glob.glob(os.path.join(recordings, '*'))):
         name = os.path.basename(folder)
         if not name.isdigit():
             continue
@@ -442,7 +479,8 @@ def main():
         description=__doc__.split('\n', maxsplit=1)[0])
     ap.add_argument('recordings')
     ap.add_argument('--out')
-    ap.add_argument('--sounds', help='recordings with se.txt, for sounds.bin')
+    ap.add_argument('--sounds', nargs='+',
+                    help='folders of recordings with se.txt, for sounds.bin')
     ap.add_argument('--show', type=int, help='describe one spell')
     ap.add_argument('--melee', action='store_true',
                     help='melee hits (record_hits): parts on the target '

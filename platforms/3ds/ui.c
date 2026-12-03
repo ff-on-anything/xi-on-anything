@@ -224,6 +224,12 @@ void ui_texture(const char *name, C3D_Tex *tex, u32 width, u32 height)
 void ui_image(float x0, float y0, float x1, float y1, const char *name,
 	      float u0, float v0, float u1, float v1)
 {
+	ui_image_tint(x0, y0, x1, y1, name, u0, v0, u1, v1, UI_WHITE);
+}
+
+void ui_image_tint(float x0, float y0, float x1, float y1, const char *name,
+		   float u0, float v0, float u1, float v1, u32 rgba)
+{
 	UiQuad *q;
 
 	if (g_cur->n == g_cur->max)
@@ -240,7 +246,7 @@ void ui_image(float x0, float y0, float x1, float y1, const char *name,
 	q->v1 = v1;
 	q->image = name;
 	for (int v = 0; v < 4; ++v)
-		colour(q->color[v], UI_WHITE);
+		colour(q->color[v], rgba);
 	q->blend = UI_BLEND_ALPHA;
 }
 
@@ -302,6 +308,46 @@ float ui_print_width(const char *s)
 float ui_char_width(char c)
 {
 	return c >= ' ' && c <= '~' ? g_font.advance[c - ' '] : 0.0f;
+}
+
+float ui_print_small(float x, float y, const char *s, u32 rgba)
+{
+	float from = x;
+	u8 c[4];
+
+	colour(c, rgba);
+	for (; *s; ++s) {
+		const UiGlyph *g = ui_menu_glyph(*s);
+		UiQuad *q;
+
+		if (!g) {
+			x += 4;
+			continue;
+		}
+		if (g_cur->n < g_cur->max) {
+			q = &g_cur->quad[g_cur->n++];
+			memset(q, 0, sizeof(*q));
+			q->x0 = x;
+			q->y0 = y + g->v - g->top;
+			q->x1 = x + g->w;
+			q->y1 = q->y0 + g->h;
+			q->u0 = g->u;
+			q->v0 = g->v;
+			q->u1 = g->u + g->w;
+			q->v1 = g->v + g->h;
+			for (int v = 0; v < 4; ++v)
+				memcpy(q->color[v], c, 4);
+			q->image = "font";
+			q->blend = UI_BLEND_ALPHA;
+		}
+		x += g->w - 1;
+	}
+	return x - from;
+}
+
+float ui_small_width(const char *s)
+{
+	return (float)ui_menu_text_width(s);
 }
 
 void ui_hand(float x, float y, float h)

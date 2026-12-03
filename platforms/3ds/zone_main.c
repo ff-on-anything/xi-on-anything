@@ -47,6 +47,7 @@
 #include "gear.h"
 #include "homepoint.h"
 #include "net/session.h"
+#include "kb.h"
 #include "ui.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
@@ -587,8 +588,8 @@ static void forward(float *f)
 }
 
 /*
- * The free camera. Left and right take up's sign: a zone whose up is -y
- * (FFXI's) shows +x on the left.
+ * The free camera. camera() shows +x on the right whatever the zone's up
+ * (as the game shows its world), so left and right are the screen's.
  */
 static void move(float dt)
 {
@@ -599,7 +600,7 @@ static void move(float dt)
 	hidCircleRead(&cp);
 	hidCstickRead(&cs);
 	if (abs(cs.dx) > 15)
-		g_yaw += g_up * look * cs.dx / 150.0f;
+		g_yaw += look * cs.dx / 150.0f;
 	if (abs(cs.dy) > 15)
 		g_pitch += look * cs.dy / 150.0f;
 	if (held & KEY_X)
@@ -607,9 +608,9 @@ static void move(float dt)
 	if (held & KEY_B)
 		g_pitch -= look;
 	if (held & KEY_Y)
-		g_yaw -= g_up * look;
+		g_yaw -= look;
 	if (held & KEY_A)
-		g_yaw += g_up * look;
+		g_yaw += look;
 	g_pitch = fmaxf(-1.5f, fminf(1.5f, g_pitch));
 	forward(f);
 	if (abs(cp.dy) > 15) {
@@ -617,8 +618,8 @@ static void move(float dt)
 			g_pos[i] += f[i] * step * cp.dy / 150.0f;
 	}
 	if (abs(cp.dx) > 15) {
-		g_pos[0] += g_up * cosf(g_yaw) * step * cp.dx / 150.0f;
-		g_pos[2] -= g_up * sinf(g_yaw) * step * cp.dx / 150.0f;
+		g_pos[0] += cosf(g_yaw) * step * cp.dx / 150.0f;
+		g_pos[2] -= sinf(g_yaw) * step * cp.dx / 150.0f;
 	}
 	if (held & KEY_R)
 		g_pos[1] += g_up * step;
@@ -635,6 +636,8 @@ static float g_me[3], g_me_yaw;
 static int g_walking, g_me_moving;
 /* the entity we target (its index, -1 for none), and whether we fight it */
 static int g_target = -1, g_engaged;
+/* what we fight, by id: B takes the target back to it from a member's */
+static u32 g_fought;
 static int we_are_dead(void);
 static void show_health(void);
 /* the command menu open, autorun */
@@ -1018,9 +1021,9 @@ static int event_camera(float dt)
 				 (g_me[2] + npc[2]) / 2 };
 		float f[3];
 
-		g_pos[0] = g_me[0] - dx * TALK_BACK + dz * TALK_SIDE * g_up;
+		g_pos[0] = g_me[0] - dx * TALK_BACK + dz * TALK_SIDE;
 		g_pos[1] = g_me[1] + TALK_HIGH * g_up;
-		g_pos[2] = g_me[2] - dz * TALK_BACK - dx * TALK_SIDE * g_up;
+		g_pos[2] = g_me[2] - dz * TALK_BACK - dx * TALK_SIDE;
 		for (int i = 0; i < 3; ++i)
 			f[i] = at3[i] - g_pos[i];
 		n = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
@@ -1051,7 +1054,7 @@ static void walk(float dt)
 		float was = g_pitch;
 
 		if (abs(cs.dx) > 15)
-			g_yaw += g_up * look * cs.dx / 150.0f;
+			g_yaw += look * cs.dx / 150.0f;
 		if (abs(cs.dy) > 15)
 			g_pitch += look * cs.dy / 150.0f;
 		g_pitch = fmaxf(-1.2f, fminf(1.2f, g_pitch));
@@ -1104,8 +1107,8 @@ static void walk(float dt)
 	}
 	if (g_me_moving) {
 		float dx = cp.dx / 150.0f, dy = cp.dy / 150.0f;
-		float vx = sinf(g_yaw) * dy + g_up * cosf(g_yaw) * dx;
-		float vz = cosf(g_yaw) * dy - g_up * sinf(g_yaw) * dx;
+		float vx = sinf(g_yaw) * dy + cosf(g_yaw) * dx;
+		float vz = cosf(g_yaw) * dy - sinf(g_yaw) * dx;
 		float n = sqrtf(vx * vx + vz * vz), step, x, z, y;
 
 		step = units_a_second(g_me_speed) * dt *
@@ -2121,6 +2124,9 @@ static void rfx_forget(struct rfx_spell *r)
 	memset(r, 0, sizeof(*r));
 }
 
+/* the last rfx_load failed for want of memory, not of its file */
+static int g_rfx_short;
+
 static int rfx_load(struct rfx_spell *r, int number)
 {
 	char path[64];
@@ -2136,6 +2142,13 @@ static int rfx_load(struct rfx_spell *r, int number)
 		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/spells/%d.rfx",
 			 number);
 	f = read_all(path, &size, 0);
+	if (!f) {
+		FILE *there = fopen(path, "rb");
+
+		g_rfx_short = there != NULL;
+		if (there)
+			fclose(there);
+	}
 	if (!f || size < 12 || memcmp(f, "XR3F0001", 8))
 		goto done;
 	memcpy(&n, f + 8, 4);
@@ -2232,8 +2245,10 @@ static int rfx_load(struct rfx_spell *r, int number)
 			r->batch = calloc(k ? k : 1, sizeof(*r->batch));
 			r->first = calloc(r->nframes + 1, sizeof(*r->first));
 			r->geo = geo_bytes ? linearAlloc(geo_bytes) : NULL;
-			if (!r->batch || !r->first || (geo_bytes && !r->geo))
+			if (!r->batch || !r->first || (geo_bytes && !r->geo)) {
+				g_rfx_short = 1;
 				goto done;
+			}
 		} else {
 			r->first[r->nframes] = k;
 		}
@@ -2260,9 +2275,26 @@ static struct rfx_spell *rfx_spell(int number)
 			old = &g_rfx[i];
 	}
 	rfx_forget(old);
+	g_rfx_short = 0;
 	if (!rfx_load(old, number)) {
 		rfx_forget(old);
-		return NULL;
+		if (!g_rfx_short)
+			return NULL;
+		/* no room: the others not playing go, and it is tried again */
+		for (int i = 0; i < RFX_SPELLS; ++i) {
+			int playing = 0;
+
+			for (int k = 0; k < RFX_PLAYS; ++k)
+				playing |= g_rfx_play[k].s == &g_rfx[i];
+			if (&g_rfx[i] != old && !playing)
+				rfx_forget(&g_rfx[i]);
+		}
+		log_line("recorded effect %d: no room, others let go\n",
+			 number);
+		if (!rfx_load(old, number)) {
+			rfx_forget(old);
+			return NULL;
+		}
 	}
 	old->used = ++g_rfx_tick;
 	return old;
@@ -2709,6 +2741,14 @@ static void camera(C3D_Mtx *proj, C3D_Mtx *view)
 	at = FVec3_New(g_pos[0] + f[0], g_pos[1] + f[1], g_pos[2] + f[2]);
 	up = FVec3_New(0.0f, g_up, 0.0f);
 	Mtx_LookAt(view, eye, at, up, true);
+	/*
+	 * Turned to stand FFXI's -y up, the view is the game's in a mirror:
+	 * its across is turned back, so +x (east) shows on the right of a
+	 * camera looking north, as the game shows it
+	 */
+	if (g_up < 0.0f)
+		for (int k = 0; k < 4; ++k)
+			view->r[0].c[k] = -view->r[0].c[k];
 	Mtx_PerspTilt(proj, C3D_AngleFromDegrees(55.0f), C3D_AspectRatioTop,
 		      0.5f, g_far, true);
 }
@@ -3297,24 +3337,31 @@ static void game_map_texel(const struct game_map *m, const float p[3], float *x,
 
 /*
  * The map's zoom (texels to a pixel, GMAP_WHOLE the whole map) and
- * where its middle is; it follows us till dragged, and Center brings it
- * back. Maps lists the maps we may look at, as the game's Change Map:
- * the zone's, and those whose key item we have.
+ * where its middle is; it follows us till dragged, and Recenter brings
+ * it back, to our own map from another. Maps lists the maps we may look
+ * at, as the game's Change Map: the zone's, and those whose key item we
+ * have. The tabs stay under it (GMAP_H is TABS_Y), and the grid's letters
+ * and numbers along its top and left, ours lit.
  */
 static const float g_gmap_zooms[] = { 0.46875f, 0.75f, 1.0f, 1.5f, 2.0f };
 #define GMAP_WHOLE 0
 #define GMAP_CLOSE 2
 #define GMAP_LIST_ROWS 9
 #define GMAP_ROW_H 22
-#define GMAP_BUTTON_X 268.0f
-#define GMAP_BUTTON_W 48.0f
+#define GMAP_BUTTON_X 252.0f
+#define GMAP_BUTTON_W 64.0f
+#define GMAP_H 216
+#define GMAP_EDGE 14.0f /* the grid's guide along the top and left */
+/* the game's grid: squares of 32 texels from 16 in, A to O and 1 to 15 */
+#define GMAP_SQUARE 32.0f
+#define GMAP_SQUARES 15
 #define GMAP_BUTTON_H 26.0f
 #define GMAP_DRAG 4
 enum { GB_IN, GB_OUT, GB_CENTER, GB_MAPS, GMAP_BUTTONS };
 static const char *const g_gmap_button[GMAP_BUTTONS] = {
 	"+",
 	"-",
-	"Center",
+	"Recenter",
 	"Maps",
 };
 static int g_gmap_zoom = -1; /* -1 till the config says */
@@ -3326,6 +3373,51 @@ static u16 g_gmap_rows[256]; /* the maps listed, by place in g_gmaps */
 static int g_gmap_nrows;
 
 static const char *map_zone_name(u16 zone);
+static void draw_tab_row(void);
+
+/* an arrow of rectangles, its point at x, y: 1 pointing down, 0 right */
+static void gmap_arrow(float x, float y, int down, u32 rgba)
+{
+	for (int i = 0; i < 4; ++i)
+		if (down)
+			ui_fill(x - i - 1, y - i - 1, x + i + 1, y - i, rgba);
+		else
+			ui_fill(x - i - 1, y - i - 1, x - i, y + i + 1, rgba);
+}
+
+/*
+ * The grid's guide: each column's letter along the top, each row's
+ * number down the left, where the map puts them; ours lit, an arrow at
+ * each (mx, my our texel; ours 0 when we are not on this map)
+ */
+static void gmap_guide(float x0, float y0, float k, float mx, float my,
+		       int ours)
+{
+	int col = (int)floorf((mx - 16.0f) / GMAP_SQUARE);
+	int row = (int)floorf((my - 16.0f) / GMAP_SQUARE);
+
+	ui_fill(0, 0, UI_W, GMAP_EDGE, 0x000000A0u);
+	ui_fill(0, GMAP_EDGE, GMAP_EDGE, GMAP_H, 0x000000A0u);
+	for (int c = 0; c < GMAP_SQUARES; ++c) {
+		float x = x0 + (16.0f + GMAP_SQUARE * (c + 0.5f)) * k;
+		float y = y0 + (16.0f + GMAP_SQUARE * (c + 0.5f)) * k;
+		int lit_col = ours && c == col, lit_row = ours && c == row;
+		char a[4];
+
+		snprintf(a, sizeof(a), "%c", 'A' + c);
+		if (x > GMAP_EDGE && x < UI_W - 4)
+			ui_print_small(x - ui_small_width(a) / 2, 0, a,
+				       lit_col ? UI_GOLD : UI_WHITE);
+		if (lit_col && x > GMAP_EDGE)
+			gmap_arrow(x, GMAP_EDGE + 5, 1, UI_GOLD);
+		snprintf(a, sizeof(a), "%d", c + 1);
+		if (y > GMAP_EDGE + 4 && y < GMAP_H - 4)
+			ui_print_small(GMAP_EDGE / 2 - ui_small_width(a) / 2,
+				       y - 6, a, lit_row ? UI_GOLD : UI_WHITE);
+		if (lit_row && y > GMAP_EDGE)
+			gmap_arrow(GMAP_EDGE + 5, y, 0, UI_GOLD);
+	}
+}
 
 static int have_key_item(u16 id)
 {
@@ -3395,10 +3487,10 @@ static int render_game_map(void)
 		     (UI_W - size) / 2.0f :
 		     fminf(fmaxf(UI_W / 2.0f - g_gmap_mid[0] * k, UI_W - size),
 			   0.0f);
-	y0 = size <= UI_H ?
-		     (UI_H - size) / 2.0f :
-		     fminf(fmaxf(UI_H / 2.0f - g_gmap_mid[1] * k, UI_H - size),
-			   0.0f);
+	y0 = size <= GMAP_H ? (GMAP_H - size) / 2.0f :
+			      fminf(fmaxf(GMAP_H / 2.0f - g_gmap_mid[1] * k,
+					  GMAP_H - size),
+				    0.0f);
 	ui_screen(UI_MAP);
 	ui_clear();
 	ui_image(x0, y0, x0 + size, y0 + size, GMAP_NAME, 0.0f, 0.0f,
@@ -3433,8 +3525,11 @@ static int render_game_map(void)
 		snprintf(square, sizeof(square), "%.15s",
 			 map_zone_name(m->zone));
 	}
-	ui_fill(2, 2, 6 + ui_print_width(square), 20, 0x00000090u);
-	ui_print(4, 3, square, UI_WHITE);
+	gmap_guide(x0, y0, k, mx, my, ours && m->number == number);
+	ui_fill(GMAP_EDGE + 2, GMAP_H - 22,
+		GMAP_EDGE + 6 + ui_print_width(square), GMAP_H - 4,
+		0x00000090u);
+	ui_print(GMAP_EDGE + 4, GMAP_H - 21, square, UI_WHITE);
 	for (int b = 0; b < GMAP_BUTTONS; ++b) {
 		float b0, b1;
 
@@ -3466,8 +3561,31 @@ static int render_game_map(void)
 		if (!g_gmap_nrows)
 			ui_print(10, 28, "No maps.", UI_WHITE);
 	}
+	ui_fill(0, GMAP_H, UI_W, UI_H, 0x18203CFFu);
+	draw_tab_row();
 	ui_screen(UI_BOTTOM);
 	ui_render_map(g_map_target);
+	return 1;
+}
+
+/* the grid square we stand in on our zone's map, "(F-8)"; 0 for none */
+static int our_square(char *out, size_t size)
+{
+	static int number;
+	const struct game_map *m;
+	int on = col_map(g_me[0], g_me[1], g_me[2]);
+	float mx, my;
+
+	if (on >= 0)
+		number = on;
+	m = game_map(g_pack_zone, number);
+	if (!m && number)
+		m = game_map(g_pack_zone, 0);
+	if (!m)
+		return 0;
+	game_map_texel(m, g_me, &mx, &my);
+	snprintf(out, size, "(%c-%d)", 'A' + (int)floorf((mx - 16.0f) / 32.0f),
+		 (int)floorf((my - 16.0f) / 32.0f) + 1);
 	return 1;
 }
 
@@ -3476,7 +3594,7 @@ static void gmap_tap(int px, int py)
 {
 	float b0, b1;
 
-	if (py >= 28 * 8) /* the tabs' row */
+	if (py >= GMAP_H) /* the tabs' row */
 		return;
 	if (px >= GMAP_BUTTON_X) {
 		for (int b = 0; b < GMAP_BUTTONS; ++b) {
@@ -3489,8 +3607,12 @@ static void gmap_tap(int px, int py)
 				++g_gmap_zoom;
 			else if (b == GB_OUT && g_gmap_zoom > 0)
 				--g_gmap_zoom;
-			else if (b == GB_CENTER)
+			else if (b == GB_CENTER) {
+				/* back to our own map, on us */
+				g_gmap_zone = -1;
+				g_gmap_pick = -1;
 				g_gmap_follow = 1;
+			}
 			if (b == GB_MAPS) {
 				g_gmap_list = !g_gmap_list;
 				if (g_gmap_list)
@@ -3530,6 +3652,8 @@ static void gmap_touch(void)
 		return;
 	}
 	hidTouchRead(&t);
+	if (!held && t.py >= GMAP_H)
+		return; /* the tabs' (keys()) */
 	if (!held) {
 		held = 1;
 		moved = 0;
@@ -4594,6 +4718,7 @@ static void fight(int on)
 		xi_zone_act(&g_zone, g_login.character, g_zone.self_index,
 			    XI_DISENGAGE);
 	g_engaged = on && g_target >= 0;
+	g_fought = g_engaged ? g_zone.entity[g_target].id : 0;
 	log_line("%s %d\n", g_engaged ? "attack" : "disengage", g_target);
 }
 
@@ -4664,6 +4789,22 @@ static void backdrop(const char *title, const char *corner)
 }
 
 /* s, cut short with ".." to fit w pixels */
+/* s cut, with "..", to w pixels in the small letters */
+static void fit_small(char *s, size_t size, float w)
+{
+	char t[64] = "..";
+	size_t n = strlen(s);
+
+	if (ui_small_width(s) <= w)
+		return;
+	while (n-- > 0) {
+		snprintf(t, sizeof(t), "%.*s..", (int)n, s);
+		if (ui_small_width(t) <= w)
+			break;
+	}
+	snprintf(s, size, "%s", t);
+}
+
 static void fit(char *s, size_t size, float w)
 {
 	size_t n = strlen(s);
@@ -5193,6 +5334,7 @@ static void chats(void)
 				  c->kind == 3	? "(tell) " :
 				  c->kind == 4	? "(party) " :
 				  c->kind == 5	? "(ls) " :
+				  c->kind == 27 ? "(ls2) " :
 				  c->kind == 26 ? "(yell) " :
 						  "";
 		char line[200];
@@ -5468,6 +5610,25 @@ static int deals_damage(u16 message)
 }
 
 #define MELEE_RFX 20000
+/*
+ * A weapon skill's or job ability's recorded effect: WS_RFX + its category
+ * 3 animation (weapon skills, and abilities such as Jump that come as
+ * one), JA_RFX + its category 6 animation
+ */
+#define WS_RFX 30000
+#define JA_RFX 31000
+
+static void action_effect(const struct xi_action *a)
+{
+	u32 on = a->target ? a->target : a->actor;
+	int number = (a->category == 3 ? WS_RFX : JA_RFX) + a->anim;
+	const float *at = place_of(on);
+
+	if (!at)
+		return;
+	rfx_play(number, a->actor, on, at);
+	spell_sounds(number);
+}
 
 static void melee_spark(const struct xi_action *a)
 {
@@ -5530,6 +5691,9 @@ static void battle(void)
 					   GEAR_ATTACK + g_actions_seen % 3);
 		else if (a->category == 11)
 			played = gear_play(a->actor, GEAR_ATTACK3);
+		/* a weapon skill: an attack until its own motion is drawn */
+		else if (a->category == 3 && is_player(a->actor))
+			played = gear_play(a->actor, GEAR_ATTACK3);
 		else if (a->category == 8)
 			played = casting(a->actor,
 					 a->message == 3 || a->message == 327);
@@ -5567,7 +5731,10 @@ static void battle(void)
 				spell_sounds(a->anim);
 			}
 		}
-		if (hit && a->target)
+		if ((a->category == 3 || a->category == 6) && a->anim)
+			action_effect(a);
+		if (a->target &&
+		    (hit || (a->category == 3 && deals_damage(a->message))))
 			flinched = gear_play(a->target, GEAR_HIT);
 		log_line("action %08lx %u/%u on %08lx: %lu, played %d %d\n",
 			 a->actor, a->category, a->message, a->target, a->value,
@@ -5944,26 +6111,70 @@ static void ask_zone(void)
 	    !text[0])
 		return;
 	snprintf(line, sizeof(line), "!zone %s", text);
-	xi_zone_say(&g_zone, line);
+	xi_zone_say(&g_zone, 0, line);
 	log_line("asked for zone %s\n", text);
 }
 
 /* a line of chat said, from the keyboard (the game's Soft Keyboard) */
+/*
+ * R's line goes where the tab is: the party's to the party, the
+ * linkshell's to the one chosen there (g_ls), else said, the game's own
+ * first chat mode
+ */
+static int g_ls = 1;
+/* the chat keyboard: 0 flick keys at the log's right, 1 QWERTY across it */
+static int g_kb_full;
+static int tab_page(int tab);
+
+static int say_kind(void)
+{
+	return g_tab == TAB_PARTY ? 4 :
+	       g_tab == TAB_LS	  ? (g_ls == 2 ? 27 : 5) :
+				    0;
+}
+
+static const char *say_name(int kind)
+{
+	return kind == 4  ? "party" :
+	       kind == 5  ? "linkshell" :
+	       kind == 27 ? "linkshell 2" :
+			    "say";
+}
+
+static void say_to(int kind, const char *text)
+{
+	char line[160];
+
+	xi_zone_say(&g_zone, kind, text);
+	/* the server does not send our own lines back */
+	snprintf(line, sizeof(line), "%s%s: %s",
+		 kind == 4  ? "(party) " :
+		 kind == 5  ? "(ls) " :
+		 kind == 27 ? "(ls2) " :
+			      "",
+		 name_of(g_login.character), text);
+	chat_line((u8)kind, line);
+}
+
 static void say_line(void)
 {
 	SwkbdState kb;
-	char text[100], line[120];
+	char text[100], line[160];
+	int kind = say_kind();
 
+	/* our own keyboard, the game going on; the system's without ui.pak */
+	if (g_ui && tab_page(g_tab)) {
+		kb_open(g_kb_full);
+		g_tab_dirty = 1;
+		return;
+	}
 	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, sizeof(text) - 1);
-	swkbdSetHintText(&kb, "say");
+	swkbdSetHintText(&kb, say_name(kind));
 	g_touch_held = 1;
 	if (swkbdInputText(&kb, text, sizeof(text)) == SWKBD_BUTTON_CONFIRM &&
-	    text[0]) {
-		xi_zone_say(&g_zone, text);
-		/* the server does not send our own lines back */
-		snprintf(line, sizeof(line), "you: %s", text);
-		chat_line(0, line);
-	}
+	    text[0])
+		say_to(kind, text);
+	(void)line;
 }
 
 /*
@@ -6469,12 +6680,17 @@ enum {
 	CFG_EFFECTS,
 	CFG_CHARS,
 	CFG_MAP_CLOSE,
+	CFG_KEYBOARD,
+	CFG_DEBUG,
 	CONFIGS
 };
 static const char *const cfg_label[CONFIGS] = {
 	"Draw distance",  "Far model detail", "Music volume",
 	"Effects volume", "Characters",	      "Map",
+	"Keyboard",	  "Debug log",
 };
+/* Config opened by its tab: B shuts it, as the tab is not the Main Menu */
+static int g_config_tab;
 static const float g_far_steps[] = { 60, 120, 180, 240, 320, 400 };
 static const float g_lod_steps[] = { 16, 32, 64, 128, 256 };
 static int g_music_level = 10, g_effect_level = 10; /* 0 to 10 */
@@ -6502,9 +6718,9 @@ static void config_save(void)
 		return;
 	fprintf(f,
 		"far=%d\nlod=%d\nmusic=%d\neffects=%d\ncharacters=%d\n"
-		"map_close=%d\n",
+		"map_close=%d\nkeyboard=%d\n",
 		(int)g_far, (int)g_lod, g_music_level, g_effect_level,
-		g_chars_on, g_gmap_close);
+		g_chars_on, g_gmap_close, g_kb_full);
 	fclose(f);
 }
 
@@ -6534,6 +6750,8 @@ static void config_load(void)
 				g_chars_on = !!v;
 			else if (!strcmp(line, "map_close"))
 				g_gmap_close = !!v;
+			else if (!strcmp(line, "keyboard"))
+				g_kb_full = !!v;
 		}
 		fclose(f);
 	}
@@ -6560,18 +6778,32 @@ static void config_row(int k, struct row *r)
 		snprintf(r->right, sizeof(r->right), "%s",
 			 g_chars_on ? "Shown" : "Hidden");
 		break;
-	default:
+	case CFG_MAP_CLOSE:
 		snprintf(r->right, sizeof(r->right), "%s",
 			 g_gmap_close ? "Close" : "Whole");
+		break;
+	case CFG_KEYBOARD:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_kb_full ? "Full width" : "Flick");
+		break;
+	default:
+		snprintf(r->right, sizeof(r->right), "A: open");
 		break;
 	}
 }
 
+static void draw_tab_row(void);
+
+/* opened by its tab, the tabs stay under it, to leave it by */
 static void page_config(void)
 {
 	page_list("Config", "", CONFIGS, g_main_at, g_main_top, config_row, "",
-		  "Left, right or A: change  B: back");
+		  g_config_tab ? "" : "Left, right or A: change  B: back");
+	if (g_config_tab)
+		draw_tab_row();
 }
+
+static void shut_main(void);
 
 static int step(int at, int n, int dir)
 {
@@ -6584,12 +6816,25 @@ static void config_pad(u32 down)
 	int dir = down & KEY_DLEFT ? -1 : down & (KEY_DRIGHT | KEY_A) ? 1 : 0;
 	int n;
 
+	if (down & KEY_B && g_config_tab) {
+		g_config_tab = 0;
+		shut_main();
+		return;
+	}
 	if (down & KEY_B) {
 		page_leave();
 		page_enter(MAIN_TOP);
 		return;
 	}
-	if (!dir)
+	/* the debug log: the old Debug tab's text */
+	if (down & KEY_A && g_main_at == CFG_DEBUG) {
+		g_config_tab = 0;
+		page_leave();
+		g_main = MAIN_SHUT;
+		set_tab(TAB_DEBUG);
+		return;
+	}
+	if (!dir || g_main_at == CFG_DEBUG)
 		return;
 	switch (g_main_at) {
 	case CFG_FAR:
@@ -6611,9 +6856,12 @@ static void config_pad(u32 down)
 	case CFG_CHARS:
 		g_chars_on = !g_chars_on;
 		break;
-	default:
+	case CFG_MAP_CLOSE:
 		g_gmap_close = !g_gmap_close;
 		g_gmap_zoom = -1;
+		break;
+	default:
+		g_kb_full = !g_kb_full;
 		break;
 	}
 	config_apply();
@@ -7669,6 +7917,17 @@ static void shut_main(void)
 	set_tab(g_tab);
 }
 
+/* the Config tab: our settings, the debug log among them */
+static void open_config(void)
+{
+	if (g_tab == TAB_MAP || g_tab == TAB_DEBUG)
+		set_tab(g_last_tab == TAB_DEBUG ? TAB_MAIN : g_last_tab);
+	g_menu = 0;
+	page_enter(MAIN_CONFIG);
+	g_config_tab = 1;
+	show_main();
+}
+
 /* a button of the first page: its page, list or tab */
 static void cmd_open(void)
 {
@@ -8639,7 +8898,7 @@ static void open_list(int magic)
 static void show_tabs(void)
 {
 	static const char *const name[TABS] = { "Main",	 "Map", "Chat",
-						"Party", "LS",	"Debug" };
+						"Party", "LS",	"Config" };
 
 	printf("\x1b[28;0H----------------------------------------");
 	printf("\x1b[29;0H");
@@ -8747,42 +9006,199 @@ static void health_lines(char *first, char *second, size_t size)
 		 (unsigned long)g_zone.mp, (unsigned long)g_zone.tp);
 }
 
+/*
+ * The party on the Main tab, in place of its two lines, for a support job
+ * to target from: us and each member, three cards a row, each its name,
+ * HP and its HP and MP bars, the target's lit. A touch targets one, and
+ * touched again opens the menu, as A does. Members in other zones are
+ * dimmed.
+ */
+#define CARD_W 104
+#define CARD_H 20
+#define CARDS 6
+#define CARD_SHADE 0x10182890u
+#define CARDS_H 44
+
+struct card {
+	const char *name;
+	long hp;
+	int hpp, mpp, index; /* index: the entity, -1 not here */
+};
+
+static int party_cards(struct card *c)
+{
+	const struct xi_stats *st = &g_zone.stats;
+	int n = 0;
+
+	if (g_zone.self_index < XI_ENTITIES) {
+		c[n].name = g_zone.entity[g_zone.self_index].name;
+		c[n].hp = our_hp();
+		c[n].hpp = st->hp_max ? (int)(100 * our_hp() / st->hp_max) : 0;
+		c[n].mpp = st->mp_max ? (int)(100 * g_zone.mp / st->mp_max) : 0;
+		c[n++].index = g_zone.self_index;
+	}
+	for (int i = 0; i < g_zone.nmembers && n < CARDS; ++i) {
+		const struct xi_member *p = &g_zone.member[i];
+		int here = p->index < XI_ENTITIES && p->zone == g_zone.zone &&
+			   g_zone.entity[p->index].seen &&
+			   g_zone.entity[p->index].id == p->id;
+
+		if (p->id == g_login.character)
+			continue;
+		c[n].name = p->name;
+		c[n].hp = (long)p->hp;
+		c[n].hpp = p->hpp;
+		c[n].mpp = p->mpp;
+		c[n++].index = here ? p->index : -1;
+	}
+	return n > 1 ? n : 0;
+}
+
+static void draw_cards(const struct card *c, int n)
+{
+	for (int k = 0; k < n; ++k) {
+		float x = 4 + k % 3 * CARD_W, y = 2 + k / 3 * (CARD_H + 1);
+		int lit = c[k].index >= 0 && c[k].index == g_target;
+		u32 ink = c[k].index < 0 ? UI_GREY :
+			  k == 0	 ? UI_WHITE :
+					   0x8CBEFFFFu;
+		char name[20], hp[12];
+		float w;
+
+		ui_fill(x + 1, y, x + CARD_W - 1, y + CARD_H,
+			lit ? LIT : CARD_SHADE);
+		ui_fill(x + 1, y, x + CARD_W - 1, y + 1, 0xFFFFFF40u);
+		snprintf(hp, sizeof(hp), "%ld", c[k].hp);
+		w = ui_small_width(hp);
+		ui_print_small(x + CARD_W - 5 - w, y + 1, hp,
+			       c[k].hpp < 25 ? 0xFF8C3CFFu :
+			       c[k].hpp < 50 ? 0xFFE650FFu :
+					       UI_WHITE);
+		snprintf(name, sizeof(name), "%s", c[k].name);
+		fit_small(name, sizeof(name), CARD_W - 14 - w);
+		ui_print_small(x + 4, y + 1, name, lit ? UI_GOLD : ink);
+		gauge(x + 4, y + 15, 64, 3, c[k].hpp, 100, HP_COLOUR);
+		gauge(x + 72, y + 15, CARD_W - 77, 3, c[k].mpp, 100, MP_COLOUR);
+	}
+}
+
+/* a touch of the party's cards: 1 if it was one */
+static int party_touch(int px, int py)
+{
+	struct card c[CARDS];
+	int n = party_cards(c), k;
+
+	if (!tab_page(g_tab) || !n || py >= CARDS_H || px < 4)
+		return 0;
+	k = (px - 4) / CARD_W + (py - 2) / (CARD_H + 1) * 3;
+	if (k < 0 || k >= n || c[k].index < 0)
+		return 1;
+	if (c[k].index == g_target) {
+		open_menu();
+		show_menu();
+		return 1;
+	}
+	g_target = c[k].index;
+	g_tab_dirty = 1;
+	show_health();
+	return 1;
+}
+
+/* what the cards show, to make the page again when it changes */
+static u32 cards_seen(void)
+{
+	struct card c[CARDS];
+	int n = party_cards(c);
+	u32 h = (u32)n * 31u + (u32)g_target;
+
+	for (int k = 0; k < n; ++k)
+		h = h * 131u + (u32)c[k].hp * 7u + (u32)c[k].mpp +
+		    (u32)c[k].index;
+	return h;
+}
+
+/* the flick keys' left edge: the log's right third */
+#define KB_X (UI_W * 2 / 3)
+
+/* what the keyboard has typed, after where it goes, its end in w */
+static void typed_line(float x, float y, float w)
+{
+	char line[160];
+	const char *from = line;
+
+	snprintf(line, sizeof(line), "%s: %s_", say_name(say_kind()),
+		 kb_text());
+	while (*from && ui_print_width(from) > w)
+		++from;
+	ui_print(x, y, from, chat_colour((u8)say_kind()));
+}
+
 static void show_tab_page(void)
 {
-	static const char *const name[TABS] = { "Main",	 "Map", "Chat",
-						"Party", "LS",	"Debug" };
 	static const char *const title[] = { "Chat", "Party", "Linkshell" };
 	char first[64], second[64];
+	struct card cards[CARDS];
+	int ncards, rows, which;
 	float top;
 
 	g_tab_dirty = 0;
 	ui_screen(UI_BOTTOM);
 	ui_clear();
 	ui_fill(0, 0, UI_W, UI_H, BACKDROP);
-	if (g_tab == TAB_MAIN) {
+	/* the party stays over every tab's page, in place of its title */
+	ncards = party_cards(cards);
+	if (ncards) {
+		draw_cards(cards, ncards);
+		top = CARDS_H;
+	} else if (g_tab == TAB_MAIN) {
 		health_lines(first, second, sizeof(first));
 		ui_print(10, 6, first, UI_WHITE);
 		ui_print(10, 24, second, UI_GREY);
-		top = 44;
+		top = CARDS_H;
 	} else {
 		ui_print(10, 6, title[g_tab - TAB_CHAT], UI_GOLD);
 		top = 26;
 	}
 	ui_frame(4, top, UI_W - 8, TABS_Y - 2 - top, 1.0f, 0);
-	draw_log(g_tab == TAB_MAIN ? 0 : 1 + g_tab - TAB_CHAT, 12, top + 5,
-		 UI_W - 24, (int)((TABS_Y - 12 - top) / LOG_ROW_H));
+	rows = (int)((TABS_Y - 12 - top) / LOG_ROW_H);
+	which = g_tab == TAB_MAIN ? 0 : 1 + g_tab - TAB_CHAT;
+	if (kb_is_open() && kb_is_full()) {
+		/* QWERTY across the log, what is typed over it */
+		typed_line(12, top + 5, UI_W - 24);
+		kb_draw(8, top + 5 + LOG_ROW_H + 2, UI_W - 16,
+			TABS_Y - 8 - (top + 5 + LOG_ROW_H + 2));
+	} else if (kb_is_open()) {
+		/* flick keys at the log's right, for the right thumb */
+		draw_log(which, 12, top + 5, KB_X - 16, rows - 1);
+		typed_line(12, top + 5 + (rows - 1) * LOG_ROW_H, KB_X - 16);
+		kb_draw(KB_X, top + 4, UI_W - 8 - KB_X, TABS_Y - 6 - top - 4);
+	} else {
+		draw_log(which, 12, top + 5, UI_W - 24, rows);
+	}
+	draw_tab_row();
+	ui_show(1);
+}
+
+/* the tabs' names along the foot, the one showing lit (Config's, open) */
+static void draw_tab_row(void)
+{
+	static const char *const name[TABS] = { "Main",	 "Map", "Chat",
+						"Party", "LS",	"Config" };
+
 	for (int t = 0; t < TABS; ++t) {
 		float x = t * TAB_BUTTON_W;
+		int on = g_config_tab ? t == TAB_DEBUG : t == g_tab;
+		const char *label = t == TAB_LS ? (g_ls == 2 ? "LS2" : "LS1") :
+						  name[t];
 
 		ui_frame(x + 1, TABS_Y + 1, TAB_BUTTON_W - 2, UI_H - TABS_Y - 2,
-			 1.0f, t == g_tab);
-		if (t == g_tab)
+			 1.0f, on);
+		if (on)
 			ui_fill(x + 4, TABS_Y + 4, x + TAB_BUTTON_W - 4,
 				UI_H - 4, LIT);
-		ui_print(x + (TAB_BUTTON_W - ui_print_width(name[t])) / 2,
-			 TABS_Y + 3, name[t], t == g_tab ? UI_GOLD : UI_WHITE);
+		ui_print(x + (TAB_BUTTON_W - ui_print_width(label)) / 2,
+			 TABS_Y + 3, label, on ? UI_GOLD : UI_WHITE);
 	}
-	ui_show(1);
 }
 
 static void set_tab(int tab)
@@ -8959,6 +9375,11 @@ static void pad(u32 down)
 		escape();
 		return;
 	}
+	if (kb_is_open() && down & KEY_B) {
+		kb_close();
+		g_tab_dirty = 1;
+		return;
+	}
 	/* the menus' sounds, as the game's */
 	if (paged && down & (KEY_DUP | KEY_DDOWN))
 		effect(EFFECT_MOVE);
@@ -9023,6 +9444,11 @@ static void pad(u32 down)
 	}
 	if (down & KEY_B && !g_engaged)
 		g_target = -1;
+	else if (down & KEY_B)
+		for (int i = 0; i < XI_ENTITIES; ++i)
+			if (g_zone.entity[i].seen &&
+			    g_zone.entity[i].id == g_fought)
+				g_target = i;
 	if ((down & (KEY_DLEFT | KEY_DRIGHT)) && !g_engaged)
 		step_target(down & KEY_DRIGHT ? 1 : -1);
 	if ((down & (KEY_DUP | KEY_DDOWN)) && !g_engaged)
@@ -9050,6 +9476,19 @@ static void pad(u32 down)
  * A touch of a page of ours: a row is the cursor's, and touched again,
  * chosen, as A chooses it
  */
+/* a tab touched: the LS tab again the other linkshell, Config opened */
+static void tab_touch(int px)
+{
+	int k = px / TAB_BUTTON_W < TABS ? px / TAB_BUTTON_W : TABS - 1;
+
+	if (k == TAB_LS && g_tab == TAB_LS)
+		g_ls = 3 - g_ls;
+	if (k == TAB_DEBUG)
+		open_config();
+	else
+		set_tab(k);
+}
+
 static void ui_touch(int px, int py)
 {
 	u8 top[8], slots[XI_BAG_SLOTS];
@@ -9058,8 +9497,19 @@ static void ui_touch(int px, int py)
 	if (!g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
 	    !g_bags) {
 		if (py >= TABS_Y)
-			set_tab(px / TAB_BUTTON_W < TABS ? px / TAB_BUTTON_W :
-							   TABS - 1);
+			tab_touch(px);
+		/* the log touched: the keyboard, as R opens it */
+		else if (!party_touch(px, py) && py >= CARDS_H &&
+			 tab_page(g_tab) && !kb_is_open())
+			say_line();
+	} else if (g_main == MAIN_CONFIG && g_config_tab && py >= TABS_Y) {
+		/* Config's tabs: another one shuts it */
+		k = px / TAB_BUTTON_W < TABS ? px / TAB_BUTTON_W : TABS - 1;
+		if (k != TAB_DEBUG) {
+			g_config_tab = 0;
+			shut_main();
+			set_tab(k);
+		}
 	} else if (g_main == MAIN_TOP) {
 		cmd_touch(px, py);
 	} else if (g_main == MAIN_ITEMS || g_main == MAIN_WORN ||
@@ -9111,12 +9561,51 @@ static void ui_touch(int px, int py)
 	}
 }
 
+/*
+ * The keyboard's touches: begun, moved and let go, off the tabs and the
+ * party; Send says the line where the tab is. 1 if it took this one.
+ */
+static int kb_touches(u32 down)
+{
+	static int touching;
+	static touchPosition last;
+	struct card c[CARDS];
+	int held = !!(hidKeysHeld() & KEY_TOUCH);
+
+	if (!kb_is_open() || !ui_shown() || g_main || g_menu) {
+		touching = 0;
+		return 0;
+	}
+	if (down & KEY_TOUCH) {
+		hidTouchRead(&last);
+		if (last.py >= TABS_Y || (last.py < CARDS_H && party_cards(c)))
+			return 0;
+		touching = 1;
+		kb_touch(KB_DOWN, last.px, last.py);
+	} else if (touching && held) {
+		hidTouchRead(&last);
+		kb_touch(KB_MOVE, last.px, last.py);
+	} else if (touching) {
+		touching = 0;
+		if (kb_touch(KB_UP, last.px, last.py)) {
+			say_to(say_kind(), kb_text());
+			kb_close();
+		}
+	} else {
+		return 0;
+	}
+	g_tab_dirty = 1;
+	return 1;
+}
+
 static void keys(u32 down)
 {
 	if (g_net && g_walking)
 		pad(down);
 	if (g_touch_held && !(hidKeysHeld() & KEY_TOUCH))
 		g_touch_held = 0;
+	if (!g_touch_held && kb_touches(down))
+		down &= ~(u32)KEY_TOUCH;
 	if (down & KEY_TOUCH && !g_touch_held) {
 		touchPosition t;
 
@@ -9125,10 +9614,15 @@ static void keys(u32 down)
 		/* signed in, the tabs' row, and elsewhere on the Debug tab: */
 		int debug = !g_net || g_tab == TAB_DEBUG;
 
-		if (ui_shown())
+		if (g_tab == TAB_MAP && g_map && g_gmap && g_ui &&
+		    t.py >= TABS_Y && !g_main)
+			tab_touch(t.px);
+		else if (ui_shown())
 			ui_touch(t.px, t.py);
+		else if (g_net && t.py >= 28 * 8 && !g_main && tab >= TABS - 1)
+			open_config();
 		else if (g_net && t.py >= 28 * 8 && !g_main)
-			set_tab(tab < TABS ? tab : TABS - 1);
+			set_tab(tab);
 		else if (g_map && g_gmap)
 			; /* gmap_touch() below */
 		else if (debug && t.py < 40)
@@ -9168,16 +9662,17 @@ static void keys(u32 down)
 }
 
 /*
- * Over the world on the top screen, as the game's own windows are: ours
- * at the foot of its right side (name, HP, MP and TP) and the target's
- * above it, lit while we fight it. Made each frame, as the world under
- * them is drawn each frame.
+ * Over the world on the top screen, as the game's own windows are, small
+ * enough to keep the view clear: ours at the foot of its right side (name,
+ * HP, MP and TP, each number over its bar) and the target's above it, lit
+ * while we fight it. Made each frame, as the world under them is drawn
+ * each frame. The party is on the bottom screen.
  */
-#define HUD_X 244
-#define HUD_W 150
-#define HUD_Y 176
-#define HUD_H 58
-#define TARGET_H 40
+#define HUD_W 168
+#define HUD_X (UI_TOP_W - 4 - HUD_W)
+#define HUD_H 24
+#define HUD_Y (UI_H - 4 - HUD_H)
+#define TARGET_H 22
 #define HUD_SHADE 0x10182890u
 
 static void hud_window(float x, float y, float h, int lit)
@@ -9508,6 +10003,113 @@ static void lost_window(void)
 		ui_print(14, y + 20 + k * TALK_LINE_H, g_wrapped[k], UI_WHITE);
 }
 
+/*
+ * The game's compass and radar at the foot of the left, over the line of
+ * Vana'diel's time and the square we are in ("12:17 (I-8)", after the
+ * day's element), as the game has them over its log. The compass is its
+ * sheet "compass", laid flat as the game's, wider than it is tall: the
+ * dial (one quarter, mirrored) and N, E, W and S
+ * (news's quarters, in that order) where they lie from the camera, N
+ * red. Within RADAR_RANGE the radar dots who is about: the party purple,
+ * other players blue, NPCs green, and monsters red to the jobs that see
+ * them (BST, BLU, NIN, RNG, SMN, THF, main or support).
+ */
+#define RADAR_RANGE 20.0f
+#define COMPASS_RX 34.0f
+#define COMPASS_RY 20.0f
+
+static int sees_monsters(int job)
+{
+	return job == 6 || job == 9 || job == 11 || job == 13 || job == 15 ||
+	       job == 16;
+}
+
+/* the radar's dots round the compass's middle; s, c the camera's turn */
+static void radar(float cx, float cy, float s, float c)
+{
+	int monsters = sees_monsters(g_zone.stats.job) ||
+		       sees_monsters(g_zone.stats.sub_job);
+
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		float dx = e->pos[0] - g_me[0], dz = e->pos[2] - g_me[2];
+		float kx = (COMPASS_RX - 4) / RADAR_RANGE;
+		float ky = (COMPASS_RY - 4) / RADAR_RANGE, x, up;
+		u32 rgba;
+
+		if (!e->seen || e->hidden || e->kind == XI_NONE ||
+		    i == g_zone.self_index ||
+		    dx * dx + dz * dz > RADAR_RANGE * RADAR_RANGE)
+			continue;
+		rgba = in_party(i)  ? 0xC070FFFFu :
+		       e->is_player ? 0x50A0FFFFu :
+		       !e->monster  ? 0x50E050FFu :
+		       monsters	    ? 0xFF4040FFu :
+				      0;
+		if (!rgba)
+			continue;
+		x = dx * c - dz * s;
+		up = dx * s + dz * c;
+		ui_fill(cx + x * kx - 1.5f, cy - up * ky - 1.5f,
+			cx + x * kx + 1.5f, cy - up * ky + 1.5f, rgba);
+	}
+}
+
+static void compass(void)
+{
+	static const char *const element[8] = { "elfire", "elearth", "elwater",
+						"elwind", "elice",   "elthunde",
+						"elholy", "eldark" };
+	static const struct {
+		float u, v, dx, dz;
+		u32 rgba;
+	} letter[4] = {
+		{ 0, 0, 0, 1, 0xFF8080FFu },
+		{ 16, 0, 1, 0, 0xC0C0C0FFu },
+		{ 0, 16, -1, 0, 0xC0C0C0FFu },
+		{ 16, 16, 0, -1, 0xC0C0C0FFu },
+	};
+	float y = UI_H - 17, cx = 4 + COMPASS_RX, cy = y - 2 - COMPASS_RY;
+	float s = sinf(g_yaw), c = cosf(g_yaw);
+	char square[16], line[32];
+	u64 minutes;
+
+	ui_image(cx - COMPASS_RX, cy - COMPASS_RY, cx, cy, "compass", 0, 0, 32,
+		 32);
+	ui_image(cx, cy - COMPASS_RY, cx + COMPASS_RX, cy, "compass", 32, 0, 0,
+		 32);
+	ui_image(cx - COMPASS_RX, cy, cx, cy + COMPASS_RY, "compass", 0, 32, 32,
+		 0);
+	ui_image(cx, cy, cx + COMPASS_RX, cy + COMPASS_RY, "compass", 32, 32, 0,
+		 0);
+	for (int k = 0; k < 4; ++k) {
+		/* across the screen and up it, from where the camera looks */
+		float x = letter[k].dx * c - letter[k].dz * s;
+		float up = letter[k].dx * s + letter[k].dz * c;
+		float px = cx + x * (COMPASS_RX - 9),
+		      py = cy - up * (COMPASS_RY - 7);
+
+		ui_image_tint(px - 6, py - 6, px + 6, py + 6, "news",
+			      letter[k].u, letter[k].v, letter[k].u + 16,
+			      letter[k].v + 16, letter[k].rgba);
+	}
+	radar(cx, cy, s, c);
+	ui_image(cx - 3, cy - 3, cx + 3, cy + 3, "marker", 48, 21, 54, 27);
+	if (!g_zone.vana_ms)
+		return;
+	minutes = (u64)((g_zone.vana_seconds +
+			 (double)(xi_ms() - g_zone.vana_ms) / 1000.0) *
+			25.0 / 60.0);
+	if (!our_square(square, sizeof(square)))
+		square[0] = 0;
+	snprintf(line, sizeof(line), "%02u:%02u %s",
+		 (unsigned int)(minutes % 1440 / 60),
+		 (unsigned int)(minutes % 60), square);
+	ui_image(4, y + 1, 15, y + 12, element[minutes / 1440 % 8], 0, 0, 16,
+		 16);
+	ui_print_small(17, y, line, UI_WHITE);
+}
+
 static void hud(void)
 {
 	const struct xi_stats *s = &g_zone.stats;
@@ -9531,39 +10133,36 @@ static void hud(void)
 		ui_screen(UI_BOTTOM);
 		return;
 	}
+	compass();
 	hud_window(x, y, HUD_H, 0);
-	snprintf(v, sizeof(v), "%ld", our_hp());
-	w = ui_print_width(v);
-	ui_print(x + HUD_W - 8 - w, y + 4, v, UI_WHITE);
 	snprintf(name, sizeof(name), "%s", me ? me->name : "");
-	fit(name, sizeof(name), HUD_W - 24 - w);
-	ui_print(x + 8, y + 4, name, UI_WHITE);
-	gauge(x + 8, y + 22, HUD_W - 16, 4, our_hp(), s->hp_max, HP_COLOUR);
-	gauge(x + 8, y + 28, HUD_W - 16, 3, (long)g_zone.mp, s->mp_max,
-	      MP_COLOUR);
-	gauge(x + 8, y + 33, HUD_W - 16, 3, (long)g_zone.tp, TP_MOST,
-	      TP_COLOUR);
-	snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.mp);
-	w = ui_print(x + 8, y + 38, "MP", UI_GREY);
-	ui_print(x + 8 + w + 4, y + 38, v, UI_WHITE);
+	fit_small(name, sizeof(name), 54);
+	ui_print_small(x + 5, y + 4, name, UI_WHITE);
+	snprintf(v, sizeof(v), "%ld", our_hp());
+	ui_print_small(x + 91 - ui_small_width(v), y + 4, v, UI_WHITE);
+	gauge(x + 5, y + 17, 86, 3, our_hp(), s->hp_max, HP_COLOUR);
+	if (s->mp_max) {
+		snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.mp);
+		ui_print_small(x + 126 - ui_small_width(v), y + 4, v, UI_WHITE);
+	}
+	gauge(x + 96, y + 17, 30, 3, (long)g_zone.mp, s->mp_max, MP_COLOUR);
 	snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.tp);
-	w = ui_print_width(v);
-	ui_print(x + HUD_W - 8 - w, y + 38, v, UI_WHITE);
-	ui_print(x + HUD_W - 12 - w - ui_print_width("TP"), y + 38, "TP",
-		 UI_GREY);
+	ui_print_small(x + 164 - ui_small_width(v), y + 4, v,
+		       g_zone.tp >= 1000 ? TP_COLOUR : UI_WHITE);
+	gauge(x + 131, y + 17, 33, 3, (long)g_zone.tp, TP_MOST, TP_COLOUR);
 
 	if (g_target >= 0) {
 		const struct xi_entity *t = &g_zone.entity[g_target];
 
-		y -= TARGET_H + 4;
+		y -= TARGET_H + 3;
 		hud_window(x, y, TARGET_H, g_engaged);
 		snprintf(v, sizeof(v), "%u%%", t->hpp);
-		w = ui_print_width(v);
-		ui_print(x + HUD_W - 8 - w, y + 4, v, UI_WHITE);
+		w = ui_small_width(v);
+		ui_print_small(x + 164 - w, y + 3, v, UI_WHITE);
 		snprintf(name, sizeof(name), "%s", shown_name(t));
-		fit(name, sizeof(name), HUD_W - 24 - w);
-		ui_print(x + 8, y + 4, name, name_colour(g_target));
-		gauge(x + 8, y + 26, HUD_W - 16, 5, t->hpp, 100, HP_COLOUR);
+		fit_small(name, sizeof(name), 150 - w);
+		ui_print_small(x + 5, y + 3, name, name_colour(g_target));
+		gauge(x + 5, y + 16, 158, 3, t->hpp, 100, HP_COLOUR);
 	}
 	ui_screen(UI_BOTTOM);
 }
@@ -9718,6 +10317,14 @@ int main(void)
 		render(target, &proj, &view, &cells, &batches, &tris);
 		if (g_net && g_chars_on && !ev_camera_held())
 			names(target, &view);
+		if (g_ui && g_net && tab_page(g_tab)) {
+			static u32 cards_were;
+			u32 now = cards_seen();
+
+			if (now != cards_were)
+				g_tab_dirty = 1;
+			cards_were = now;
+		}
 		if (g_ui && g_net && g_tab_dirty && tab_page(g_tab) &&
 		    !g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
 		    !g_bags)

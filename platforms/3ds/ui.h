@@ -48,10 +48,19 @@ void ui_texture(const char *name, C3D_Tex *tex, u32 width, u32 height);
 /* Image name's texels u0, v0 to u1, v1 at x0, y0 to x1, y1. */
 void ui_image(float x0, float y0, float x1, float y1, const char *name,
 	      float u0, float v0, float u1, float v1);
+/* The same, its texels times rgba. */
+void ui_image_tint(float x0, float y0, float x1, float y1, const char *name,
+		   float u0, float v0, float u1, float v1, u32 rgba);
 /* Text in the game's font, its top at y. Its width. */
 float ui_print(float x, float y, const char *s, u32 rgba);
 float ui_print_width(const char *s);
 float ui_char_width(char c);
+/*
+ * Text in the game's small letters (font/font, 13 pixels a line), for the
+ * HUD and the party: what it adds to x. Letters it lacks are a gap.
+ */
+float ui_print_small(float x, float y, const char *s, u32 rgba);
+float ui_small_width(const char *s);
 /* The pointing hand, its tip at x, in the middle of a row y to y + h. */
 void ui_hand(float x, float y, float h);
 /* The picture on the bottom screen, or the text console back. */

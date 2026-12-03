@@ -225,6 +225,7 @@ struct xi_talk {
 /* a party member (0x0DD), trusts as well */
 struct xi_member {
 	uint32_t id;
+	uint32_t hp, mp, tp;
 	uint16_t index, zone;
 	uint8_t hpp, mpp;
 	char name[17];
@@ -413,8 +414,11 @@ int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
  * ends.
  */
 int xi_zone_poll(struct xi_zone *z, int wait_ms);
-/* Says a line of chat (0x0B5), with our next packet */
-void xi_zone_say(struct xi_zone *z, const char *text);
+/*
+ * Says a line of chat (0x0B5), with our next packet, to kind: 0 say, 4 the
+ * party, 5 the first linkshell, 27 the second (as chat's kinds come)
+ */
+void xi_zone_say(struct xi_zone *z, int kind, const char *text);
 /*
  * Asks to go through a zone line (0x05E), by its name (4 characters,
  * tools/lines3ds.py), from where we are: the server answers with a zone
