@@ -110,6 +110,9 @@ DEFAULT_CHAR = {
     # entity, its first 0x00E the long one with flags 0x57): each
     # {"name", "race", "face", "dx", "dz", "index"} in the character's gear
     'trusts': [],
+    # status effect ids shown as our icons from the start (!buffs sets
+    # them too)
+    'buffs': [],
     # NPCs of one model beside the character: each {"model", "name",
     # "dx", "dz", "monster"}; a monster is one to fight and cast at
     'npcs': [],
@@ -1172,7 +1175,10 @@ class ZoneSession:
         b = bytearray(0x5C)
         b[0:32] = b'\xff' * 32  # no status effects, unless !buffs gave some
         bits = 0
-        for i, icon in enumerate(getattr(self, 'buffs', [])[:32]):
+        buffs = getattr(self, 'buffs', None)
+        if buffs is None:
+            buffs = c.get('buffs') or []
+        for i, icon in enumerate(buffs[:32]):
             b[i] = icon & 0xFF
             bits |= ((icon >> 8) & 3) << (2 * i)
         struct.pack_into('<Q', b, 0x48, bits)

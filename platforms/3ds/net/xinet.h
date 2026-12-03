@@ -298,6 +298,9 @@ struct xi_zone {
 	uint32_t hp, mp, tp;
 	uint8_t hpp;
 	uint8_t status; /* as xi_entity's: 3 when we are dead */
+	/* our status effects (0x037), in the server's order; 0x00FF: none */
+#define XI_EFFECTS 32
+	uint16_t effects[XI_EFFECTS];
 	/* the last actions, action i (from 0) at i % XI_ACTIONS, of nactions */
 	struct xi_action actions[XI_ACTIONS];
 	uint32_t nactions;
@@ -420,6 +423,10 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms);
  * party, 5 the first linkshell, 27 the second (as chat's kinds come)
  */
 void xi_zone_say(struct xi_zone *z, int kind, const char *text);
+/* Tells a player by name a line of chat (0x0B6) */
+void xi_zone_tell(struct xi_zone *z, const char *to, const char *text);
+/* Asks the player id at index to trade (0x032) */
+void xi_zone_trade_ask(struct xi_zone *z, uint32_t id, uint16_t index);
 /*
  * Asks to go through a zone line (0x05E), by its name (4 characters,
  * tools/lines3ds.py), from where we are: the server answers with a zone
