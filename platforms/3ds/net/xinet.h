@@ -95,7 +95,8 @@ int xi_select(struct xi_login *l, int which, char *err, size_t errn);
 
 /* --- the zone (xinet_zone.c) --- */
 
-#define XI_ENTITIES 2048
+/* every index a 0x00E can name: trusts and pets come as high as 0x9xx */
+#define XI_ENTITIES 4096
 
 /* what an entity is (xi_entity's kind) */
 enum {

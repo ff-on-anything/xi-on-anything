@@ -106,6 +106,10 @@ DEFAULT_CHAR = {
     # {"name", "race", "face", "dx", "dz"} in the character's gear, and
     # "party": {"hp", "mp", "tp", "hpp", "mpp"} for one in the party
     'others': [],
+    # trusts in our party, sent as LandSandBoat sends them (a dynamic
+    # entity, its first 0x00E the long one with flags 0x57): each
+    # {"name", "race", "face", "dx", "dz", "index"} in the character's gear
+    'trusts': [],
     # NPCs of one model beside the character: each {"model", "name",
     # "dx", "dz", "monster"}; a monster is one to fight and cast at
     'npcs': [],
@@ -521,22 +525,50 @@ def put_bits(buf, at, n, value):
             buf[(at + i) // 8] |= 1 << ((at + i) % 8)
 
 
-def action_packet(actor, category, arg, target, anim, message, value):
+# an action result's kind by its category (LandSandBoat's normalize: a
+# melee round 1, ranged 2, a weapon skill 3, an ability 2, a monster's
+# skill 3, a pet's 3, a dancer's 2, a rune fencer's 3)
+RESULT_KIND = {1: 1, 2: 2, 3: 3, 6: 2, 11: 3, 13: 3, 14: 2, 15: 3}
+ATTACK_FOURCC = 0x306B7461  # "atk0": a melee round's argument
+# a hit's recoil: light, a critical's heavy
+HITS = {1: 1, 67: 3, 352: 1, 353: 3}
+CRITICALS = (67, 353)
+
+
+def action_packet(actor, category, arg, target, anim, message, value,
+                  added=None):
     """An action (0x028) with one target and one result, in bits from
     byte 5 of the message: the actor (32 at bit 40), one target (6 at
     72), the category (4 at 82), its argument (32 at 86), the target (32
     at 150), one result (4 at 182), then the result from 186: its
     animation (12 at 5 in), value (17 at 27 in) and message (10 at 44 in),
-    85 bits, and two flags (no added effect, no reaction). Byte 4 holds
-    how many bytes of bits follow."""
-    end = 186 + 85 + 2
+    85 bits, and two flags (no added effect, no reaction). An added
+    effect (an en-spell's, a weapon's), added=(animation, effect, value,
+    message), sets the first flag and follows it: 6, 4, 17 and 10 bits.
+    The result's kind (2 bits at 3 in) is the category's, its info (5 at
+    17 in) 2 for a critical hit, and a hit's recoil 2 bits at 22 in: the
+    game draws a hit and a critical hit by these, not by the message.
+    Byte 4 holds how many bytes of bits follow."""
+    end = 186 + 85 + 2 + (37 if added else 0)
     buf = bytearray((end + 7) // 8)
+    if added:
+        put_bits(buf, 186 + 85, 1, 1)
+        put_bits(buf, 186 + 86, 6, added[0])
+        put_bits(buf, 186 + 92, 4, added[1])
+        put_bits(buf, 186 + 96, 17, added[2])
+        put_bits(buf, 186 + 113, 10, added[3])
     put_bits(buf, 40, 32, actor)
     put_bits(buf, 72, 6, 1)
     put_bits(buf, 82, 4, category)
-    put_bits(buf, 86, 32, arg)
     put_bits(buf, 150, 32, target)
     put_bits(buf, 182, 4, 1)
+    if category == 1 and not arg:
+        arg = ATTACK_FOURCC
+    put_bits(buf, 86, 32, arg)
+    put_bits(buf, 186 + 3, 2, RESULT_KIND.get(category, 0))
+    put_bits(buf, 186 + 17, 5, 2 if message in CRITICALS else 0)
+    if category in (1, 2):
+        put_bits(buf, 186 + 22, 2, HITS.get(message, 0))
     put_bits(buf, 186 + 5, 12, anim)
     put_bits(buf, 186 + 27, 17, value)
     put_bits(buf, 186 + 44, 10, message)
@@ -881,6 +913,7 @@ class ZoneSession:
             self.items = [list(i) for i in c.get('items') or []]
         q += self.bag_packets()
         q += self.other_players()
+        q += self.trust_packets()
         self.start_autocast()
         self.start_autoattack()
         q += [npc_packet(0x300 + k, n['model'],
@@ -1182,6 +1215,38 @@ class ZoneSession:
             out.append(sub(0x00D, b))
             if o.get('party'):
                 out.append(self.party_line(k, o))
+        return out
+
+    def trust_packets(self):
+        """Each trust: its first 0x00E, an update after, and its 0x0DD."""
+        out = []
+        x, y, z, rot = self.pos
+        for k, t in enumerate(self.srv.char.get('trusts') or []):
+            index = t.get('index', 0x700 + k)
+            tid = 0x01000000 | (self.zone << 12) | index
+            looks = self.looks()
+            looks[0] = t.get('face', 0) | (t.get('race', 1) << 8)
+            pos = (x + t.get('dx', 1.5), y, z + t.get('dz', 1.5))
+            for first in (True, False):
+                b = bytearray(0x52 if first else 0x44)
+                struct.pack_into('<IHBBfff', b, 0, tid, index,
+                                 0x57 if first else 0x07, int(rot) & 255,
+                                 *pos)
+                if first:
+                    b[0x14] = 0x01
+                struct.pack_into('<BBBB', b, 0x18, 40, 40, 100, 0)
+                b[0x21], b[0x23], b[0x24] = 0x08, 0x08, 0x45
+                struct.pack_into('<H9H', b, 0x2C, 1, *looks)
+                if first:
+                    b[0x40:0x50] = cstr(t.get('name', f'Trust{k}'), 16)
+                out.append(sub(0x00E, b))
+            b = bytearray(0x3C)
+            struct.pack_into('<4I', b, 0, tid, 1000, 300, 0)
+            struct.pack_into('<H', b, 0x14, index)
+            b[0x19], b[0x1A] = 100, 100
+            struct.pack_into('<H', b, 0x1C, self.zone)
+            b[0x24:0x34] = cstr(t.get('name', f'Trust{k}'), 16)
+            out.append(sub(0x0DD, b))
         return out
 
     def party_line(self, k, o):

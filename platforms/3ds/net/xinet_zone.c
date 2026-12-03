@@ -295,10 +295,13 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 	e->is_player = 0;
 	e->seen = 1;
 	read_head(e, m);
-	/* the name after the model, or after the Look of one dressed */
+	/*
+	 * the name after the model, or after the Look of one dressed; a
+	 * trust's first 0x00E (flags 0x57, 1 at +24) has it there unasked
+	 */
 	sub = rd16(m + 48) & 7;
-	if (flags & 0x08 && (sub == 0 || sub == 1) &&
-	    n >= (sub ? 68u : 52u) + 16) {
+	if ((flags & 0x08 || (flags == 0x57 && m[24] == 1)) &&
+	    (sub == 0 || sub == 1) && n >= (sub ? 68u : 52u) + 16) {
 		memcpy(e->name, m + (sub ? 68 : 52), 15);
 		e->name[15] = 0;
 	}

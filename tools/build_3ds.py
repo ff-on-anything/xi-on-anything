@@ -17,6 +17,7 @@ devkitPro is found at DEVKITPRO or D:/msys64/opt/devkitpro, and the PC
 benchmark is built with mingw64's gcc beside it.
 """
 import concurrent.futures
+import glob
 import os
 import shutil
 import subprocess
@@ -63,16 +64,23 @@ def translate():
 
 
 def compile_all(cc, jobs, objdir):
-    """Compiles (source, flags) pairs into objdir, the stale ones only."""
+    """Compiles (source, flags) pairs into objdir, the stale ones only:
+    older than their source, or than any header they may take in (a
+    struct's size changed in one header must reach every object)."""
     os.makedirs(objdir, exist_ok=True)
+    headers = max(os.path.getmtime(h) for h in
+                  glob.glob(os.path.join(ROOT, 'platforms', '3ds', '*.h')) +
+                  glob.glob(os.path.join(ROOT, 'platforms', '3ds', 'net',
+                                         '*.h')) +
+                  glob.glob(os.path.join(ROOT, 'host', 'ui', '*.h')) +
+                  [os.path.join(ROOT, 'runtime', 'guest.h')])
 
     def one(job):
         src, flags = job
         obj = os.path.join(objdir, os.path.basename(src)[:-2] + '.o')
         if (os.path.exists(obj) and
                 os.path.getmtime(obj) > os.path.getmtime(src) and
-                os.path.getmtime(obj) > os.path.getmtime(
-                    os.path.join(ROOT, 'runtime', 'guest.h'))):
+                os.path.getmtime(obj) > headers):
             return obj
         subprocess.run([cc] + flags + ['-c', src, '-o', obj], check=True,
                        cwd=ROOT)
