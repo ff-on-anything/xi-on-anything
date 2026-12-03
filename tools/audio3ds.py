@@ -65,7 +65,7 @@ def main():
     if not args.no_se:
         n, size = copy_all(
             os.path.join(args.game, 'sound*', 'win', 'se', '*', '*.spw'),
-            b'SeWave', 0x14, os.path.join(args.out, 'se'), '.spw')
+            b'SeWave', 0x10, os.path.join(args.out, 'se'), '.spw')
         print(f'{n} effects, {size / 1e6:.0f} MB')
 
 

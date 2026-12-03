@@ -30,6 +30,7 @@
 #define SHEETS 8
 #define QUADS 1024
 #define TOP_QUADS 512
+#define MAP_QUADS 512
 #define VERTEX 16
 #define POS_SUB 4.0f
 #define UV_SUB 8.0f
@@ -44,7 +45,7 @@ struct image {
 	char name[9];
 	u32 format, width, height, offset, bytes;
 	C3D_Tex *tex;
-	int failed;
+	int failed, outside; /* outside: ui_texture()'s, not ui.pak's */
 };
 
 struct sheet {
@@ -68,14 +69,17 @@ struct picture {
 	int dirty;
 };
 
-static UiQuad g_quads[QUADS], g_top_quads[TOP_QUADS];
-static struct picture g_pic[2] = {
+static UiQuad g_quads[QUADS], g_top_quads[TOP_QUADS], g_map_quads[MAP_QUADS];
+static struct picture g_pic[3] = {
 	{ g_quads, 0, QUADS, NULL, 0 },
 	{ g_top_quads, 0, TOP_QUADS, NULL, 0 },
+	{ g_map_quads, 0, MAP_QUADS, NULL, 0 },
 };
 static struct picture *g_cur = &g_pic[UI_BOTTOM];
 static C3D_RenderTarget *g_target;
 static int g_u_proj, g_u_view, g_u_uv, g_shown;
+
+static void colour(u8 out[4], u32 rgba);
 
 static u16 rd16(const u8 *p)
 {
@@ -125,11 +129,11 @@ int ui_open(const char *path, int u_proj, int u_view, int u_uv)
 	if (!g_dat.data || fseek(g_file, dat_at, SEEK_SET) ||
 	    fread(g_dat.data, 1, dat_size, g_file) != dat_size)
 		goto fail;
-	for (int i = 0; i < 2; ++i)
+	for (int i = 0; i < 3; ++i)
 		g_pic[i].vbuf = linearAlloc(g_pic[i].max * 6 * VERTEX);
 	g_target = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8,
 					  GPU_RB_DEPTH24_STENCIL8);
-	if (!g_pic[0].vbuf || !g_pic[1].vbuf || !g_target)
+	if (!g_pic[0].vbuf || !g_pic[1].vbuf || !g_pic[2].vbuf || !g_target)
 		goto fail;
 	return 1;
 fail:
@@ -194,7 +198,50 @@ static const DatSheet *sheet(const char *name)
 
 void ui_screen(int screen)
 {
-	g_cur = &g_pic[screen == UI_TOP];
+	g_cur = &g_pic[screen];
+}
+
+void ui_texture(const char *name, C3D_Tex *tex, u32 width, u32 height)
+{
+	struct image *im = NULL;
+
+	for (u32 i = 0; i < g_nimages && !im; ++i)
+		if (!strcmp(g_image[i].name, name))
+			im = &g_image[i];
+	if (!im && g_nimages < IMAGES) {
+		im = &g_image[g_nimages++];
+		snprintf(im->name, sizeof(im->name), "%s", name);
+	}
+	if (!im)
+		return;
+	im->tex = tex;
+	im->width = width;
+	im->height = height;
+	im->failed = !tex;
+	im->outside = 1;
+}
+
+void ui_image(float x0, float y0, float x1, float y1, const char *name,
+	      float u0, float v0, float u1, float v1)
+{
+	UiQuad *q;
+
+	if (g_cur->n == g_cur->max)
+		return;
+	q = &g_cur->quad[g_cur->n++];
+	memset(q, 0, sizeof(*q));
+	q->x0 = x0;
+	q->y0 = y0;
+	q->x1 = x1;
+	q->y1 = y1;
+	q->u0 = u0;
+	q->v0 = v0;
+	q->u1 = u1;
+	q->v1 = v1;
+	q->image = name;
+	for (int v = 0; v < 4; ++v)
+		colour(q->color[v], UI_WHITE);
+	q->blend = UI_BLEND_ALPHA;
 }
 
 void ui_clear(void)
@@ -421,6 +468,17 @@ void ui_render(void)
 		return;
 	C3D_RenderTargetClear(g_target, C3D_CLEAR_ALL, 0x000000FF, 0);
 	C3D_FrameDrawOn(g_target);
+	draw_picture(p, (float)UI_W, (float)UI_H);
+}
+
+void ui_render_map(C3D_RenderTarget *target)
+{
+	struct picture *p = &g_pic[UI_MAP];
+
+	if (!g_target)
+		return;
+	C3D_RenderTargetClear(target, C3D_CLEAR_ALL, 0x000000FF, 0);
+	C3D_FrameDrawOn(target);
 	draw_picture(p, (float)UI_W, (float)UI_H);
 }
 

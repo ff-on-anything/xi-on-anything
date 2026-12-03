@@ -36,6 +36,9 @@ enum {
 	GEAR_CAST_START, /* casting: its start, while it lasts, its end */
 	GEAR_CAST,
 	GEAR_CAST_END,
+	GEAR_REST_START, /* resting (/heal): kneeling, knelt, getting up */
+	GEAR_REST,
+	GEAR_REST_END,
 	GEAR_MOTIONS
 };
 
@@ -63,6 +66,16 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
  */
 float gear_top(u32 id);
 int gear_play(u32 id, int motion);
+/*
+ * A player's main hand's battle kind (tools/gear3ds.py's battle/<race>.xk:
+ * 10 for none), by its race and Look; -1 when it is not known
+ */
+int gear_battle_kind(int race, const u16 look[9]);
+/*
+ * Light added over a character, as the game's casting glow: rgb (0xRRGGBB)
+ * times amount (0 to 1; 0 none)
+ */
+void gear_tint(u32 id, u32 rgb, float amount);
 void gear_remove(u32 id);
 /*
  * Where we are: short of memory, the characters farthest from it are

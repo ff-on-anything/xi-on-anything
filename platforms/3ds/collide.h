@@ -25,3 +25,9 @@ int col_floor(float x, float y, float z, float step, int steep, float *h);
  * are not met.
  */
 float col_ray(const float a[3], const float b[3], int camera);
+
+/*
+ * Which of the zone's maps the floor under x, y, z is on, as the game
+ * picks the map it shows: -1 when there is no floor there.
+ */
+int col_map(float x, float y, float z);

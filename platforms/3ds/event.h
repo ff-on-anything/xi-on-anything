@@ -39,6 +39,22 @@ int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8]);
 int ev_run(void);
 int ev_state(void);
 
+/*
+ * The next cutscene the script starts (0x45): its file's number (the
+ * viewer's zones/cut<n>.bin, tools/cutscenes3ds.py) and its schedule's
+ * four letters. 1 with them, 0 when there are no more.
+ */
+int ev_cutscene(int *file, char name[4]);
+
+/* 1 while the script holds the camera (0x46), from the player */
+int ev_camera_held(void);
+
+/*
+ * The next entity the script turns towards another (0x1E, 0x4A, 0x79):
+ * 1 with their ids, 0 when there are no more
+ */
+int ev_look(uint32_t *who, uint32_t *at);
+
 /* The item whose details the script shows (0x93), or 0 */
 int ev_item(void);
 

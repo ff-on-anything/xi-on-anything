@@ -14,7 +14,7 @@
 #define UI_W 320
 #define UI_TOP_W 400
 #define UI_H 240
-enum { UI_BOTTOM, UI_TOP };
+enum { UI_BOTTOM, UI_TOP, UI_MAP };
 /* a colour as 0xRRGGBBAA */
 #define UI_WHITE 0xFFFFFFFFu
 #define UI_GREY 0x9090A0FFu
@@ -25,7 +25,11 @@ enum { UI_BOTTOM, UI_TOP };
  * it is there.
  */
 int ui_open(const char *path, int u_proj, int u_view, int u_uv);
-/* Which screen's picture the calls after it make: UI_BOTTOM at first. */
+/*
+ * Which picture the calls after it make: UI_BOTTOM at first. UI_MAP is
+ * one the size of the bottom screen, drawn into a target of the
+ * caller's (ui_render_map()).
+ */
 void ui_screen(int screen);
 /* Starts that screen's next picture. */
 void ui_clear(void);
@@ -36,6 +40,14 @@ void ui_clear(void);
  */
 void ui_frame(float x, float y, float w, float h, float scale, int lit);
 void ui_fill(float x0, float y0, float x1, float y1, u32 rgba);
+/*
+ * A texture of the caller's, width by height texels, to draw as image
+ * name; NULL takes it away. The caller keeps it while it is drawn.
+ */
+void ui_texture(const char *name, C3D_Tex *tex, u32 width, u32 height);
+/* Image name's texels u0, v0 to u1, v1 at x0, y0 to x1, y1. */
+void ui_image(float x0, float y0, float x1, float y1, const char *name,
+	      float u0, float v0, float u1, float v1);
 /* Text in the game's font, its top at y. Its width. */
 float ui_print(float x, float y, const char *s, u32 rgba);
 float ui_print_width(const char *s);
@@ -47,5 +59,7 @@ void ui_show(int on);
 int ui_shown(void);
 /* In a frame: the bottom picture, when it changed since it was drawn. */
 void ui_render(void);
+/* In a frame: the map picture into target, which it clears first. */
+void ui_render_map(C3D_RenderTarget *target);
 /* In a frame: the top picture over what top holds, every frame. */
 void ui_render_top(C3D_RenderTarget *top);

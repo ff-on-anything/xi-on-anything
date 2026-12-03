@@ -16,6 +16,9 @@
 #define UNIT (1.0f / 32.0f)
 #define RECORD 20
 #define SEE_THROUGH 1
+#define MAP_SHIFT 8 /* a triangle's map, in its flags */
+#define MAP_MASK 0x1F
+#define MAP_ABOVE 10.0f /* how far above a point the game looks down from */
 /* the least a floor's normal points up: steeper is a wall, not a floor */
 #define WALKABLE 0.6f
 
@@ -210,6 +213,29 @@ int col_floor(float x, float y, float z, float step, int steep, float *h)
 		}
 	}
 	return found;
+}
+
+int col_map(float x, float y, float z)
+{
+	int k = col_ready() ? cell_of(x, z) : -1;
+	struct cell *c = k >= 0 ? cell(k) : NULL;
+	float best = 0.0f;
+	int map = -1;
+
+	for (unsigned int i = 0; c && i < c->count; ++i) {
+		float p[3][3], at, rise;
+		unsigned int flags;
+
+		corners(c, k, i, p, &flags);
+		if (!over(p, x, z, &at))
+			continue;
+		rise = (at - y) * g_up;
+		if (rise <= MAP_ABOVE && (map < 0 || rise > best)) {
+			best = rise;
+			map = (flags >> MAP_SHIFT) & MAP_MASK;
+		}
+	}
+	return map;
 }
 
 /* the part of d along a at which it crosses triangle p (Moller-Trumbore) */

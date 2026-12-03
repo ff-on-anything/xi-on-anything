@@ -73,10 +73,12 @@ import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 LAYERS = ((0, 0), (1, 1), (2, 3), (2, 4))
 # the motions a character plays: standing, walking, running, then after
 # the battle motions' places dying and dead, and after three more of them
-# casting: its start, while it lasts, its end
+# casting: its start, while it lasts, its end; then resting (the client's
+# "si1" while status 33 lasts): kneeling, knelt, getting up
 MOTIONS = ('idl', 'wlk', 'run')
 LAST = ('ded', 'cor')
 CAST = ('ma0', 'ma1', 'ma2')
+REST = ('si0', 'si1', 'si2')
 CLASSES = 16
 
 
@@ -261,20 +263,22 @@ def race_file(files, client, race):
     """A race's skeleton and its motions, each in layers: the idle, the
     walk and the run, none in the battle motions' places (a battle file's,
     BATTLE), dying and dead, none in three more of a battle file's, then
-    casting (CAST), as platforms/3ds/gear.h numbers them."""
+    casting (CAST) and resting (REST), as platforms/3ds/gear.h numbers
+    them."""
     base_number = client.race_files[race]
     base = read(files.path(base_number))
     skel = skeleton_of(base)
     datas = [base if k == 0 else read(files.path(base_number + k))
              for _, k in LAYERS]
-    out = race_head(skel, len(MOTIONS) + 5 + len(LAST) + 3 + len(CAST))
+    out = race_head(skel, len(MOTIONS) + 5 + len(LAST) + 3 + len(CAST) +
+                    len(REST))
     for motion in MOTIONS:
         out += motion_blob(skel, [
             char3ds.motion_named(d, f'{motion}{layer}', base)
             for d, (layer, _) in zip(datas, LAYERS)])
     for _ in range(5):
         out += motion_blob(skel, [None] * len(LAYERS))
-    for motion in LAST + (None, None, None) + CAST:
+    for motion in LAST + (None, None, None) + CAST + REST:
         if motion is None:
             out += motion_blob(skel, [None] * len(LAYERS))
             continue

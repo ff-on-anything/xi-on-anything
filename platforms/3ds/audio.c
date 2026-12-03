@@ -9,6 +9,7 @@
  */
 #include <3ds.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "audio.h"
@@ -19,6 +20,7 @@
 #define MAX_CHANNELS 2
 #define CHANNEL 0
 #define VOLUME 0.7f
+static float g_music_volume = VOLUME;
 
 static char g_dir[128];
 static int g_open;
@@ -88,7 +90,7 @@ static int start_file(int number)
 	ndspChnSetFormat(CHANNEL, g_channels == 2 ? NDSP_FORMAT_STEREO_PCM16 :
 						    NDSP_FORMAT_MONO_PCM16);
 	{
-		float mix[12] = { VOLUME, VOLUME };
+		float mix[12] = { g_music_volume, g_music_volume };
 
 		ndspChnSetMix(CHANNEL, mix);
 	}
@@ -205,6 +207,182 @@ void audio_music(int number)
 	LightLock_Lock(&g_lock);
 	g_wanted = number;
 	LightLock_Unlock(&g_lock);
+}
+
+/*
+ * The effects: a file's head (host/sewave.h) gives its codec at +0x0C
+ * (0 ADPCM, 1 16-bit PCM), length at +0x14 (ADPCM frames a channel, or
+ * PCM frames), rate as the words at +0x1C and +0x20 added, data at
+ * +0x24, channels at +0x2A and samples an ADPCM frame at +0x2C (16 when
+ * 0). Each is decoded whole the first time, kept in EFFECTS slots (the
+ * least lately played let go), and played on the DSP's channels from
+ * FIRST_EFFECT on in turn.
+ */
+#define EFFECTS 16
+#define EFFECT_CHANNELS 4
+#define FIRST_EFFECT 1
+#define EFFECT_VOLUME 0.8f
+static float g_effect_volume = EFFECT_VOLUME;
+#define EFFECT_MOST (4u << 20) /* bytes of samples */
+
+static struct effect {
+	int number;
+	s16 *pcm;
+	u32 frames, rate, used;
+	int channels;
+} g_effect[EFFECTS];
+static ndspWaveBuf g_effect_wave[EFFECT_CHANNELS];
+static u32 g_effect_tick;
+static int g_next_channel;
+
+static int decode_effect(struct effect *e, const u8 *d, size_t size)
+{
+	static const int c0[5] = { 0, 60, 115, 98, 122 };
+	static const int c1[5] = { 0, 0, -52, -55, -60 };
+	u32 codec, length, off, frames, need;
+	int ch, spf, h1[2] = { 0 }, h2[2] = { 0 };
+	const u8 *p;
+
+	if (size < 0x30 || memcmp(d, "SeWave", 6))
+		return 0;
+	codec = rd32(d + 0x0C);
+	length = rd32(d + 0x14);
+	off = rd32(d + 0x24);
+	e->rate = (rd32(d + 0x1C) + rd32(d + 0x20)) & 0x7FFFFFFF;
+	ch = d[0x2A];
+	spf = d[0x2C] ? d[0x2C] : 16;
+	if (codec > 1 || ch < 1 || ch > 2 || !e->rate || off > size)
+		return 0;
+	frames = codec == 1 ? length : length * spf;
+	need = codec == 1 ? frames * ch * 2 : length * ch * (1 + spf / 2);
+	if (need > size - off || frames * ch * 2 > EFFECT_MOST)
+		return 0;
+	e->pcm = linearAlloc(frames * ch * sizeof(s16));
+	if (!e->pcm)
+		return 0;
+	p = d + off;
+	if (codec == 1) {
+		memcpy(e->pcm, p, frames * ch * 2);
+	} else {
+		for (u32 f = 0; f < length; ++f)
+			for (int c = 0; c < ch; ++c, p += 1 + spf / 2) {
+				int filter = p[0] >> 4, shift = p[0] & 15;
+				int a = filter < 5 ? c0[filter] : 0;
+				int b = filter < 5 ? c1[filter] : 0;
+
+				for (int i = 0; i < spf; ++i) {
+					int nib = i & 1 ? p[1 + i / 2] >> 4 :
+							  p[1 + i / 2] & 15;
+					int s = ((s16)(nib << 12) >> shift) +
+						((a * h1[c] + b * h2[c]) >> 6);
+
+					h2[c] = h1[c];
+					h1[c] = s;
+					e->pcm[(f * spf + i) * ch + c] = (s16)s;
+				}
+			}
+	}
+	DSP_FlushDataCache(e->pcm, frames * ch * sizeof(s16));
+	e->frames = frames;
+	e->channels = ch;
+	return 1;
+}
+
+/*
+ * effect number decoded, kept or read now; NULL when it cannot be, with
+ * why in *why
+ */
+static struct effect *effect_of(int number, int *why)
+{
+	struct effect *old = &g_effect[0];
+	char path[160];
+	FILE *f;
+	long size;
+	u8 *d;
+
+	for (int i = 0; i < EFFECTS; ++i) {
+		if (g_effect[i].pcm && g_effect[i].number == number) {
+			g_effect[i].used = ++g_effect_tick;
+			return &g_effect[i];
+		}
+		if (g_effect[i].used < old->used)
+			old = &g_effect[i];
+	}
+	snprintf(path, sizeof(path), "%s/se/%d.spw", g_dir, number);
+	f = fopen(path, "rb");
+	*why = AUDIO_NO_FILE;
+	if (!f)
+		return NULL;
+	*why = AUDIO_UNREADABLE;
+	fseek(f, 0, SEEK_END);
+	size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	d = size > 0 ? malloc(size) : NULL;
+	if (!d || fread(d, 1, size, f) != (size_t)size) {
+		free(d);
+		fclose(f);
+		return NULL;
+	}
+	fclose(f);
+	/* the one let go may still play: its channel stopped first */
+	for (int c = 0; c < EFFECT_CHANNELS; ++c)
+		if (old->pcm && g_effect_wave[c].data_vaddr == old->pcm)
+			ndspChnWaveBufClear(FIRST_EFFECT + c);
+	if (old->pcm)
+		linearFree(old->pcm);
+	memset(old, 0, sizeof(*old));
+	if (!decode_effect(old, d, (size_t)size)) {
+		free(d);
+		if (old->pcm)
+			linearFree(old->pcm);
+		memset(old, 0, sizeof(*old));
+		return NULL;
+	}
+	free(d);
+	old->number = number;
+	old->used = ++g_effect_tick;
+	return old;
+}
+
+void audio_volume(float music, float effects)
+{
+	float mix[12] = { 0 };
+
+	g_music_volume = music * VOLUME;
+	g_effect_volume = effects * EFFECT_VOLUME;
+	mix[0] = mix[1] = g_music_volume;
+	if (g_open)
+		ndspChnSetMix(CHANNEL, mix);
+}
+
+int audio_effect(int number)
+{
+	struct effect *e;
+	int c, why = 0;
+	float mix[12] = { g_effect_volume, g_effect_volume };
+
+	if (!g_open)
+		return AUDIO_OFF;
+	if (g_effect_volume <= 0.0f)
+		return 0;
+	e = effect_of(number, &why);
+	if (!e)
+		return why;
+	c = g_next_channel;
+	g_next_channel = (g_next_channel + 1) % EFFECT_CHANNELS;
+	ndspChnWaveBufClear(FIRST_EFFECT + c);
+	ndspChnReset(FIRST_EFFECT + c);
+	ndspChnSetInterp(FIRST_EFFECT + c, NDSP_INTERP_LINEAR);
+	ndspChnSetRate(FIRST_EFFECT + c, (float)e->rate);
+	ndspChnSetFormat(FIRST_EFFECT + c, e->channels == 2 ?
+						   NDSP_FORMAT_STEREO_PCM16 :
+						   NDSP_FORMAT_MONO_PCM16);
+	ndspChnSetMix(FIRST_EFFECT + c, mix);
+	memset(&g_effect_wave[c], 0, sizeof(g_effect_wave[c]));
+	g_effect_wave[c].data_vaddr = e->pcm;
+	g_effect_wave[c].nsamples = e->frames;
+	ndspChnWaveBufAdd(FIRST_EFFECT + c, &g_effect_wave[c]);
+	return 0;
 }
 
 void audio_close(void)

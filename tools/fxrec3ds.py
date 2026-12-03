@@ -1,0 +1,493 @@
+"""Spell effects recorded from the PC client, for the 3DS client.
+
+  py -3.12 tools/fxrec3ds.py <recordings> --out <folder> [--show N]
+  py -3.12 tools/fxrec3ds.py <recordings> --out <folder> --sounds <dir>
+  py -3.12 tools/fxrec3ds.py <recordings> --out <folder> --models
+
+The PC client records with FFXI_FXREC (runtime/portable/winapi/d3d8.c):
+each recording's folder (<recordings>/<spell>/) holds rec.bin, each
+texture it drew (tex_<handle>.bin) and meta.json (the spell, where its
+target stood and the second recorded before its cast).
+
+rec.bin, little-endian: "FRAM", the frame, its time (milliseconds from
+the recording's start), the view and projection (16 floats each);
+"DRAW", the texture's handle, alpha blend on, its source and
+destination blend, alpha test on and its reference, z write, the
+texture stage's colour and alpha operations, 1 when a vertex shader
+placed it, the triangles, then each corner: x, y, z (seen from the
+camera, which the frame's view undoes here; for a shader's, on the
+screen: x, y, z over w, which its view and projection undo), u, v
+(floats) and its colour (D3DCOLOR).
+
+The recorder keeps only the effect's draws: those whose texture the
+frames before the cast did not draw.
+
+Each recording is played FPS frames a second on the 3DS: its frames
+are taken FPS a second of the time recorded, from the first that draws
+to the last. The part before the cast ends (meta.json's before + cast
+seconds in) is the casting's, shown on the caster; the rest is shown
+on the target. Positions are made relative to where the target stood
+(meta.json's pos), in FFXI's axes, as the 3DS world's. A recording
+cast at another (meta.json's target_pos) places each draw on the line
+from the caster to the target instead, where its middle is (the
+caster's release, a bolt on its way, the hit), turned so that the line
+runs along +x: the 3DS puts it on the line between the two where they
+stand, turned as that line runs.
+Each frame's triangles go in batches of one texture and blending, as a
+zone pack's (tools/zone3ds.py); colours under a plain modulate are
+halved, as the 3DS doubles them as FFXI's zone art wants, and alpha
+under a doubling one (MODULATE2X) is doubled, which the 3DS does not.
+
+  <out>/spells/<n>.rfx   "XR3F0001", the textures (32 bits), each:
+    format, width, height, levels, bytes (32 bits), then the bytes; then
+    FPS, the frames (32 bits), the first frame of the target's part (32
+    bits), then each frame: its batches (32 bits), each: its texture
+    (32 bits, ~0 none), flags (32 bits: 1 alpha test, 2 added light, 4
+    blended, 8 alpha doubled once more, 16 placed on the line from the
+    caster to the target, its place on it in bits 8 to 15: 0 the caster,
+    LINE_STEPS the target, 32 a sprite facing the camera), vertices,
+    indices (32 bits),
+    origin x, y, z, scale, texture scale u, v and offset u, v (floats),
+    the vertices and the indices (padded to 4)
+
+A model's alpha is doubled once more: the PC's shader takes a vertex
+shader's four times over, and a model the 3DS draws from a recording
+(--models: a Home Point crystal, recorded by spawning it) shows that
+strong on the PC too. Those go in <out>/world/<model>.rfx.
+
+The sounds come from recordings made with a client that notes each
+sound effect the game plays (se.txt: milliseconds from the recording's
+start, the effect's number). Those from where the spell lands on go in
+  <out>/spells/sounds.bin   "XS3S0001", the animations (32 bits), each:
+    its number and its sounds (16 bits each), then each sound: its
+    milliseconds after the spell lands and its effect (32 bits each)
+
+Made from your own game files. Keep them on your own console.
+"""
+import argparse
+import glob
+import json
+import math
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
+
+FPS = 20
+AFTER = 7.0  # seconds recorded after the cast ends (record_spells)
+SOUND_TWICE = 100  # ms: the same sound again this soon is the same one
+D3DBLEND_ONE = 2
+D3DTOP_MODULATE, D3DTOP_MODULATE2X = 4, 5
+ATEST, ADDED, BLENDED, ALPHA_4X = 1, 2, 4, 8
+# placed on the line from the caster to the target, its place on it (in
+# LINE_STEPS) in bits 8 to 15; ends this near snap to the caster or target
+ON_LINE, LINE_STEPS, LINE_SNAP = 16, 20, 0.1
+MELEE_SNAP = 0.35
+# a sprite the PC turned to its camera, which looked along the line: its
+# face across the line (FACING_ALONG of it, in its plane's normal)
+FACES_CAMERA, FACING_ALONG = 32, 0.85
+
+
+def mat_mul(a, b):
+    """4x4 row-major product, as D3D's row vectors use them."""
+    return [sum(a[4 * r + k] * b[4 * k + c] for k in range(4))
+            for r in range(4) for c in range(4)]
+
+
+def mat_inverse(m):
+    """A 4x4's inverse (Gauss-Jordan), or None."""
+    a = [list(m[4 * r:4 * r + 4]) + [1.0 if r == c else 0.0
+                                      for c in range(4)] for r in range(4)]
+    for c in range(4):
+        p = max(range(c, 4), key=lambda r, c=c: abs(a[r][c]))
+        if abs(a[p][c]) < 1e-12:
+            return None
+        a[c], a[p] = a[p], a[c]
+        k = a[c][c]
+        a[c] = [v / k for v in a[c]]
+        for r in range(4):
+            if r != c and a[r][c]:
+                f = a[r][c]
+                a[r] = [x - f * y for x, y in zip(a[r], a[c])]
+    return [a[r][4 + c] for r in range(4) for c in range(4)]
+
+
+def unproject(inv, x, y, z):
+    v = [x * inv[0] + y * inv[4] + z * inv[8] + inv[12],
+         x * inv[1] + y * inv[5] + z * inv[9] + inv[13],
+         x * inv[2] + y * inv[6] + z * inv[10] + inv[14],
+         x * inv[3] + y * inv[7] + z * inv[11] + inv[15]]
+    w = v[3] if v[3] else 1.0
+    return v[0] / w, v[1] / w, v[2] / w
+
+
+def read_recording(path):
+    """The frames: [(seconds, [draw, ...])], each draw a dict."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    frames, at, inv, unview = [], 0, None, None
+    while at + 4 <= len(data):
+        tag = data[at:at + 4]
+        if tag == b'FRAM':
+            ms = struct.unpack_from('<I', data, at + 8)[0]
+            view = struct.unpack_from('<16f', data, at + 12)
+            proj = struct.unpack_from('<16f', data, at + 76)
+            inv = mat_inverse(mat_mul(view, proj))
+            unview = mat_inverse(view)
+            frames.append((ms / 1000.0, []))
+            at += 12 + 128
+        elif tag == b'DRAW':
+            h = struct.unpack_from('<11I', data, at + 4)
+            ntri = h[10]
+            at += 48
+            corners = []
+            for _ in range(3 * ntri):
+                x, y, z, u, v = struct.unpack_from('<5f', data, at)
+                colour = struct.unpack_from('<I', data, at + 20)[0]
+                if h[9] and inv:
+                    x, y, z = unproject(inv, x, y, z)
+                elif unview:
+                    x, y, z = unproject(unview, x, y, z)
+                corners.append(((x, y, z), u, v, colour))
+                at += 24
+            if frames:
+                frames[-1][1].append({
+                    'tex': h[0], 'blend': h[1], 'src': h[2], 'dst': h[3],
+                    'atest': h[4], 'aref': h[5], 'zwrite': h[6],
+                    'colorop': h[7], 'alphaop': h[8], 'shader': h[9],
+                    'corners': corners})
+        else:
+            break
+    return frames
+
+
+def effect_draws(frames, before):
+    """The frames from the cast on, with only the effect's draws: those
+    whose texture the first `before` frames did not draw."""
+    seen = {d['tex'] for _, draws in frames[:before] for d in draws}
+    return [(n, [d for d in draws if d['tex'] not in seen])
+            for n, draws in frames[before:]]
+
+
+def read_texture(path):
+    """A recorded texture: (D3D format, width, height, bytes)."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    fmt, w, h, size = struct.unpack_from('<4I', data, 0)
+    return fmt, w, h, data[16:16 + size]
+
+
+def corner(c, halve, double_alpha):
+    (x, y, z), u, v, colour = c
+    b, g, r, a = (colour >> s & 0xFF for s in (0, 8, 16, 24))
+    if halve:
+        r, g, b = r // 2, g // 2, b // 2
+    if double_alpha:
+        a = min(255, 2 * a)
+    return (x, y, z), u, v, (r, g, b, a)
+
+
+def faces_camera(corners, line):
+    """Whether a draw's triangles face along the line, as a sprite the
+    PC turned to its camera does."""
+    dx, _, dz, _, _, _ = line
+    n = math.hypot(dx, dz)
+    sx = sy = sz = 0.0
+    for i in range(0, len(corners) - 2, 3):
+        a, b, c = (corners[i + k][0] for k in range(3))
+        u = [b[j] - a[j] for j in range(3)]
+        v = [c[j] - a[j] for j in range(3)]
+        x = u[1] * v[2] - u[2] * v[1]
+        y = u[2] * v[0] - u[0] * v[2]
+        z = u[0] * v[1] - u[1] * v[0]
+        # each triangle's normal, turned to one side, summed
+        if x * dx + z * dz < 0:
+            x, y, z = -x, -y, -z
+        sx, sy, sz = sx + x, sy + y, sz + z
+    size = math.sqrt(sx * sx + sy * sy + sz * sz)
+    return size > 0 and (sx * dx + sz * dz) / (size * n) >= FACING_ALONG
+
+
+def upright(corners):
+    """A sprite's quads stood up, each about its middle. The PC turned
+    them to a camera that looked down; the 3DS's looks from elsewhere."""
+    out = list(corners)
+    for i in range(0, len(corners) - 5, 6):
+        quad = corners[i:i + 6]
+        a, b, c = (q[0] for q in quad[:3])
+        u = [b[j] - a[j] for j in range(3)]
+        v = [c[j] - a[j] for j in range(3)]
+        n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
+             u[0] * v[1] - u[1] * v[0]]
+        size = math.sqrt(sum(x * x for x in n))
+        flat = math.hypot(n[0], n[2])
+        if not size or not flat:
+            continue
+        n = [x / size for x in n]
+        level = (n[0] * size / flat, 0.0, n[2] * size / flat)
+        # the turn that takes the normal to level (Rodrigues)
+        axis = (n[1] * level[2] - n[2] * level[1],
+                n[2] * level[0] - n[0] * level[2],
+                n[0] * level[1] - n[1] * level[0])
+        sin_t = math.sqrt(sum(x * x for x in axis))
+        if sin_t < 1e-6:
+            continue
+        axis = [x / sin_t for x in axis]
+        cos_t = sum(n[j] * level[j] for j in range(3))
+        mid = [sum(q[0][j] for q in quad) / 6 for j in range(3)]
+        for k, q in enumerate(quad):
+            r = [q[0][j] - mid[j] for j in range(3)]
+            dot = sum(axis[j] * r[j] for j in range(3))
+            cross = (axis[1] * r[2] - axis[2] * r[1],
+                     axis[2] * r[0] - axis[0] * r[2],
+                     axis[0] * r[1] - axis[1] * r[0])
+            out[i + k] = (tuple(mid[j] + r[j] * cos_t + cross[j] * sin_t +
+                                axis[j] * dot * (1 - cos_t)
+                                for j in range(3)),) + tuple(q[1:])
+    return out
+
+
+def line_place(corners, origin, line):
+    """Where a draw's middle is along the line: 0 the caster, 1 the
+    target."""
+    dx, dy, dz, d2, _, _ = line
+    n = len(corners)
+    cx, cy, cz = (sum(c[0][j] for c in corners) / n - origin[j]
+                  for j in range(3))
+    return (cx * dx + cy * dy + cz * dz) / d2
+
+
+def on_line(corners, origin, line, melee=None):
+    """A draw's place on the caster-to-target line (in LINE_STEPS, 0 at
+    the caster) and how a corner is made relative to it: from that place,
+    turned so that the line runs along +x. Without a line, from origin.
+    A melee hit's part (melee: where its draws' middle is, all frames)
+    goes whole on the attacker, or whole on the target when it is where
+    the blow lands (MELEE_SNAP or more along), kept where it was about
+    them: a ring around the attacker stays one."""
+    ox, oy, oz = origin
+    if not line or not corners:
+        return 0, lambda p: (p[0] - ox, p[1] - oy, p[2] - oz)
+    dx, dy, dz, _, cos_a, sin_a = line
+    if melee is not None:
+        step = LINE_STEPS if melee >= MELEE_SNAP else 0
+        f = step / LINE_STEPS
+    else:
+        f = min(1.0, max(0.0, line_place(corners, origin, line)))
+        f = 0.0 if f < LINE_SNAP else 1.0 if f > 1.0 - LINE_SNAP else f
+        step = round(f * LINE_STEPS)
+        f = step / LINE_STEPS
+    ax, ay, az = ox + f * dx, oy + f * dy, oz + f * dz
+
+    def relative(p):
+        x, y, z = p[0] - ax, p[1] - ay, p[2] - az
+        return x * cos_a + z * sin_a, y, -x * sin_a + z * cos_a
+    return step, relative
+
+
+def convert(folder, model=False, melee=False):
+    """A recording's textures and frames, for the 3DS; None if empty."""
+    with open(os.path.join(folder, 'meta.json'),
+              encoding='utf8') as f:
+        meta = json.load(f)
+    frames = read_recording(os.path.join(folder, 'rec.bin'))
+    if not frames:
+        return None
+    drawn = [k for k, (_, draws) in enumerate(frames) if draws]
+    if not drawn:
+        return None
+    first, last = frames[drawn[0]][0], frames[drawn[-1]][0]
+    target_from = meta['before'] + meta['cast']
+    ox, oy, oz = meta['pos'][:3]
+    line = None
+    if meta.get('target_pos'):
+        tx, ty, tz = meta['target_pos'][:3]
+        dx, dy, dz = tx - ox, ty - oy, tz - oz
+        if dx * dx + dz * dz > 1.0:
+            a = math.atan2(dz, dx)
+            line = (dx, dy, dz, dx * dx + dy * dy + dz * dz,
+                    math.cos(a), math.sin(a))
+    textures, tex_index, out = [], {}, []
+    # a melee hit's parts, by texture: where their middle is, over all
+    parts = {}
+    if melee and line:
+        for _, draws in frames:
+            for d in draws:
+                parts.setdefault(d['tex'], []).extend(d['corners'])
+        parts = {tex: line_place(cs, (ox, oy, oz), line)
+                 for tex, cs in parts.items() if cs}
+    t, part, k = first, None, 0
+    while t <= last:
+        while k + 1 < len(frames) and frames[k + 1][0] <= t:
+            k += 1
+        if part is None and t >= target_from:
+            part = len(out)
+        groups = {}
+        for d in frames[k][1]:
+            tex = d['tex']
+            if tex and tex not in tex_index:
+                path = os.path.join(folder, f'tex_{tex:08x}.bin')
+                tex_index[tex] = len(textures) \
+                    if os.path.exists(path) else None
+                if tex_index[tex] is not None:
+                    textures.append(read_texture(path))
+            flags = (ATEST if d['atest'] else 0) | \
+                (ADDED if d['blend'] and d['dst'] == D3DBLEND_ONE else 0) | \
+                (BLENDED if d['blend'] else 0) | \
+                (ALPHA_4X if (d['shader'] or model) and
+                 d['alphaop'] == D3DTOP_MODULATE2X else 0)
+            cs = d['corners']
+            place = on_line(cs, (ox, oy, oz), line, parts.get(tex))
+            if line:
+                flags |= ON_LINE | place[0] << 8
+                if faces_camera(cs, line):
+                    flags |= FACES_CAMERA
+                    cs = upright(cs)
+            halve = d['colorop'] == D3DTOP_MODULATE
+            double_alpha = d['alphaop'] == D3DTOP_MODULATE2X
+            # alpha doubled past 1 (a tint the game took in): the 3DS
+            # doubles it instead, so wisps the PC shows pass its alpha test
+            if double_alpha and not flags & ALPHA_4X and any(
+                    c[3] >> 24 > 0x80 for c in cs):
+                flags |= ALPHA_4X
+                double_alpha = False
+            key = (tex_index.get(tex), flags)
+            tris = groups.setdefault(key, [])
+            for i in range(0, len(cs) - 2, 3):
+                tris.append(tuple(
+                    corner((place[1](c[0]), c[1], c[2], c[3]), halve,
+                           double_alpha)
+                    for c in cs[i:i + 3]))
+        out.append(groups)
+        t += 1.0 / FPS
+    return textures, out, part if part is not None else len(out)
+
+
+def write(path, textures, frames, part):
+    body = bytearray(b'XR3F0001' + struct.pack('<I', len(textures)))
+    for fmt, w, h, data in textures:
+        f, tw, th, levels, texels = zone3ds.convert_texture(fmt, w, h, data)
+        body += struct.pack('<5I', f, tw, th, levels, len(texels)) + texels
+    body += struct.pack('<3I', FPS, len(frames), part)
+    for groups in frames:
+        batches = []
+        for (tex, flags), tris in groups.items():
+            b = zone3ds.Batch()
+            for t in tris:
+                if b.full():
+                    batches.append((tex, flags, b))
+                    b = zone3ds.Batch()
+                b.add(t)
+            if b.verts:
+                batches.append((tex, flags, b))
+        body += struct.pack('<I', len(batches))
+        for tex, flags, b in batches:
+            vb, ib, org, scale, uvs, uvo = b.pack()
+            body += struct.pack('<4I8f', 0xFFFFFFFF if tex is None else tex,
+                                flags, len(b.verts), len(ib) // 2, *org,
+                                scale, *uvs, *uvo)
+            body += vb + ib + bytes(-len(ib) % 4)
+    with open(path, 'wb') as f:
+        f.write(body)
+
+
+def read_sounds(folder):
+    """A recording's sounds: (ms after the spell lands, effect) pairs.
+
+    The game plays some sounds twice at once: one of each is kept.
+    """
+    path = os.path.join(folder, 'se.txt')
+    if not os.path.exists(path):
+        return []
+    with open(os.path.join(folder, 'meta.json'),
+              encoding='utf8') as f:
+        meta = json.load(f)
+    lands = int((meta['before'] + meta['cast']) * 1000)
+    sounds = []
+    with open(path, encoding='utf8') as f:
+        for line in f:
+            ms, se = (int(v) for v in line.split())
+            if se & 0x80000000:
+                continue
+            if any(s == se and ms - t < SOUND_TWICE for t, s in sounds):
+                continue
+            sounds.append((ms, se))
+    return [(ms - lands, se) for ms, se in sounds if ms >= lands]
+
+
+def write_sounds(recordings, path):
+    """Every recording's sounds in one table; how many animations have some."""
+    table = []
+    for folder in sorted(glob.glob(os.path.join(recordings, '*'))):
+        name = os.path.basename(folder)
+        if not name.isdigit():
+            continue
+        sounds = read_sounds(folder)
+        if sounds:
+            table.append((int(name), sounds))
+    body = bytearray(b'XS3S0001' + struct.pack('<I', len(table)))
+    for anim, sounds in table:
+        body += struct.pack('<2H', anim, len(sounds))
+        for ms, se in sounds:
+            body += struct.pack('<2I', ms, se)
+    with open(path, 'wb') as f:
+        f.write(body)
+    return len(table)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__.split('\n', maxsplit=1)[0])
+    ap.add_argument('recordings')
+    ap.add_argument('--out')
+    ap.add_argument('--sounds', help='recordings with se.txt, for sounds.bin')
+    ap.add_argument('--show', type=int, help='describe one spell')
+    ap.add_argument('--melee', action='store_true',
+                    help='melee hits (record_hits): parts on the target '
+                    'or the attacker, each whole')
+    ap.add_argument('--models', action='store_true',
+                    help='recordings of models (record_world), to world/')
+    args = ap.parse_args()
+    if args.out and args.sounds:
+        os.makedirs(os.path.join(args.out, 'spells'), exist_ok=True)
+        made = write_sounds(args.sounds,
+                            os.path.join(args.out, 'spells', 'sounds.bin'))
+        print(f'sounds for {made} animations')
+    elif args.out:
+        out = os.path.join(args.out, 'world' if args.models else 'spells')
+        os.makedirs(out, exist_ok=True)
+        made = 0
+        for folder in sorted(glob.glob(os.path.join(args.recordings, '*'))):
+            name = os.path.basename(folder)
+            if not name.isdigit() or \
+                    not os.path.exists(os.path.join(folder, 'rec.bin')):
+                continue
+            got = convert(folder, args.models, args.melee)
+            if not got:
+                continue
+            dst = os.path.join(out, f'{name}.rfx')
+            write(dst, *got)
+            made += 1
+            print(f'spell {name}: {len(got[1])} frames, casting {got[2]}, '
+                  f'{os.path.getsize(dst) >> 10} KB')
+        print(f'{made} recordings in {out}')
+    if args.show is not None:
+        folder = os.path.join(args.recordings, str(args.show))
+        with open(os.path.join(folder, 'meta.json'),
+              encoding='utf8') as f:
+            meta = json.load(f)
+        frames = read_recording(os.path.join(folder, 'rec.bin'))
+        print(f'{len(frames)} frames, meta {meta}')
+        fx = frames
+        for n, draws in fx[::max(1, len(fx) // 20)]:
+            tris = sum(len(d['corners']) // 3 for d in draws)
+            texs = sorted({d['tex'] for d in draws})
+            blends = sorted({(d['src'], d['dst']) for d in draws})
+            print(f'  frame {n}: {len(draws)} draws, {tris} triangles, '
+                  f'textures {[hex(t) for t in texs][:6]}, blends {blends}')
+
+
+if __name__ == '__main__':
+    main()

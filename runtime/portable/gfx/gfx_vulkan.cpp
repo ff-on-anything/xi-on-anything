@@ -3664,6 +3664,10 @@ int gfx_chars_draw(const GfxCharFrame *f)
 	(void)f;
 	return 0;
 }
+int gfx_chars_env(void)
+{
+	return 0;
+}
 void gfx_lamps(const GfxWorldLight *l, uint32_t n)
 {
 	(void)l, (void)n;

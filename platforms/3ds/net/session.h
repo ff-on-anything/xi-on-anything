@@ -22,9 +22,9 @@ int net_server(struct xi_server *server, const struct net_settings *s);
 int net_huffman(struct xi_huffman *h);
 
 /*
- * Signs in with the sign-in remembered on this console (account.c), picks
- * the first character and enters its zone. 1, or 0 with a message in err
- * (none remembered: xinet.3dsx asks for one).
+ * Signs in with the sign-in remembered on this console (account.c), or
+ * one typed on the keyboard when there is none, picks the first character
+ * and enters its zone. 1, or 0 with a message in err.
  */
 int net_join(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
 	     char *err, size_t errn);

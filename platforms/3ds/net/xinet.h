@@ -135,10 +135,23 @@ struct xi_action {
 	uint8_t category;
 	uint32_t arg; /* the spell, weapon skill or job ability, by number */
 	uint16_t message;
+	uint16_t anim; /* the first result's animation: the effect it shows */
 	uint32_t value;
 };
 
 #define XI_ACTIONS 16
+
+/*
+ * A basic message (0x029): one line of the game's battle messages, its
+ * two numbers filled in (a check's: the level, then what it says of
+ * defence and evasion)
+ */
+struct xi_basic {
+	uint32_t actor, target, number[2];
+	uint16_t message;
+};
+
+#define XI_BASICS 16
 
 /* our bags (0 the inventory, 1 the Mog Safe...), each item a slot */
 #define XI_BAGS 13
@@ -169,6 +182,12 @@ struct xi_stats {
 	uint16_t base[7]; /* STR, DEX, VIT, AGI, INT, MND, CHR */
 	int16_t bonus[7];
 	int16_t attack, defence;
+	uint16_t exp, exp_next;
+	/* fire, ice, wind, earth, lightning, water, light, dark */
+	int16_t resist[8];
+	/* home: the home point's zone */
+	uint16_t title, rank, rank_points, home;
+	uint8_t nation; /* 0 San d'Oria, 1 Bastok, 2 Windurst */
 };
 
 /* a line of chat (0x017): its kind (0 say, 1 shout, 3 tell, 4 party...) */
@@ -212,6 +231,22 @@ struct xi_member {
 };
 
 #define XI_MEMBERS 18
+
+/*
+ * The quest and mission logs by their type over 8 (0x056). Quests under
+ * way are XI_LOG_QUESTS + area and those done XI_LOG_DONE + area, for
+ * areas 0 to 7: San d'Oria, Bastok, Windurst, Jeuno, Other Areas,
+ * Outlands, Aht Urhgan and Crystal War. Abyssea's, Adoulin's and
+ * Coalition's under way are 28, 30 and 32, and those done one more.
+ */
+#define XI_LOGS 34
+#define XI_LOG_QUESTS 10
+#define XI_LOG_DONE 18
+#define XI_LOG_MISSIONS_DONE 26 /* the nations' and Zilart's */
+#define XI_LOG_MISSIONS_DONE2 27 /* Aht Urhgan's and the Goddess's */
+#define XI_KEY_TABLES 7
+#define XI_REGIONS 19
+#define XI_CONQUEST_REGIONS 0x16
 
 struct xi_zone {
 	const struct xi_login *login;
@@ -264,11 +299,62 @@ struct xi_zone {
 	/* the last actions, action i (from 0) at i % XI_ACTIONS, of nactions */
 	struct xi_action actions[XI_ACTIONS];
 	uint32_t nactions;
+	/* the last basic messages, as actions */
+	struct xi_basic basics[XI_BASICS];
+	uint32_t nbasics;
 	/*
 	 * what we know: a bit a spell (0x0AA), a weapon skill and a job
 	 * ability (0x0AC) by number
 	 */
 	uint8_t spells[128], weapon_skills[64], job_abilities[64];
+	/*
+	 * The quest and mission logs (0x056): a bit a quest or mission, by
+	 * the log's type over 8 (XI_LOG_*), and the missions we are on (the
+	 * type 0xFFFF one). logs counts those that came.
+	 */
+	uint8_t log[XI_LOGS][32], missions[32];
+	uint32_t logs;
+	/* the key items we have, a bit each, 512 a table (0x055) */
+	uint8_t key_items[XI_KEY_TABLES][64];
+	/*
+	 * How the regions stand (0x05E, from +4): XI_REGIONS regions of 4
+	 * bytes from XI_CONQUEST_REGIONS (influence with the beastmen and
+	 * without, as 0 to 3; the four's influence, 2 bits each from San
+	 * d'Oria's; who holds it: 0 none, 1 San d'Oria, 2 Bastok, 3
+	 * Windurst, 4 the beastmen), this region's bars (San d'Oria's,
+	 * Bastok's and Windurst's from 0x82, the beastmen's at 0x90, out
+	 * of 100), the days to the tally (0x88) and our conquest points
+	 * (0x8C, 32 bits). conquests counts those that came.
+	 */
+	uint8_t conquest[0xB0];
+	uint32_t conquests;
+	/*
+	 * What the Status pages show, each message whole from its head (as
+	 * XiPackets and Windower number them): our jobs' levels (0x01B,
+	 * from 0x49 a byte a job from the first), our skills (0x062: combat
+	 * and magic from 0x80, 16 bits a skill by number, 15 of level and a
+	 * cap bit; crafts from 0xE0, 5 bits of rank, 10 of level, a cap
+	 * bit), merits (0x063 type 2: limit points at 8, merit points in the
+	 * low 7 bits at 0xA, the most at 0xC), job points (0x063 type 5:
+	 * from 0xC, a job's capacity points, job points and those spent, 16
+	 * bits each) and currencies (0x113 and 0x118, which
+	 * xi_zone_ask(0x10F) and (0x115) bring)
+	 */
+	uint8_t job_info[0x80], skills[0x100], merits[0x10], job_points[0xA0];
+	uint8_t currency[0x100], currency2[0xA0];
+	uint32_t status_changes; /* counts those that came */
+	/*
+	 * Synthesis: who began one and its element (0x030: the effect 0x10
+	 * water to 0x17 dark, the outcome 0 normal, 1 broken, 2 high
+	 * quality) and our result (0x06F: 0 made, 1 failed, 2 interrupted,
+	 * 3 no such recipe, 4 cancelled, 5 the crystal lost, 6 too little
+	 * skill, 7 a rare item held; what was made and how many, the items
+	 * lost). Each counts those that came.
+	 */
+	uint32_t synth_actor, synth_starts, synths;
+	uint16_t synth_effect;
+	uint8_t synth_param, synth_result, synth_count;
+	uint16_t synth_item, synth_lost[8];
 	struct xi_item bag[XI_BAGS][XI_BAG_SLOTS];
 	/*
 	 * A shop: its list (0x03C, in parts), one more each time it opens
@@ -382,6 +468,8 @@ void xi_zone_trade(struct xi_zone *z, uint32_t id, uint16_t index,
 #define XI_ANY_SLOT 82
 void xi_zone_move(struct xi_zone *z, uint32_t count, uint8_t from_bag,
 		  uint8_t from_slot, uint8_t to_bag, uint8_t to_slot);
+/* Stops resting (/heal, status 33): 0x0E8, its mode at +4 2 for off. */
+void xi_zone_stand(struct xi_zone *z);
 /* Buys count of the shop's item at index in its list (0x083). */
 void xi_zone_shop_buy(struct xi_zone *z, uint16_t index, uint32_t count);
 /*
@@ -399,6 +487,21 @@ void xi_zone_shop_sell(struct xi_zone *z);
  */
 void xi_zone_item(struct xi_zone *z, uint32_t id, uint16_t index, int bag,
 		  int slot);
+/*
+ * A synthesis (0x096): the crystal and its inventory slot, then n (up to
+ * 8) ingredients and their slots, one entry for each one used. When our
+ * animation (0x030) has played, xi_zone_ask(0x059) ends it and the
+ * result (0x06F) comes.
+ */
+void xi_zone_synth(struct xi_zone *z, uint16_t crystal, int crystal_slot, int n,
+		   const uint16_t *items, const uint8_t *slots);
+/* A message that asks the server for something and says no more */
+void xi_zone_ask(struct xi_zone *z, uint16_t type);
+/* The server sorts a bag (0x03A) and sends its items again */
+void xi_zone_sort(struct xi_zone *z, int bag);
+/* Checks an entity (0x0DD): a monster's answer is a basic message */
+void xi_zone_check(struct xi_zone *z, uint32_t id, uint16_t index);
+
 /*
  * Wears the item in a bag's slot (0x050) in an equipment slot (0 main
  * to 15 back, as struct xi_zone's worn), or with slot 0 takes off what

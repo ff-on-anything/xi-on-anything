@@ -20,7 +20,9 @@ A grid word points at a list ending in a zero: a word of where it is,
 then pairs of a transform (16 floats, column-major, to world) and a
 mesh. A mesh is where its vertices are (3 floats each), its normals and
 its triangles, the triangles' count (16 bits) and flags (16 bits, 1:
-the camera sees through its walls). A triangle is four 16-bit words: its
+the camera sees through its walls). The transform's word at +0xA4
+holds which of the zone's maps the mesh is on: bits 3-5, and 26-27 above
+them (the client's map reads it there). A triangle is four 16-bit words: its
 three vertices in their low 14 bits, then its normal; bit 0x4000 of its
 third word is the game's wall bit.
 
@@ -34,7 +36,7 @@ Written for the 3DS, in cells CELL units square:
     cell's triangles: the cell's height (float) and then its triangles,
     nine 16-bit numbers (x, y, z three times, in 1/32 units from the
     cell's corner and height) and a 16-bit flag word (1: the camera
-    sees through it)
+    sees through it; bits 8-12: the zone's map it is on)
 
 A triangle goes in each cell its box covers.
 
@@ -57,6 +59,7 @@ UNIT = 32.0
 MAGIC = b'XC3C0001'
 ZONES = 300
 CAMERA_SEES_THROUGH = 1
+MAP_SHIFT = 8
 
 
 def key_table(image):
@@ -97,6 +100,8 @@ def mesh_triangles(b, transform, mesh):
     """A placed mesh's triangles in the world: ((p0, p1, p2), flags)."""
     m = struct.unpack_from('<16f', b, transform)
     verts, norms, tris, count, flags = struct.unpack_from('<IIIhh', b, mesh)
+    w = word(b, transform + 0xA4)
+    on_map = (((w >> 26) & 3) << 3 | (w >> 3) & 7) << MAP_SHIFT
     nverts = (norms - verts) // 12
     if nverts <= 0 or count <= 0:
         return []
@@ -114,7 +119,7 @@ def mesh_triangles(b, transform, mesh):
             continue
         see_through = flags & 1 and w[2] & 0x4000
         out.append((tuple(points[k] for k in idx),
-                    CAMERA_SEES_THROUGH if see_through else 0))
+                    (CAMERA_SEES_THROUGH if see_through else 0) | on_map))
     return out
 
 

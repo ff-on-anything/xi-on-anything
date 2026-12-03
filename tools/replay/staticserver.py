@@ -65,6 +65,7 @@ def md5(b):
 KNOWN_POSITIONS = {
     50: (-11.0, 2.0, -142.0, 192),   # Aht Urhgan Whitegate
     100: (-126.0, -62.0, 273.0, 99),  # West Ronfaure
+    118: (111.5, 0.5, -137.3, 0),    # Buburimu Peninsula
     231: (0.0, 0.0, -13.0, 192),     # Northern San d'Oria
     232: (-1.0, 0.0, 44.0, 128),     # Port San d'Oria
     236: (-36.0, 7.0, -58.0, 194),   # Port Bastok
@@ -84,6 +85,40 @@ DEFAULT_CHAR = {
     'sub_job': 0,
     'sub_level': 0,
     'hp': 1500, 'mp': 0,
+    # True: every spell learned, for casting from the menu
+    'all_spells': False,
+    'all_key_items': False,  # True: every key item held, every map among them
+    # the quest and mission logs: {log type: [the bits set]},
+    # e.g. {"0x50": [0, 1]}
+    'logs': {},
+    # the missions under way (the 0xFFFF log): its eight 32-bit words
+    'missions': [0] * 8,
+    # how the 19 conquest regions stand: {"owners": [0 none, 1 San d'Oria,
+    # 2 Bastok, 3 Windurst, 4 beastmen, ...], "tally": days to the tally,
+    # "points": our conquest points}
+    'conquest': {},
+    # True: made-up levels, skills, merits, job points and currencies
+    'status_demo': False,
+    # the inventory: [item id, count] for slots 1 on. Sorting and
+    # synthesis change it (a synthesis makes one of its first ingredient)
+    'items': [],
+    # other players beside the character, to see them drawn: each
+    # {"name", "race", "face", "dx", "dz"} in the character's gear
+    'others': [],
+    # NPCs of one model beside the character: each {"model", "name",
+    # "dx", "dz", "monster"}; a monster is one to fight and cast at
+    'npcs': [],
+    # spells the character casts by itself at the first monster of npcs,
+    # one each "every" seconds, round and round: {"spells": [[spell,
+    # animation], ...], "every": 10}
+    'autocast': {},
+    # the character engaged with the first monster of npcs, a melee
+    # round each "every" seconds while it is not casting, round the
+    # messages (1 a hit, 67 a critical hit, 15 a miss): {"every": 3,
+    # "messages": [1, 67, 15]}
+    'autoattack': {},
+    # how long a spell takes to cast, in seconds; None: CAST_SECONDS
+    'cast_seconds': None,
     'zone': 246,
     'pos': None,            # [x, y, z, rot]; None: a known position for the zone
     # equipment model ids (the game's look ids, not item ids)
@@ -94,12 +129,16 @@ DEFAULT_CHAR = {
 
 
 class Zones:
-    """What --sql gives: zone lines and zone music, from a LandSandBoat sql/ folder."""
+    """What --sql gives, from a LandSandBoat sql/ folder.
+
+    Its zone lines, zone music and each spell's animation.
+    """
 
     def __init__(self, sql_dir):
         self.lines = {}  # zone line id -> (to_zone, x, y, z, rot)
         self.music = {}  # zone -> (day, night, solo, party)
         self.names = {}
+        self.animations = {}  # spell -> the animation its result shows
         if not sql_dir:
             return
         num = r'(-?[\d.]+)'
@@ -120,6 +159,16 @@ class Zones:
                     self.music[z] = tuple(int(x) for x in m.groups()[2:6])
         except OSError as e:
             log('zone', f'no zone settings: {e}')
+        try:
+            path = os.path.join(sql_dir, 'spell_list.sql')
+            with open(path, encoding='utf-8', errors='replace') as f:
+                pat = re.compile(
+                    r"INSERT INTO `spell_list` VALUES \((\d+),'[^']*',\w+,"
+                    + r'[^,]+,' * 11 + r'(\d+)')
+                for m in pat.finditer(f.read()):
+                    self.animations[int(m.group(1))] = int(m.group(2))
+        except OSError as e:
+            log('zone', f'no spell list: {e}')
         log('zone', f'{len(self.lines)} zone lines, {len(self.music)} zones from {sql_dir}')
 
     def position(self, zone):
@@ -445,6 +494,10 @@ class Server:
 
 HDR = 28  # the zone protocol's packet header
 TARGID = 0x400  # the character's index among the zone's entities
+RESTING = 33  # the status while /heal (or a logout) rests the character
+ENGAGED = 1  # the status while it fights
+CAST_START = 0x6163  # a spell's start's argument ("ca")
+LOGOUT_SECONDS = 30
 VANA_EPOCH = 1009810800  # the game clock counts Earth seconds from here
 VANA_HOUR, VANA_DAY = 144, 3456  # in Earth seconds: Vana'diel's clock runs 25 times as fast
 
@@ -456,6 +509,60 @@ def vana_offset(hour):
 
 class Msg(bytearray):
     zone_out = False  # 0x00B: build() moves the key on after sending it
+
+
+def put_bits(buf, at, n, value):
+    """value's n low bits into buf from bit at, low bit first, as the
+    action message packs them."""
+    for i in range(n):
+        if value >> i & 1:
+            buf[(at + i) // 8] |= 1 << ((at + i) % 8)
+
+
+def action_packet(actor, category, arg, target, anim, message, value):
+    """An action (0x028) with one target and one result, in bits from
+    byte 5 of the message: the actor (32 at bit 40), one target (6 at
+    72), the category (4 at 82), its argument (32 at 86), the target (32
+    at 150), one result (4 at 182), then the result from 186: its
+    animation (12 at 5 in), value (17 at 27 in) and message (10 at 44 in),
+    85 bits, and two flags (no added effect, no reaction). Byte 4 holds
+    how many bytes of bits follow."""
+    end = 186 + 85 + 2
+    buf = bytearray((end + 7) // 8)
+    put_bits(buf, 40, 32, actor)
+    put_bits(buf, 72, 6, 1)
+    put_bits(buf, 82, 4, category)
+    put_bits(buf, 86, 32, arg)
+    put_bits(buf, 150, 32, target)
+    put_bits(buf, 182, 4, 1)
+    put_bits(buf, 186 + 5, 12, anim)
+    put_bits(buf, 186 + 27, 17, value)
+    put_bits(buf, 186 + 44, 10, message)
+    buf[4] = len(buf) - 5
+    return sub(0x028, bytes(buf[4:]))
+
+
+def basic_message(actor, target, actor_index, target_index, message,
+                  number1, number2):
+    """0x029: a line of the game's battle messages and its numbers (a
+    check's: the level, then its rating's word, 64 to 71)."""
+    return sub(0x029, struct.pack('<4I3H2x', actor, target, number1,
+                                  number2, actor_index, target_index,
+                                  message))
+
+
+def npc_packet(index, model, pos, flags=0x1F, name='NPC', monster=False):
+    """0x00E: an NPC of one model (SubKind 0) where pos is, a monster
+    to fight if monster (Flags1's MonsterFlag); flags 0x20 takes it
+    away."""
+    b = bytearray(0x4C)
+    struct.pack_into('<IHBBfff', b, 0, 0x01000000 | index, index, flags, 0,
+                     *pos)
+    struct.pack_into('<BBBB', b, 0x18, 40, 40, 100, 0)
+    b[0x1C] = 1 if monster else 0
+    struct.pack_into('<HH', b, 0x2C, 0, model)
+    b[0x30:0x40] = cstr(name, 16)
+    return sub(0x00E, b)
 
 
 def sub(ptype, body):
@@ -483,6 +590,12 @@ class ZoneSession:
         self.logged_in = False
         self.zoning = False
         self.seen = set()  # message types the client has sent
+        self.items = None  # the inventory, [id, count] from slot 1
+        self.synth = None  # the slots a synthesis under way uses
+        self.checks = 0
+        self.status = 0  # 33 while resting
+        self.casting_until = 0.0
+        self.logout_timer = None
 
     def set_key(self, key):
         self.key = bytearray(key)
@@ -591,6 +704,11 @@ class ZoneSession:
             else:
                 self.say(f'zone line {rect:#x}: unknown (start the server with --sql for zone lines)')
                 self.queue.append(sub(0x052, bytes(4)))  # release the client's controls
+        # a spell from the menu
+        elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] == 3:
+            spell = struct.unpack_from('<H', p, 0x0C)[0]
+            self.cast(spell, self.srv.zones.animations.get(spell, spell),
+                      struct.unpack_from('<I', p, 4)[0])
         elif t == 0x0B5:  # chat
             text = bytes(p[6:]).split(b'\0')[0].decode('ascii', 'replace')
             if text.startswith('!'):
@@ -604,13 +722,34 @@ class ZoneSession:
             self.queue += [self.char_update(), self.char_status()]
         elif t == 0x061:  # its stats
             self.queue += [self.char_stats(), self.party_member()]
-        elif t == 0x05A:  # conquest and Besieged standings: none
-            self.queue.append(sub(0x05E, bytes(0xB0)))
+        elif t in (0x10F, 0x115):  # the currencies' pages
+            self.queue.append(self.currencies(0x113 if t == 0x10F else 0x118))
+        elif t == 0x05A:  # conquest and Besieged standings
+            self.queue.append(self.conquest_packet())
+        elif t == 0x03A and p[4] == 0:  # sort the inventory
+            self.items.sort(key=lambda i: i[0] or 0x10000)
+            self.queue += self.bag_packets()
+        elif t == 0x096:  # a synthesis: its crystal, then its ingredients
+            self.synth = [p[8]] + list(p[0x1A:0x1A + min(p[9], 8)])
+            self.queue.append(sub(0x030, struct.pack(
+                '<IHHBB2x', self.srv.char['char_id'], TARGID, 0, 0, 0)))
+        elif t == 0x059 and self.synth:  # its animation is over
+            self.queue += self.synth_result()
+        elif t == 0x0DD:  # a check: each one another of the answers
+            target, index = struct.unpack_from('<IH', p, 4)
+            self.checks += 1
+            self.queue.append(basic_message(
+                self.srv.char['char_id'], target, TARGID, index,
+                170 + self.checks % 9, 10, 64 + self.checks % 8))
         elif t == 0x03C:  # the blacklist
             self.queue.append(self.blacklist())
-        elif t == 0x0E7:  # /logout, /shutdown
-            self.queue.append(self.logout_packet(1))
-            log('zone', f'{self.addr} logs out')
+        elif t == 0x0E7:  # /logout, /shutdown: again, stopped
+            if self.logout_timer:
+                self.stop_logout()
+            else:
+                self.start_logout()
+        elif t == 0x0E8 and self.status == RESTING:  # standing up
+            self.stop_logout()
         elif not handled:  # the rest needs no answer here; each is logged once
             log('zone', f'0x{t:03X} ({len(p)} bytes) ignored')
 
@@ -628,13 +767,43 @@ class ZoneSession:
             elif words and words[0] == 'buffs':
                 self.buffs = [int(w, 0) for w in words[1:]][:32]  # status effect ids, shown as icons
                 self.queue.append(self.char_status())
+            elif words and words[0] == 'cast' and len(words) >= 2:
+                spell = int(words[1], 0)
+                anim = int(words[2], 0) if len(words) > 2 else \
+                    self.srv.zones.animations.get(spell, spell)
+                self.cast(spell, anim)
             elif words and words[0] == 'time' and len(words) >= 2:
                 self.srv.clock = vana_offset(float(words[1]))  # the client reads the clock at a zone-in
                 self.change_zone(self.zone, list(self.pos))
             else:
-                self.say('commands: !zone <id> [x y z [rot]], !pos <x> <y> <z> [rot], !where, !time <hour>, !buffs [id ...]')
+                self.say('commands: !zone <id> [x y z [rot]], '
+                         '!pos <x> <y> <z> [rot], !where, !time <hour>, '
+                         '!buffs [id ...], !cast <spell> [animation]')
         except ValueError:
             self.say('numbers, please')
+
+    CAST_SECONDS = 2.0
+
+    def cast(self, spell, anim, target=None):
+        """The character casts spell on target (itself by default): its
+        start (0x028 category 8), and CAST_SECONDS later its end
+        (category 4), whose result shows effect animation anim: on
+        another, 50 damage (message 2)."""
+        me = self.srv.char['char_id']
+        target = target or me
+        self.casting_until = time.time() + (
+            self.srv.char.get('cast_seconds') or self.CAST_SECONDS)
+        # the start's argument is "ca" (0x6163), as a real server's
+        self.queue.append(action_packet(me, 8, CAST_START, target, 0,
+                                        3 if target == me else 327, spell))
+        timer = threading.Timer(
+            self.srv.char.get('cast_seconds') or self.CAST_SECONDS,
+            lambda: self.queue.append(action_packet(
+                me, 4, spell, target, anim,
+                7 if target == me else 2, 10 if target == me else 50)))
+        timer.daemon = True
+        timer.start()
+        log('zone', f'{self.addr} casts {spell} (animation {anim})')
 
     def change_zone(self, zone, pos):
         self.zone = zone
@@ -660,24 +829,66 @@ class ZoneSession:
         self.zoning = False
         self.queue += [sub(0x04F, bytes(4)), self.grap_list(), self.item_max(), self.login_packet()]
 
+    def conquest_packet(self):
+        """0x05E: each region's 4 bytes from +0x16 (its owner last),
+        the days to the tally at
+        +0x88 and our conquest points at +0x8C"""
+        c = self.srv.char.get('conquest') or {}
+        b = bytearray(0xB0)
+        for i, owner in enumerate((c.get('owners') or [])[:19]):
+            b[0x16 + 4 * i + 3] = owner
+            if owner:  # its holder dominant, as the client draws the bars
+                b[0x16 + 4 * i + 2] = 3 << 2 * (owner - 1) if owner <= 4 else 0
+        b[0x88] = c.get('tally', 0)
+        struct.pack_into('<i', b, 0x8C, c.get('points', 0))
+        return sub(0x05E, b)
+
     def after_zone_in(self):
         c = self.srv.char
         q = [sub(0x008, b'\xff' * 48),  # every zone visited: every map viewable
              self.item_max(), self.grap_list(), self.job_info(), self.char_status(), self.char_stats(),
              self.party_member(), self.char_update()]
-        q += [sub(0x055, bytes(128) + struct.pack('<HH', table, 0)) for table in range(7)]  # no key items
-        # the quest and mission logs, all empty: quests offered and completed per area, missions
+        held = b'\xff' * 64 if c.get('all_key_items') else bytes(64)
+        q += [sub(0x055, held + held + struct.pack('<HH', table, 0))
+              for table in range(7)]
+        # the quest and mission logs: quests offered and completed per
+        # area, missions done, then
+        # the missions under way: 32 bytes of bits or words, then the log's type
         offered = (0x50, 0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88)
         logs = offered + tuple(x + 0x40 for x in offered) + (0xD0, 0xD8, 0x30, 0x38, 0xE0, 0xE8, 0xF0, 0xF8, 0x100, 0x108)
-        q += [sub(0x056, bytes(32) + struct.pack('<HH', port, 0)) for port in logs]
-        q.append(sub(0x056, bytes(36) + struct.pack('<HH', 0xFFFF, 0)))
-        q += [sub(0x0AA, bytes(128)),          # no spells
+        bits = {int(k, 0) if isinstance(k, str) else k: v
+                for k, v in (c.get('logs') or {}).items()}
+        for port in logs:
+            data = bytearray(32)
+            for b in bits.get(port, ()):
+                data[b // 8] |= 1 << b % 8
+            q.append(sub(0x056, bytes(data) + struct.pack('<HH', port, 0)))
+        words = (list(c.get('missions') or []) + [0] * 8)[:8]
+        q.append(sub(0x056, struct.pack('<8I', *words)
+                     + struct.pack('<HH', 0xFFFF, 0)))
+        if c.get('status_demo'):
+            q += self.status_demo()
+        spells = b'\xff' * 128 if c.get('all_spells') else bytes(128)
+        q += [sub(0x0AA, spells),
               sub(0x0AE, bytes(8)),            # no mounts
               sub(0x0AC, bytes(224)),          # no abilities or weapon skills
               self.char_sync(),
               sub(0x08C, bytes(8)),            # no merits
               self.blacklist()]
-        # the item containers, each empty, in the order the game expects them, then "all loaded"
+        if self.items is None:
+            self.items = [list(i) for i in c.get('items') or []]
+        q += self.bag_packets()
+        q += self.other_players()
+        self.start_autocast()
+        self.start_autoattack()
+        q += [npc_packet(0x300 + k, n['model'],
+                         (self.pos[0] + n.get('dx', 0.0), self.pos[1],
+                          self.pos[2] + n.get('dz', 4.0)),
+                         name=n.get('name', 'NPC'),
+                         monster=n.get('monster', False))
+              for k, n in enumerate(c.get('npcs') or [])]
+        # the item containers in the order the game expects them, then
+        # "all loaded"
         flags = 0
         for cid in (0, 1, 9, 2, 17, 8, 10, 11, 12, 13, 14, 15, 16, 3, 4, 5, 6, 7):
             flags |= 1 << cid
@@ -685,6 +896,107 @@ class ZoneSession:
         q.append(sub(0x01D, struct.pack('<BB2xI', 1, 18, flags)))
         self.queue += q
         self.say(f'{self.srv.zones.name(self.zone)} ({self.zone}). Say !help for commands.')
+
+    def start_autocast(self):
+        """The config's autocast, at its first monster."""
+        auto = self.srv.char.get('autocast') or {}
+        monsters = [k for k, n in enumerate(self.srv.char.get('npcs') or [])
+                    if n.get('monster')]
+        if not auto.get('spells') or not monsters:
+            return
+        target = 0x01000000 | (0x300 + monsters[0])
+
+        def loop(k=0):
+            spell, anim = auto['spells'][k % len(auto['spells'])]
+            self.cast(spell, anim, target)
+            timer = threading.Timer(auto.get('every', 10), loop, (k + 1,))
+            timer.daemon = True
+            timer.start()
+        timer = threading.Timer(auto.get('every', 10), loop)
+        timer.daemon = True
+        timer.start()
+
+    def start_autoattack(self):
+        """The config's autoattack: engaged, a hit each round."""
+        auto = self.srv.char.get('autoattack') or {}
+        monsters = [k for k, n in enumerate(self.srv.char.get('npcs') or [])
+                    if n.get('monster')]
+        if not auto or not monsters:
+            return
+        target = 0x01000000 | (0x300 + monsters[0])
+        me = self.srv.char['char_id']
+
+        messages = auto.get('messages') or [1]
+
+        def loop(k=0):
+            if self.status != ENGAGED:
+                self.set_status(ENGAGED)
+            if time.time() >= self.casting_until:
+                message = messages[k % len(messages)]
+                self.queue.append(action_packet(
+                    me, 1, 0, target, 0, message, 0 if message == 15 else 20))
+                k += 1
+            timer = threading.Timer(auto.get('every', 3), loop, (k,))
+            timer.daemon = True
+            timer.start()
+        timer = threading.Timer(auto.get('every', 3), loop)
+        timer.daemon = True
+        timer.start()
+
+    def set_status(self, status):
+        self.status = status
+        self.queue += [self.char_update(), self.char_status()]
+
+    def start_logout(self):
+        """Rests the character, then LOGOUT_SECONDS later logs it out."""
+        def done():
+            self.logout_timer = None
+            self.queue.append(self.logout_packet(1))
+            log('zone', f'{self.addr} logs out')
+        self.set_status(RESTING)
+        self.say(f'Logging out in {LOGOUT_SECONDS} seconds.')
+        self.logout_timer = threading.Timer(LOGOUT_SECONDS, done)
+        self.logout_timer.daemon = True
+        self.logout_timer.start()
+
+    def stop_logout(self):
+        """Stands the character, its logout (if any) stopped."""
+        if self.logout_timer:
+            self.logout_timer.cancel()
+            self.logout_timer = None
+            self.say('Logout cancelled.')
+        self.set_status(0)
+
+    def bag_packets(self):
+        """0x020 for each inventory slot, empty ones too."""
+        out = []
+        for slot in range(1, 81):
+            iid, count = (self.items[slot - 1] if slot <= len(self.items)
+                          else (0, 0))
+            out.append(sub(0x020, struct.pack(
+                '<IIHBB', count if iid else 0, 0, iid, 0, slot)
+                + bytes(0x18)))
+        return out
+
+    def synth_result(self):
+        """A synthesis's end: its slots used up, one of its first
+        ingredient made, then the result (0x06F, success)."""
+        used, self.synth = self.synth, None
+        made = self.items[used[1] - 1][0] if len(used) > 1 else 0
+        for slot in used:
+            if 1 <= slot <= len(self.items) and self.items[slot - 1][0]:
+                self.items[slot - 1][1] -= 1
+                if self.items[slot - 1][1] <= 0:
+                    self.items[slot - 1] = [0, 0]
+        if made:
+            for i in self.items:
+                if not i[0]:
+                    i[:] = [made, 1]
+                    break
+            else:
+                self.items.append([made, 1])
+        return self.bag_packets() + [sub(0x06F, struct.pack(
+            '<BbBxH', 0, 0, 1, made) + bytes(0x22))]
 
     def server_message(self, lang, stamp, offset):
         """0x04D: the server message (the login message), up to 236 bytes of it at offset"""
@@ -750,8 +1062,44 @@ class ZoneSession:
         return b
 
     def job_info(self):
-        """0x01B: jobs and levels"""
-        return sub(0x01B, self.dancer() + bytes(0x68 - 0x44))
+        """0x01B: jobs and levels.
+
+        With status_demo, each job's level from +0x49 (from the head).
+        """
+        b = bytearray(self.dancer() + bytes(0x68 - 0x44))
+        if self.srv.char.get('status_demo'):
+            for job in range(22):
+                b[0x45 + job] = (job * 7) % 99 + 1
+        return sub(0x01B, b)
+
+    def status_demo(self):
+        """With status_demo: skills (0x062: 16 bits a skill from +0x80,
+        crafts from +0xE0),
+        merits (0x063 type 2) and job points (0x063 type 5)"""
+        skills = bytearray(0xFC)
+        for skill in range(1, 46):
+            struct.pack_into('<H', skills, 0x7C + 2 * skill, skill * 9 % 400)
+        for craft in range(10):
+            struct.pack_into('<H', skills, 0xDC + 2 * craft,
+                             (craft * 11) << 5 | craft % 10)
+        # 0x063's type is the high byte of its first word
+        merits = bytearray(12)
+        struct.pack_into('<HHH', merits, 0, 0x0200, 0x0C, 1234)
+        merits[6], merits[8] = 7, 30  # merit points, the most
+        jp = bytearray(0x9C)
+        struct.pack_into('<HH', jp, 0, 0x0500, 0x98)
+        for job in range(1, 23):
+            struct.pack_into('<HHH', jp, 0x08 + 6 * job, job * 100,
+                             job * 3, job * 50)
+        return [sub(0x062, skills), sub(0x063, merits), sub(0x063, jp)]
+
+    def currencies(self, which):
+        """0x113 or 0x118, a few of them set with status_demo"""
+        b = bytearray(0xFC if which == 0x113 else 0x9C)
+        if self.srv.char.get('status_demo'):
+            for at in range(0, len(b) - 4, 16):
+                struct.pack_into('<I', b, at, at * 37)
+        return sub(which, b)
 
     def party_member(self):
         """0x0DF: the character's HP/MP/TP line in the party list"""
@@ -789,6 +1137,7 @@ class ZoneSession:
         flags0 = (self.female() << 8) | ((c['size'] & 3) << 11) | (100 << 16)
         flags1 = (c['speed'] & 0xFFF) | (40 << 17)
         struct.pack_into('<III', b, 0x20, c['char_id'], flags0, flags1)
+        b[0x2C] = self.status
         struct.pack_into('<II', b, 0x38, 60 * 360, int(time.time()) - VANA_EPOCH + self.srv.clock + 360)
         b[0x54] = 0x10
         return sub(0x037, b)
@@ -799,12 +1148,30 @@ class ZoneSession:
         x, y, z, rot = self.pos
         b = bytearray(0x68)
         struct.pack_into('<IHBBfff', b, 0, c['char_id'], TARGID, 0x1F, int(rot) & 255, x, y, z)
-        struct.pack_into('<BBBB', b, 0x18, c['speed'], 40, 100, 0)
+        struct.pack_into('<BBBB', b, 0x18, c['speed'], 40, 100, self.status)
         struct.pack_into('<I', b, 0x1C, ((c['size'] & 3) << 9) | (self.female() << 15))
         b[0x3F] = 10  # hitbox size, tenths
         struct.pack_into('<9H', b, 0x44, *self.looks())
         b[0x56:0x66] = cstr(c['name'], 16)
         return sub(0x00D, b)
+
+    def other_players(self):
+        """0x00D for each of the config's other players."""
+        out = []
+        x, y, z, rot = self.pos
+        for k, o in enumerate(self.srv.char.get('others') or []):
+            looks = self.looks()
+            looks[0] = o.get('face', 0) | (o.get('race', 1) << 8)
+            b = bytearray(0x68)
+            struct.pack_into('<IHBBfff', b, 0, 0x00100001 + k,
+                             TARGID + 1 + k, 0x1F, int(rot) & 255,
+                             x + o.get('dx', 2.0), y, z + o.get('dz', 0.0))
+            struct.pack_into('<BBBB', b, 0x18, 40, 40, 100, 0)
+            b[0x3F] = 10
+            struct.pack_into('<9H', b, 0x44, *looks)
+            b[0x56:0x66] = cstr(o.get('name', f'Other{k}'), 16)
+            out.append(sub(0x00D, b))
+        return out
 
     def char_sync(self):
         """0x067 kind 2: the character's own entry"""

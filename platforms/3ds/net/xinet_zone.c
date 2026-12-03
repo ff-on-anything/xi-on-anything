@@ -233,6 +233,10 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 		memset(ask, 0, sizeof(ask));
 		message(ask, 0x061, sizeof(ask), 0);
 		queue(ask, sizeof(ask));
+		/* and how the regions stand (0x05A): the server sends 0x05E */
+		memset(ask, 0, sizeof(ask));
+		message(ask, 0x05A, sizeof(ask), 0);
+		queue(ask, sizeof(ask));
 	}
 	z->logged_in = 1;
 }
@@ -321,7 +325,8 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 	uint8_t flags = m[10];
 	struct xi_entity *e;
 
-	if (n < 106 || index >= XI_ENTITIES)
+	/* an update may stop short of the look or the name */
+	if (n < 36 || index >= XI_ENTITIES)
 		return;
 	e = &z->entity[index];
 	if (flags & 0x20) {
@@ -337,13 +342,13 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 		z->hpp = e->hpp;
 		z->status = e->status;
 	}
-	if (flags & 0x10) {
+	if (flags & 0x10 && n >= 72 + 18) {
 		for (int k = 0; k < 9; ++k)
 			e->look[k] = rd16(m + 72 + 2 * k);
 		e->race = (uint8_t)(e->look[0] >> 8);
 		e->look[0] &= 0xff;
 	}
-	if (flags & 0x08) {
+	if (flags & 0x08 && n >= 90 + 15) {
 		memcpy(e->name, m + 90, 15);
 		e->name[15] = 0;
 	}
@@ -438,10 +443,10 @@ static uint32_t bits(const uint8_t *m, size_t size, uint32_t at, int n)
  * the actor (32), the targets (6), results (4), the category (4), its
  * argument (32: the spell, weapon skill or job ability of categories 4,
  * 3 and 6) and more (32); from bit 150 each target: its id (32)
- * and results (4), each result 85 bits with the message 44 bits in and
- * the value 27 bits in (17 each, the message 10), then a bit for an
- * added effect (37 more) and one for a reaction (34 more). Only the
- * first target's first result is kept.
+ * and results (4), each result 85 bits with the animation 5 bits in
+ * (12), the value 27 bits in (17) and the message 44 bits in (10), then
+ * a bit for an added effect (37 more) and one for a reaction (34 more).
+ * Only the first target's first result is kept.
  */
 static void read_action(struct xi_zone *z, const uint8_t *m, size_t n)
 {
@@ -454,9 +459,11 @@ static void read_action(struct xi_zone *z, const uint8_t *m, size_t n)
 	a->arg = bits(m, n, 86, 32);
 	a->target = 0;
 	a->message = 0;
+	a->anim = 0;
 	a->value = 0;
 	if (bits(m, n, 72, 6) && bits(m, n, 182, 4)) {
 		a->target = bits(m, n, 150, 32);
+		a->anim = (uint16_t)bits(m, n, 186 + 5, 12);
 		a->value = bits(m, n, 186 + 27, 17);
 		a->message = (uint16_t)bits(m, n, 186 + 44, 10);
 	}
@@ -637,6 +644,17 @@ static void read_stats(struct xi_zone *z, const uint8_t *m, size_t n)
 	}
 	s->attack = (int16_t)rd16(m + 48);
 	s->defence = (int16_t)rd16(m + 50);
+	s->exp = rd16(m + 0x10);
+	s->exp_next = rd16(m + 0x12);
+	if (n < 0x51)
+		return;
+	for (int i = 0; i < 8; ++i)
+		s->resist[i] = (int16_t)rd16(m + 0x34 + 2 * i);
+	s->title = rd16(m + 0x44);
+	s->rank = rd16(m + 0x46);
+	s->rank_points = rd16(m + 0x48) & 0xFFF;
+	s->home = rd16(m + 0x4A);
+	s->nation = m[0x50];
 }
 
 /* a line of chat (0x017): its kind at +4, who at +8, the text at +23 */
@@ -705,6 +723,56 @@ static void read_bought(struct xi_zone *z, const uint8_t *m, size_t n)
 	z->bought_index = rd16(m + 4);
 	z->bought_count = rd32(m + 8);
 	++z->bought;
+}
+
+/* a message the Status pages show, kept whole (struct xi_zone) */
+static void read_status(struct xi_zone *z, const uint8_t *m, size_t n, int type)
+{
+	uint8_t *to = type == 0x01B	 ? z->job_info :
+		      type == 0x062	 ? z->skills :
+		      type == 0x113	 ? z->currency :
+		      type == 0x118	 ? z->currency2 :
+		      n > 5 && m[5] == 2 ? z->merits :
+		      n > 5 && m[5] == 5 ? z->job_points :
+					   NULL;
+	size_t most = type == 0x01B   ? sizeof(z->job_info) :
+		      type == 0x062   ? sizeof(z->skills) :
+		      type == 0x113   ? sizeof(z->currency) :
+		      type == 0x118   ? sizeof(z->currency2) :
+		      to == z->merits ? sizeof(z->merits) :
+					sizeof(z->job_points);
+
+	if (!to)
+		return;
+	memset(to, 0, most);
+	memcpy(to, m, n < most ? n : most);
+	++z->status_changes;
+}
+
+/*
+ * A log (0x056): its 32 bytes of bits from +4, its type at +0x24. A key
+ * item table (0x055): its 64 bytes of bits from +4, which table at +0x84.
+ */
+static void read_log(struct xi_zone *z, const uint8_t *m, size_t n, int type)
+{
+	unsigned int t;
+
+	if (type == 0x055 && n >= 0x88) {
+		t = m[0x84];
+		if (t < XI_KEY_TABLES)
+			memcpy(z->key_items[t], m + 4, 64);
+		return;
+	}
+	if (n < 0x26)
+		return;
+	t = rd16(m + 0x24);
+	if (t == 0xFFFF)
+		memcpy(z->missions, m + 4, 32);
+	else if (t / 8 < XI_LOGS)
+		memcpy(z->log[t / 8], m + 4, 32);
+	else
+		return;
+	++z->logs;
 }
 
 static void read_known(struct xi_zone *z, const uint8_t *m, size_t n, int type)
@@ -819,7 +887,40 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_bought(z, body + o, size);
 		else if (type == 0x0AA || type == 0x0AC)
 			read_known(z, body + o, size, type);
-		else if (type == 0x00B && !read_logout(z, body + o))
+		else if (type == 0x055 || type == 0x056)
+			read_log(z, body + o, size, type);
+		else if (type == 0x029 && size >= 0x1A) {
+			struct xi_basic *b =
+				&z->basics[z->nbasics++ % XI_BASICS];
+
+			b->actor = rd32(body + o + 4);
+			b->target = rd32(body + o + 8);
+			b->number[0] = rd32(body + o + 0x0C);
+			b->number[1] = rd32(body + o + 0x10);
+			b->message = rd16(body + o + 0x18) & 0x7FFF;
+		} else if (type == 0x030 && size >= 0x0E) {
+			z->synth_actor = rd32(body + o + 4);
+			z->synth_effect = rd16(body + o + 0x0A);
+			z->synth_param = body[o + 0x0C];
+			++z->synth_starts;
+		} else if (type == 0x06F && size >= 0x1A) {
+			z->synth_result = body[o + 4];
+			z->synth_count = body[o + 6];
+			z->synth_item = rd16(body + o + 8);
+			for (int i = 0; i < 8; ++i)
+				z->synth_lost[i] =
+					rd16(body + o + 0x0A + 2 * i);
+			++z->synths;
+		} else if (type == 0x01B || type == 0x062 || type == 0x063 ||
+			   type == 0x113 || type == 0x118)
+			read_status(z, body + o, size, type);
+		else if (type == 0x05E && size > 4) {
+			memcpy(z->conquest, body + o + 4,
+			       size - 4 < sizeof(z->conquest) ?
+				       size - 4 :
+				       sizeof(z->conquest));
+			++z->conquests;
+		} else if (type == 0x00B && !read_logout(z, body + o))
 			return 0;
 		o += size;
 	}
@@ -979,6 +1080,17 @@ void xi_zone_move(struct xi_zone *z, uint32_t count, uint8_t from_bag,
 	queue(m, sizeof(m));
 }
 
+void xi_zone_stand(struct xi_zone *z)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0E8, sizeof(m), 0);
+	m[4] = 2;
+	queue(m, sizeof(m));
+}
+
 /* 0x083: how many at +4, the place in the shop's list at +0x0A */
 void xi_zone_shop_buy(struct xi_zone *z, uint16_t index, uint32_t count)
 {
@@ -1056,6 +1168,59 @@ void xi_zone_item(struct xi_zone *z, uint32_t id, uint16_t index, int bag,
 	wr16(m + 12, index);
 	m[14] = (uint8_t)slot;
 	wr32(m + 16, (uint32_t)bag);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_synth(struct xi_zone *z, uint16_t crystal, int crystal_slot, int n,
+		   const uint16_t *items, const uint8_t *slots)
+{
+	uint8_t m[0x24];
+
+	(void)z;
+	if (n > 8)
+		n = 8;
+	memset(m, 0, sizeof(m));
+	message(m, 0x096, sizeof(m), 0);
+	wr16(m + 6, crystal);
+	m[8] = (uint8_t)crystal_slot;
+	m[9] = (uint8_t)n;
+	for (int i = 0; i < n; ++i) {
+		wr16(m + 0x0A + 2 * i, items[i]);
+		m[0x1A + i] = slots[i];
+	}
+	queue(m, sizeof(m));
+}
+
+void xi_zone_ask(struct xi_zone *z, uint16_t type)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, type, sizeof(m), 0);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_sort(struct xi_zone *z, int bag)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x03A, sizeof(m), 0);
+	m[4] = (uint8_t)bag;
+	queue(m, sizeof(m));
+}
+
+void xi_zone_check(struct xi_zone *z, uint32_t id, uint16_t index)
+{
+	uint8_t m[16];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0DD, sizeof(m), 0);
+	wr32(m + 4, id);
+	wr16(m + 8, index);
 	queue(m, sizeof(m));
 }
 

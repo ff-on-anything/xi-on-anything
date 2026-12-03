@@ -3,11 +3,38 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include <3ds.h>
+
 #include "account.h"
 #include "session.h"
 
-static const char NO_SIGNIN[] =
-	"no sign-in remembered: sign in once with xinet.3dsx";
+static const char NO_SIGNIN[] = "no sign-in given";
+
+/* text from the keyboard; 0 when cancelled */
+static int type_in(const char *hint, int secret, char *out, size_t n)
+{
+	SwkbdState k;
+
+	swkbdInit(&k, SWKBD_TYPE_NORMAL, 2, (int)n - 1);
+	swkbdSetHintText(&k, hint);
+	if (secret)
+		swkbdSetPasswordMode(&k, SWKBD_PASSWORD_HIDE_DELAY);
+	swkbdSetValidation(&k, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
+	return swkbdInputText(&k, out, n) == SWKBD_BUTTON_CONFIRM;
+}
+
+/* a yes or no on the keyboard's two buttons, nothing typed */
+static int ask_remember(void)
+{
+	SwkbdState k;
+	char none[2];
+
+	swkbdInit(&k, SWKBD_TYPE_NORMAL, 2, 1);
+	swkbdSetHintText(&k, "Remember the sign-in on this console?");
+	swkbdSetButton(&k, SWKBD_BUTTON_LEFT, "No", false);
+	swkbdSetButton(&k, SWKBD_BUTTON_RIGHT, "Yes", true);
+	return swkbdInputText(&k, none, sizeof(none)) == SWKBD_BUTTON_RIGHT;
+}
 
 void net_settings(struct net_settings *s)
 {
@@ -76,12 +103,25 @@ int net_join(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
 	     char *err, size_t errn)
 {
 	struct net_settings s;
-	char user[64], password[64];
-	int ok;
+	/* one typed in, kept until the app closes for signing in again */
+	static char typed_user[64], typed_password[64];
+	char user[64] = { 0 }, password[64] = { 0 };
+	int ok, remembered, typed = 0;
 
 	net_settings(&s);
-	if (!account_load(NET_DIR "/account.bin", user, sizeof(user), password,
-			  sizeof(password))) {
+	/* none here, or sealed to another console (an emulator's): ask */
+	remembered = account_load(NET_DIR "/account.bin", user, sizeof(user),
+				  password, sizeof(password));
+	if (!remembered && typed_user[0]) {
+		memcpy(user, typed_user, sizeof(user));
+		memcpy(password, typed_password, sizeof(password));
+		remembered = 1;
+	} else if (!remembered) {
+		typed = 1;
+	}
+	if (typed && (!type_in("Name", 0, user, sizeof(user)) ||
+		      !type_in("Password", 1, password, sizeof(password)))) {
+		memset(password, 0, sizeof(password));
 		snprintf(err, errn, "%s", NO_SIGNIN);
 		return 0;
 	}
@@ -92,6 +132,12 @@ int net_join(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
 		return 0;
 	}
 	ok = xi_signin(l, user, password, err, errn);
+	if (ok && typed) {
+		memcpy(typed_user, user, sizeof(user));
+		memcpy(typed_password, password, sizeof(password));
+		if (ask_remember())
+			account_save(NET_DIR "/account.bin", user, password);
+	}
 	memset(password, 0, sizeof(password));
 	if (!ok || !xi_select(l, 0, err, errn))
 		return 0;

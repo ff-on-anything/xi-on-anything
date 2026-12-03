@@ -38,6 +38,7 @@
 #define CALLS 8
 #define TEXT 1024
 #define ROWS 32 /* rows of a list of 0xD4's */
+#define LOOKS 8 /* turns towards another, waiting for the viewer */
 #define CHOICES 32
 #define REPLIES 4
 /* ops a frame: a script that loops waiting on something not done here */
@@ -77,6 +78,12 @@ static struct {
 	int32_t row[ROWS];
 	/* the item whose details show (0x93) */
 	int item;
+	/* a cutscene started (0x45), for the viewer: its file and name */
+	int cut_file, cut_new;
+	char cut_name[4];
+	/* the camera held (0x46), and who turns to whom, waiting */
+	int camera_held, nlooks;
+	uint32_t look[LOOKS][2];
 	char text[TEXT];
 	uint32_t speaker;
 	/* the choices shown, and the script's number for each */
@@ -472,6 +479,14 @@ static long event_number(int k)
 	if (k < 8)
 		return g_zone_w[k + 2];
 	return k - 8 < ZONE_WORDS ? g_z1700[k - 8] : 0;
+}
+
+static void turn_to(uint32_t who, uint32_t at)
+{
+	if (g_ev.nlooks < LOOKS && who != at) {
+		g_ev.look[g_ev.nlooks][0] = who;
+		g_ev.look[g_ev.nlooks++][1] = at;
+	}
 }
 
 static void show_line(int message, uint32_t speaker)
@@ -1027,6 +1042,35 @@ static int step(void)
 	case 0x93:
 		g_ev.item = word(1);
 		break;
+	case 0x45: {
+		/* a schedule of file 30704 + the operand at +1, named at +11 */
+		uint32_t name = code32(11);
+
+		g_ev.cut_file = word(1);
+		memcpy(g_ev.cut_name, &name, 4);
+		g_ev.cut_new = 1;
+		break;
+	}
+	case 0x46:
+		/* 1 takes the camera from the player, 0 gives it back */
+		if (code8(1) == 1)
+			g_ev.camera_held = 1;
+		else if (code8(1) == 0)
+			g_ev.camera_held = 0;
+		else if (code8(1) == 2)
+			set_word(2, !g_ev.camera_held);
+		break;
+	case 0x1E:
+		/* the event's NPC turns to the entity at +1 and talks */
+		turn_to(g_ev.npc, actor(code32(1)));
+		break;
+	case 0x4A:
+		turn_to(actor(code32(1)), actor(code32(5)));
+		break;
+	case 0x79:
+		if (code8(1) == 1)
+			turn_to(actor(code32(2)), actor(code32(6)));
+		break;
 	case 0xBE:
 		set_word(1, (int32_t)g_ev.npc);
 		break;
@@ -1130,6 +1174,31 @@ void ev_abort(void)
 		return;
 	g_zone_w[0] = 254;
 	finish();
+}
+
+int ev_cutscene(int *file, char name[4])
+{
+	if (!g_ev.cut_new)
+		return 0;
+	g_ev.cut_new = 0;
+	*file = g_ev.cut_file;
+	memcpy(name, g_ev.cut_name, 4);
+	return 1;
+}
+
+int ev_camera_held(void)
+{
+	return g_ev.state != EV_OFF && g_ev.camera_held;
+}
+
+int ev_look(uint32_t *who, uint32_t *at)
+{
+	if (!g_ev.nlooks)
+		return 0;
+	*who = g_ev.look[0][0];
+	*at = g_ev.look[0][1];
+	memmove(g_ev.look, g_ev.look + 1, sizeof(g_ev.look[0]) * --g_ev.nlooks);
+	return 1;
 }
 
 int ev_item(void)

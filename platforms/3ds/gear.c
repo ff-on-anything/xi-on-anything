@@ -124,6 +124,7 @@ struct gchar {
 	float time, depth;
 	u8 seen, was, posed;
 	C3D_FVec *rows;
+	u32 tint; /* light added, 0xAABBGGRR as a constant colour; 0 none */
 };
 
 struct model {
@@ -281,6 +282,15 @@ static const struct race *load_battle(int race, int kind)
 		return NULL;
 	}
 	return b;
+}
+
+int gear_battle_kind(int race, const u16 look[9])
+{
+	u32 model = look[6] & 0xfff;
+
+	if (race < 1 || race > RACES || model >= g_nbkinds[race])
+		return -1;
+	return g_bkinds[race][model];
 }
 
 /* a player kind's battle motions, by its main hand: those of no kind */
@@ -649,6 +659,9 @@ static int playable(struct kind *k, int m)
 		[GEAR_CAST_START] = -1,
 		[GEAR_CAST] = GEAR_BATTLE,
 		[GEAR_CAST_END] = -1,
+		[GEAR_REST_START] = -1,
+		[GEAR_REST] = GEAR_IDLE,
+		[GEAR_REST_END] = -1,
 	};
 
 	while (m > GEAR_IDLE && !frames_of(k, m))
@@ -1081,6 +1094,19 @@ float gear_top(u32 id)
 	return top;
 }
 
+void gear_tint(u32 id, u32 rgb, float amount)
+{
+	u8 k = (u8)(fminf(1.0f, fmaxf(0.0f, amount)) * 255.0f);
+	u32 r = ((rgb >> 16) & 0xFF) * k / 255,
+	    g = ((rgb >> 8) & 0xFF) * k / 255;
+	u32 b = (rgb & 0xFF) * k / 255;
+
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].id == id)
+			g_char[i].tint =
+				k ? 0xFF000000u | b << 16 | g << 8 | r : 0;
+}
+
 int gear_play(u32 id, int motion)
 {
 	for (int i = 0; i < CHARS; ++i) {
@@ -1268,6 +1294,14 @@ static void keep_nearest(void)
 			g_char[i].seen = OUT;
 }
 
+/*
+ * motions held at their first frame, not played: casting, which the PC
+ * client holds steady from where its start (GEAR_CAST_START) leaves off
+ */
+static const u8 g_held[GEAR_MOTIONS] = {
+	[GEAR_CAST] = 1,
+};
+
 void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 {
 	C3D_Mtx pv;
@@ -1289,6 +1323,8 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 		/* a motion played once gives way to the other at its end */
 		if (c->once && t >= (float)(mo->frames - 1)) {
 			c->once = 0;
+			c->time = 0.0f;
+		} else if (!c->once && g_held[c->motion]) {
 			c->time = 0.0f;
 		} else {
 			c->time = fmodf(t, (float)mo->frames);
@@ -1403,11 +1439,24 @@ void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 
 		if (!c->used || c->seen == OUT || !c->posed)
 			continue;
+		{
+			/* the casting glow: light added after the texture */
+			C3D_TexEnv *env = C3D_GetTexEnv(1);
+
+			C3D_TexEnvInit(env);
+			if (c->tint) {
+				C3D_TexEnvSrc(env, C3D_RGB, GPU_PREVIOUS,
+					      GPU_CONSTANT, 0);
+				C3D_TexEnvFunc(env, C3D_RGB, GPU_ADD);
+				C3D_TexEnvColor(env, c->tint);
+			}
+		}
 		for (int s = 0; s < SLOTS; ++s)
 			if (c->kind->piece[s])
 				draw_piece(c, c->kind->piece[s], c->seen - NEAR,
 					   draws, tris);
 	}
+	C3D_TexEnvInit(C3D_GetTexEnv(1));
 }
 
 u32 gear_models(void)

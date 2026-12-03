@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <malloc.h>
 
@@ -97,6 +98,11 @@ struct pack_batch {
 };
 
 enum { B_ATEST = 1, B_BLEND = 2, B_CLAMP = 4 };
+/*
+ * A recorded effect's batch (not a zone pack's): its vertices' alpha
+ * counts, and with B_ALPHA2X is doubled
+ */
+enum { B_VALPHA = 8, B_ALPHA2X = 16 };
 
 static u8 *g_pack;
 /*
@@ -127,7 +133,7 @@ static shaderProgram_s g_prog;
 static int g_u_proj, g_u_view, g_u_uv;
 
 static float g_pos[3], g_yaw, g_pitch, g_up; /* g_up: +1 or -1 on y */
-static float g_far = 120.0f, g_lod = 64.0f, g_speed = 8.0f;
+static float g_far = 240.0f, g_lod = 64.0f, g_speed = 8.0f;
 static int g_chars_on = 1;
 static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
@@ -532,18 +538,30 @@ static void set_attributes(void)
 
 /*
  * Texture times vertex colour, twice over: FFXI's vertex colours hold 0.5
- * for full light.
+ * for full light. Alpha is the texture's (COMB_TEXTURE), or for a
+ * recorded effect times the vertex's (COMB_VALPHA), doubled for a
+ * model's (COMB_ALPHA2X).
  */
-static void set_combiner(int textured)
+enum { COMB_PLAIN, COMB_TEXTURE, COMB_VALPHA, COMB_ALPHA2X };
+
+static void set_combiner(int mode)
 {
 	C3D_TexEnv *env = C3D_GetTexEnv(0);
 
 	C3D_TexEnvInit(env);
-	if (textured) {
+	if (mode != COMB_PLAIN) {
 		C3D_TexEnvSrc(env, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
 		C3D_TexEnvFunc(env, C3D_RGB, GPU_MODULATE);
+	}
+	if (mode == COMB_TEXTURE) {
 		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, 0, 0);
 		C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+	} else if (mode != COMB_PLAIN) {
+		C3D_TexEnvSrc(env, C3D_Alpha, GPU_TEXTURE0, GPU_PRIMARY_COLOR,
+			      0);
+		C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+		if (mode == COMB_ALPHA2X)
+			C3D_TexEnvScale(env, C3D_Alpha, GPU_TEVSCALE_2);
 	} else {
 		C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
 		C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
@@ -793,8 +811,231 @@ static int blocked(float x, float y, float z, float dx, float dz)
 	return !near_door(x, z) && ray(a, b) < 1.0f;
 }
 
+/* whether id is a player's, ours too */
+static int is_player(u32 id)
+{
+	if (id == g_zone.login->character)
+		return 1;
+	for (int i = 0; i < XI_ENTITIES; ++i)
+		if (g_zone.entity[i].seen && g_zone.entity[i].id == id)
+			return g_zone.entity[i].is_player;
+	return 0;
+}
+
+/* an entity of the zone's by id, our own place for us; NULL for none */
+static const float *place_of(u32 id)
+{
+	if (id == g_zone.login->character)
+		return g_me;
+	for (int i = 0; i < XI_ENTITIES; ++i)
+		if (g_zone.entity[i].seen && g_zone.entity[i].id == id)
+			return g_zone.entity[i].pos;
+	return NULL;
+}
+
+/*
+ * While an event holds the camera, it shows us and who we talk to from
+ * over our shoulder, looking between us; let go, it is behind us facing
+ * them. Each turn the script asks for, as the heading LandSandBoat keeps.
+ */
+/*
+ * A cutscene's camera (tools/cutscenes3ds.py's cut<n>.bin): its paths
+ * one after another, each its ticks long, the camera through each
+ * path's keys on a Catmull-Rom curve. CUT_TICKS a second.
+ */
+#define CUT_TICKS 60.0f
+#define CUT_KEY 28 /* bytes: eye, look (3 floats each) and when */
+static u8 *g_cut;
+static const u8 *g_cut_paths; /* the schedule's, in g_cut */
+static u32 g_cut_npaths;
+static float g_cut_time;
+
+static void cut_start(int file, const char name[4])
+{
+	char path[64];
+	size_t size = 0;
+	u32 n, at = 12;
+
+	free(g_cut);
+	g_cut_paths = NULL;
+	g_cut_time = 0.0f;
+	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/cut%d.bin", file);
+	g_cut = read_all(path, &size, 0);
+	if (!g_cut || size < 12 || memcmp(g_cut, "XC3T0001", 8))
+		return;
+	memcpy(&n, g_cut + 8, 4);
+	for (u32 i = 0; i < n && at + 8 <= size; ++i) {
+		u32 paths, end = at + 8;
+
+		memcpy(&paths, g_cut + at + 4, 4);
+		for (u32 k = 0; k < paths && end + 4 <= size; ++k) {
+			u16 keys;
+
+			memcpy(&keys, g_cut + end + 2, 2);
+			end += 4 + CUT_KEY * keys;
+		}
+		if (end > size)
+			break;
+		if (!memcmp(g_cut + at, name, 4)) {
+			g_cut_paths = g_cut + at + 8;
+			g_cut_npaths = paths;
+			log_line("cutscene %d %.4s: %lu paths\n", file, name,
+				 (unsigned long)paths);
+			return;
+		}
+		at = end;
+	}
+	log_line("cutscene %d %.4s: not found\n", file, name);
+}
+
+static float catmull(float p0, float p1, float p2, float p3, float t)
+{
+	return 0.5f * (2 * p1 + (p2 - p0) * t +
+		       (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t +
+		       (3 * p1 - p0 - 3 * p2 + p3) * t * t * t);
+}
+
+/* the camera where the cutscene is now; 0 when none plays */
+static int cut_camera(float dt)
+{
+	const u8 *p = g_cut_paths;
+	float t;
+
+	if (!p)
+		return 0;
+	g_cut_time += dt * CUT_TICKS;
+	t = g_cut_time;
+	for (u32 k = 0; k < g_cut_npaths; ++k) {
+		u16 ticks, keys;
+		const float *key;
+		float u, f[3], eye[3], look[3], n;
+		int i = 0;
+
+		memcpy(&ticks, p, 2);
+		memcpy(&keys, p + 2, 2);
+		key = (const float *)(p + 4);
+		/* the last path's end holds */
+		if (t > ticks && k + 1 < g_cut_npaths) {
+			t -= ticks;
+			p += 4 + CUT_KEY * keys;
+			continue;
+		}
+		u = ticks ? fminf(1.0f, t / ticks) : 1.0f;
+		while (i + 2 < keys && key[7 * (i + 1) + 6] <= u)
+			++i;
+		for (int c = 0; c < 6; ++c) {
+			int a = i ? i - 1 : i, b = i + 1 < keys ? i + 1 : i;
+			int d = b + 1 < keys ? b + 1 : b;
+			float t0 = key[7 * i + 6], t1 = key[7 * b + 6];
+			float w = t1 > t0 ? (u - t0) / (t1 - t0) : 0.0f;
+			float v = catmull(key[7 * a + c], key[7 * i + c],
+					  key[7 * b + c], key[7 * d + c],
+					  fmaxf(0.0f, fminf(1.0f, w)));
+
+			if (c < 3)
+				eye[c] = v;
+			else
+				look[c - 3] = v;
+		}
+		memcpy(g_pos, eye, sizeof(eye));
+		for (int c = 0; c < 3; ++c)
+			f[c] = look[c] - eye[c];
+		n = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+		if (n > 1e-4f) {
+			g_yaw = atan2f(f[0], f[2]);
+			g_pitch = asinf(
+				fmaxf(-1.0f, fminf(1.0f, f[1] / n * g_up)));
+		}
+		return 1;
+	}
+	return 0;
+}
+
+#define TALK_BACK 2.4f
+#define TALK_SIDE 1.0f
+#define TALK_HIGH 1.7f
+static void step_dust(float dt, int running);
+#define RESTING 33 /* our status while /heal rests us */
+
+static int event_camera(float dt)
+{
+	static int held;
+	const float *npc = place_of(g_zone.event.npc);
+	u32 who, at;
+	float dx, dz, n;
+	int file;
+	char name[4];
+
+	while (ev_cutscene(&file, name))
+		cut_start(file, name);
+	if (ev_state() == EV_OFF && g_cut_paths) {
+		g_cut_paths = NULL;
+		held = 1;
+	}
+
+	while (ev_look(&who, &at)) {
+		const float *a = place_of(who), *b = place_of(at);
+		float yaw;
+
+		if (!a || !b)
+			continue;
+		yaw = atan2f(-(b[2] - a[2]), b[0] - a[0]);
+		if (who == g_zone.login->character) {
+			g_me_yaw = yaw;
+			g_zone.yaw = yaw;
+			continue;
+		}
+		for (int i = 0; i < XI_ENTITIES; ++i)
+			if (g_zone.entity[i].id == who)
+				g_zone.entity[i].yaw = yaw;
+	}
+	if (cut_camera(dt)) {
+		held = 1;
+		return 1;
+	}
+	if (!npc || g_zone.event.npc == g_zone.login->character) {
+		held = 0;
+		return 0;
+	}
+	dx = npc[0] - g_me[0];
+	dz = npc[2] - g_me[2];
+	n = sqrtf(dx * dx + dz * dz);
+	if (n < 0.1f)
+		return 0;
+	dx /= n;
+	dz /= n;
+	if (!ev_camera_held()) {
+		/* let go: behind us, looking their way */
+		if (held)
+			g_yaw = atan2f(dx, dz);
+		held = 0;
+		return 0;
+	}
+	held = 1;
+	{
+		float at3[3] = { (g_me[0] + npc[0]) / 2,
+				 (g_me[1] + npc[1]) / 2 + CHEST * g_up,
+				 (g_me[2] + npc[2]) / 2 };
+		float f[3];
+
+		g_pos[0] = g_me[0] - dx * TALK_BACK + dz * TALK_SIDE * g_up;
+		g_pos[1] = g_me[1] + TALK_HIGH * g_up;
+		g_pos[2] = g_me[2] - dz * TALK_BACK - dx * TALK_SIDE * g_up;
+		for (int i = 0; i < 3; ++i)
+			f[i] = at3[i] - g_pos[i];
+		n = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+		g_yaw = atan2f(f[0], f[2]);
+		g_pitch = asinf(fmaxf(-1.0f, fminf(1.0f, f[1] / n * g_up)));
+	}
+	return 1;
+}
+
+static void say_long(const char *line);
+
 static void walk(float dt)
 {
+	if (event_camera(dt))
+		return;
 	circlePosition cp, cs;
 	float f[3], look = 1.6f * dt;
 
@@ -834,12 +1075,33 @@ static void walk(float dt)
 		g_autorun = 0;
 	else if (g_autorun)
 		cp.dy = 150;
+	/* running while the stick is pushed, standing when let go */
+	g_me_moving = !we_are_dead() && (abs(cp.dx) > 15 || abs(cp.dy) > 15);
 	/*
-	 * running while the stick is pushed, standing when let go, and
-	 * while logging out, which moving cancels
+	 * moving while logging out cancels it: standing up (below) ends
+	 * the rest the server logs us out from, as the game's stick does
 	 */
-	g_me_moving = !g_logout_ms && !we_are_dead() &&
-		      (abs(cp.dx) > 15 || abs(cp.dy) > 15);
+	if (g_me_moving && g_logout_ms) {
+		g_logout_ms = 0;
+		say_long("Logout cancelled.");
+		log_line("logout cancelled\n");
+	}
+	step_dust(dt, g_me_moving && !g_zone.in_mog_house);
+	/* resting (33): moving stands us up, as the game's stick does */
+	{
+		static u64 asked;
+		const struct xi_entity *self =
+			g_zone.self_index < XI_ENTITIES ?
+				&g_zone.entity[g_zone.self_index] :
+				NULL;
+
+		if (g_me_moving && self && self->status == RESTING &&
+		    osGetTime() - asked > 1000) {
+			asked = osGetTime();
+			xi_zone_stand(&g_zone);
+			log_line("resting: asked to stand\n");
+		}
+	}
 	if (g_me_moving) {
 		float dx = cp.dx / 150.0f, dy = cp.dy / 150.0f;
 		float vx = sinf(g_yaw) * dy + g_up * cosf(g_yaw) * dx;
@@ -995,11 +1257,12 @@ static void read_near(float x, float z)
 }
 
 /* geo: where the pack's geometry would start, for the batch's cell */
-static void draw_batch(const struct pack_batch *b, const u8 *geo,
-		       const C3D_Mtx *view, u32 *tris)
+/* a batch with its own texture (NULL for none) */
+static void draw_with(const struct pack_batch *b, const u8 *geo,
+		      const C3D_Mtx *view, C3D_Tex *tex, u32 *tris)
 {
 	C3D_BufInfo *buf = C3D_GetBufInfo();
-	int textured = b->tex < g_head->ntex && g_tex[b->tex].data;
+	int textured = tex && tex->data;
 	GPU_TEXTURE_WRAP_PARAM wrap = b->flags & B_CLAMP ? GPU_CLAMP_TO_EDGE :
 							   GPU_REPEAT;
 	C3D_Mtx mv = *view;
@@ -1010,12 +1273,17 @@ static void draw_batch(const struct pack_batch *b, const u8 *geo,
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_uv, b->uvs[0], b->uvs[1],
 		      b->uvo[0], b->uvo[1]);
 	if (textured) {
-		C3D_TexSetWrap(&g_tex[b->tex], wrap, wrap);
-		C3D_TexBind(0, &g_tex[b->tex]);
+		C3D_TexSetWrap(tex, wrap, wrap);
+		C3D_TexBind(0, tex);
 	}
-	if (textured != g_comb) {
-		set_combiner(textured);
-		g_comb = textured;
+	int mode = !textured		? COMB_PLAIN :
+		   b->flags & B_ALPHA2X ? COMB_ALPHA2X :
+		   b->flags & B_VALPHA	? COMB_VALPHA :
+					  COMB_TEXTURE;
+
+	if (mode != g_comb) {
+		set_combiner(mode);
+		g_comb = mode;
 	}
 	C3D_AlphaTest(b->flags & B_ATEST ? true : false, GPU_GREATER, 0x60);
 	BufInfo_Init(buf);
@@ -1023,6 +1291,1398 @@ static void draw_batch(const struct pack_batch *b, const u8 *geo,
 	C3D_DrawElements(GPU_TRIANGLES, b->indices, C3D_UNSIGNED_SHORT,
 			 geo + b->ioff);
 	*tris += b->indices / 3;
+}
+
+static void draw_batch(const struct pack_batch *b, const u8 *geo,
+		       const C3D_Mtx *view, u32 *tris)
+{
+	draw_with(b, geo, view, b->tex < g_head->ntex ? &g_tex[b->tex] : NULL,
+		  tris);
+}
+
+/*
+ * The zone's flocks (tools/effects3ds.py's <zone>.fx): a mesh, its
+ * texture and the routes it flies. FLOCK_BIRDS fly each route, apart,
+ * FLOCK_SPEED units a second, round from its end to its start, facing
+ * the way they go (the mesh's +x).
+ */
+#define FLOCKS 4
+#define FLOCK_ROUTES 8
+#define FLOCK_BIRDS 3
+#define FLOCK_SPEED 6.0f
+static struct flock {
+	C3D_Tex tex;
+	struct pack_batch batch;
+	u8 *geo;
+	u32 nroutes, npoints[FLOCK_ROUTES];
+	const float *route[FLOCK_ROUTES];
+	float length[FLOCK_ROUTES];
+} g_flock[FLOCKS];
+static u32 g_nflocks;
+static u8 *g_fx;
+static size_t g_fx_size;
+static float g_fx_time;
+
+static void free_flocks(void)
+{
+	for (u32 i = 0; i < g_nflocks; ++i) {
+		C3D_TexDelete(&g_flock[i].tex);
+		linearFree(g_flock[i].geo);
+	}
+	memset(g_flock, 0, sizeof(g_flock));
+	g_nflocks = 0;
+	free(g_fx);
+	g_fx = NULL;
+}
+
+static int load_flocks(int zone)
+{
+	char path[64];
+	size_t at = 12;
+	u32 n;
+
+	free_flocks();
+	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/%d.fx", zone);
+	g_fx = read_all(path, &g_fx_size, 0);
+	if (!g_fx || g_fx_size < 12 || memcmp(g_fx, "XF3X0001", 8))
+		return 0;
+	memcpy(&n, g_fx + 8, 4);
+	for (u32 i = 0; i < n && i < FLOCKS; ++i) {
+		struct flock *f = &g_flock[g_nflocks];
+		u32 t[5], b[2], vb, ib;
+		float q[8];
+		bool ok;
+
+		if (at + 20 > g_fx_size)
+			break;
+		memcpy(t, g_fx + at, 20);
+		at += 20;
+		if (at + t[4] + 40 > g_fx_size)
+			break;
+		ok = t[3] > 1 ?
+			     C3D_TexInitMipmap(&f->tex, t[1], t[2],
+					       t[0] ? GPU_RGBA4 : GPU_RGB565) :
+			     C3D_TexInit(&f->tex, t[1], t[2],
+					 t[0] ? GPU_RGBA4 : GPU_RGB565);
+		if (ok) {
+			u32 room = C3D_TexCalcTotalSize(f->tex.size,
+							f->tex.maxLevel);
+
+			memcpy(f->tex.data, g_fx + at,
+			       t[4] < room ? t[4] : room);
+			C3D_TexFlush(&f->tex);
+			C3D_TexSetFilter(&f->tex, GPU_LINEAR, GPU_LINEAR);
+		}
+		at += t[4];
+		memcpy(b, g_fx + at, 8);
+		memcpy(q, g_fx + at + 8, 32);
+		at += 40;
+		vb = 16 * b[0];
+		ib = 2 * b[1];
+		if (at + vb + ib > g_fx_size)
+			break;
+		f->geo = linearAlloc(vb + ib);
+		if (!f->geo)
+			break;
+		memcpy(f->geo, g_fx + at, vb + ib);
+		at += vb + ib + ((4 - ib % 4) % 4);
+		f->batch.flags = B_ATEST;
+		f->batch.verts = b[0];
+		f->batch.indices = b[1];
+		f->batch.voff = 0;
+		f->batch.ioff = vb;
+		memcpy(f->batch.org, q, sizeof(q));
+		memcpy(&f->nroutes, g_fx + at, 4);
+		at += 4;
+		if (f->nroutes > FLOCK_ROUTES)
+			f->nroutes = FLOCK_ROUTES;
+		for (u32 r = 0; r < f->nroutes && at + 4 <= g_fx_size; ++r) {
+			const float *p;
+
+			memcpy(&f->npoints[r], g_fx + at, 4);
+			at += 4;
+			p = (const float *)(g_fx + at);
+			f->route[r] = p;
+			at += 12 * f->npoints[r];
+			for (u32 k = 0; k < f->npoints[r]; ++k) {
+				const float *a = p + 3 * k;
+				const float *c =
+					p + 3 * ((k + 1) % f->npoints[r]);
+				float dx = c[0] - a[0], dy = c[1] - a[1];
+				float dz = c[2] - a[2];
+
+				f->length[r] +=
+					sqrtf(dx * dx + dy * dy + dz * dz);
+			}
+		}
+		++g_nflocks;
+	}
+	return g_nflocks > 0;
+}
+
+/*
+ * Footstep dust (tools/effects3ds.py's dust.bin): as the game's footstep
+ * generator makes it, a square of the dust sprite flat on the ground at
+ * our feet, growing DUST_GROW a tick from nothing, spinning up to
+ * DUST_SPIN a tick either way and kept DUST_LIFE ticks (60 a second),
+ * faded by the file's curve (0.5 is opaque). One every DUST_EVERY seconds
+ * we run. Each has two squares of its own in linear memory, one drawn
+ * while the other is written.
+ */
+#define DUSTS 24
+#define DUST_LIFE 72.0f
+#define DUST_GROW 0.008f
+#define DUST_SPIN 0.0035f
+#define DUST_EVERY 0.3f
+#define DUST_SIDE 0.15f
+#define DUST_ABOVE 0.04f
+#define DUST_CURVE 8
+#define QUAD_BYTES 80 /* 4 vertices of 16 bytes, 6 indices */
+static C3D_Tex g_dust_tex;
+static float g_dust_curve[DUST_CURVE][2];
+static int g_dust_points, g_dust_ready;
+static struct dust {
+	float at[3], age, angle, spin;
+	int live;
+	u8 *geo; /* two squares */
+} g_dust[DUSTS];
+static float g_dust_wait;
+static int g_dust_side;
+
+static void load_dust(void)
+{
+	size_t size = 0;
+	u8 *d = read_all("sdmc:/3ds/xinet/dust.bin", &size, 0);
+	u32 t[5], n;
+	bool ok;
+
+	if (!d || size < 28 || memcmp(d, "XD3D0001", 8)) {
+		free(d);
+		return;
+	}
+	memcpy(t, d + 8, 20);
+	if (28 + (size_t)t[4] + 4 > size) {
+		free(d);
+		return;
+	}
+	ok = t[3] > 1 ? C3D_TexInitMipmap(&g_dust_tex, t[1], t[2],
+					  t[0] ? GPU_RGBA4 : GPU_RGB565) :
+			C3D_TexInit(&g_dust_tex, t[1], t[2],
+				    t[0] ? GPU_RGBA4 : GPU_RGB565);
+	if (ok) {
+		u32 room = C3D_TexCalcTotalSize(g_dust_tex.size,
+						g_dust_tex.maxLevel);
+
+		memcpy(g_dust_tex.data, d + 28, t[4] < room ? t[4] : room);
+		C3D_TexFlush(&g_dust_tex);
+		C3D_TexSetFilter(&g_dust_tex, GPU_LINEAR, GPU_LINEAR);
+		C3D_TexSetWrap(&g_dust_tex, GPU_CLAMP_TO_EDGE,
+			       GPU_CLAMP_TO_EDGE);
+	}
+	memcpy(&n, d + 28 + t[4], 4);
+	for (u32 k = 0;
+	     k < n && k < DUST_CURVE && 28 + t[4] + 4 + 8 * (k + 1) <= size;
+	     ++k)
+		memcpy(g_dust_curve[k], d + 28 + t[4] + 4 + 8 * k, 8);
+	g_dust_points = n < DUST_CURVE ? (int)n : DUST_CURVE;
+	free(d);
+	for (int i = 0; ok && i < DUSTS; ++i) {
+		g_dust[i].geo = linearAlloc(2 * QUAD_BYTES);
+		if (!g_dust[i].geo)
+			ok = false;
+	}
+	g_dust_ready = ok;
+}
+
+/* how opaque, 0 to 1, a dust is part of the way through its life */
+static float dust_alpha(float part)
+{
+	for (int k = 0; k + 1 < g_dust_points; ++k) {
+		float t0 = g_dust_curve[k][0], t1 = g_dust_curve[k + 1][0];
+
+		if (part <= t1) {
+			float w = t1 > t0 ? (part - t0) / (t1 - t0) : 0.0f;
+			float v = g_dust_curve[k][1] + (g_dust_curve[k + 1][1] -
+							g_dust_curve[k][1]) *
+							       w;
+
+			return fminf(1.0f, fmaxf(0.0f, 2.0f * v));
+		}
+	}
+	return 0.0f;
+}
+
+/* a dust at our feet now and then while we run */
+static void step_dust(float dt, int running)
+{
+	float side, c = cosf(g_me_yaw), s = sinf(g_me_yaw);
+
+	if (!g_dust_ready || !running) {
+		g_dust_wait = 0.0f;
+		return;
+	}
+	g_dust_wait -= dt;
+	if (g_dust_wait > 0.0f)
+		return;
+	g_dust_wait = DUST_EVERY;
+	g_dust_side = !g_dust_side;
+	side = g_dust_side ? DUST_SIDE : -DUST_SIDE;
+	for (int i = 0; i < DUSTS; ++i) {
+		struct dust *p = &g_dust[i];
+
+		if (p->live)
+			continue;
+		/* heading (cos h, -sin h): its side is (sin h, cos h) */
+		p->at[0] = g_me[0] + s * side;
+		p->at[1] = g_me[1] + DUST_ABOVE * g_up;
+		p->at[2] = g_me[2] + c * side;
+		p->age = 0.0f;
+		p->angle = (float)(rand() % 628) / 100.0f;
+		p->spin = DUST_SPIN * ((float)(rand() % 201) / 100.0f - 1.0f);
+		p->live = 1;
+		break;
+	}
+}
+
+static void draw_dust(const C3D_Mtx *view, u32 *tris)
+{
+	static u32 frame;
+	struct pack_batch b = {
+		.flags = 0,
+		.verts = 4,
+		.indices = 6,
+		.voff = 0,
+		.ioff = 64,
+		.scale = 0.5f / 32767.0f,
+		.uvs = { 0.5f / 32767.0f, 0.5f / 32767.0f },
+		.uvo = { 0.5f, 0.5f },
+	};
+	static const s16 corner[4][2] = {
+		{ -32767, -32767 },
+		{ 32767, -32767 },
+		{ 32767, 32767 },
+		{ -32767, 32767 },
+	};
+	static const u16 index[6] = { 0, 1, 2, 0, 2, 3 };
+
+	if (!g_dust_ready)
+		return;
+	++frame;
+	for (int i = 0; i < DUSTS; ++i) {
+		struct dust *p = &g_dust[i];
+		u8 *q = p->geo + (frame & 1) * QUAD_BYTES;
+		float ticks = g_dt * 60.0f, size;
+		u8 alpha;
+		C3D_Mtx mv = *view;
+
+		if (!p->live)
+			continue;
+		p->age += ticks;
+		p->angle += p->spin * ticks;
+		if (p->age >= DUST_LIFE) {
+			p->live = 0;
+			continue;
+		}
+		alpha = (u8)(255.0f * dust_alpha(p->age / DUST_LIFE));
+		for (int v = 0; v < 4; ++v) {
+			s16 *w = (s16 *)(q + 16 * v);
+
+			w[0] = corner[v][0];
+			w[1] = 0;
+			w[2] = corner[v][1];
+			w[3] = 0;
+			w[4] = corner[v][0];
+			w[5] = corner[v][1];
+			q[16 * v + 12] = q[16 * v + 13] = q[16 * v + 14] = 0x80;
+			q[16 * v + 15] = alpha;
+		}
+		memcpy(q + 64, index, sizeof(index));
+		GSPGPU_FlushDataCache(q, QUAD_BYTES);
+		size = DUST_GROW * p->age;
+		Mtx_Translate(&mv, p->at[0], p->at[1], p->at[2], true);
+		Mtx_RotateY(&mv, p->angle, true);
+		Mtx_Scale(&mv, size, 1.0f, size);
+		draw_with(&b, q, &mv, &g_dust_tex, tris);
+	}
+}
+
+/*
+ * Spell effects (tools/spells3ds.py's spells/<n>.sfx): a spell's
+ * schedule flattened to generator runs; each run makes particles (once
+ * at its start, or one every so many ticks), each a sprite that moves,
+ * grows, spins and fades by its generator's numbers and curve, drawn
+ * adding its light. FX_SPELLS spells' files kept, FX_PLAYS playing.
+ */
+#define FX_SPELLS 4
+#define SPELL_EFFECTS 0 /* simulated from the files: not yet faithful */
+#define FX_PLAYS 4
+#define FX_PARTICLES 128
+#define FX_SPRITES 12
+#define FX_CURVES 24
+#define FX_GENS 32
+#define FX_RUNS 64
+struct fx_sprite {
+	char name[4];
+	C3D_Tex tex;
+	struct pack_batch b;
+	u8 *geo;
+};
+struct fx_curve {
+	char name[4];
+	u32 n;
+	const float *p;
+};
+struct fx_gen {
+	char name[4];
+	int sprite, curve;
+	float life, every;
+	float offset[3], vel[3], acc[3], turn[3], spin[3], size[3], grow[3];
+	u32 colour;
+};
+struct fx_run {
+	float start, ticks;
+	int gen;
+};
+static struct fx_spell {
+	int number;
+	u32 used;
+	u8 *file;
+	u32 nsprites, ncurves, ngens, nruns;
+	struct fx_sprite sprite[FX_SPRITES];
+	struct fx_curve curve[FX_CURVES];
+	struct fx_gen gen[FX_GENS];
+	struct fx_run run[FX_RUNS];
+} g_fx_spell[FX_SPELLS];
+static struct fx_play {
+	struct fx_spell *s;
+	float at[3], t, end, next[FX_RUNS];
+} g_fx_play[FX_PLAYS];
+static struct fx_particle {
+	struct fx_spell *s;
+	int gen;
+	float pos[3], vel[3], turn[3], size[3], age;
+} g_fx_part[FX_PARTICLES];
+static u32 g_fx_tick;
+
+/*
+ * What a spell let go held for the GPU: freed FX_GPU_FRAMES frames on,
+ * when no frame being drawn can use it
+ */
+#define FX_GPU_FRAMES 3
+#define FX_GRAVES (FX_SPELLS * FX_SPRITES)
+static struct fx_grave {
+	C3D_Tex tex;
+	u8 *geo;
+	u32 frame;
+	int used;
+} g_fx_grave[FX_GRAVES];
+static u32 g_fx_frame;
+
+static void fx_bury(C3D_Tex *tex, u8 *geo)
+{
+	for (int i = 0; i < FX_GRAVES; ++i)
+		if (!g_fx_grave[i].used) {
+			g_fx_grave[i].tex = *tex;
+			g_fx_grave[i].geo = geo;
+			g_fx_grave[i].frame = g_fx_frame;
+			g_fx_grave[i].used = 1;
+			return;
+		}
+	/* none free: kept, not freed while the GPU may use it */
+}
+
+static void fx_free_buried(void)
+{
+	++g_fx_frame;
+	for (int i = 0; i < FX_GRAVES; ++i)
+		if (g_fx_grave[i].used &&
+		    g_fx_frame - g_fx_grave[i].frame > FX_GPU_FRAMES) {
+			if (g_fx_grave[i].tex.data)
+				C3D_TexDelete(&g_fx_grave[i].tex);
+			linearFree(g_fx_grave[i].geo);
+			g_fx_grave[i].used = 0;
+		}
+}
+
+static void fx_forget(struct fx_spell *s)
+{
+	for (u32 i = 0; i < s->nsprites; ++i)
+		fx_bury(&s->sprite[i].tex, s->sprite[i].geo);
+	for (int i = 0; i < FX_PLAYS; ++i)
+		if (g_fx_play[i].s == s)
+			g_fx_play[i].s = NULL;
+	for (int i = 0; i < FX_PARTICLES; ++i)
+		if (g_fx_part[i].s == s)
+			g_fx_part[i].s = NULL;
+	free(s->file);
+	memset(s, 0, sizeof(*s));
+}
+
+static int fx_find(const char *name, const char *names, size_t stride, u32 n)
+{
+	for (u32 i = 0; i < n; ++i)
+		if (!memcmp(names + stride * i, name, 4))
+			return (int)i;
+	return -1;
+}
+
+/* reads and checks n bytes at *at of the file, or NULL */
+static const u8 *fx_take(const u8 *f, size_t size, size_t *at, size_t n)
+{
+	const u8 *p = f + *at;
+
+	if (*at + n > size)
+		return NULL;
+	*at += n;
+	return p;
+}
+
+static int fx_load(struct fx_spell *s, int number)
+{
+	char path[64];
+	size_t size = 0, at = 12;
+	const u8 *p;
+	u32 n;
+
+	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/spells/%d.sfx", number);
+	s->file = read_all(path, &size, 0);
+	if (!s->file || size < 12 || memcmp(s->file, "XS3F0001", 8))
+		return 0;
+	memcpy(&n, s->file + 8, 4);
+	for (u32 i = 0; i < n; ++i) {
+		struct fx_sprite *sp = &s->sprite[s->nsprites];
+		u32 t[5], b[2], vb, ib;
+
+		p = fx_take(s->file, size, &at, 24);
+		if (!p)
+			return 0;
+		memcpy(sp->name, p, 4);
+		memcpy(t, p + 4, 20);
+		p = fx_take(s->file, size, &at, t[4]);
+		if (!p)
+			return 0;
+		if (s->nsprites < FX_SPRITES &&
+		    (t[3] > 1 ?
+			     C3D_TexInitMipmap(&sp->tex, t[1], t[2],
+					       t[0] ? GPU_RGBA4 : GPU_RGB565) :
+			     C3D_TexInit(&sp->tex, t[1], t[2],
+					 t[0] ? GPU_RGBA4 : GPU_RGB565))) {
+			u32 room = C3D_TexCalcTotalSize(sp->tex.size,
+							sp->tex.maxLevel);
+
+			memcpy(sp->tex.data, p, t[4] < room ? t[4] : room);
+			C3D_TexFlush(&sp->tex);
+			C3D_TexSetFilter(&sp->tex, GPU_LINEAR, GPU_LINEAR);
+			C3D_TexSetWrap(&sp->tex, GPU_CLAMP_TO_EDGE,
+				       GPU_CLAMP_TO_EDGE);
+		}
+		p = fx_take(s->file, size, &at, 40);
+		if (!p)
+			return 0;
+		memcpy(b, p, 8);
+		vb = 16 * b[0];
+		ib = 2 * b[1];
+		sp->b.verts = b[0];
+		sp->b.indices = b[1];
+		sp->b.voff = 0;
+		sp->b.ioff = vb;
+		memcpy(sp->b.org, p + 8, 32);
+		p = fx_take(s->file, size, &at, vb + ib + (4 - ib % 4) % 4);
+		if (!p)
+			return 0;
+		if (s->nsprites < FX_SPRITES) {
+			sp->geo = linearAlloc(vb + ib);
+			if (!sp->geo) {
+				C3D_TexDelete(&sp->tex);
+				return 0;
+			}
+			memcpy(sp->geo, p, vb + ib);
+			++s->nsprites;
+		}
+	}
+	p = fx_take(s->file, size, &at, 4);
+	if (!p)
+		return 0;
+	memcpy(&n, p, 4);
+	for (u32 i = 0; i < n; ++i) {
+		struct fx_curve *c = &s->curve[s->ncurves];
+		u32 points;
+
+		p = fx_take(s->file, size, &at, 8);
+		if (!p)
+			return 0;
+		memcpy(&points, p + 4, 4);
+		if (s->ncurves < FX_CURVES) {
+			memcpy(c->name, p, 4);
+			c->n = points;
+			c->p = (const float *)(s->file + at);
+			++s->ncurves;
+		}
+		if (!fx_take(s->file, size, &at, 8 * points))
+			return 0;
+	}
+	p = fx_take(s->file, size, &at, 4);
+	if (!p)
+		return 0;
+	memcpy(&n, p, 4);
+	for (u32 i = 0; i < n; ++i) {
+		struct fx_gen *g = &s->gen[s->ngens];
+		char sprite[4], curve[4];
+
+		p = fx_take(s->file, size, &at, 12 + 8 + 84 + 4);
+		if (!p)
+			return 0;
+		if (s->ngens >= FX_GENS)
+			continue;
+		memcpy(g->name, p, 4);
+		memcpy(sprite, p + 4, 4);
+		memcpy(curve, p + 8, 4);
+		memcpy(&g->life, p + 12, 8);
+		memcpy(g->offset, p + 20, 84);
+		memcpy(&g->colour, p + 104, 4);
+		g->sprite = fx_find(sprite, s->sprite[0].name,
+				    sizeof(s->sprite[0]), s->nsprites);
+		g->curve = fx_find(curve, s->curve[0].name, sizeof(s->curve[0]),
+				   s->ncurves);
+		++s->ngens;
+	}
+	p = fx_take(s->file, size, &at, 4);
+	if (!p)
+		return 0;
+	memcpy(&n, p, 4);
+	for (u32 i = 0; i < n; ++i) {
+		struct fx_run *r = &s->run[s->nruns];
+
+		p = fx_take(s->file, size, &at, 12);
+		if (!p)
+			return 0;
+		if (s->nruns >= FX_RUNS)
+			continue;
+		memcpy(&r->start, p, 8);
+		r->gen = fx_find((const char *)p + 8, s->gen[0].name,
+				 sizeof(s->gen[0]), s->ngens);
+		if (r->gen >= 0)
+			++s->nruns;
+	}
+	s->number = number;
+	return 1;
+}
+
+static struct fx_spell *fx_spell(int number)
+{
+	struct fx_spell *old = &g_fx_spell[0];
+
+	for (int i = 0; i < FX_SPELLS; ++i) {
+		if (g_fx_spell[i].file && g_fx_spell[i].number == number) {
+			g_fx_spell[i].used = ++g_fx_tick;
+			return &g_fx_spell[i];
+		}
+		if (g_fx_spell[i].used < old->used)
+			old = &g_fx_spell[i];
+	}
+	fx_forget(old);
+	if (!fx_load(old, number)) {
+		fx_forget(old);
+		return NULL;
+	}
+	old->used = ++g_fx_tick;
+	return old;
+}
+
+/* spell number's effect at a place, if its file is on the card */
+static void fx_play(int number, const float *at)
+{
+	struct fx_spell *s = fx_spell(number);
+	struct fx_play *slot = NULL;
+
+	if (!s || !s->nruns)
+		return;
+	for (int i = 0; i < FX_PLAYS && !slot; ++i)
+		if (!g_fx_play[i].s)
+			slot = &g_fx_play[i];
+	if (!slot)
+		slot = &g_fx_play[0];
+	memset(slot, 0, sizeof(*slot));
+	slot->s = s;
+	memcpy(slot->at, at, sizeof(slot->at));
+	for (u32 i = 0; i < s->nruns; ++i) {
+		const struct fx_run *r = &s->run[i];
+		float end = r->start + r->ticks + s->gen[r->gen].life;
+
+		slot->next[i] = r->start;
+		if (end > slot->end)
+			slot->end = end;
+	}
+	log_line("spell effect %d: %lu runs\n", number,
+		 (unsigned long)s->nruns);
+}
+
+static void fx_spawn(struct fx_play *pl, int gen)
+{
+	const struct fx_gen *g = &pl->s->gen[gen];
+
+	for (int i = 0; i < FX_PARTICLES; ++i) {
+		struct fx_particle *q = &g_fx_part[i];
+
+		if (q->s)
+			continue;
+		q->s = pl->s;
+		q->gen = gen;
+		q->age = 0.0f;
+		for (int c = 0; c < 3; ++c) {
+			q->pos[c] = pl->at[c] + g->offset[c];
+			q->vel[c] = g->vel[c];
+			q->turn[c] = g->turn[c];
+			q->size[c] = g->size[c];
+		}
+		return;
+	}
+}
+
+/* how much of a curve, 0 to 1, part of the way through a life */
+static float fx_curve(const struct fx_curve *c, float part)
+{
+	for (u32 k = 0; k + 1 < c->n; ++k) {
+		float t0 = c->p[2 * k], t1 = c->p[2 * k + 2];
+
+		if (part <= t1) {
+			float w = t1 > t0 ? (part - t0) / (t1 - t0) : 0.0f;
+			float v = c->p[2 * k + 1] +
+				  (c->p[2 * k + 3] - c->p[2 * k + 1]) * w;
+
+			return fminf(1.0f, fmaxf(0.0f, 2.0f * v));
+		}
+	}
+	return 0.0f;
+}
+
+static u8 fx_byte(u32 colour, int shift, float k)
+{
+	return (u8)fminf(255.0f, ((colour >> shift) & 0xFF) * 2.0f * k);
+}
+
+static void set_pass(int blended);
+
+static void draw_effects(const C3D_Mtx *view, u32 *tris)
+{
+	float ticks = g_dt * 60.0f;
+	C3D_TexEnv *env = C3D_GetTexEnv(1);
+	int drew = 0;
+
+	fx_free_buried();
+
+	for (int i = 0; i < FX_PLAYS; ++i) {
+		struct fx_play *pl = &g_fx_play[i];
+
+		if (!pl->s)
+			continue;
+		pl->t += ticks;
+		for (u32 k = 0; k < pl->s->nruns; ++k) {
+			const struct fx_run *r = &pl->s->run[k];
+			float every = pl->s->gen[r->gen].every;
+
+			while (pl->next[k] <= pl->t &&
+			       pl->next[k] < r->start + r->ticks) {
+				fx_spawn(pl, r->gen);
+				pl->next[k] = every > 0.0f ?
+						      pl->next[k] + every :
+						      r->start + r->ticks;
+			}
+		}
+		if (pl->t > pl->end)
+			pl->s = NULL;
+	}
+	for (int i = 0; i < FX_PARTICLES; ++i) {
+		struct fx_particle *q = &g_fx_part[i];
+		const struct fx_gen *g;
+		const struct fx_sprite *sp;
+		float k = 1.0f;
+		C3D_Mtx mv = *view;
+
+		if (!q->s)
+			continue;
+		g = &q->s->gen[q->gen];
+		q->age += ticks;
+		if (q->age >= g->life || g->sprite < 0) {
+			q->s = NULL;
+			continue;
+		}
+		for (int c = 0; c < 3; ++c) {
+			q->vel[c] += g->acc[c] * ticks;
+			q->pos[c] += q->vel[c] * ticks;
+			q->size[c] += g->grow[c] * ticks;
+			q->turn[c] += g->spin[c] * ticks;
+		}
+		if (g->curve >= 0)
+			k = fx_curve(&q->s->curve[g->curve], q->age / g->life);
+		if (!drew) {
+			/* light added; colour and fade by a constant stage */
+			C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+				       GPU_SRC_ALPHA, GPU_ONE, GPU_SRC_ALPHA,
+				       GPU_ONE);
+			C3D_TexEnvInit(env);
+			C3D_TexEnvSrc(env, C3D_Both, GPU_PREVIOUS, GPU_CONSTANT,
+				      0);
+			C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+			drew = 1;
+		}
+		C3D_TexEnvColor(
+			env, (u32)fx_byte(g->colour, 0, 1.0f) |
+				     (u32)fx_byte(g->colour, 8, 1.0f) << 8 |
+				     (u32)fx_byte(g->colour, 16, 1.0f) << 16 |
+				     (u32)fx_byte(g->colour, 24, k) << 24);
+		sp = &q->s->sprite[g->sprite];
+		Mtx_Translate(&mv, q->pos[0], q->pos[1], q->pos[2], true);
+		if (fabsf(g->turn[0]) < 1e-3f && fabsf(g->turn[1]) < 1e-3f &&
+		    fabsf(g->spin[0]) < 1e-6f && fabsf(g->spin[1]) < 1e-6f) {
+			/*
+			 * not tilted: it faces the camera, turned only in the
+			 * screen's plane, and its up (FFXI's -y) the screen's
+			 */
+			for (int r = 0; r < 3; ++r) {
+				mv.r[r].x = r == 0 ? 1.0f : 0.0f;
+				mv.r[r].y = r == 1 ? 1.0f : 0.0f;
+				mv.r[r].z = r == 2 ? 1.0f : 0.0f;
+			}
+			Mtx_RotateZ(&mv, q->turn[2], true);
+			Mtx_Scale(&mv, q->size[0], -q->size[1], q->size[2]);
+		} else {
+			Mtx_RotateX(&mv, q->turn[0], true);
+			Mtx_RotateY(&mv, q->turn[1], true);
+			Mtx_RotateZ(&mv, q->turn[2], true);
+			Mtx_Scale(&mv, q->size[0], q->size[1], q->size[2]);
+		}
+		draw_with(&sp->b, sp->geo, &mv, (C3D_Tex *)&sp->tex, tris);
+	}
+	if (drew) {
+		C3D_TexEnvInit(env);
+		set_pass(1);
+	}
+}
+
+/*
+ * Spell effects recorded from the PC client (tools/fxrec3ds.py's
+ * spells/<n>.rfx, n the animation the server names for the spell's
+ * result): its frames played RFX_FPS a second where the spell lands,
+ * each frame's batches with their textures, light added or blended as
+ * recorded. RFX_SPELLS spells' files kept, RFX_PLAYS playing.
+ */
+#define RFX_SPELLS 6
+#define RFX_PLAYS 4
+/* a world recording's number: WORLD_RFX and its model's */
+#define WORLD_RFX 100000
+#define RFX_TEXTURES 16
+#define RFX_ATEST 1
+#define RFX_ADDED 2
+#define RFX_BLENDED 4
+#define RFX_ALPHA4X 8
+/*
+ * a batch placed on the line from the caster to the target: its place in
+ * bits 8 to 15, in RFX_LINE_STEPS, turned as the line runs
+ */
+#define RFX_ON_LINE 16
+#define RFX_FACES_CAMERA 32 /* a sprite the PC turned to its camera */
+#define RFX_LINE_STEPS 20.0f
+struct rfx_batch {
+	struct pack_batch b;
+	u32 tex, flags;
+};
+static struct rfx_spell {
+	int number;
+	u32 used;
+	u8 *geo; /* every frame's vertices and indices, in linear memory */
+	u32 ntex, fps, nframes, part, nbatches; /* part: where it lands */
+	C3D_Tex tex[RFX_TEXTURES];
+	struct rfx_batch *batch; /* all frames' */
+	u32 *first; /* each frame's first batch; first[nframes] the end */
+} g_rfx[RFX_SPELLS];
+/* a playing effect follows its caster and target, where last seen */
+static struct rfx_play {
+	struct rfx_spell *s;
+	u32 caster, id;
+	float from[3], at[3], t;
+} g_rfx_play[RFX_PLAYS];
+static u32 g_rfx_tick;
+static const u8 *spell_row(u16 id);
+
+static void rfx_forget(struct rfx_spell *r)
+{
+	static const C3D_Tex none;
+
+	for (u32 i = 0; i < r->ntex; ++i)
+		fx_bury(&r->tex[i], NULL);
+	if (r->geo)
+		fx_bury((C3D_Tex *)&none, r->geo);
+	for (int i = 0; i < RFX_PLAYS; ++i)
+		if (g_rfx_play[i].s == r)
+			g_rfx_play[i].s = NULL;
+	free(r->batch);
+	free(r->first);
+	memset(r, 0, sizeof(*r));
+}
+
+static int rfx_load(struct rfx_spell *r, int number)
+{
+	char path[64];
+	size_t size = 0, at = 12, geo_bytes = 0, pass;
+	u8 *f;
+	u32 n;
+	int ok = 0;
+
+	if (number >= WORLD_RFX)
+		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/world/%d.rfx",
+			 number - WORLD_RFX);
+	else
+		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/spells/%d.rfx",
+			 number);
+	f = read_all(path, &size, 0);
+	if (!f || size < 12 || memcmp(f, "XR3F0001", 8))
+		goto done;
+	memcpy(&n, f + 8, 4);
+	for (u32 i = 0; i < n; ++i) {
+		u32 t[5];
+
+		if (at + 20 > size)
+			goto done;
+		memcpy(t, f + at, 20);
+		at += 20;
+		if (at + t[4] > size)
+			goto done;
+		if (r->ntex < RFX_TEXTURES) {
+			C3D_Tex *tx = &r->tex[r->ntex];
+			bool made =
+				t[3] > 1 ?
+					C3D_TexInitMipmap(tx, t[1], t[2],
+							  t[0] ? GPU_RGBA4 :
+								 GPU_RGB565) :
+					C3D_TexInit(tx, t[1], t[2],
+						    t[0] ? GPU_RGBA4 :
+							   GPU_RGB565);
+
+			if (made) {
+				u32 room = C3D_TexCalcTotalSize(tx->size,
+								tx->maxLevel);
+
+				memcpy(tx->data, f + at,
+				       t[4] < room ? t[4] : room);
+				C3D_TexFlush(tx);
+				C3D_TexSetFilter(tx, GPU_LINEAR, GPU_LINEAR);
+			}
+			++r->ntex;
+		}
+		at += t[4];
+	}
+	if (at + 12 > size)
+		goto done;
+	memcpy(&r->fps, f + at, 4);
+	memcpy(&r->nframes, f + at + 4, 4);
+	memcpy(&r->part, f + at + 8, 4);
+	at += 12;
+	/* twice: first how much there is, then copied */
+	for (pass = 0; pass < 2; ++pass) {
+		size_t a = at, g = 0;
+		u32 k = 0;
+
+		for (u32 fr = 0; fr < r->nframes; ++fr) {
+			u32 nb;
+
+			if (pass)
+				r->first[fr] = k;
+			if (a + 4 > size)
+				goto done;
+			memcpy(&nb, f + a, 4);
+			a += 4;
+			for (u32 b = 0; b < nb; ++b) {
+				u32 h[4], vb, ib;
+
+				if (a + 48 > size)
+					goto done;
+				memcpy(h, f + a, 16);
+				vb = 16 * h[2];
+				ib = 2 * h[3];
+				if (a + 48 + vb + ib > size)
+					goto done;
+				if (pass) {
+					struct rfx_batch *x = &r->batch[k];
+
+					x->tex = h[0];
+					x->flags = h[1];
+					x->b.flags = (h[1] & RFX_ATEST ?
+							      B_ATEST :
+							      0) |
+						     B_VALPHA |
+						     (h[1] & RFX_ALPHA4X ?
+							      B_ALPHA2X :
+							      0);
+					x->b.verts = h[2];
+					x->b.indices = h[3];
+					x->b.voff = (u32)g;
+					x->b.ioff = (u32)g + vb;
+					memcpy(x->b.org, f + a + 16, 32);
+					memcpy(r->geo + g, f + a + 48, vb + ib);
+				}
+				g += (vb + ib + 15) & ~15u;
+				a += 48 + vb + ib + (4 - ib % 4) % 4;
+				++k;
+			}
+		}
+		if (!pass) {
+			geo_bytes = g;
+			r->nbatches = k;
+			r->batch = calloc(k ? k : 1, sizeof(*r->batch));
+			r->first = calloc(r->nframes + 1, sizeof(*r->first));
+			r->geo = geo_bytes ? linearAlloc(geo_bytes) : NULL;
+			if (!r->batch || !r->first || (geo_bytes && !r->geo))
+				goto done;
+		} else {
+			r->first[r->nframes] = k;
+		}
+	}
+	if (r->geo)
+		GSPGPU_FlushDataCache(r->geo, geo_bytes);
+	r->number = number;
+	ok = 1;
+done:
+	free(f);
+	return ok;
+}
+
+static struct rfx_spell *rfx_spell(int number)
+{
+	struct rfx_spell *old = &g_rfx[0];
+
+	for (int i = 0; i < RFX_SPELLS; ++i) {
+		if (g_rfx[i].first && g_rfx[i].number == number) {
+			g_rfx[i].used = ++g_rfx_tick;
+			return &g_rfx[i];
+		}
+		if (g_rfx[i].used < old->used)
+			old = &g_rfx[i];
+	}
+	rfx_forget(old);
+	if (!rfx_load(old, number)) {
+		rfx_forget(old);
+		return NULL;
+	}
+	old->used = ++g_rfx_tick;
+	return old;
+}
+
+/*
+ * animation number's recorded effect from caster to target id, if its
+ * file is here
+ */
+static void rfx_play(int number, u32 caster, u32 id, const float *at)
+{
+	struct rfx_spell *r = rfx_spell(number);
+	struct rfx_play *slot = &g_rfx_play[0];
+
+	if (!r || !r->nframes || !r->fps)
+		return;
+	for (int i = 0; i < RFX_PLAYS; ++i)
+		if (!g_rfx_play[i].s) {
+			slot = &g_rfx_play[i];
+			break;
+		}
+	slot->s = r;
+	slot->caster = caster;
+	slot->id = id;
+	memcpy(slot->at, at, sizeof(slot->at));
+	memcpy(slot->from, place_of(caster) ? place_of(caster) : at,
+	       sizeof(slot->from));
+	slot->t = r->part < r->nframes ? (float)r->part / r->fps : 0.0f;
+	log_line("recorded effect %d: %lu frames\n", number,
+		 (unsigned long)r->nframes);
+}
+
+/*
+ * The sounds an animation plays where the spell lands, recorded from the
+ * PC client with its effect (fxrec3ds.py's spells/sounds.bin): each
+ * sound's milliseconds after it lands. SOUNDS_DUE wait at once.
+ */
+#define SOUNDS_DUE 16
+static struct {
+	u64 due;
+	u32 se; /* 0: none waiting */
+} g_sound_due[SOUNDS_DUE];
+static void effect(int number);
+
+/*
+ * A player's melee round: the PC client plays this one sound for a hit, a
+ * miss or a critical hit, whatever the weapon, as the swing lands
+ */
+#define SWING_SOUND 5054
+#define SWING_MS 200
+/* monsters nearer than this are heard */
+#define MONSTER_HEARD 30.0f
+
+static void sound_later(u32 se, u32 ms)
+{
+	for (int j = 0; j < SOUNDS_DUE; ++j)
+		if (!g_sound_due[j].se) {
+			g_sound_due[j].due = osGetTime() + ms;
+			g_sound_due[j].se = se;
+			return;
+		}
+}
+
+/*
+ * A monster's own sounds (tools/sounds3ds.py's monster_sounds.bin, rows
+ * by model) as it attacks, is hit or dies (MONSTER_*): for each of the
+ * model's rows of that, one of its choices, as the game picks, its start
+ * after (in sixtieths). A choice of 0 is no sound.
+ */
+enum { MONSTER_ATTACKS, MONSTER_IS_HIT, MONSTER_DIES };
+#define MSOUND_ROW 40
+#define MSOUND_CHOICES 8
+
+static void monster_sound(u16 model, int action)
+{
+	static u8 *table;
+	static size_t size;
+	static int loaded;
+	u32 n, lo = 0, hi;
+
+	if (!loaded) {
+		loaded = 1;
+		table = read_all("sdmc:/3ds/xinet/monster_sounds.bin", &size,
+				 0);
+		if (table && (size < 12 || memcmp(table, "XM3S0001", 8))) {
+			free(table);
+			table = NULL;
+		}
+	}
+	if (!table)
+		return;
+	memcpy(&n, table + 8, 4);
+	if (12 + (size_t)n * MSOUND_ROW > size)
+		return;
+	/* the model's first row */
+	hi = n;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		u16 m;
+
+		memcpy(&m, table + 12 + mid * MSOUND_ROW, 2);
+		if (m < model)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	for (; lo < n; ++lo) {
+		const u8 *row = table + 12 + lo * MSOUND_ROW;
+		u16 m, start;
+		u32 se;
+
+		memcpy(&m, row, 2);
+		if (m != model)
+			break;
+		if (row[2] != action || !row[3] || row[3] > MSOUND_CHOICES)
+			continue;
+		memcpy(&start, row + 4, 2);
+		memcpy(&se, row + 8 + 4 * (rand() % row[3]), 4);
+		if (se)
+			sound_later(se, start * 1000u / 60u);
+	}
+}
+
+/*
+ * Entity id's sounds, if it is near enough to hear: a monster's own, a
+ * player's its race's and face's voice (as tools/sounds3ds.py numbers it)
+ */
+#define VOICE 0x8000
+#define VOICE_FACES 32
+static float distance_to(int i);
+
+static void monster_heard(u32 id, int action)
+{
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+
+		if (!e->seen || e->id != id)
+			continue;
+		if (id != g_zone.login->character &&
+		    distance_to(i) >= MONSTER_HEARD)
+			return;
+		if (e->kind == XI_MODEL) {
+			monster_sound(e->model, action);
+		} else if ((e->kind == XI_PLAYER || e->kind == XI_DRESSED) &&
+			   e->race >= 1 && e->race <= 8) {
+			u16 voice = e->race * VOICE_FACES +
+				    e->look[0] % VOICE_FACES;
+
+			monster_sound(VOICE | voice, action);
+		}
+		return;
+	}
+}
+
+static void spell_sounds(int number)
+{
+	static u8 *table;
+	static size_t size;
+	static int loaded;
+	size_t at = 12;
+	u32 n;
+
+	if (!loaded) {
+		loaded = 1;
+		table = read_all("sdmc:/3ds/xinet/spells/sounds.bin", &size, 0);
+		if (table && (size < 12 || memcmp(table, "XS3S0001", 8))) {
+			free(table);
+			table = NULL;
+		}
+	}
+	if (!table)
+		return;
+	memcpy(&n, table + 8, 4);
+	for (u32 i = 0; i < n && at + 4 <= size; ++i) {
+		u16 head[2];
+
+		memcpy(head, table + at, 4);
+		at += 4;
+		if (head[0] != number) {
+			at += head[1] * 8u;
+			continue;
+		}
+		for (u32 k = 0; k < head[1] && at + 8 <= size; ++k, at += 8) {
+			u32 s[2];
+
+			memcpy(s, table + at, 8);
+			sound_later(s[1], s[0]);
+		}
+		return;
+	}
+}
+
+static void play_due_sounds(void)
+{
+	u64 now = osGetTime();
+
+	for (int i = 0; i < SOUNDS_DUE; ++i)
+		if (g_sound_due[i].se && now >= g_sound_due[i].due) {
+			effect((int)g_sound_due[i].se);
+			g_sound_due[i].se = 0;
+		}
+}
+
+/*
+ * A recorded batch's blending as the PC's: light added, blended, or none
+ * (its texture's alpha then not the PC's to use)
+ */
+static void rfx_blend(u32 flags)
+{
+	if (flags & RFX_ADDED)
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
+			       GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
+	else if (flags & RFX_BLENDED)
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
+			       GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA,
+			       GPU_ONE_MINUS_SRC_ALPHA);
+	else
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
+			       GPU_ONE, GPU_ZERO);
+}
+
+/*
+ * Models whose drawing was recorded from the PC client (a Home Point
+ * crystal with its glow, made by tools/fxrec3ds.py into
+ * world/<model>.rfx): the recording loops in the model's place. Whether
+ * a model has one is looked for once.
+ */
+#define WORLD_MODELS 4500
+#define WORLD_FX_RANGE 40.0f
+static u8 g_world_fx[WORLD_MODELS]; /* 0 not looked for, 1 has, 2 not */
+
+static int world_fx(u16 model)
+{
+	char path[64];
+	FILE *f;
+
+	if (model >= WORLD_MODELS)
+		return 0;
+	if (!g_world_fx[model]) {
+		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/world/%u.rfx",
+			 model);
+		f = fopen(path, "rb");
+		g_world_fx[model] = f ? 1 : 2;
+		if (f)
+			fclose(f);
+	}
+	return g_world_fx[model] == 1;
+}
+
+static float distance_to(int i);
+
+/* where each entity is drawn, once it has been placed: see glide() */
+static float g_shown[XI_ENTITIES][3];
+static u8 g_shown_ok[XI_ENTITIES];
+
+static void draw_world_fx(const C3D_Mtx *view, u32 *tris)
+{
+	u64 now = osGetTime();
+	int drew = 0;
+
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		struct rfx_spell *r;
+		C3D_Mtx mv = *view;
+		u32 fr;
+
+		if (!e->seen || e->hidden || e->kind != XI_MODEL ||
+		    !g_shown_ok[i] || !world_fx(e->model) ||
+		    distance_to(i) > WORLD_FX_RANGE)
+			continue;
+		r = rfx_spell(WORLD_RFX + e->model);
+		if (!r || !r->nframes || !r->fps)
+			continue;
+		fr = (u32)(now * r->fps / 1000u % r->nframes);
+		Mtx_Translate(&mv, g_shown[i][0], g_shown[i][1], g_shown[i][2],
+			      true);
+		for (u32 k = r->first[fr]; k < r->first[fr + 1]; ++k) {
+			const struct rfx_batch *x = &r->batch[k];
+
+			rfx_blend(x->flags);
+			draw_with(&x->b, r->geo, &mv,
+				  x->tex < r->ntex ? &r->tex[x->tex] : NULL,
+				  tris);
+			drew = 1;
+		}
+	}
+	if (drew)
+		set_pass(1);
+}
+
+/*
+ * Where an entity is drawn (on the ground under the server's word: see
+ * glide()), as the PC client puts effects on it; NULL for none
+ */
+static const float *drawn_place(u32 id)
+{
+	if (id == g_zone.login->character)
+		return g_me;
+	for (int i = 0; i < XI_ENTITIES; ++i)
+		if (g_zone.entity[i].seen && g_zone.entity[i].id == id)
+			return g_shown_ok[i] ? g_shown[i] :
+					       g_zone.entity[i].pos;
+	return NULL;
+}
+
+/*
+ * A batch's place: on the target, or on the line from the caster to it
+ * (RFX_ON_LINE), turned as the line runs
+ */
+static void rfx_place(C3D_Mtx *mv, u32 flags, const float from[3],
+		      const float to[3])
+{
+	float d[3], f;
+
+	if (!(flags & RFX_ON_LINE)) {
+		Mtx_Translate(mv, to[0], to[1], to[2], true);
+		return;
+	}
+	f = (float)((flags >> 8) & 0xFF) / RFX_LINE_STEPS;
+	for (int j = 0; j < 3; ++j)
+		d[j] = to[j] - from[j];
+	Mtx_Translate(mv, from[0] + f * d[0], from[1] + f * d[1],
+		      from[2] + f * d[2], true);
+	/*
+	 * the PC's sprites faced its camera, which looked along the line (+x
+	 * as recorded): they turn to face ours; the rest turns with the line
+	 */
+	if (flags & RFX_FACES_CAMERA) {
+		float cam[3];
+
+		forward(cam);
+		Mtx_RotateY(mv, -atan2f(cam[2], cam[0]), true);
+	} else if (d[0] * d[0] + d[2] * d[2] > 0.01f) {
+		Mtx_RotateY(mv, -atan2f(d[2], d[0]), true);
+	}
+}
+
+static void draw_rfx(const C3D_Mtx *view, u32 *tris)
+{
+	int drew = 0;
+
+	for (int i = 0; i < RFX_PLAYS; ++i) {
+		struct rfx_play *pl = &g_rfx_play[i];
+		struct rfx_spell *r = pl->s;
+		u32 fr;
+		C3D_Mtx mv = *view;
+
+		if (!r)
+			continue;
+		pl->t += g_dt;
+		fr = (u32)(pl->t * r->fps);
+		if (drawn_place(pl->id))
+			memcpy(pl->at, drawn_place(pl->id), sizeof(pl->at));
+		if (drawn_place(pl->caster))
+			memcpy(pl->from, drawn_place(pl->caster),
+			       sizeof(pl->from));
+		if (fr >= r->nframes) {
+			pl->s = NULL;
+			continue;
+		}
+		for (u32 k = r->first[fr]; k < r->first[fr + 1]; ++k) {
+			const struct rfx_batch *x = &r->batch[k];
+
+			mv = *view;
+			rfx_place(&mv, x->flags, pl->from, pl->at);
+			rfx_blend(x->flags);
+			draw_with(&x->b, r->geo, &mv,
+				  x->tex < r->ntex ? &r->tex[x->tex] : NULL,
+				  tris);
+			drew = 1;
+		}
+	}
+	if (drew)
+		set_pass(1);
+}
+
+/* each flock's birds where they are now */
+static void draw_flocks(const C3D_Mtx *view, u32 *tris)
+{
+	g_fx_time += g_dt;
+	for (u32 i = 0; i < g_nflocks; ++i) {
+		struct flock *f = &g_flock[i];
+
+		for (u32 r = 0; r < f->nroutes; ++r) {
+			for (int k = 0; k < FLOCK_BIRDS && f->length[r] > 0;
+			     ++k) {
+				float d = fmodf(g_fx_time * FLOCK_SPEED +
+							k * f->length[r] /
+								FLOCK_BIRDS,
+						f->length[r]);
+				u32 n = f->npoints[r];
+				const float *p = f->route[r];
+				C3D_Mtx mv = *view;
+
+				for (u32 s = 0; s < n; ++s) {
+					const float *a = p + 3 * s;
+					const float *c = p + 3 * ((s + 1) % n);
+					float dx = c[0] - a[0];
+					float dy = c[1] - a[1];
+					float dz = c[2] - a[2];
+					float l = sqrtf(dx * dx + dy * dy +
+							dz * dz);
+					float u;
+
+					if (d > l && s + 1 < n) {
+						d -= l;
+						continue;
+					}
+					u = l > 0 ? fminf(1.0f, d / l) : 0;
+					Mtx_Translate(&mv, a[0] + dx * u,
+						      a[1] + dy * u,
+						      a[2] + dz * u, true);
+					Mtx_RotateY(&mv, atan2f(-dz, dx), true);
+					break;
+				}
+				draw_with(&f->batch, f->geo, &mv, &f->tex,
+					  tris);
+			}
+		}
+	}
 }
 
 static void set_pass(int blended)
@@ -1243,6 +2903,14 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		}
 		if (!g_zone.in_mog_house)
 			draw_doors(&view, pass, tris);
+		if (!pass && !g_zone.in_mog_house)
+			draw_flocks(&view, tris);
+		if (pass) {
+			draw_dust(&view, tris);
+			draw_effects(&view, tris);
+			draw_world_fx(&view, tris);
+			draw_rfx(&view, tris);
+		}
 		/*
 		 * The characters, after the zone's opaque pass. citro3d keeps
 		 * each split part until C3D_FrameEnd, so the GPU starts on the
@@ -1365,7 +3033,9 @@ static void standins(const C3D_Mtx *view)
 		const struct xi_entity *e = &g_zone.entity[i];
 		float at[3] = { e->pos[0], e->pos[1] + 1.6f * g_up, e->pos[2] };
 
-		if (e->seen && !e->hidden && crystal(e))
+		/* one recorded from the PC is drawn as that, not as this */
+		if (e->seen && !e->hidden && crystal(e) &&
+		    !(e->kind == XI_MODEL && world_fx(e->model)))
 			shape(view, diamond, 24, at, spin, 0.4f, MAP_CRYSTAL);
 	}
 }
@@ -1522,12 +3192,386 @@ static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
 	g_comb = -1;
 }
 
+/*
+ * The game's own maps (tools/maps3ds.py's maps/): the image of the map
+ * the floor under us is on, as the collision mesh numbers it, and the
+ * marks where the game puts them on its 512 texel square, zoomed and
+ * dragged (gmap_touch()).
+ */
+#define GMAP_SIZE 512
+#define GMAP_NAME "gamemap"
+struct game_map {
+	u16 zone, item;
+	u8 number, scale;
+	s16 ox, oy;
+};
+static struct game_map *g_gmaps;
+static u32 g_ngmaps;
+static C3D_Tex g_gmap_tex;
+static const struct game_map *g_gmap; /* the one in g_gmap_tex */
+static int g_gmap_close = 1; /* the map opens zoomed in */
+static int g_gmap_pick = -1; /* a map of the zone's picked, or -1: ours */
+static int g_pack_zone, g_ui;
+
+static const struct game_map *game_map(int zone, int number)
+{
+	static int loaded;
+
+	if (!loaded) {
+		size_t size = 0;
+		u8 *f = read_all("sdmc:/3ds/xinet/maps/maps.bin", &size, 0);
+		u32 n;
+
+		loaded = 1;
+		if (f && size >= 12 && !memcmp(f, "XM3M0001", 8)) {
+			memcpy(&n, f + 8, 4);
+			if (12 + (size_t)n * sizeof(*g_gmaps) <= size) {
+				g_gmaps = malloc(n * sizeof(*g_gmaps));
+				if (g_gmaps) {
+					memcpy(g_gmaps, f + 12,
+					       n * sizeof(*g_gmaps));
+					g_ngmaps = n;
+				}
+			}
+		}
+		free(f);
+	}
+	for (u32 i = 0; i < g_ngmaps; ++i)
+		if (g_gmaps[i].zone == zone && g_gmaps[i].number == number)
+			return &g_gmaps[i];
+	return NULL;
+}
+
+/* m's image in g_gmap_tex: 0 when it cannot be read */
+static int game_map_load(const struct game_map *m)
+{
+	char path[64];
+	size_t size = 0;
+	u8 *f;
+	u32 t[5];
+	int ok = 0;
+
+	if (m == g_gmap)
+		return 1;
+	if (g_gmap) {
+		ui_texture(GMAP_NAME, NULL, 0, 0);
+		C3D_TexDelete(&g_gmap_tex);
+		g_gmap = NULL;
+	}
+	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/maps/%u_%u.tex", m->zone,
+		 m->number);
+	f = read_all(path, &size, 0);
+	if (!f || size < 20)
+		goto done;
+	memcpy(t, f, 20);
+	if ((t[3] > 1 ?
+		     !C3D_TexInitMipmap(&g_gmap_tex, t[1], t[2], GPU_RGB565) :
+		     !C3D_TexInit(&g_gmap_tex, t[1], t[2], GPU_RGB565)))
+		goto done;
+	{
+		u32 room = C3D_TexCalcTotalSize(g_gmap_tex.size,
+						g_gmap_tex.maxLevel);
+		u32 have = (u32)size - 20 < t[4] ? (u32)size - 20 : t[4];
+
+		memcpy(g_gmap_tex.data, f + 20, have < room ? have : room);
+	}
+	C3D_TexFlush(&g_gmap_tex);
+	C3D_TexSetFilter(&g_gmap_tex, GPU_LINEAR, GPU_LINEAR);
+	if (t[3] > 1)
+		C3D_TexSetFilterMipmap(&g_gmap_tex, GPU_LINEAR);
+	ui_texture(GMAP_NAME, &g_gmap_tex, t[1], t[2]);
+	g_gmap = m;
+	ok = 1;
+done:
+	free(f);
+	return ok;
+}
+
+/* where place p is on map m's image, as the game works it out */
+static void game_map_texel(const struct game_map *m, const float p[3], float *x,
+			   float *y)
+{
+	*x = (float)((int)(p[0] * m->scale / 5.0f + 0.5f) - m->ox);
+	*y = (float)(-(int)(p[2] * m->scale / 5.0f + 0.5f) - m->oy);
+}
+
+/*
+ * The map's zoom (texels to a pixel, GMAP_WHOLE the whole map) and
+ * where its middle is; it follows us till dragged, and Center brings it
+ * back. Maps lists the maps we may look at, as the game's Change Map:
+ * the zone's, and those whose key item we have.
+ */
+static const float g_gmap_zooms[] = { 0.46875f, 0.75f, 1.0f, 1.5f, 2.0f };
+#define GMAP_WHOLE 0
+#define GMAP_CLOSE 2
+#define GMAP_LIST_ROWS 9
+#define GMAP_ROW_H 22
+#define GMAP_BUTTON_X 268.0f
+#define GMAP_BUTTON_W 48.0f
+#define GMAP_BUTTON_H 26.0f
+#define GMAP_DRAG 4
+enum { GB_IN, GB_OUT, GB_CENTER, GB_MAPS, GMAP_BUTTONS };
+static const char *const g_gmap_button[GMAP_BUTTONS] = {
+	"+",
+	"-",
+	"Center",
+	"Maps",
+};
+static int g_gmap_zoom = -1; /* -1 till the config says */
+static int g_gmap_follow = 1;
+static float g_gmap_mid[2];
+static int g_gmap_zone = -1; /* a zone's map picked, or -1: ours */
+static int g_gmap_list, g_gmap_list_top;
+static u16 g_gmap_rows[256]; /* the maps listed, by place in g_gmaps */
+static int g_gmap_nrows;
+
+static const char *map_zone_name(u16 zone);
+
+static int have_key_item(u16 id)
+{
+	u32 t = id / 512u, k = id % 512u;
+
+	return t < XI_KEY_TABLES && g_zone.key_items[t][k >> 3] >> (k & 7) & 1;
+}
+
+/* the maps we may look at: the zone's, then those of key items we hold */
+static void gmap_list_make(void)
+{
+	g_gmap_nrows = 0;
+	for (int pass = 0; pass < 2; ++pass)
+		for (u32 i = 0; i < g_ngmaps && g_gmap_nrows < 256; ++i) {
+			const struct game_map *m = &g_gmaps[i];
+			int ours = m->zone == g_pack_zone;
+
+			if (pass ? !ours && m->item && have_key_item(m->item) :
+				   ours)
+				g_gmap_rows[g_gmap_nrows++] = (u16)i;
+		}
+	g_gmap_list_top = 0;
+}
+
+static float gmap_k(void)
+{
+	if (g_gmap_zoom < 0)
+		g_gmap_zoom = g_gmap_close ? GMAP_CLOSE : GMAP_WHOLE;
+	return g_gmap_zooms[g_gmap_zoom];
+}
+
+static void gmap_button_box(int b, float *y0, float *y1)
+{
+	*y0 = 30.0f + b * (GMAP_BUTTON_H + 6.0f);
+	*y1 = *y0 + GMAP_BUTTON_H;
+}
+
+/* the game's map, when it has one for where we stand: 1 when drawn */
+static int render_game_map(void)
+{
+	static int number;
+	const struct game_map *m;
+	float k, x0, y0, x, y, mx, my, size;
+	int on = col_map(g_me[0], g_me[1], g_me[2]);
+	int ours = g_gmap_zone < 0 || g_gmap_zone == g_pack_zone;
+	char square[16];
+
+	if (on >= 0)
+		number = on;
+	m = game_map(g_pack_zone, number);
+	if (!m && number)
+		m = game_map(g_pack_zone, 0);
+	if (g_gmap_pick >= 0)
+		m = game_map(ours ? g_pack_zone : g_gmap_zone, g_gmap_pick);
+	if (!m || !g_ui || !game_map_load(m))
+		return 0;
+	ours = m->zone == g_pack_zone;
+	game_map_texel(m, g_me, &mx, &my);
+	k = gmap_k();
+	size = GMAP_SIZE * k;
+	if (g_gmap_follow) {
+		g_gmap_mid[0] = ours ? mx : GMAP_SIZE / 2.0f;
+		g_gmap_mid[1] = ours ? my : GMAP_SIZE / 2.0f;
+	}
+	/* the map kept on the screen; one smaller than it, in its middle */
+	x0 = size <= UI_W ?
+		     (UI_W - size) / 2.0f :
+		     fminf(fmaxf(UI_W / 2.0f - g_gmap_mid[0] * k, UI_W - size),
+			   0.0f);
+	y0 = size <= UI_H ?
+		     (UI_H - size) / 2.0f :
+		     fminf(fmaxf(UI_H / 2.0f - g_gmap_mid[1] * k, UI_H - size),
+			   0.0f);
+	ui_screen(UI_MAP);
+	ui_clear();
+	ui_image(x0, y0, x0 + size, y0 + size, GMAP_NAME, 0.0f, 0.0f,
+		 (float)GMAP_SIZE, (float)GMAP_SIZE);
+	for (int i = 0; ours && i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		u32 rgba = i == g_target ? 0xFFFF00FFu :
+			   crystal(e)	 ? 0x20E0FFFFu :
+			   e->is_player	 ? 0x40A0FFFFu :
+			   e->monster	 ? 0xF03030FFu :
+					   0x40E040FFu;
+		float r = i == g_target ? 3.0f : 2.0f;
+
+		if (!e->seen || e->hidden || e->kind == XI_NONE ||
+		    e->id == g_zone.login->character)
+			continue;
+		game_map_texel(m, e->pos, &x, &y);
+		x = x0 + x * k;
+		y = y0 + y * k;
+		ui_fill(x - r, y - r, x + r, y + r, rgba);
+	}
+	x = x0 + mx * k;
+	y = y0 + my * k;
+	if (ours && m->number == number) {
+		ui_fill(x - 4.0f, y - 4.0f, x + 4.0f, y + 4.0f, 0x000000FFu);
+		ui_fill(x - 3.0f, y - 3.0f, x + 3.0f, y + 3.0f, 0xFF3030FFu);
+		/* the square we are in, as the game names it: (F-8) */
+		snprintf(square, sizeof(square), "(%c-%d)",
+			 'A' + (int)floorf((mx - 16.0f) / 32.0f),
+			 (int)floorf((my - 16.0f) / 32.0f) + 1);
+	} else {
+		snprintf(square, sizeof(square), "%.15s",
+			 map_zone_name(m->zone));
+	}
+	ui_fill(2, 2, 6 + ui_print_width(square), 20, 0x00000090u);
+	ui_print(4, 3, square, UI_WHITE);
+	for (int b = 0; b < GMAP_BUTTONS; ++b) {
+		float b0, b1;
+
+		gmap_button_box(b, &b0, &b1);
+		ui_fill(GMAP_BUTTON_X, b0, GMAP_BUTTON_X + GMAP_BUTTON_W, b1,
+			b == GB_MAPS && g_gmap_list ? 0x806020D0u :
+						      0x00000090u);
+		ui_print(GMAP_BUTTON_X + (GMAP_BUTTON_W -
+					  ui_print_width(g_gmap_button[b])) /
+						 2.0f,
+			 b0 + 5.0f, g_gmap_button[b], UI_WHITE);
+	}
+	if (g_gmap_list) {
+		ui_fill(4, 24, GMAP_BUTTON_X - 4,
+			28 + GMAP_LIST_ROWS * GMAP_ROW_H, 0x101828E0u);
+		for (int r = 0; r < GMAP_LIST_ROWS; ++r) {
+			int at = g_gmap_list_top + r;
+			const struct game_map *g;
+			char row[40];
+
+			if (at >= g_gmap_nrows)
+				break;
+			g = &g_gmaps[g_gmap_rows[at]];
+			snprintf(row, sizeof(row), "%.24s %u",
+				 map_zone_name(g->zone), g->number + 1u);
+			ui_print(10, 28 + r * GMAP_ROW_H, row,
+				 g == m ? 0xFFE080FFu : UI_WHITE);
+		}
+		if (!g_gmap_nrows)
+			ui_print(10, 28, "No maps.", UI_WHITE);
+	}
+	ui_screen(UI_BOTTOM);
+	ui_render_map(g_map_target);
+	return 1;
+}
+
+/* a tap on the map: a button, or in the list a map to show */
+static void gmap_tap(int px, int py)
+{
+	float b0, b1;
+
+	if (py >= 28 * 8) /* the tabs' row */
+		return;
+	if (px >= GMAP_BUTTON_X) {
+		for (int b = 0; b < GMAP_BUTTONS; ++b) {
+			gmap_button_box(b, &b0, &b1);
+			if (py < b0 || py >= b1)
+				continue;
+			gmap_k();
+			if (b == GB_IN &&
+			    g_gmap_zoom + 1 < (int)ARRAY_SIZE(g_gmap_zooms))
+				++g_gmap_zoom;
+			else if (b == GB_OUT && g_gmap_zoom > 0)
+				--g_gmap_zoom;
+			else if (b == GB_CENTER)
+				g_gmap_follow = 1;
+			if (b == GB_MAPS) {
+				g_gmap_list = !g_gmap_list;
+				if (g_gmap_list)
+					gmap_list_make();
+			}
+			return;
+		}
+		return;
+	}
+	if (g_gmap_list && py >= 28) {
+		int at = g_gmap_list_top + (py - 28) / GMAP_ROW_H;
+
+		if (at < g_gmap_nrows) {
+			const struct game_map *g = &g_gmaps[g_gmap_rows[at]];
+
+			g_gmap_zone = g->zone;
+			g_gmap_pick = g->number;
+			g_gmap_follow = 1;
+			g_gmap_list = 0;
+		}
+	}
+}
+
+/*
+ * The map's touches: a tap (let go where it began) taps; a drag moves
+ * the map, or the list while it shows
+ */
+static void gmap_touch(void)
+{
+	static int held, moved, sx, sy, lx, ly;
+	touchPosition t;
+
+	if (!(hidKeysHeld() & KEY_TOUCH)) {
+		if (held && !moved)
+			gmap_tap(sx, sy);
+		held = 0;
+		return;
+	}
+	hidTouchRead(&t);
+	if (!held) {
+		held = 1;
+		moved = 0;
+		sx = lx = t.px;
+		sy = ly = t.py;
+		return;
+	}
+	if (abs(t.px - sx) > GMAP_DRAG || abs(t.py - sy) > GMAP_DRAG)
+		moved = 1;
+	if (moved && g_gmap_list) {
+		int rows = (sy - t.py) / GMAP_ROW_H;
+		int most = g_gmap_nrows - GMAP_LIST_ROWS;
+
+		if (rows) {
+			g_gmap_list_top += rows;
+			sy -= rows * GMAP_ROW_H;
+		}
+		g_gmap_list_top = g_gmap_list_top > most ? most :
+							   g_gmap_list_top;
+		g_gmap_list_top = g_gmap_list_top < 0 ? 0 : g_gmap_list_top;
+	} else if (moved) {
+		float k = gmap_k();
+
+		g_gmap_follow = 0;
+		g_gmap_mid[0] -= (t.px - lx) / k;
+		g_gmap_mid[1] -= (t.py - ly) / k;
+		g_gmap_mid[0] = fminf(fmaxf(g_gmap_mid[0], 0.0f), GMAP_SIZE);
+		g_gmap_mid[1] = fminf(fmaxf(g_gmap_mid[1], 0.0f), GMAP_SIZE);
+	}
+	lx = t.px;
+	ly = t.py;
+}
+
 static void render_map(void)
 {
 	C3D_Mtx proj, view, vp;
 	float w = MAP_HALF * 320.0f / 240.0f;
 	C3D_FVec eye, at, up;
 	u32 tris = 0;
+
+	if (render_game_map())
+		return;
 
 	eye = FVec3_New(g_me[0], g_me[1] + MAP_ABOVE * g_up, g_me[2]);
 	at = FVec3_New(g_me[0], g_me[1] - 100.0f * g_up, g_me[2]);
@@ -1638,8 +3682,8 @@ static void set_tab(int tab);
 /*
  * The players the zone server tells of, put together from their race and
  * Look (gear.c) and moved to where it says they are. Each frame, what the
- * server sent is taken without waiting. The sign-in is the one xinet.3dsx
- * remembered on this console (platforms/3ds/net/session.c).
+ * server sent is taken without waiting. The sign-in is the one remembered
+ * on this console, or typed in (platforms/3ds/net/session.c).
  */
 static struct xi_login g_login;
 static struct xi_huffman g_huffman;
@@ -1686,9 +3730,6 @@ static int g_pack_zone = -1; /* the zone the pack is for */
  * it goes at its own speed to keep moving between them, faster when it
  * is more than BEHIND seconds away. A step longer than SNAP goes at once.
  */
-static float g_shown[XI_ENTITIES][3];
-static u8 g_shown_ok[XI_ENTITIES];
-
 #define BEHIND 0.6f
 #define SNAP 15.0f
 
@@ -1991,20 +4032,44 @@ static void to_self(void)
 	camera_at(at);
 }
 
+/*
+ * The connection lost (a sign-in that failed, or a server gone quiet):
+ * why, and a box asking to sign in again (A) or stay offline (B)
+ */
+static int g_lost;
+static char g_lost_why[160];
+
+static void lost(const char *why)
+{
+	g_lost = 1;
+	snprintf(g_lost_why, sizeof(g_lost_why), "%.159s", why);
+	log_line("disconnected: %s\n", why);
+}
+
+/* the sockets and the zone's code, once; then a sign-in */
 static int net_start(void)
 {
 	static u32 *soc;
+	static int ready;
 	char err[300];
 
-	if (R_FAILED(psInit()))
-		return 0;
-	soc = memalign(0x1000, 0x100000);
-	if (!soc || R_FAILED(socInit(soc, 0x100000)) ||
-	    !net_huffman(&g_huffman))
-		return 0;
+	if (!ready) {
+		if (R_FAILED(psInit())) {
+			lost("no PS service");
+			return 0;
+		}
+		soc = memalign(0x1000, 0x100000);
+		if (!soc || R_FAILED(socInit(soc, 0x100000)) ||
+		    !net_huffman(&g_huffman)) {
+			lost("no network (sockets or compress.dat)");
+			return 0;
+		}
+		ready = 1;
+	}
 	printf("signing in...\n");
 	if (!net_join(&g_login, &g_zone, &g_huffman, err, sizeof(err))) {
 		printf("network: %s\n", err);
+		lost(err);
 		return 0;
 	}
 	printf("in the zone server's hands\n");
@@ -2095,6 +4160,10 @@ static void zone_pack(u16 zone)
 
 	lines_for(zone);
 	load_npc_names(zone);
+	g_gmap_pick = -1;
+	g_gmap_zone = -1;
+	g_gmap_follow = 1;
+	g_gmap_list = 0;
 	log_line("zone %u: %s\n", zone,
 		 ev_zone("sdmc:/3ds/xinet", zone) ? "events" : "no events");
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/z%u.xz3", zone);
@@ -2122,6 +4191,9 @@ static void zone_pack(u16 zone)
 				 "no collision");
 		log_line("zone %u: %s\n", zone,
 			 sky_zone("sdmc:/3ds/xinet", zone) ? "sky" : "no sky");
+		if (load_flocks(zone))
+			log_line("zone %u: %lu flocks\n", zone,
+				 (unsigned long)g_nflocks);
 		log_line(
 			"zone %u: %lu cells, %lu KB of %lu read near us, %lu KB linear, %lu KB heap free\n",
 			zone, g_head->ncell, (unsigned long)(g_geo_bytes >> 10),
@@ -2146,7 +4218,9 @@ struct names {
 
 static struct names g_item_names, g_spell_names, g_ability_names;
 static struct names g_key_item_names, g_zone_names, g_item_descs;
-static struct names g_spell_descs, g_ability_descs;
+static struct names g_spell_descs, g_ability_descs, g_title_names;
+/* the battle messages, their words and status effects (messages3ds.py) */
+static struct names g_messages, g_words, g_statuses;
 
 static void load_names(struct names *t, const char *path)
 {
@@ -2263,6 +4337,11 @@ static int we_can_wear(u16 id, int slot)
 	       level <= s->level && (!races || (races >> race & 1));
 }
 
+static const char *map_zone_name(u16 zone)
+{
+	return name_in(&g_zone_names, zone);
+}
+
 static const char *item_name(u16 id)
 {
 	return name_in(&g_item_names, id);
@@ -2350,8 +4429,10 @@ static const char *name_of(u32 id)
 {
 	const char *name;
 
-	if (id == g_login.character)
-		return "you";
+	for (int i = 0; id == g_login.character && i < g_login.ncharacters; ++i)
+		if (g_login.characters[i].id == id &&
+		    g_login.characters[i].name[0])
+			return g_login.characters[i].name;
 	for (int i = 0; i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
 
@@ -3243,6 +5324,169 @@ static int in_party(int i)
 	return 0;
 }
 
+/*
+ * A basic message's text, its codes (tools/messages3ds.py) filled in
+ * from it: entity 1 the actor, 2 the target; value 1 and 2 its numbers
+ */
+static void basic_text(const struct xi_basic *b, char *out, size_t size)
+{
+	const char *t = name_in(&g_messages, b->message);
+	size_t n = 0;
+
+	if (!strcmp(t, "?")) {
+		snprintf(out, size, "(message %u: %lu, %lu)", b->message,
+			 (unsigned long)b->number[0],
+			 (unsigned long)b->number[1]);
+		return;
+	}
+	while (*t && n + 1 < size) {
+		u8 c = (u8)*t++;
+		u32 who = 0, value = 0;
+		const char *put = NULL;
+		char num[12];
+
+		if (c >= 1 && c <= 9 && *t) {
+			u8 k = (u8)*t++;
+
+			who = k == 1 ? b->actor : b->target;
+			value = k == 1 ? b->number[0] :
+				k == 2 ? b->number[1] :
+					 0;
+		}
+		if (c == 1) {
+			/* "The " but for a player */
+			const char *end = strchr(t, 0x1f);
+
+			if (!end)
+				break;
+			if (!is_player(who))
+				for (; t < end && n + 1 < size; ++t)
+					out[n++] = *t;
+			t = end + 1;
+			continue;
+		}
+		if (c == 4) {
+			/* one of two, as the value is 1 or not */
+			const char *mid = strchr(t, 0x1e);
+			const char *end = mid ? strchr(mid, 0x1f) : NULL;
+			const char *from = value == 1 ? t : mid + 1;
+			const char *to = value == 1 ? mid : end;
+
+			if (!end)
+				break;
+			for (; from < to && n + 1 < size; ++from)
+				out[n++] = *from;
+			t = end + 1;
+			continue;
+		}
+		if (c == 2) {
+			put = name_of(who);
+		} else if (c == 3) {
+			snprintf(num, sizeof(num), "%lu", (unsigned long)value);
+			put = num;
+		} else if (c == 5) {
+			put = name_in(&g_words, (u16)value);
+		} else if (c == 6) {
+			put = item_name((u16)value);
+		} else if (c == 7) {
+			put = name_in(&g_spell_names, (u16)value);
+		} else if (c == 8) {
+			put = name_in(&g_ability_names, (u16)value);
+		} else if (c == 9) {
+			put = name_in(&g_statuses, (u16)value);
+		} else {
+			out[n++] = (char)c;
+		}
+		for (; put && *put && n + 1 < size; ++put)
+			out[n++] = *put;
+	}
+	out[n] = 0;
+}
+
+/* each line of text in the chat */
+static void say_lines(char *text)
+{
+	char *line = text;
+
+	while (line) {
+		char *next = strchr(line, '\n');
+
+		if (next)
+			*next++ = 0;
+		if (*line)
+			say_long(line);
+		line = next;
+	}
+}
+
+/* the basic messages that came, each line of each in the chat */
+static void basic_messages(void)
+{
+	static u32 seen;
+	char text[256];
+
+	if (g_zone.nbasics - seen > XI_BASICS)
+		seen = g_zone.nbasics - XI_BASICS;
+	for (; seen < g_zone.nbasics; ++seen) {
+		const struct xi_basic *b = &g_zone.basics[seen % XI_BASICS];
+
+		basic_text(b, text, sizeof(text));
+		log_line("basic %u: %s\n", b->message, text);
+		say_lines(text);
+	}
+}
+
+/*
+ * An action's battle message, as the game words it: value 1 the spell
+ * or ability, value 2 the damage. 0 when its message has no text.
+ */
+static int action_text(const struct xi_action *a, char *out, size_t size)
+{
+	struct xi_basic b = {
+		a->actor, a->target, { a->arg, a->value }, a->message
+	};
+
+	/* job abilities' names follow the weapon skills' */
+	if (a->category == 6)
+		b.number[0] += 512;
+	if (!a->message || !strcmp(name_in(&g_messages, a->message), "?"))
+		return 0;
+	basic_text(&b, out, size);
+	return 1;
+}
+
+/*
+ * Whether a battle message says its target takes damage: a spell's, a
+ * weapon skill's, a skillchain's or a melee or ranged hit's
+ */
+static int deals_damage(u16 message)
+{
+	const char *t = name_in(&g_messages, message);
+
+	return strstr(t, "of damage") &&
+	       (strstr(t, "takes") || strstr(t, "hits"));
+}
+
+#define MELEE_RFX 20000
+
+static void melee_spark(const struct xi_action *a)
+{
+	const float *at = place_of(a->target);
+
+	for (int i = 0; at && i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		int kind;
+
+		if (!e->seen || e->id != a->actor || !e->is_player)
+			continue;
+		kind = gear_battle_kind(e->race, e->look);
+		if (kind >= 0)
+			rfx_play(MELEE_RFX + kind * 2 + (a->message == 67),
+				 a->actor, a->target, at);
+		return;
+	}
+}
+
 static void battle(void)
 {
 	static int was_dead;
@@ -3272,7 +5516,7 @@ static void battle(void)
 		const struct xi_action *a =
 			&g_zone.actions[g_actions_seen % XI_ACTIONS];
 		int hit = a->message == 1 || a->message == 67;
-		char line[96];
+		char line[200];
 
 		int played = -1, flinched = -1;
 
@@ -3291,6 +5535,38 @@ static void battle(void)
 					 a->message == 3 || a->message == 327);
 		else if (a->category == 4 && casting(a->actor, 0) >= 0)
 			played = gear_play(a->actor, GEAR_CAST_END);
+		/*
+		 * a player's melee hit: the PC's spark on what it hits, by its
+		 * weapon's battle kind (MELEE_RFX + kind * 2, + 1 critical)
+		 */
+		if (a->category == 1 && hit && a->target)
+			melee_spark(a);
+		/* the sounds: a player's swing, a monster's cry and its hurt */
+		if (a->category == 1 && is_player(a->actor))
+			sound_later(SWING_SOUND, SWING_MS);
+		if (a->category == 1 || a->category == 11)
+			monster_heard(a->actor, MONSTER_ATTACKS);
+		if (a->target && (hit || deals_damage(a->message)))
+			monster_heard(a->target, MONSTER_IS_HIT);
+		/*
+		 * a spell finished on its target: its effect there. Off until
+		 * the effects are recorded from the PC client's own drawing.
+		 */
+		if (SPELL_EFFECTS && a->category == 4 && a->target) {
+			const float *at = place_of(a->target);
+
+			if (at)
+				fx_play((int)a->arg, at);
+		}
+		/* the recorded effect and sounds where it lands; the glow */
+		if (a->category == 4 && a->target && a->anim) {
+			const float *at = place_of(a->target);
+
+			if (at) {
+				rfx_play(a->anim, a->actor, a->target, at);
+				spell_sounds(a->anim);
+			}
+		}
 		if (hit && a->target)
 			flinched = gear_play(a->target, GEAR_HIT);
 		log_line("action %08lx %u/%u on %08lx: %lu, played %d %d\n",
@@ -3335,7 +5611,10 @@ static void battle(void)
 			snprintf(line, sizeof(line), "%s: %u/%u on %s: %lu",
 				 name_of(a->actor), a->category, a->message,
 				 name_of(a->target), a->value);
-		say_long(line);
+		if (action_text(a, line, sizeof(line)))
+			say_lines(line);
+		else
+			say_long(line);
 	}
 }
 
@@ -3379,6 +5658,8 @@ static void net_frame(float dt)
 		log_line("network: %s\n", g_zone.err);
 		g_net = 0;
 		g_leave = g_zone.logged_out;
+		if (!g_leave)
+			lost(g_zone.err);
 		return;
 	}
 	/* a new zone: our character placed again, and the others logged */
@@ -3465,8 +5746,7 @@ static void net_frame(float dt)
 		int motion = GEAR_IDLE, ok;
 		int dead = status == 2 || status == 3;
 		int run = status == 1 ? GEAR_BATTLE_RUN : GEAR_RUN;
-		int log = e->seen && e->kind != XI_PLAYER &&
-			  e->id != g_logged[i];
+		int log = e->seen && e->id != g_logged[i];
 
 		if (log) {
 			g_logged[i] = e->id;
@@ -3503,6 +5783,8 @@ static void net_frame(float dt)
 		/* standing in battle, or dead: dying first, once */
 		if (dead)
 			motion = GEAR_DEAD;
+		else if (status == RESTING)
+			motion = GEAR_REST;
 		else if (g_cast_until[i] > osGetTime())
 			motion = GEAR_CAST;
 		else if (status == 1)
@@ -3536,6 +5818,8 @@ static void net_frame(float dt)
 				     gear_set(e->id, e->race, e->look,
 					      g_shown[i], g_shown_yaw[i],
 					      motion, rate) :
+			     world_fx(e->model) ?
+				     1 :
 				     gear_set_model(e->id, e->model, g_shown[i],
 						    g_shown_yaw[i], motion,
 						    rate);
@@ -3561,12 +5845,18 @@ static void net_frame(float dt)
 			g_unmade[i] = 0;
 		/* dying, drawing the weapon to fight, sheathing it after */
 		if (ok && g_player[i] == e->id && status != g_status[i]) {
-			if (dead && g_status[i] != 2 && g_status[i] != 3)
+			if (dead && g_status[i] != 2 && g_status[i] != 3) {
 				gear_play(e->id, GEAR_DIE);
-			else if (status == 1 && !g_status[i])
+				monster_heard(e->id, MONSTER_DIES);
+			} else if (status == RESTING) {
+				gear_play(e->id, GEAR_REST_START);
+			} else if (g_status[i] == RESTING) {
+				gear_play(e->id, GEAR_REST_END);
+			} else if (status == 1 && !g_status[i]) {
 				gear_play(e->id, GEAR_DRAW);
-			else if (!status && g_status[i] == 1)
+			} else if (!status && g_status[i] == 1) {
 				gear_play(e->id, GEAR_SHEATHE);
+			}
 		}
 		if (ok && status != g_status[i])
 			log_line("%u: status %u to %u, hp %u%%, motion %d\n", i,
@@ -3583,6 +5873,7 @@ static void net_frame(float dt)
 	if (g_placed && g_walking && !g_logout_ms)
 		check_lines();
 	battle();
+	basic_messages();
 	events();
 	run_event();
 	talks();
@@ -3688,6 +5979,16 @@ enum {
 	MAIN_ITEMS,
 	MAIN_WORN,
 	MAIN_PICK, /* what to wear in a slot */
+	MAIN_QUESTS, /* the quest log's areas */
+	MAIN_MISSIONS, /* the mission log's stories */
+	MAIN_LOG, /* an area's quests, a story's missions or the key items */
+	MAIN_LOG_TEXT, /* what the log says of one */
+	MAIN_REGIONS, /* Region Info: who holds each region */
+	MAIN_INFO_TEXT, /* a page of text: a region's, the time */
+	MAIN_STATUS_MENU, /* Status's pages */
+	MAIN_STAT_ROWS, /* one of them: levels, skills, currencies... */
+	MAIN_SYNTH, /* Synthesis: a crystal and what goes in */
+	MAIN_CONFIG, /* our own settings */
 	MAINS
 };
 #define MAIN_ROWS 24
@@ -3708,19 +6009,28 @@ enum {
 	CMD_PARTY,
 	CMD_LINKSHELL,
 	CMD_MAP,
+	CMD_QUESTS,
+	CMD_MISSIONS,
+	CMD_KEY_ITEMS,
+	CMD_REGION_INFO,
+	CMD_TIME,
+	CMD_SYNTHESIS,
+	CMD_CONFIG,
 	CMDS
 };
 static const char *const g_cmd_name[CMDS] = {
-	"Status",    "Equipment", "Items",     "Magic",
-	"Abilities", "Party",	  "Linkshell", "Map",
+	"Status",    "Equipment",   "Items",	    "Magic",	 "Abilities",
+	"Party",     "Linkshell",   "Map",	    "Quests",	 "Missions",
+	"Key Items", "Region Info", "Current Time", "Synthesis", "Config",
 };
 #define CMD_COLS 2
+#define CMD_ROWS ((CMDS + CMD_COLS - 1) / CMD_COLS)
 #define CMD_X 10
-#define CMD_Y 34
+#define CMD_Y 30
 #define CMD_W 146
-#define CMD_H 40
+#define CMD_H 22
 #define CMD_STEP_X 154
-#define CMD_STEP_Y 46
+#define CMD_STEP_Y 23
 static int g_cmd;
 static void open_list(int magic);
 
@@ -3858,7 +6168,7 @@ static void show_cmds(void)
 		if (i == g_cmd)
 			ui_fill(x + 3, y + 3, x + CMD_W - 3, y + CMD_H - 3,
 				LIT);
-		ui_print(x + 36, y + 12, g_cmd_name[i],
+		ui_print(x + 36, y + 3, g_cmd_name[i],
 			 i == g_cmd ? UI_GOLD : UI_WHITE);
 		if (i == g_cmd)
 			ui_hand(x + 32, y, CMD_H);
@@ -3973,7 +6283,7 @@ static void page_items(void)
 	snprintf(count, sizeof(count), "%d/%d", n,
 		 g_zone.bag_size[0] ? g_zone.bag_size[0] - 1 : 80);
 	page_list("Items", count, n, g_main_at, g_main_top, item_row,
-		  "No items.", "A: use or wear  Y: on target  B: back");
+		  "No items.", "A: use  Y: on target  SELECT: sort");
 }
 
 static void page_worn(void)
@@ -4146,6 +6456,1158 @@ static int item_wear(int slot)
 	return 1;
 }
 
+/*
+ * Config: our own settings (the game's are the PC's), changed with the
+ * D-pad's left and right or A, and kept in CONFIG_FILE as name=value
+ * lines.
+ */
+#define CONFIG_FILE "sdmc:/3ds/xinet/xizone.cfg"
+enum {
+	CFG_FAR,
+	CFG_LOD,
+	CFG_MUSIC,
+	CFG_EFFECTS,
+	CFG_CHARS,
+	CFG_MAP_CLOSE,
+	CONFIGS
+};
+static const char *const cfg_label[CONFIGS] = {
+	"Draw distance",  "Far model detail", "Music volume",
+	"Effects volume", "Characters",	      "Map",
+};
+static const float g_far_steps[] = { 60, 120, 180, 240, 320, 400 };
+static const float g_lod_steps[] = { 16, 32, 64, 128, 256 };
+static int g_music_level = 10, g_effect_level = 10; /* 0 to 10 */
+
+static int step_of(const float *steps, int n, float v)
+{
+	int best = 0;
+
+	for (int i = 1; i < n; ++i)
+		if (fabsf(steps[i] - v) < fabsf(steps[best] - v))
+			best = i;
+	return best;
+}
+
+static void config_apply(void)
+{
+	audio_volume(g_music_level / 10.0f, g_effect_level / 10.0f);
+}
+
+static void config_save(void)
+{
+	FILE *f = fopen(CONFIG_FILE, "w");
+
+	if (!f)
+		return;
+	fprintf(f,
+		"far=%d\nlod=%d\nmusic=%d\neffects=%d\ncharacters=%d\n"
+		"map_close=%d\n",
+		(int)g_far, (int)g_lod, g_music_level, g_effect_level,
+		g_chars_on, g_gmap_close);
+	fclose(f);
+}
+
+static void config_load(void)
+{
+	FILE *f = fopen(CONFIG_FILE, "r");
+	char line[64];
+
+	if (f) {
+		while (fgets(line, sizeof(line), f)) {
+			char *eq = strchr(line, '=');
+			int v;
+
+			if (!eq)
+				continue;
+			*eq = 0;
+			v = atoi(eq + 1);
+			if (!strcmp(line, "far") && v > 0)
+				g_far = (float)v;
+			else if (!strcmp(line, "lod") && v > 0)
+				g_lod = (float)v;
+			else if (!strcmp(line, "music"))
+				g_music_level = v < 0 ? 0 : v > 10 ? 10 : v;
+			else if (!strcmp(line, "effects"))
+				g_effect_level = v < 0 ? 0 : v > 10 ? 10 : v;
+			else if (!strcmp(line, "characters"))
+				g_chars_on = !!v;
+			else if (!strcmp(line, "map_close"))
+				g_gmap_close = !!v;
+		}
+		fclose(f);
+	}
+	config_apply();
+}
+
+static void config_row(int k, struct row *r)
+{
+	snprintf(r->left, sizeof(r->left), "%s", cfg_label[k]);
+	switch (k) {
+	case CFG_FAR:
+		snprintf(r->right, sizeof(r->right), "< %d >", (int)g_far);
+		break;
+	case CFG_LOD:
+		snprintf(r->right, sizeof(r->right), "< %d >", (int)g_lod);
+		break;
+	case CFG_MUSIC:
+		snprintf(r->right, sizeof(r->right), "< %d >", g_music_level);
+		break;
+	case CFG_EFFECTS:
+		snprintf(r->right, sizeof(r->right), "< %d >", g_effect_level);
+		break;
+	case CFG_CHARS:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_chars_on ? "Shown" : "Hidden");
+		break;
+	default:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_gmap_close ? "Close" : "Whole");
+		break;
+	}
+}
+
+static void page_config(void)
+{
+	page_list("Config", "", CONFIGS, g_main_at, g_main_top, config_row, "",
+		  "Left, right or A: change  B: back");
+}
+
+static int step(int at, int n, int dir)
+{
+	at += dir;
+	return at < 0 ? 0 : at >= n ? n - 1 : at;
+}
+
+static void config_pad(u32 down)
+{
+	int dir = down & KEY_DLEFT ? -1 : down & (KEY_DRIGHT | KEY_A) ? 1 : 0;
+	int n;
+
+	if (down & KEY_B) {
+		page_leave();
+		page_enter(MAIN_TOP);
+		return;
+	}
+	if (!dir)
+		return;
+	switch (g_main_at) {
+	case CFG_FAR:
+		n = (int)ARRAY_SIZE(g_far_steps);
+		g_far = g_far_steps[step(step_of(g_far_steps, n, g_far), n,
+					 dir)];
+		break;
+	case CFG_LOD:
+		n = (int)ARRAY_SIZE(g_lod_steps);
+		g_lod = g_lod_steps[step(step_of(g_lod_steps, n, g_lod), n,
+					 dir)];
+		break;
+	case CFG_MUSIC:
+		g_music_level = step(g_music_level, 11, dir);
+		break;
+	case CFG_EFFECTS:
+		g_effect_level = step(g_effect_level, 11, dir);
+		break;
+	case CFG_CHARS:
+		g_chars_on = !g_chars_on;
+		break;
+	default:
+		g_gmap_close = !g_gmap_close;
+		g_gmap_zoom = -1;
+		break;
+	}
+	config_apply();
+	config_save();
+}
+
+/*
+ * Synthesis (the game's Crystal Synthesis): a crystal and up to 8
+ * ingredients from the inventory, sent as the game sends them (0x096).
+ * When our animation (0x030) has played the synthesis is ended (0x059)
+ * and the result (0x06F) goes to the chat.
+ */
+#define SYNTH_MOST 8
+#define SYNTH_HEAD 2 /* rows before the items: Synthesize, the crystal */
+#define SYNTH_END_MS 4000 /* the animation's length, about */
+static int g_synth_crystal = -1; /* its inventory slot */
+static u8 g_synth_slot[SYNTH_MOST];
+static int g_synth_n;
+static u64 g_synth_end; /* when to end ours, 0 for none */
+static u32 g_synth_starts, g_synths;
+
+static int is_crystal(u16 id)
+{
+	return (id >= 4096 && id <= 4103) || (id >= 4238 && id <= 4245);
+}
+
+/* the inventory's slots that are not crystals */
+static int synth_items(u8 *out)
+{
+	u8 slots[XI_BAG_SLOTS];
+	int n = inventory(slots), k = 0;
+
+	for (int i = 0; i < n; ++i)
+		if (!is_crystal(g_zone.bag[0][slots[i]].id))
+			out[k++] = slots[i];
+	return k;
+}
+
+static int synth_used(u8 slot)
+{
+	int n = 0;
+
+	for (int i = 0; i < g_synth_n; ++i)
+		n += g_synth_slot[i] == slot;
+	return n;
+}
+
+static void synth_row(int k, struct row *r)
+{
+	u8 slots[XI_BAG_SLOTS];
+	const struct xi_item *it;
+
+	if (k == 0) {
+		snprintf(r->left, sizeof(r->left), "Synthesize");
+		snprintf(r->right, sizeof(r->right), "%d of %d", g_synth_n,
+			 SYNTH_MOST);
+		r->colour = g_synth_crystal >= 0 && g_synth_n ? UI_WHITE :
+								UI_GREY;
+		return;
+	}
+	if (k == 1) {
+		it = g_synth_crystal >= 0 ? &g_zone.bag[0][g_synth_crystal] :
+					    NULL;
+		snprintf(r->left, sizeof(r->left), "%s",
+			 it && it->id ? item_name(it->id) : "Choose a crystal");
+		snprintf(r->right, sizeof(r->right), "crystal");
+		return;
+	}
+	if (k - SYNTH_HEAD >= synth_items(slots))
+		return;
+	it = &g_zone.bag[0][slots[k - SYNTH_HEAD]];
+	snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+	if (synth_used(slots[k - SYNTH_HEAD]))
+		snprintf(r->right, sizeof(r->right), "%d of %lu",
+			 synth_used(slots[k - SYNTH_HEAD]),
+			 (unsigned long)it->count);
+	else
+		snprintf(r->right, sizeof(r->right), "x%lu",
+			 (unsigned long)it->count);
+}
+
+static int synth_rows(void)
+{
+	u8 slots[XI_BAG_SLOTS];
+
+	return SYNTH_HEAD + synth_items(slots);
+}
+
+static void page_synth(void)
+{
+	page_list("Synthesis", "", synth_rows(), g_main_at, g_main_top,
+		  synth_row, "", "A: add or choose  Y: take out  B: back");
+}
+
+/* the next crystal in the inventory after the one chosen */
+static void synth_next_crystal(void)
+{
+	u8 slots[XI_BAG_SLOTS];
+	int n = inventory(slots), first = -1, pick = -1;
+
+	for (int i = 0; i < n; ++i) {
+		if (!is_crystal(g_zone.bag[0][slots[i]].id))
+			continue;
+		if (first < 0)
+			first = slots[i];
+		if (pick < 0 && slots[i] > g_synth_crystal)
+			pick = slots[i];
+	}
+	g_synth_crystal = pick >= 0 ? pick : first;
+}
+
+static void synth_pad(u32 down)
+{
+	u8 slots[XI_BAG_SLOTS];
+	int n = synth_items(slots), k = g_main_at - SYNTH_HEAD;
+
+	if (down & KEY_A && g_main_at == 0 && g_synth_crystal >= 0 &&
+	    g_synth_n) {
+		u16 ids[SYNTH_MOST];
+
+		for (int i = 0; i < g_synth_n; ++i)
+			ids[i] = g_zone.bag[0][g_synth_slot[i]].id;
+		xi_zone_synth(&g_zone, g_zone.bag[0][g_synth_crystal].id,
+			      g_synth_crystal, g_synth_n, ids, g_synth_slot);
+		chat_line(0, "Synthesizing...");
+		log_line("synth: crystal %d, %d items\n", g_synth_crystal,
+			 g_synth_n);
+	} else if (down & KEY_A && g_main_at == 1) {
+		synth_next_crystal();
+	} else if (down & KEY_A && k >= 0 && k < n && g_synth_n < SYNTH_MOST &&
+		   (u32)synth_used(slots[k]) < g_zone.bag[0][slots[k]].count) {
+		g_synth_slot[g_synth_n++] = slots[k];
+	} else if (down & KEY_Y && k >= 0 && k < n) {
+		for (int i = g_synth_n - 1; i >= 0; --i)
+			if (g_synth_slot[i] == slots[k]) {
+				memmove(g_synth_slot + i, g_synth_slot + i + 1,
+					(size_t)(g_synth_n - i - 1));
+				--g_synth_n;
+				break;
+			}
+	} else if (down & KEY_B) {
+		page_leave();
+		page_enter(MAIN_TOP);
+	}
+}
+
+/* each frame: our animation ended, and the result told */
+static void synth_tick(void)
+{
+	static const char *const why[] = {
+		"",
+		"The synthesis failed.",
+		"The synthesis was interrupted.",
+		"There is no such recipe.",
+		"The synthesis was cancelled.",
+		"The synthesis failed, and the crystal was lost.",
+		"Your skill is too low for this synthesis.",
+		"You cannot hold another of that rare item.",
+	};
+	char line[96];
+
+	if (g_zone.synth_starts != g_synth_starts) {
+		g_synth_starts = g_zone.synth_starts;
+		if (g_zone.synth_actor == g_login.character)
+			g_synth_end = osGetTime() + SYNTH_END_MS;
+	}
+	if (g_synth_end && osGetTime() >= g_synth_end) {
+		g_synth_end = 0;
+		xi_zone_ask(&g_zone, 0x059);
+	}
+	if (g_zone.synths == g_synths)
+		return;
+	g_synths = g_zone.synths;
+	if (!g_zone.synth_result && g_zone.synth_item)
+		snprintf(line, sizeof(line), "You synthesized %s x%u.",
+			 item_name(g_zone.synth_item), g_zone.synth_count);
+	else
+		snprintf(line, sizeof(line), "%s",
+			 g_zone.synth_result < 8 ? why[g_zone.synth_result] :
+						   "The synthesis failed.");
+	chat_line(0, line);
+	g_synth_n = 0;
+	g_synth_crystal = -1;
+}
+
+/*
+ * Status's pages past our profile: our jobs' levels (0x01B), skills
+ * (0x062), merits and job points (0x063) and currencies (0x113, 0x118),
+ * as struct xi_zone keeps them. The skills are numbered as the game
+ * numbers them: combat 1 to 31, magic 32 to 45, crafts 48 to 57.
+ */
+enum {
+	STAT_PROFILE,
+	STAT_DETAILS,
+	STAT_JOBS,
+	STAT_COMBAT,
+	STAT_MAGIC,
+	STAT_CRAFTS,
+	STAT_MERITS,
+	STAT_JOB_POINTS,
+	STAT_CURRENCIES,
+	STAT_PAGES
+};
+static const char *const stat_page[STAT_PAGES] = {
+	"Profile",	 "Details",	 "Job Levels",
+	"Combat Skills", "Magic Skills", "Craft Skills",
+	"Merits",	 "Job Points",	 "Currencies",
+};
+#define DETAILS 13
+static const struct {
+	u8 id;
+	const char *name;
+} g_skill[] = {
+	{ 1, "Hand-to-Hand" },
+	{ 2, "Dagger" },
+	{ 3, "Sword" },
+	{ 4, "Great Sword" },
+	{ 5, "Axe" },
+	{ 6, "Great Axe" },
+	{ 7, "Scythe" },
+	{ 8, "Polearm" },
+	{ 9, "Katana" },
+	{ 10, "Great Katana" },
+	{ 11, "Club" },
+	{ 12, "Staff" },
+	{ 22, "Automaton Melee" },
+	{ 23, "Automaton Archery" },
+	{ 24, "Automaton Magic" },
+	{ 25, "Archery" },
+	{ 26, "Marksmanship" },
+	{ 27, "Throwing" },
+	{ 28, "Guard" },
+	{ 29, "Evasion" },
+	{ 30, "Shield" },
+	{ 31, "Parrying" },
+	{ 32, "Divine Magic" },
+	{ 33, "Healing Magic" },
+	{ 34, "Enhancing Magic" },
+	{ 35, "Enfeebling Magic" },
+	{ 36, "Elemental Magic" },
+	{ 37, "Dark Magic" },
+	{ 38, "Summoning Magic" },
+	{ 39, "Ninjutsu" },
+	{ 40, "Singing" },
+	{ 41, "String Instrument" },
+	{ 42, "Wind Instrument" },
+	{ 43, "Blue Magic" },
+	{ 44, "Geomancy" },
+	{ 45, "Handbell" },
+	{ 48, "Fishing" },
+	{ 49, "Woodworking" },
+	{ 50, "Smithing" },
+	{ 51, "Goldsmithing" },
+	{ 52, "Clothcraft" },
+	{ 53, "Leathercraft" },
+	{ 54, "Bonecraft" },
+	{ 55, "Alchemy" },
+	{ 56, "Cooking" },
+	{ 57, "Synergy" },
+};
+#define SKILLS ((int)ARRAY_SIZE(g_skill))
+#define FIRST_MAGIC 32
+#define FIRST_CRAFT 48
+#define JOBS 22
+static const char *const craft_rank[] = {
+	"Amateur",    "Recruit",   "Initiate", "Novice", "Apprentice",
+	"Journeyman", "Craftsman", "Artisan",  "Adept",	 "Veteran",
+	"Expert",     "Authority", "Luminary", "Master",
+};
+/* the currencies shown: which message (1 0x113, 2 0x118), where, bytes */
+static const struct {
+	const char *name;
+	u8 which, at, size;
+} g_currency[] = {
+	{ "Conquest Points (S)", 1, 0x04, 4 },
+	{ "Conquest Points (B)", 1, 0x08, 4 },
+	{ "Conquest Points (W)", 1, 0x0C, 4 },
+	{ "Beastman Seals", 1, 0x10, 2 },
+	{ "Kindred Seals", 1, 0x12, 2 },
+	{ "Kindred Crests", 1, 0x14, 2 },
+	{ "High Kindred Crests", 1, 0x16, 2 },
+	{ "Sacred Kindred Crests", 1, 0x18, 2 },
+	{ "Ancient Beastcoins", 1, 0x1A, 2 },
+	{ "Valor Points", 1, 0x1C, 2 },
+	{ "Cinders", 1, 0x44, 4 },
+	{ "Fellow Points", 1, 0x54, 4 },
+	{ "Moblin Marbles", 1, 0x68, 4 },
+	{ "Sparks of Eminence", 1, 0x74, 4 },
+	{ "Imperial Standing", 1, 0x7C, 4 },
+	{ "Nyzul Tokens", 1, 0x94, 4 },
+	{ "Zeni", 1, 0x98, 4 },
+	{ "Jettons", 1, 0x9C, 4 },
+	{ "Therion Ichor", 1, 0xA0, 4 },
+	{ "Allied Notes", 1, 0xA4, 4 },
+	{ "Login Points", 1, 0xAA, 2 },
+	{ "Cruor", 1, 0xAC, 4 },
+	{ "Resistance Credits", 1, 0xB0, 4 },
+	{ "Dominion Notes", 1, 0xB4, 4 },
+	{ "Traverser Stones", 1, 0xC0, 4 },
+	{ "Voidstones", 1, 0xC4, 4 },
+	{ "Reclamation Marks", 1, 0xE0, 4 },
+	{ "Unity Accolades", 1, 0xE4, 4 },
+	{ "Deeds", 1, 0xF8, 4 },
+	{ "Bayld", 2, 0x04, 4 },
+	{ "Kinetic Units", 2, 0x08, 2 },
+	{ "Obsidian Fragments", 2, 0x0C, 4 },
+	{ "Escha Beads", 2, 0x4A, 2 },
+	{ "Escha Silt", 2, 0x4C, 4 },
+	{ "Potpourri", 2, 0x50, 4 },
+	{ "Hallmarks", 2, 0x54, 4 },
+	{ "Badges of Gallantry", 2, 0x5C, 4 },
+	{ "Crafter Points", 2, 0x60, 4 },
+	{ "Domain Points", 2, 0x84, 4 },
+	{ "Mog Segments", 2, 0x8C, 4 },
+	{ "Gallimaufry", 2, 0x90, 4 },
+};
+#define CURRENCIES ((int)ARRAY_SIZE(g_currency))
+static int g_stat_page;
+static u32 g_status_shown;
+
+/* the skills of a page: their places in g_skill, how many */
+static int skills_of(int page, int *out)
+{
+	int n = 0;
+
+	for (int i = 0; i < SKILLS; ++i) {
+		int id = g_skill[i].id;
+
+		if ((page == STAT_COMBAT && id < FIRST_MAGIC) ||
+		    (page == STAT_MAGIC && id >= FIRST_MAGIC &&
+		     id < FIRST_CRAFT) ||
+		    (page == STAT_CRAFTS && id >= FIRST_CRAFT))
+			out[n++] = i;
+	}
+	return n;
+}
+
+static u16 status_word(const u8 *m, int at)
+{
+	return (u16)(m[at] | m[at + 1] << 8);
+}
+
+static int stat_rows(void)
+{
+	int k[SKILLS];
+
+	switch (g_stat_page) {
+	case STAT_JOBS:
+	case STAT_JOB_POINTS:
+		return JOBS;
+	case STAT_MERITS:
+		return 2;
+	case STAT_DETAILS:
+		return DETAILS;
+	case STAT_CURRENCIES:
+		return CURRENCIES;
+	default:
+		return skills_of(g_stat_page, k);
+	}
+}
+
+/* Details: experience, nation, rank, home point, title, resistances */
+static void stat_detail(int k, struct row *r)
+{
+	static const char *const nation[] = { "San d'Oria", "Bastok",
+					      "Windurst" };
+	static const char *const element[] = { "Fire",	"Ice",	     "Wind",
+					       "Earth", "Lightning", "Water",
+					       "Light", "Dark" };
+	const struct xi_stats *s = &g_zone.stats;
+
+	switch (k) {
+	case 0:
+		snprintf(r->left, sizeof(r->left), "Experience");
+		snprintf(r->right, sizeof(r->right), "%u/%u", s->exp,
+			 s->exp_next);
+		break;
+	case 1:
+		snprintf(r->left, sizeof(r->left), "Nation");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 s->nation < 3 ? nation[s->nation] : "-");
+		break;
+	case 2:
+		snprintf(r->left, sizeof(r->left), "Rank");
+		snprintf(r->right, sizeof(r->right), "%u (%u%%)", s->rank,
+			 s->rank_points * 100 / 0xFFF);
+		break;
+	case 3:
+		snprintf(r->left, sizeof(r->left), "Home Point");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 name_in(&g_zone_names, s->home));
+		break;
+	case 4:
+		snprintf(r->left, sizeof(r->left), "Title");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 name_in(&g_title_names, s->title));
+		break;
+	default:
+		snprintf(r->left, sizeof(r->left), "%s resistance",
+			 element[k - 5]);
+		snprintf(r->right, sizeof(r->right), "%d", s->resist[k - 5]);
+		break;
+	}
+}
+
+static void stat_page_row(int k, struct row *r)
+{
+	snprintf(r->left, sizeof(r->left), "%s", stat_page[k]);
+}
+
+static void stat_row(int k, struct row *r)
+{
+	const struct xi_zone *z = &g_zone;
+	int idx[SKILLS];
+
+	switch (g_stat_page) {
+	case STAT_DETAILS:
+		stat_detail(k, r);
+		break;
+	case STAT_JOBS: {
+		u8 level = z->job_info[0x49 + k];
+
+		snprintf(r->left, sizeof(r->left), "%s", job_name(k + 1));
+		snprintf(r->right, sizeof(r->right), level ? "%u" : "-", level);
+		r->colour = level ? UI_WHITE : UI_GREY;
+		break;
+	}
+	case STAT_JOB_POINTS: {
+		const u8 *j = z->job_points + 0x0C + 6 * (k + 1);
+
+		snprintf(r->left, sizeof(r->left), "%s", job_name(k + 1));
+		snprintf(r->right, sizeof(r->right), "%u JP  %u spent",
+			 status_word(j, 2), status_word(j, 4));
+		break;
+	}
+	case STAT_MERITS:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 k ? "Limit points" : "Merit points");
+		if (k)
+			snprintf(r->right, sizeof(r->right), "%u",
+				 status_word(z->merits, 8));
+		else
+			snprintf(r->right, sizeof(r->right), "%u / %u",
+				 z->merits[0x0A] & 0x7F, z->merits[0x0C]);
+		break;
+	case STAT_CURRENCIES: {
+		const u8 *m = g_currency[k].which == 1 ? z->currency :
+							 z->currency2;
+		u32 v = 0;
+
+		memcpy(&v, m + g_currency[k].at, g_currency[k].size);
+		snprintf(r->left, sizeof(r->left), "%s", g_currency[k].name);
+		snprintf(r->right, sizeof(r->right), "%lu", (unsigned long)v);
+		break;
+	}
+	default: {
+		int id;
+		u16 w;
+
+		if (k >= skills_of(g_stat_page, idx))
+			break;
+		id = g_skill[idx[k]].id;
+		w = id >= FIRST_CRAFT ?
+			    status_word(z->skills,
+					0xE0 + 2 * (id - FIRST_CRAFT)) :
+			    status_word(z->skills, 0x80 + 2 * id);
+
+		snprintf(r->left, sizeof(r->left), "%s", g_skill[idx[k]].name);
+		if (id >= FIRST_CRAFT && (w & 31) < 14)
+			snprintf(r->right, sizeof(r->right), "%u %s",
+				 w >> 5 & 0x3FF, craft_rank[w & 31]);
+		else if (id >= FIRST_CRAFT)
+			snprintf(r->right, sizeof(r->right), "%u",
+				 w >> 5 & 0x3FF);
+		else
+			snprintf(r->right, sizeof(r->right), "%u%s", w & 0x7FFF,
+				 w & 0x8000 ? " capped" : "");
+		r->colour = w ? UI_WHITE : UI_GREY;
+		break;
+	}
+	}
+}
+
+/* Status's menu, or one of its pages */
+static void page_stats(void)
+{
+	if (g_main == MAIN_STATUS_MENU)
+		page_list("Status", "", STAT_PAGES, g_main_at, g_main_top,
+			  stat_page_row, "", "A: open  B: back  X: close");
+	else
+		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
+			  g_main_top, stat_row, "Not sent yet",
+			  "B: back  X: close");
+}
+
+static void stats_pad(u32 down)
+{
+	if (down & KEY_A && g_main == MAIN_STATUS_MENU) {
+		g_stat_page = g_main_at;
+		page_leave();
+		if (g_stat_page == STAT_PROFILE) {
+			page_enter(MAIN_STATUS);
+			return;
+		}
+		if (g_stat_page == STAT_CURRENCIES) {
+			xi_zone_ask(&g_zone, 0x10F);
+			xi_zone_ask(&g_zone, 0x115);
+		}
+		page_enter(MAIN_STAT_ROWS);
+		g_main_at = g_main_top = 0;
+	} else if (down & KEY_B) {
+		page_leave();
+		page_enter(g_main == MAIN_STAT_ROWS ? MAIN_STATUS_MENU :
+						      MAIN_TOP);
+	}
+}
+
+/*
+ * The quest and mission logs (0x056) and the key items (0x055), named
+ * from tools/quests3ds.py's logs/ and keyitems.bin. A log's page is a
+ * list of rows, each a quest or mission under way or done, or a key
+ * item; A on one shows what the log says of it.
+ */
+#define QUEST_AREAS 11
+#define LOG_FILES 31
+#define MISSION_FILE 16 /* the nations' missions' file, then the others' */
+#define KEY_FILE 255 /* a key item's row */
+#define LOG_ROWS 640
+enum { ROW_NOW = 1, ROW_DONE };
+static const char *const quest_area[QUEST_AREAS] = {
+	"San d'Oria",  "Bastok",   "Windurst",	 "Jeuno",
+	"Other Areas", "Outlands", "Aht Urhgan", "Crystal War",
+	"Abyssea",     "Adoulin",  "Coalition",
+};
+enum {
+	MIS_NATION,
+	MIS_ZILART,
+	MIS_PROMATHIA,
+	MIS_AHT_URHGAN,
+	MIS_ASSAULT,
+	MIS_GODDESS,
+	MIS_CAMPAIGN,
+	MIS_ADDONS,
+	MIS_ADOULIN,
+	MIS_RHAPSODIES,
+	MISSION_KINDS
+};
+static const char *const mission_kind[MISSION_KINDS] = {
+	"Nation",
+	"Rise of the Zilart",
+	"Chains of Promathia",
+	"Treasures of Aht Urhgan",
+	"Assault",
+	"Wings of the Goddess",
+	"Campaign",
+	"Add-ons",
+	"Seekers of Adoulin",
+	"Rhapsodies of Vana'diel",
+};
+static struct names g_log_names[LOG_FILES], g_log_texts[LOG_FILES];
+static struct log_row {
+	u8 file, state;
+	u16 id;
+} g_log_row[LOG_ROWS];
+static int g_nlog_rows, g_log_back = MAIN_TOP;
+static char g_log_title[40];
+static int wrap(const char *s, float w, int *start, int *len, int max);
+
+static const struct names *log_names(int file, int texts)
+{
+	static u8 tried[LOG_FILES];
+	char path[48];
+
+	if (file == KEY_FILE)
+		return texts ? NULL : &g_key_item_names;
+	if (file >= LOG_FILES)
+		return NULL;
+	if (!tried[file]) {
+		tried[file] = 1;
+		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/logs/%d.bin",
+			 file);
+		load_names(&g_log_names[file], path);
+		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/logs/%dd.bin",
+			 file);
+		load_names(&g_log_texts[file], path);
+	}
+	return texts ? &g_log_texts[file] : &g_log_names[file];
+}
+
+static int log_bit(int log, int k)
+{
+	return log >= 0 && log < XI_LOGS && k >= 0 && k < 256 &&
+	       g_zone.log[log][k >> 3] >> (k & 7) & 1;
+}
+
+static u32 log_word(const u8 *p, int at)
+{
+	u32 v;
+
+	memcpy(&v, p + at, 4);
+	return v;
+}
+
+/* a quest area's logs: those under way and those done */
+static void quest_logs(int area, int *now, int *done)
+{
+	*now = area < 8 ? XI_LOG_QUESTS + area : 28 + 2 * (area - 8);
+	*done = area < 8 ? XI_LOG_DONE + area : *now + 1;
+}
+
+static void log_add(int file, u32 id, int state)
+{
+	struct log_row *r;
+
+	if (g_nlog_rows == LOG_ROWS || id > 0xFFFF)
+		return;
+	r = &g_log_row[g_nlog_rows++];
+	r->file = (u8)file;
+	r->id = (u16)id;
+	r->state = (u8)state;
+}
+
+static int quest_count(int area, int done)
+{
+	int now, fin, n = 0;
+
+	quest_logs(area, &now, &fin);
+	for (int k = 0; k < 256; ++k)
+		n += log_bit(done ? fin : now, k);
+	return n;
+}
+
+static void quest_rows(int area)
+{
+	int now, done;
+
+	quest_logs(area, &now, &done);
+	g_nlog_rows = 0;
+	for (int k = 0; k < 256; ++k)
+		if (log_bit(now, k))
+			log_add(area, k, ROW_NOW);
+	for (int k = 0; k < 256; ++k)
+		if (log_bit(done, k))
+			log_add(area, k, ROW_DONE);
+	snprintf(g_log_title, sizeof(g_log_title), "%s", quest_area[area]);
+}
+
+/* those of log done from bit first, count of them, numbered from 0 */
+static void mission_done(int file, int log, int first, int count)
+{
+	for (int k = 0; k < count; ++k)
+		if (log_bit(log, first + k))
+			log_add(file, k, ROW_DONE);
+}
+
+/*
+ * A story's missions: the one we are on (the 0xFFFF log, or Aht Urhgan's
+ * quests under way from +16 for its, the Goddess's, Assault's and the
+ * Campaign's), then those done
+ */
+static void mission_rows(int kind)
+{
+	const u8 *m = g_zone.missions, *t = g_zone.log[XI_LOG_QUESTS + 6];
+	u32 nation = log_word(m, 0), addons = m[20] | m[21] << 8;
+
+	g_nlog_rows = 0;
+	switch (kind) {
+	case MIS_NATION:
+		if (nation < 3) {
+			log_add(MISSION_FILE + nation, log_word(m, 4), ROW_NOW);
+			mission_done(MISSION_FILE + nation,
+				     XI_LOG_MISSIONS_DONE, nation * 64, 64);
+		}
+		break;
+	case MIS_ZILART:
+		log_add(MISSION_FILE + 3, log_word(m, 8), ROW_NOW);
+		mission_done(MISSION_FILE + 3, XI_LOG_MISSIONS_DONE, 192, 64);
+		break;
+	case MIS_PROMATHIA:
+		log_add(MISSION_FILE + 4, log_word(m, 12), ROW_NOW);
+		break;
+	case MIS_AHT_URHGAN:
+		log_add(MISSION_FILE + 5, log_word(t, 20), ROW_NOW);
+		mission_done(MISSION_FILE + 5, XI_LOG_MISSIONS_DONE2, 0, 64);
+		break;
+	case MIS_ASSAULT:
+		log_add(MISSION_FILE + 7, log_word(t, 16), ROW_NOW);
+		mission_done(MISSION_FILE + 7, XI_LOG_DONE + 6, 128, 128);
+		break;
+	case MIS_GODDESS:
+		log_add(MISSION_FILE + 6, log_word(t, 24), ROW_NOW);
+		mission_done(MISSION_FILE + 6, XI_LOG_MISSIONS_DONE2, 64, 64);
+		break;
+	case MIS_CAMPAIGN:
+		log_add(MISSION_FILE + 8, log_word(t, 28), ROW_NOW);
+		break;
+	case MIS_ADDONS:
+		log_add(MISSION_FILE + 9, addons & 15, ROW_NOW);
+		log_add(MISSION_FILE + 10, addons >> 4 & 15, ROW_NOW);
+		log_add(MISSION_FILE + 11, addons >> 8 & 15, ROW_NOW);
+		break;
+	case MIS_ADOULIN:
+		log_add(MISSION_FILE + 12, log_word(m, 24), ROW_NOW);
+		break;
+	default:
+		log_add(MISSION_FILE + 13, log_word(m, 28), ROW_NOW);
+		break;
+	}
+	snprintf(g_log_title, sizeof(g_log_title), "%s", mission_kind[kind]);
+}
+
+static void key_item_rows(void)
+{
+	g_nlog_rows = 0;
+	for (int t = 0; t < XI_KEY_TABLES; ++t)
+		for (int k = 0; k < 512; ++k)
+			if (g_zone.key_items[t][k >> 3] >> (k & 7) & 1)
+				log_add(KEY_FILE, t * 512 + k, ROW_NOW);
+	snprintf(g_log_title, sizeof(g_log_title), "Key Items");
+	g_log_back = MAIN_TOP;
+}
+
+static const char *log_name(const struct log_row *r)
+{
+	const struct names *t = log_names(r->file, 0);
+	const char *s = t ? name_in(t, r->id) : "?";
+
+	return *s == '+' ? s + 1 : s;
+}
+
+static void quest_area_row(int k, struct row *r)
+{
+	snprintf(r->left, sizeof(r->left), "%s", quest_area[k]);
+	snprintf(r->right, sizeof(r->right), "%d / %d", quest_count(k, 0),
+		 quest_count(k, 1));
+}
+
+static void mission_kind_row(int k, struct row *r)
+{
+	snprintf(r->left, sizeof(r->left), "%s", mission_kind[k]);
+}
+
+static void log_row(int k, struct row *r)
+{
+	const struct log_row *w = &g_log_row[k];
+
+	snprintf(r->left, sizeof(r->left), "%s", log_name(w));
+	if (w->file != KEY_FILE)
+		snprintf(r->right, sizeof(r->right), "%s",
+			 w->state == ROW_DONE ? "Done" : "Current");
+	r->colour = w->state == ROW_DONE ? UI_GREY : UI_WHITE;
+}
+
+/*
+ * A page of text: a heading in gold, then s's lines (broken at its
+ * newlines) wrapped to the window
+ */
+static void page_text(const char *title, const char *corner, const char *head,
+		      const char *s)
+{
+	float y = LIST_Y + 6;
+	char line[160];
+
+	backdrop(title, corner);
+	ui_frame(LIST_X, LIST_Y, LIST_W, PAGE_ROWS * ROW_H + 8, 1.0f, 1);
+	ui_print(LIST_X + 10, y, head, UI_GOLD);
+	y += ROW_H;
+	while (*s && strcmp(s, "?") && y < LIST_Y + PAGE_ROWS * ROW_H) {
+		size_t n = strcspn(s, "\n");
+		int start[8], len[8], rows;
+
+		snprintf(line, sizeof(line), "%.*s", (int)n, s);
+		rows = wrap(line, LIST_W - 24, start, len, 8);
+		for (int i = 0; i < rows; ++i, y += 17) {
+			char part[160];
+
+			snprintf(part, sizeof(part), "%.*s", len[i],
+				 line + start[i]);
+			ui_print(LIST_X + 10, y, part, UI_WHITE);
+		}
+		s += n + (s[n] == '\n');
+	}
+	ui_print(12, 218, "B: back  X: close", UI_GREY);
+	ui_show(1);
+}
+
+/* what the log says of the row under the cursor */
+static void page_log_text(void)
+{
+	const struct log_row *w = &g_log_row[g_page_at[MAIN_LOG]];
+	const struct names *t = log_names(w->file, 1);
+
+	page_text(g_log_title, w->state == ROW_DONE ? "Done" : "", log_name(w),
+		  t ? name_in(t, w->id) : "");
+}
+
+/*
+ * Region Info's Conquest (0x05E): each region and who holds it, and A
+ * for how much each side counts there; and the Current Time, worked out
+ * as the game does from Vana'diel's clock (0x00A): 25 times as fast as
+ * Earth's, from the year 886, months of 30 days and weeks of 8. The moon
+ * goes round in 84 days, full at the start, and new halfway.
+ */
+static const char *const region_name[XI_REGIONS] = {
+	"Ronfaure",
+	"Zulkheim",
+	"Norvallen",
+	"Gustaberg",
+	"Derfland",
+	"Sarutabaruta",
+	"Kolshushu",
+	"Aragoneu",
+	"Fauregandi",
+	"Valdeaunia",
+	"Qufim",
+	"Li'Telor",
+	"Kuzotz",
+	"Vollbow",
+	"Elshimo Lowlands",
+	"Elshimo Uplands",
+	"Tu'Lia",
+	"Movalpolos",
+	"Tavnazian Archipelago",
+};
+static const char *const side_name[] = { "Neutral", "San d'Oria", "Bastok",
+					 "Windurst", "Beastmen" };
+static const char *const rank_name[] = { "Minimal", "Minor", "Major",
+					 "Dominant" };
+#define MOON_DAYS 84
+#define MOON_START 38 /* the cycle's day on Vana'diel's day 0 */
+static char g_info_title[32], g_info_head[64], g_info_text[256];
+static int g_info_back = MAIN_TOP;
+static u64 g_time_shown;
+
+static const u8 *region(int k)
+{
+	return g_zone.conquest + XI_CONQUEST_REGIONS + 4 * k;
+}
+
+static void region_row(int k, struct row *r)
+{
+	u8 owner = region(k)[3];
+
+	snprintf(r->left, sizeof(r->left), "%s", region_name[k]);
+	snprintf(r->right, sizeof(r->right), "%s",
+		 owner < 5 ? side_name[owner] : "Jeuno");
+	r->colour = owner ? UI_WHITE : UI_GREY;
+}
+
+static void region_text(int k)
+{
+	const u8 *r = region(k);
+	int n = 0;
+
+	snprintf(g_info_title, sizeof(g_info_title), "Region Info");
+	snprintf(g_info_head, sizeof(g_info_head), "%s: %s", region_name[k],
+		 r[3] < 5 ? side_name[r[3]] : "Jeuno");
+	for (int side = 0; side < 4; ++side)
+		n += snprintf(g_info_text + n, sizeof(g_info_text) - n,
+			      "%s: %s\n", side_name[side + 1],
+			      rank_name[r[2] >> (2 * side) & 3]);
+}
+
+static void page_regions(void)
+{
+	char corner[32] = "", keys[64];
+	u32 points;
+
+	memcpy(&points, g_zone.conquest + 0x8C, 4);
+	if (g_zone.conquests)
+		snprintf(corner, sizeof(corner), "Tally in %u days",
+			 g_zone.conquest[0x88]);
+	snprintf(keys, sizeof(keys), "%lu conquest points  A: influence",
+		 (unsigned long)points);
+	page_list("Region Info", corner, g_zone.conquests ? XI_REGIONS : 0,
+		  g_main_at, g_main_top, region_row, "Not sent yet", keys);
+}
+
+static void time_text(void)
+{
+	static const char *const day[] = { "Firesday",	"Earthsday",
+					   "Watersday", "Windsday",
+					   "Iceday",	"Lightningday",
+					   "Lightsday", "Darksday" };
+	static const char *const month[] = { "Jan", "Feb", "Mar", "Apr",
+					     "May", "Jun", "Jul", "Aug",
+					     "Sep", "Oct", "Nov", "Dec" };
+	double s = g_zone.vana_seconds +
+		   (double)(xi_ms() - g_zone.vana_ms) / 1000.0;
+	u64 minutes = (u64)(s * 25.0 / 60.0), days = minutes / 1440;
+	int moon = (int)((days + MOON_START) % MOON_DAYS);
+	int full = (int)((abs(42 - moon) * 100 + 21) / 42);
+	const char *phase = full >= 90 ? "Full Moon" :
+			    full >= 57 ? "Gibbous" :
+			    full >= 40 ? "Quarter" :
+			    full >= 11 ? "Crescent" :
+					 "New Moon";
+	time_t now = time(NULL);
+	struct tm *e = gmtime(&now);
+	int n;
+
+	snprintf(g_info_title, sizeof(g_info_title), "Current Time");
+	snprintf(g_info_head, sizeof(g_info_head), "%u/%u/%u, %s, %02u:%02u",
+		 (unsigned int)(days % 360 / 30 + 1),
+		 (unsigned int)(days % 30 + 1),
+		 (unsigned int)(886 + days / 360), day[days % 8],
+		 (unsigned int)(minutes % 1440 / 60),
+		 (unsigned int)(minutes % 60));
+	n = snprintf(g_info_text, sizeof(g_info_text), "%s%s (%d%%)\n",
+		     full >= 11 && full < 90 ?
+			     (moon < 42 ? "Waning " : "Waxing ") :
+			     "",
+		     phase, full);
+	if (!g_zone.vana_ms)
+		n = snprintf(g_info_text, sizeof(g_info_text),
+			     "Not sent yet\n");
+	if (e)
+		snprintf(g_info_text + n, sizeof(g_info_text) - n,
+			 "\nEarth: %s. %d, %d %02d:%02d:%02d", month[e->tm_mon],
+			 e->tm_mday, 1900 + e->tm_year, e->tm_hour, e->tm_min,
+			 e->tm_sec);
+}
+
+/* the rows of the log pages, for the D-pad and a touch */
+static int log_page_rows(void)
+{
+	return g_main == MAIN_QUESTS	  ? QUEST_AREAS :
+	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
+	       g_main == MAIN_LOG	  ? g_nlog_rows :
+	       g_main == MAIN_REGIONS	  ? XI_REGIONS :
+	       g_main == MAIN_STATUS_MENU ? STAT_PAGES :
+	       g_main == MAIN_STAT_ROWS	  ? stat_rows() :
+	       g_main == MAIN_SYNTH	  ? synth_rows() :
+	       g_main == MAIN_CONFIG	  ? CONFIGS :
+					    0;
+}
+
+static void page_logs(void)
+{
+	if (g_main == MAIN_QUESTS)
+		page_list("Quests", "", QUEST_AREAS, g_main_at, g_main_top,
+			  quest_area_row, "", "A: open  B: back  X: close");
+	else if (g_main == MAIN_MISSIONS)
+		page_list("Missions", "", MISSION_KINDS, g_main_at, g_main_top,
+			  mission_kind_row, "", "A: open  B: back  X: close");
+	else if (g_main == MAIN_LOG)
+		page_list(g_log_title, "", g_nlog_rows, g_main_at, g_main_top,
+			  log_row, g_zone.logs ? "None" : "Not sent yet",
+			  "A: read  B: back  X: close");
+	else if (g_main == MAIN_REGIONS)
+		page_regions();
+	else if (g_main == MAIN_INFO_TEXT)
+		page_text(g_info_title, "", g_info_head, g_info_text);
+	else
+		page_log_text();
+}
+
+/* A and B on the log pages */
+static void log_pad(u32 down)
+{
+	if (down & KEY_A && g_main == MAIN_QUESTS) {
+		quest_rows(g_main_at);
+		g_log_back = MAIN_QUESTS;
+	} else if (down & KEY_A && g_main == MAIN_MISSIONS) {
+		mission_rows(g_main_at);
+		g_log_back = MAIN_MISSIONS;
+	} else if (down & KEY_A && g_main == MAIN_LOG &&
+		   g_main_at < g_nlog_rows &&
+		   g_log_row[g_main_at].file != KEY_FILE) {
+		page_leave();
+		page_enter(MAIN_LOG_TEXT);
+		return;
+	} else if (down & KEY_A && g_main == MAIN_REGIONS && g_zone.conquests) {
+		region_text(g_main_at);
+		page_leave();
+		page_enter(MAIN_INFO_TEXT);
+		g_info_back = MAIN_REGIONS;
+		return;
+	} else if (down & KEY_B) {
+		page_leave();
+		page_enter(g_main == MAIN_LOG_TEXT  ? MAIN_LOG :
+			   g_main == MAIN_LOG	    ? g_log_back :
+			   g_main == MAIN_INFO_TEXT ? g_info_back :
+						      MAIN_TOP);
+		g_info_back = MAIN_TOP;
+		return;
+	} else {
+		return;
+	}
+	page_leave();
+	page_enter(MAIN_LOG);
+	g_main_at = g_main_top = 0;
+}
+
 static void show_main(void)
 {
 	static const char *const top[] = { "Status", "Items", "Equipment" };
@@ -4159,6 +7621,14 @@ static void show_main(void)
 			page_items();
 		else if (g_main == MAIN_WORN)
 			page_worn();
+		else if (g_main == MAIN_SYNTH)
+			page_synth();
+		else if (g_main == MAIN_CONFIG)
+			page_config();
+		else if (g_main >= MAIN_STATUS_MENU)
+			page_stats();
+		else if (g_main >= MAIN_QUESTS)
+			page_logs();
 		else
 			page_pick();
 		return;
@@ -4178,7 +7648,7 @@ static void show_main(void)
 		main_worn();
 	}
 	printf(g_main == MAIN_ITEMS ?
-		       "\x1b[27;0HA: use  Y: on target  B: back  X: close" :
+		       "\x1b[27;0HA: use  Y: on target  SELECT: sort" :
 		       "\x1b[27;0HA: open  B: back  X: close");
 	on_tab(TAB_DEBUG);
 }
@@ -4205,12 +7675,33 @@ static void cmd_open(void)
 	if (g_cmd == CMD_STATUS || g_cmd == CMD_ITEMS ||
 	    g_cmd == CMD_EQUIPMENT) {
 		page_leave();
-		page_enter(g_cmd == CMD_STATUS ? MAIN_STATUS :
+		page_enter(g_cmd == CMD_STATUS ? MAIN_STATUS_MENU :
 			   g_cmd == CMD_ITEMS  ? MAIN_ITEMS :
 						 MAIN_WORN);
 	} else if (g_cmd == CMD_MAGIC || g_cmd == CMD_ABILITIES) {
 		shut_main();
 		open_list(g_cmd == CMD_MAGIC);
+	} else if (g_cmd == CMD_QUESTS || g_cmd == CMD_MISSIONS) {
+		page_leave();
+		page_enter(g_cmd == CMD_QUESTS ? MAIN_QUESTS : MAIN_MISSIONS);
+	} else if (g_cmd == CMD_KEY_ITEMS) {
+		page_leave();
+		key_item_rows();
+		page_enter(MAIN_LOG);
+		g_main_at = g_main_top = 0;
+	} else if (g_cmd == CMD_REGION_INFO) {
+		page_leave();
+		page_enter(MAIN_REGIONS);
+	} else if (g_cmd == CMD_CONFIG) {
+		page_leave();
+		page_enter(MAIN_CONFIG);
+	} else if (g_cmd == CMD_SYNTHESIS) {
+		page_leave();
+		page_enter(MAIN_SYNTH);
+	} else if (g_cmd == CMD_TIME) {
+		page_leave();
+		time_text();
+		page_enter(MAIN_INFO_TEXT);
 	} else {
 		shut_main();
 		set_tab(g_cmd == CMD_PARTY     ? TAB_PARTY :
@@ -4223,7 +7714,7 @@ static void cmd_open(void)
 static void cmd_pad(u32 down)
 {
 	int col = g_cmd % CMD_COLS, row = g_cmd / CMD_COLS;
-	int rows = CMDS / CMD_COLS;
+	int rows = CMD_ROWS;
 
 	if (down & KEY_DUP)
 		row = (row + rows - 1) % rows;
@@ -4234,6 +7725,8 @@ static void cmd_pad(u32 down)
 	if (down & KEY_DRIGHT)
 		col = (col + 1) % CMD_COLS;
 	g_cmd = row * CMD_COLS + col;
+	if (g_cmd >= CMDS)
+		g_cmd = CMDS - 1;
 	if (down & KEY_A)
 		cmd_open();
 }
@@ -4280,7 +7773,7 @@ static void main_pad(u32 down)
 	    g_main == MAIN_ITEMS	? inventory(slots) :
 	    g_ui && g_main == MAIN_WORN ? 16 :
 	    g_main == MAIN_PICK		? g_npick :
-					  0;
+					  log_page_rows();
 	if (down & KEY_X || (g_ui && g_main == MAIN_TOP && down & KEY_B)) {
 		shut_main();
 		return;
@@ -4293,7 +7786,15 @@ static void main_pad(u32 down)
 	}
 	list_move(down, n, g_ui ? PAGE_ROWS : MAIN_ROWS, &g_main_at,
 		  &g_main_top);
-	if (down & KEY_A && g_main == MAIN_TOP) {
+	if (g_main == MAIN_CONFIG) {
+		config_pad(down);
+	} else if (g_main == MAIN_SYNTH) {
+		synth_pad(down);
+	} else if (g_main >= MAIN_STATUS_MENU) {
+		stats_pad(down);
+	} else if (g_main >= MAIN_QUESTS) {
+		log_pad(down);
+	} else if (down & KEY_A && g_main == MAIN_TOP) {
 		int page = MAIN_STATUS + g_main_at;
 
 		page_leave();
@@ -4307,6 +7808,8 @@ static void main_pad(u32 down)
 		/* gear is worn or taken off with A, anything else used */
 		if (!(down & KEY_A) || !item_wear(slots[g_main_at]))
 			item_use(slots[g_main_at], !!(down & KEY_Y));
+	} else if (down & KEY_SELECT && g_main == MAIN_ITEMS) {
+		xi_zone_sort(&g_zone, 0);
 	} else if (down & KEY_B && g_main == MAIN_PICK) {
 		page_enter(MAIN_WORN);
 	} else if (down & KEY_B && g_main == MAIN_TOP) {
@@ -4314,7 +7817,7 @@ static void main_pad(u32 down)
 		return;
 	} else if (down & KEY_B) {
 		page_leave();
-		page_enter(MAIN_TOP);
+		page_enter(g_main == MAIN_STATUS ? MAIN_STATUS_MENU : MAIN_TOP);
 	}
 	show_main();
 }
@@ -4334,10 +7837,13 @@ enum {
 	DO_SKILL,
 	DO_TRADE,
 	DO_LEAVE,
+	DO_CHECK,
 	DO_BAGS
 };
 #define MENU_ROWS 6
 static int g_menu_list; /* 0 for the first page, else DO_MAGIC... */
+/* the Magic list's kind of spell (MAGIC_ALL...); -1 while choosing one */
+static int g_magic_kind = -1;
 static int g_menu_at, g_menu_top, g_menu_n;
 static u16 g_menu_ids[1024];
 /* where each list's cursor was */
@@ -4357,6 +7863,7 @@ static int g_noffer;
 static void list_enter(int what)
 {
 	g_menu_list = what;
+	g_magic_kind = -1;
 	if (what == DO_TRADE)
 		g_noffer = 0;
 	g_menu_n = known(what, g_menu_ids);
@@ -4377,19 +7884,27 @@ static int menu_top(u8 *what)
 	/* out of the Mog House the way we came in ("zmrq", 0x05E) */
 	if (g_zone.in_mog_house)
 		what[n++] = DO_LEAVE;
-	if (monster(g_target))
+	/*
+	 * only what the target can take: a monster is fought and checked,
+	 * an NPC talked and traded to, another player checked; us or no
+	 * one, our bags
+	 */
+	if (monster(g_target)) {
 		what[n++] = g_engaged ? DO_DISENGAGE : DO_ATTACK;
-	else if (g_target >= 0)
+		what[n++] = DO_CHECK;
+	} else if (g_target >= 0 && g_target != g_zone.self_index &&
+		   g_zone.entity[g_target].is_player) {
+		what[n++] = DO_CHECK;
+	} else if (g_target >= 0 && g_target != g_zone.self_index) {
 		what[n++] = DO_TALK;
-	if (g_target >= 0 && !monster(g_target) &&
-	    !g_zone.entity[g_target].is_player)
 		what[n++] = DO_TRADE;
+	}
 	what[n++] = DO_MAGIC;
 	what[n++] = DO_ABILITY;
-	if (!g_engaged)
-		what[n++] = DO_BAGS;
 	if (g_engaged)
 		what[n++] = DO_SKILL;
+	else if (g_target < 0 || g_target == g_zone.self_index)
+		what[n++] = DO_BAGS;
 	return n;
 }
 
@@ -4405,6 +7920,7 @@ static const char *do_name(int what)
 		"Weapon skills",
 		"Trade",
 		"Leave Mog House",
+		"Check",
 		"Bags",
 	};
 
@@ -4421,8 +7937,73 @@ static int offered(int slot)
 }
 
 /*
+ * The kinds the Magic list is in, by the spell's skill (spellinfo.bin),
+ * or for Blue Magic, Geomancy and Trusts by its number
+ */
+enum {
+	MAGIC_ALL,
+	MAGIC_HEALING,
+	MAGIC_ENHANCING,
+	MAGIC_ENFEEBLING,
+	MAGIC_ELEMENTAL,
+	MAGIC_DIVINE,
+	MAGIC_DARK,
+	MAGIC_SUMMONING,
+	MAGIC_NINJUTSU,
+	MAGIC_SONGS,
+	MAGIC_BLUE,
+	MAGIC_GEOMANCY,
+	MAGIC_TRUST,
+	MAGIC_OTHER,
+	MAGIC_KINDS
+};
+static const char *const magic_kind_name[MAGIC_KINDS] = {
+	"All",	      "Healing",  "Enhancing", "Enfeebling", "Elemental",
+	"Divine",     "Dark",	  "Summoning", "Ninjutsu",   "Songs",
+	"Blue Magic", "Geomancy", "Trust",     "Other",
+};
+
+static int magic_kind(u16 id)
+{
+	const u8 *r;
+
+	if (id >= 896)
+		return MAGIC_TRUST;
+	if (id >= 768)
+		return MAGIC_GEOMANCY;
+	if (id >= 512)
+		return MAGIC_BLUE;
+	r = spell_row(id);
+	switch (r ? r[7] : 0) {
+	case 32:
+		return MAGIC_DIVINE;
+	case 33:
+		return MAGIC_HEALING;
+	case 34:
+		return MAGIC_ENHANCING;
+	case 35:
+		return MAGIC_ENFEEBLING;
+	case 36:
+		return MAGIC_ELEMENTAL;
+	case 37:
+		return MAGIC_DARK;
+	case 38:
+		return MAGIC_SUMMONING;
+	case 39:
+		return MAGIC_NINJUTSU;
+	case 40:
+	case 41:
+	case 42:
+		return MAGIC_SONGS;
+	default:
+		return MAGIC_OTHER;
+	}
+}
+
+/*
  * The numbers of what we know of one kind; for a trade, the inventory's
- * slots that hold something, gil's first
+ * slots that hold something, gil's first. For magic, the spells of
+ * g_magic_kind, or while it is being chosen, the kinds we know any of.
  */
 static int known(int what, u16 *ids)
 {
@@ -4440,9 +8021,33 @@ static int known(int what, u16 *ids)
 	int nbits = what == DO_MAGIC ? 1024 : 512, n = 0;
 
 	for (int i = 1; i < nbits; ++i)
-		if ((bits[i / 8] >> (i % 8)) & 1)
+		if ((bits[i / 8] >> (i % 8)) & 1 &&
+		    (what != DO_MAGIC || g_magic_kind <= MAGIC_ALL ||
+		     magic_kind((u16)i) == g_magic_kind))
 			ids[n++] = (u16)i;
+	if (what == DO_MAGIC && g_magic_kind < 0) {
+		u8 have[MAGIC_KINDS] = { 0 };
+
+		for (int k = 0; k < n; ++k)
+			have[magic_kind(ids[k])] = 1;
+		have[MAGIC_ALL] = n > 0;
+		n = 0;
+		for (int k = 0; k < MAGIC_KINDS; ++k)
+			if (have[k])
+				ids[n++] = (u16)k;
+	}
 	return n;
+}
+
+/* the Magic list at a kind's spells, or back at the kinds (-1) */
+static void magic_kind_enter(int kind)
+{
+	g_magic_kind = kind;
+	g_menu_n = known(DO_MAGIC, g_menu_ids);
+	g_menu_at = kind < 0 ? g_list_at[DO_MAGIC] : 0;
+	g_menu_top = kind < 0 ? g_list_top[DO_MAGIC] : 0;
+	list_move(0, g_menu_n, g_ui ? PAGE_ROWS : MENU_ROWS, &g_menu_at,
+		  &g_menu_top);
 }
 
 /* a job ability's name is the ability table's 512 on */
@@ -4450,6 +8055,8 @@ static const char *known_name(int what, u16 id)
 {
 	if (what == DO_TRADE)
 		return id == 0 ? "Gil" : item_name(g_zone.bag[0][id].id);
+	if (what == DO_MAGIC && g_magic_kind < 0)
+		return id < MAGIC_KINDS ? magic_kind_name[id] : "";
 	return what == DO_MAGIC ? name_in(&g_spell_names, id) :
 				  name_in(&g_ability_names,
 					  what == DO_ABILITY ? 512 + id : id);
@@ -4482,6 +8089,12 @@ static void menu_row(int k, struct row *r)
 	snprintf(r->left, sizeof(r->left), "%s", do_name(top[k]));
 }
 
+/* the Magic list showing its kinds, not spells */
+static int choosing_kind(void)
+{
+	return g_menu_list == DO_MAGIC && g_magic_kind < 0;
+}
+
 /* the command menu as a page of ours: the target's name and HP above */
 static void page_menu(int n)
 {
@@ -4495,7 +8108,10 @@ static void page_menu(int n)
 						    NULL;
 	char title[32], hp[16] = "";
 
-	if (g_menu_list)
+	if (g_menu_list == DO_MAGIC && g_magic_kind >= 0)
+		snprintf(title, sizeof(title), "%s",
+			 magic_kind_name[g_magic_kind]);
+	else if (g_menu_list)
 		snprintf(title, sizeof(title), "%s", list_name[g_menu_list]);
 	else
 		snprintf(title, sizeof(title), "%s",
@@ -4506,8 +8122,9 @@ static void page_menu(int n)
 		  menu_row, "None known.",
 		  g_menu_list == DO_TRADE ?
 			  "A: offer  Left/Right: how many  Y: hand over" :
-		  g_menu_list ? "A: on target  Y: on you  B: back" :
-				"A: choose  B: back");
+		  g_menu_list && !choosing_kind() ?
+			  "A: on target  Y: on you  B: back" :
+			  "A: choose  B: back");
 }
 
 static void show_menu(void)
@@ -4539,7 +8156,7 @@ static void show_menu(void)
 		else if (g_menu && g_menu_list && !g_menu_n && !r)
 			printf("  none known");
 		else if (g_menu && r == MENU_ROWS + 1)
-			printf(g_menu_list ?
+			printf(g_menu_list && !choosing_kind() ?
 				       "A: on target  Y: on you  B: back" :
 				       "A: choose  B: back");
 		printf("\x1b[K\n");
@@ -4877,7 +8494,7 @@ static void show_bags(void)
 	}
 	snprintf(corner, sizeof(corner), "%d/%u", g_nbag,
 		 g_zone.bag_size[g_bag] ? g_zone.bag_size[g_bag] - 1u : 0u);
-	snprintf(keys, sizeof(keys), "A: to %s  Y: next bag  B: close",
+	snprintf(keys, sizeof(keys), "A: to %s  Y: next bag  SELECT: sort",
 		 g_bag ? "Inventory" : g_bag_name[g_bag_other]);
 	page_list(g_bag_name[g_bag], corner, g_nbag, g_bag_at, g_bag_top,
 		  bag_row, "Empty.", keys);
@@ -4923,6 +8540,8 @@ static void bags_pad(u32 down)
 			     slot, (u8)to, XI_ANY_SLOT);
 		log_line("move bag %d slot %u to bag %d\n", g_bag, slot, to);
 	}
+	if (down & KEY_SELECT)
+		xi_zone_sort(&g_zone, g_bag);
 	if (down & KEY_Y) {
 		g_bag = next_bag(g_bag);
 		if (g_bag)
@@ -4952,16 +8571,22 @@ static void menu_pad(u32 down)
 		show_menu();
 		return;
 	}
-	if (g_menu_list) {
+	/* a kind's spells start at the top; the kinds' cursor is kept */
+	if (g_menu_list && !(g_menu_list == DO_MAGIC && g_magic_kind >= 0)) {
 		g_list_at[g_menu_list] = g_menu_at;
 		g_list_top[g_menu_list] = g_menu_top;
 	}
 	if (down & KEY_B) {
-		if (g_menu_list)
+		if (g_menu_list == DO_MAGIC && g_magic_kind >= 0)
+			magic_kind_enter(-1);
+		else if (g_menu_list)
 			g_menu_at = g_menu_top = g_menu_list = 0;
 		else
 			g_menu = 0;
-	} else if (g_menu_list && down & (KEY_A | KEY_Y)) {
+	} else if (choosing_kind() && down & KEY_A) {
+		if (g_menu_n)
+			magic_kind_enter(g_menu_ids[g_menu_at]);
+	} else if (g_menu_list && !choosing_kind() && down & (KEY_A | KEY_Y)) {
 		if (g_menu_n)
 			menu_use(!!(down & KEY_Y));
 		g_menu = 0;
@@ -4979,6 +8604,10 @@ static void menu_pad(u32 down)
 		} else if (what == DO_BAGS) {
 			g_menu = 0;
 			bags_open();
+		} else if (what == DO_CHECK) {
+			xi_zone_check(&g_zone, g_zone.entity[g_target].id,
+				      (u16)g_target);
+			g_menu = 0;
 		} else if (what == DO_LEAVE) {
 			xi_zone_line(&g_zone, "zmrq");
 			log_line("leave the Mog House\n");
@@ -5261,12 +8890,84 @@ static int held_b(void)
 	return 1;
 }
 
+/* an effect played, the first few results logged */
+static void effect(int number)
+{
+	static int logged;
+	int why = audio_effect(number);
+
+	if (logged < 8) {
+		++logged;
+		log_line("sound %d: %s\n", number,
+			 !why		      ? "played" :
+			 why == AUDIO_OFF     ? "no DSP" :
+			 why == AUDIO_NO_FILE ? "not on the card" :
+						"not decoded");
+	}
+}
+
+/*
+ * Signs in again where the connection was lost. The zone's counts of
+ * what came (events, lines, actions...) go on from the last session's,
+ * so all that the viewer has seen of them still holds.
+ */
+static void reconnect(void)
+{
+	struct {
+		u32 changes, nactions, shop_opens, appraisals, bought;
+		u32 bag_changes, nchats, events, event_nums, event_answers;
+		u32 ntalks, moved;
+	} c = {
+		g_zone.changes,	      g_zone.nactions, g_zone.shop_opens,
+		g_zone.appraisals,    g_zone.bought,   g_zone.bag_changes,
+		g_zone.nchats,	      g_zone.events,   g_zone.event_nums,
+		g_zone.event_answers, g_zone.ntalks,   g_zone.moved,
+	};
+
+	escape();
+	if (g_net)
+		xi_zone_stop(&g_zone);
+	g_net = 0;
+	g_lost = 0;
+	log_line("signing in again\n");
+	if (!net_start())
+		return;
+	g_zone.changes = c.changes;
+	g_zone.nactions = c.nactions;
+	g_zone.shop_opens = c.shop_opens;
+	g_zone.appraisals = c.appraisals;
+	g_zone.bought = c.bought;
+	g_zone.bag_changes = c.bag_changes;
+	g_zone.nchats = c.nchats;
+	g_zone.events = c.events;
+	g_zone.event_nums = c.event_nums;
+	g_zone.event_answers = c.event_answers;
+	g_zone.ntalks = c.ntalks;
+	g_zone.moved = c.moved;
+	g_net = 1;
+	g_placed = 0;
+	g_logout_ms = 0;
+	g_leave = 0;
+}
+
 static void pad(u32 down)
 {
+	int paged = g_hp_page || g_main || g_menu || g_ev_page || g_shop ||
+		    g_bags || ev_state() == EV_ASK;
+
 	if (held_b()) {
 		escape();
 		return;
 	}
+	/* the menus' sounds, as the game's */
+	if (paged && down & (KEY_DUP | KEY_DDOWN))
+		effect(EFFECT_MOVE);
+	else if (paged && down & KEY_A)
+		effect(EFFECT_CONFIRM);
+	else if (paged && down & KEY_B)
+		effect(EFFECT_CANCEL);
+	else if (down & KEY_X)
+		effect(EFFECT_CONFIRM);
 	/* in a menu, the D-pad held goes on (hidSetRepeatParameters) */
 	if (g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags)
 		down |= hidKeysDownRepeat() &
@@ -5362,11 +9063,12 @@ static void ui_touch(int px, int py)
 	} else if (g_main == MAIN_TOP) {
 		cmd_touch(px, py);
 	} else if (g_main == MAIN_ITEMS || g_main == MAIN_WORN ||
-		   g_main == MAIN_PICK) {
+		   g_main == MAIN_PICK || g_main >= MAIN_QUESTS) {
 		k = page_row_at(px, py,
 				g_main == MAIN_ITEMS ? inventory(slots) :
 				g_main == MAIN_WORN  ? 16 :
-						       g_npick,
+				g_main == MAIN_PICK  ? g_npick :
+						       log_page_rows(),
 				g_main_top);
 		if (k >= 0 && k == g_main_at) {
 			main_pad(KEY_A);
@@ -5401,7 +9103,8 @@ static void ui_touch(int px, int py)
 			menu_pad(KEY_A);
 		} else if (k >= 0) {
 			g_menu_at = k;
-			if (g_menu_list)
+			if (g_menu_list &&
+			    !(g_menu_list == DO_MAGIC && g_magic_kind >= 0))
 				g_list_at[g_menu_list] = k;
 			show_menu();
 		}
@@ -5426,6 +9129,8 @@ static void keys(u32 down)
 			ui_touch(t.px, t.py);
 		else if (g_net && t.py >= 28 * 8 && !g_main)
 			set_tab(tab < TABS ? tab : TABS - 1);
+		else if (g_map && g_gmap)
+			; /* gmap_touch() below */
 		else if (debug && t.py < 40)
 			ask_zone();
 		else if (debug && t.px < 160)
@@ -5433,6 +9138,8 @@ static void keys(u32 down)
 		else if (debug)
 			g_far = g_far >= 240.0f ? 60.0f : g_far * 2.0f;
 	}
+	if (g_map && g_gmap && !ui_shown() && !g_touch_held)
+		gmap_touch();
 	/* the D-pad is the game's while we walk our character */
 	if (g_net && g_walking)
 		down &= ~(u32)(KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT);
@@ -5672,7 +9379,8 @@ static const u8 *spell_row(u16 id)
 /* the spell under the Magic list's cursor, or 0 */
 static u16 detail_spell(void)
 {
-	if (g_menu && g_menu_list == DO_MAGIC && g_menu_at < g_menu_n)
+	if (g_menu && g_menu_list == DO_MAGIC && g_magic_kind >= 0 &&
+	    g_menu_at < g_menu_n)
 		return g_menu_ids[g_menu_at];
 	return 0;
 }
@@ -5784,6 +9492,22 @@ static int item_window(u16 id, float y)
 	return 1;
 }
 
+/* the lost connection's box, over the top screen */
+static void lost_window(void)
+{
+	char text[256];
+	float y = UI_H / 2 - TALK_H / 2;
+
+	snprintf(text, sizeof(text), "%s\nA: sign in again   B: stay offline",
+		 g_lost_why);
+	wrap_talk(text, TALK_W - 20);
+	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
+	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
+	ui_print(14, y + 4, "Connection lost", UI_GOLD);
+	for (int k = 0; k < TALK_LINES && k < g_nwrapped; ++k)
+		ui_print(14, y + 20 + k * TALK_LINE_H, g_wrapped[k], UI_WHITE);
+}
+
 static void hud(void)
 {
 	const struct xi_stats *s = &g_zone.stats;
@@ -5873,6 +9597,7 @@ int main(void)
 	log_line("audio: %s\n", audio_open("sdmc:/3ds/xinet") ?
 					"on" :
 					"off (no sdmc:/3ds/dspfirm.cdc?)");
+	config_load();
 	/*
 	 * A crowd's every draw carries up to 84 uniform vectors of bones:
 	 * about 1.4 KB of commands each, past citro3d's default buffer.
@@ -5908,8 +9633,13 @@ int main(void)
 		load_names(&g_spell_names, "sdmc:/3ds/xinet/spells.bin");
 		load_names(&g_ability_names, "sdmc:/3ds/xinet/abilities.bin");
 		load_names(&g_key_item_names, "sdmc:/3ds/xinet/keyitems.bin");
+		load_names(&g_title_names, "sdmc:/3ds/xinet/titles.bin");
 		load_names(&g_zone_names, "sdmc:/3ds/xinet/zones.bin");
 		load_names(&g_item_descs, "sdmc:/3ds/xinet/descs.bin");
+		load_names(&g_messages, "sdmc:/3ds/xinet/messages.bin");
+		load_names(&g_words, "sdmc:/3ds/xinet/words.bin");
+		load_names(&g_statuses, "sdmc:/3ds/xinet/statuses.bin");
+		load_dust();
 		load_names(&g_spell_descs, "sdmc:/3ds/xinet/spelldescs.bin");
 		load_names(&g_ability_descs,
 			   "sdmc:/3ds/xinet/abilitydescs.bin");
@@ -5944,14 +9674,24 @@ int main(void)
 				break;
 			xi_zone_logout(&g_zone);
 			g_logout_ms = now;
+			say_long("Logging out. Move to cancel, START to quit.");
 			on_tab(TAB_MAIN);
 			printf("\x1b[18;0Hlogging out: START quits now\x1b[K\n");
 			on_tab(TAB_DEBUG);
 		}
 		if (g_leave || (g_logout_ms && now - g_logout_ms > LOGOUT_MS))
 			break;
+		/* the connection lost: A signs in again, B stays offline */
+		if (g_lost) {
+			if (down & KEY_A)
+				reconnect();
+			else if (down & KEY_B)
+				g_lost = 0;
+			down &= ~(KEY_A | KEY_B);
+		}
 		keys(down);
 		g_dt = dt > 0.1f ? 0.1f : dt;
+		play_due_sounds();
 		if (g_walking)
 			walk(g_dt);
 		else
@@ -5976,22 +9716,44 @@ int main(void)
 		u64 t2 = svcGetSystemTick();
 
 		render(target, &proj, &view, &cells, &batches, &tris);
-		if (g_net && g_chars_on)
+		if (g_net && g_chars_on && !ev_camera_held())
 			names(target, &view);
 		if (g_ui && g_net && g_tab_dirty && tab_page(g_tab) &&
 		    !g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
 		    !g_bags)
 			show_tab_page();
+		synth_tick();
+		/* Status's pages, as what they show comes */
+		if (g_ui && g_main == MAIN_STAT_ROWS &&
+		    g_zone.status_changes != g_status_shown) {
+			g_status_shown = g_zone.status_changes;
+			show_main();
+		}
+		/* the time, each second it shows */
+		if (g_ui && g_main == MAIN_INFO_TEXT &&
+		    !strcmp(g_info_title, "Current Time") &&
+		    osGetTime() / 1000 != g_time_shown) {
+			g_time_shown = osGetTime() / 1000;
+			time_text();
+			show_main();
+		}
 		/* the pages of what we hold and wear, as the server changes */
 		if (g_ui &&
 		    (g_main == MAIN_ITEMS || g_main == MAIN_WORN ||
-		     g_main == MAIN_PICK) &&
+		     g_main == MAIN_PICK || g_main == MAIN_SYNTH) &&
 		    g_zone.bag_changes != g_bags_shown) {
 			g_bags_shown = g_zone.bag_changes;
 			show_main();
 		}
 		if (g_ui && g_net && g_placed) {
 			hud();
+			ui_render_top(target);
+			g_comb = -1;
+		} else if (g_ui && g_lost) {
+			ui_screen(UI_TOP);
+			ui_clear();
+			lost_window();
+			ui_screen(UI_BOTTOM);
 			ui_render_top(target);
 			g_comb = -1;
 		}

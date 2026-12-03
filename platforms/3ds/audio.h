@@ -13,4 +13,28 @@ int audio_open(const char *dir);
  */
 void audio_music(int number);
 
+/*
+ * Plays sound effect number (dir/se/<number>.spw) once, beside the music
+ * and the other effects playing. 0 when it plays, else why not: the
+ * AUDIO_ values.
+ */
+int audio_effect(int number);
+
+enum {
+	AUDIO_OFF = 1, /* no DSP */
+	AUDIO_NO_FILE, /* not on the card */
+	AUDIO_UNREADABLE, /* not an effect this decodes */
+};
+
+/* the menus' effects, as the game's */
+enum {
+	EFFECT_MOVE = 1, /* the cursor to another item */
+	EFFECT_CONFIRM, /* an item picked */
+	EFFECT_CANCEL, /* back, or a window shut */
+	EFFECT_ERROR, /* what cannot be done */
+};
+
+/* The music's and the effects' loudness, from 0 (silent) to 1 (as made) */
+void audio_volume(float music, float effects);
+
 void audio_close(void);
