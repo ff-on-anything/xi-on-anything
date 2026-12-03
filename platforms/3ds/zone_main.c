@@ -4389,13 +4389,13 @@ static const char *name_in(const struct names *t, u16 id)
 }
 
 /*
- * What each piece of gear fits (tools/items3ds.py's equip.bin, "XE3E0001",
- * by number): the slots (bit n slot n), races (bit n race n, 0 any),
- * level and jobs (bit n job n)
+ * What each item is (tools/items3ds.py's equip.bin, by number): the
+ * slots it fits (bit n slot n, 0 for an item that is not gear), races
+ * (bit n race n, 0 any), level and jobs (bit n job n); in "XE3E0002"
+ * every item, with its flags (Rare, Ex) and a weapon's skill after them
  */
-#define GEAR_ROW 12
 static u8 *g_gear_bin;
-static u32 g_ngear;
+static u32 g_ngear, g_gear_row;
 
 static void load_gear(const char *path)
 {
@@ -4408,42 +4408,80 @@ static void load_gear(const char *path)
 	size = ftell(f);
 	rewind(f);
 	g_gear_bin = size >= 12 ? malloc(size) : NULL;
-	if (g_gear_bin && (fread(g_gear_bin, 1, size, f) != (size_t)size ||
-			   memcmp(g_gear_bin, "XE3E0001", 8))) {
+	if (g_gear_bin && fread(g_gear_bin, 1, size, f) == (size_t)size)
+		g_gear_row = !memcmp(g_gear_bin, "XE3E0002", 8) ? 16 :
+			     !memcmp(g_gear_bin, "XE3E0001", 8) ? 12 :
+								  0;
+	if (g_gear_bin && !g_gear_row) {
 		free(g_gear_bin);
 		g_gear_bin = NULL;
 	}
 	fclose(f);
 	if (g_gear_bin)
 		memcpy(&g_ngear, g_gear_bin + 8, 4);
-	if (g_gear_bin && 12 + (long)g_ngear * GEAR_ROW > size)
+	if (g_gear_bin && 12 + (long)g_ngear * g_gear_row > size)
 		g_ngear = 0;
 }
 
-/* the slots an item fits, 0 for one that is not gear */
-static u16 gear_slots(u16 id, u16 *races, u16 *level, u32 *jobs)
+static const u8 *gear_row(u16 id)
 {
 	u32 lo = 0, hi = g_ngear;
 
 	while (g_gear_bin && lo < hi) {
 		u32 mid = (lo + hi) / 2;
-		const u8 *r = g_gear_bin + 12 + GEAR_ROW * mid;
-		u16 number, slots;
+		const u8 *r = g_gear_bin + 12 + g_gear_row * mid;
+		u16 number;
 
 		memcpy(&number, r, 2);
-		if (number == id) {
-			memcpy(&slots, r + 2, 2);
-			memcpy(races, r + 4, 2);
-			memcpy(level, r + 6, 2);
-			memcpy(jobs, r + 8, 4);
-			return slots;
-		}
+		if (number == id)
+			return r;
 		if (number < id)
 			lo = mid + 1;
 		else
 			hi = mid;
 	}
-	return 0;
+	return NULL;
+}
+
+/* the slots an item fits, 0 for one that is not gear */
+static u16 gear_slots(u16 id, u16 *races, u16 *level, u32 *jobs)
+{
+	const u8 *r = gear_row(id);
+	u16 slots;
+
+	if (!r)
+		return 0;
+	memcpy(&slots, r + 2, 2);
+	memcpy(races, r + 4, 2);
+	memcpy(level, r + 6, 2);
+	memcpy(jobs, r + 8, 4);
+	return slots;
+}
+
+/* an item's flags (0x8000 Rare, 0x4000 Ex) and a weapon's skill; 0 none */
+static u16 item_flags(u16 id, u8 *skill)
+{
+	const u8 *r = g_gear_row == 16 ? gear_row(id) : NULL;
+	u16 flags = 0;
+
+	*skill = 0;
+	if (r) {
+		memcpy(&flags, r + 12, 2);
+		*skill = r[14];
+	}
+	return flags;
+}
+
+/*
+ * whether the item fits the equipment slot: the game lists what fits,
+ * whatever our job, level or race, and the server refuses the rest
+ */
+static int fits_slot(u16 id, int slot)
+{
+	u16 races, level;
+	u32 jobs;
+
+	return gear_slots(id, &races, &level, &jobs) >> slot & 1;
 }
 
 /* whether we can wear the item in the equipment slot, as we are */
@@ -5648,6 +5686,21 @@ static void melee_spark(const struct xi_action *a)
 	}
 }
 
+static u64 g_cast_from;
+static u32 g_cast_ms;
+
+/* our spell begun (its number the value), or stopped */
+static void cast_begun(const struct xi_action *a)
+{
+	const u8 *r = spell_row((u16)a->value);
+
+	g_cast_from = 0;
+	if ((a->message == 3 || a->message == 327) && r && r[4]) {
+		g_cast_from = osGetTime();
+		g_cast_ms = r[4] * 250u;
+	}
+}
+
 static void battle(void)
 {
 	static int was_dead;
@@ -5697,6 +5750,10 @@ static void battle(void)
 		else if (a->category == 8)
 			played = casting(a->actor,
 					 a->message == 3 || a->message == 327);
+		if (a->category == 8 && a->actor == me)
+			cast_begun(a);
+		else if (a->category == 4 && a->actor == me)
+			g_cast_from = 0;
 		else if (a->category == 4 && casting(a->actor, 0) >= 0)
 			played = gear_play(a->actor, GEAR_CAST_END);
 		/*
@@ -6126,8 +6183,13 @@ static int g_ls = 1;
 static int g_kb_full;
 static int tab_page(int tab);
 
+/* a tell's player, set by the target menu's Chat till it is sent */
+static char g_tell_to[16];
+
 static int say_kind(void)
 {
+	if (g_tell_to[0])
+		return 3;
 	return g_tab == TAB_PARTY ? 4 :
 	       g_tab == TAB_LS	  ? (g_ls == 2 ? 27 : 5) :
 				    0;
@@ -6135,7 +6197,8 @@ static int say_kind(void)
 
 static const char *say_name(int kind)
 {
-	return kind == 4  ? "party" :
+	return kind == 3  ? g_tell_to :
+	       kind == 4  ? "party" :
 	       kind == 5  ? "linkshell" :
 	       kind == 27 ? "linkshell 2" :
 			    "say";
@@ -6145,6 +6208,14 @@ static void say_to(int kind, const char *text)
 {
 	char line[160];
 
+	/* a tell as the game shows ours: ">>Name : text" */
+	if (kind == 3) {
+		xi_zone_tell(&g_zone, g_tell_to, text);
+		snprintf(line, sizeof(line), ">>%s : %s", g_tell_to, text);
+		chat_line(3, line);
+		g_tell_to[0] = 0;
+		return;
+	}
 	xi_zone_say(&g_zone, kind, text);
 	/* the server does not send our own lines back */
 	snprintf(line, sizeof(line), "%s%s: %s",
@@ -6154,6 +6225,16 @@ static void say_to(int kind, const char *text)
 			      "",
 		 name_of(g_login.character), text);
 	chat_line((u8)kind, line);
+}
+
+static void say_line(void);
+
+/* the target menu's Chat: a tell to the player, on our keyboard */
+static void tell(int i)
+{
+	snprintf(g_tell_to, sizeof(g_tell_to), "%s",
+		 name_of(g_zone.entity[i].id));
+	say_line();
 }
 
 static void say_line(void)
@@ -6226,13 +6307,15 @@ enum {
 	CMD_REGION_INFO,
 	CMD_TIME,
 	CMD_SYNTHESIS,
+	CMD_TRADE,
 	CMD_CONFIG,
 	CMDS
 };
 static const char *const g_cmd_name[CMDS] = {
-	"Status",    "Equipment",   "Items",	    "Magic",	 "Abilities",
-	"Party",     "Linkshell",   "Map",	    "Quests",	 "Missions",
-	"Key Items", "Region Info", "Current Time", "Synthesis", "Config",
+	"Status",	"Equipment", "Items",	  "Magic",
+	"Abilities",	"Party",     "Linkshell", "Map",
+	"Quests",	"Missions",  "Key Items", "Region Info",
+	"Current Time", "Synthesis", "Trade",	  "Config",
 };
 #define CMD_COLS 2
 #define CMD_ROWS ((CMDS + CMD_COLS - 1) / CMD_COLS)
@@ -6244,6 +6327,7 @@ static const char *const g_cmd_name[CMDS] = {
 #define CMD_STEP_Y 23
 static int g_cmd;
 static void open_list(int magic);
+static void main_trade(void);
 
 static void page_enter(int page)
 {
@@ -6536,7 +6620,7 @@ static void list_picks(void)
 			u8 bag = g_gear_bags[b];
 
 			if (!g_zone.bag[bag][i].id ||
-			    !we_can_wear(g_zone.bag[bag][i].id, g_pick_slot))
+			    !fits_slot(g_zone.bag[bag][i].id, g_pick_slot))
 				continue;
 			g_pick[g_npick].bag = bag;
 			g_pick[g_npick++].slot = (u8)i;
@@ -7961,6 +8045,9 @@ static void cmd_open(void)
 		page_leave();
 		time_text();
 		page_enter(MAIN_INFO_TEXT);
+	} else if (g_cmd == CMD_TRADE) {
+		shut_main();
+		main_trade();
 	} else {
 		shut_main();
 		set_tab(g_cmd == CMD_PARTY     ? TAB_PARTY :
@@ -8097,7 +8184,10 @@ enum {
 	DO_TRADE,
 	DO_LEAVE,
 	DO_CHECK,
-	DO_BAGS
+	DO_BAGS,
+	DO_TRUST,
+	DO_CHAT,
+	DOS
 };
 #define MENU_ROWS 6
 static int g_menu_list; /* 0 for the first page, else DO_MAGIC... */
@@ -8106,9 +8196,14 @@ static int g_magic_kind = -1;
 static int g_menu_at, g_menu_top, g_menu_n;
 static u16 g_menu_ids[1024];
 /* where each list's cursor was */
-static int g_list_at[DO_BAGS + 1], g_list_top[DO_BAGS + 1];
+static int g_list_at[DOS], g_list_top[DOS];
 
 static int known(int what, u16 *ids);
+static void talk_to(int i);
+static void trade_ask(int i);
+static void tell(int i);
+static int other_player(int i);
+static int npc(int i);
 
 /*
  * What is offered in a trade: inventory slots and how many of each, kept
@@ -8132,6 +8227,27 @@ static void list_enter(int what)
 		  &g_menu_top);
 }
 
+/* a player not us and not of our party: one to tell, trade and check */
+static int other_player(int i)
+{
+	return i >= 0 && i != g_zone.self_index && g_zone.entity[i].is_player &&
+	       !in_party(i);
+}
+
+/* an NPC or an object: A talks to it or opens it at once */
+static int npc(int i)
+{
+	return i >= 0 && i != g_zone.self_index && !monster(i) &&
+	       !g_zone.entity[i].is_player && !in_party(i);
+}
+
+/* Trust is offered with any nation's Trust permit (key items) */
+static int trust_permit(void)
+{
+	return have_key_item(2497) || have_key_item(2499) ||
+	       have_key_item(2501);
+}
+
 static int menu_top(u8 *what)
 {
 	int n = 0;
@@ -8144,26 +8260,25 @@ static int menu_top(u8 *what)
 	if (g_zone.in_mog_house)
 		what[n++] = DO_LEAVE;
 	/*
-	 * only what the target can take: a monster is fought and checked,
-	 * an NPC talked and traded to, another player checked; us or no
-	 * one, our bags
+	 * as the game's: a monster is fought, another player told and
+	 * traded with, both checked; a party member (a trust too) and we
+	 * have Magic, Abilities and Items. An NPC has no menu: A talks.
 	 */
-	if (monster(g_target)) {
+	if (monster(g_target))
 		what[n++] = g_engaged ? DO_DISENGAGE : DO_ATTACK;
-		what[n++] = DO_CHECK;
-	} else if (g_target >= 0 && g_target != g_zone.self_index &&
-		   g_zone.entity[g_target].is_player) {
-		what[n++] = DO_CHECK;
-	} else if (g_target >= 0 && g_target != g_zone.self_index) {
-		what[n++] = DO_TALK;
-		what[n++] = DO_TRADE;
-	}
+	else if (other_player(g_target))
+		what[n++] = DO_CHAT;
 	what[n++] = DO_MAGIC;
 	what[n++] = DO_ABILITY;
 	if (g_engaged)
 		what[n++] = DO_SKILL;
-	else if (g_target < 0 || g_target == g_zone.self_index)
-		what[n++] = DO_BAGS;
+	if (trust_permit())
+		what[n++] = DO_TRUST;
+	what[n++] = DO_BAGS;
+	if (other_player(g_target))
+		what[n++] = DO_TRADE;
+	if (monster(g_target) || other_player(g_target))
+		what[n++] = DO_CHECK;
 	return n;
 }
 
@@ -8180,7 +8295,9 @@ static const char *do_name(int what)
 		"Trade",
 		"Leave Mog House",
 		"Check",
-		"Bags",
+		"Items",
+		"Trust",
+		"Chat",
 	};
 
 	return name[what];
@@ -8323,7 +8440,7 @@ static const char *known_name(int what, u16 id)
 
 static void menu_row(int k, struct row *r)
 {
-	u8 top[8];
+	u8 top[DOS];
 
 	if (g_menu_list) {
 		snprintf(r->left, sizeof(r->left), "%s",
@@ -8388,7 +8505,7 @@ static void page_menu(int n)
 
 static void show_menu(void)
 {
-	u8 top[8];
+	u8 top[DOS];
 	int n = menu_top(top);
 
 	if (g_ui) {
@@ -8439,7 +8556,7 @@ static int same_command(int a, int b)
 
 static void open_menu(void)
 {
-	u8 top[8];
+	u8 top[DOS];
 	int n = menu_top(top);
 
 	g_menu = 1;
@@ -8453,7 +8570,9 @@ static void open_menu(void)
 /* the spell, ability or skill chosen, on the target, or on us */
 static void menu_use(int on_us)
 {
-	int us = on_us || g_target < 0;
+	int us = on_us || g_target < 0 ||
+		 (g_menu_list == DO_MAGIC &&
+		  magic_kind(g_menu_ids[g_menu_at]) == MAGIC_TRUST);
 	u32 who = us ? g_login.character : g_zone.entity[g_target].id;
 	u16 index = us ? g_zone.self_index : (u16)g_target;
 	int action = g_menu_list == DO_MAGIC   ? XI_MAGIC :
@@ -8818,7 +8937,7 @@ static void bags_pad(u32 down)
 
 static void menu_pad(u32 down)
 {
-	u8 top[8];
+	u8 top[DOS];
 	int n = g_menu_list ? g_menu_n : menu_top(top);
 
 	/* as main_pad: made again only for a button */
@@ -8872,17 +8991,54 @@ static void menu_pad(u32 down)
 			log_line("leave the Mog House\n");
 			g_menu = 0;
 		} else if (what == DO_TALK) {
-			log_line("talk to %u: %s\n", g_target,
-				 name_of(g_zone.entity[g_target].id));
-			xi_zone_act(&g_zone, g_zone.entity[g_target].id,
-				    (u16)g_target, XI_TALK);
+			talk_to(g_target);
 			g_menu = 0;
+		} else if (what == DO_TRUST) {
+			list_enter(DO_MAGIC);
+			magic_kind_enter(MAGIC_TRUST);
+		} else if (what == DO_CHAT) {
+			g_menu = 0;
+			tell(g_target);
+		} else if (what == DO_TRADE && other_player(g_target)) {
+			g_menu = 0;
+			trade_ask(g_target);
 		} else {
 			list_enter(what);
 		}
 	}
 	show_menu();
 	show_health();
+}
+
+static void talk_to(int i)
+{
+	log_line("talk to %u: %s\n", i, name_of(g_zone.entity[i].id));
+	xi_zone_act(&g_zone, g_zone.entity[i].id, (u16)i, XI_TALK);
+}
+
+/* a player asked to trade, as the game says it */
+static void trade_ask(int i)
+{
+	char line[64];
+
+	xi_zone_trade_ask(&g_zone, g_zone.entity[i].id, (u16)i);
+	snprintf(line, sizeof(line), "You offer to trade with %s.",
+		 name_of(g_zone.entity[i].id));
+	say_long(line);
+}
+
+/* the main menu's Trade: an NPC's trade window, a player asked, or no one */
+static void main_trade(void)
+{
+	if (npc(g_target)) {
+		g_menu = 1;
+		list_enter(DO_TRADE);
+		show_menu();
+	} else if (other_player(g_target)) {
+		trade_ask(g_target);
+	} else {
+		say_long("Select target to trade with.");
+	}
 }
 
 /* the command menu at once at the spells or the job abilities we know */
@@ -9126,8 +9282,8 @@ static void typed_line(float x, float y, float w)
 	char line[160];
 	const char *from = line;
 
-	snprintf(line, sizeof(line), "%s: %s_", say_name(say_kind()),
-		 kb_text());
+	snprintf(line, sizeof(line), say_kind() == 3 ? ">>%s : %s_" : "%s: %s_",
+		 say_name(say_kind()), kb_text());
 	while (*from && ui_print_width(from) > w)
 		++from;
 	ui_print(x, y, from, chat_colour((u8)say_kind()));
@@ -9377,6 +9533,7 @@ static void pad(u32 down)
 	}
 	if (kb_is_open() && down & KEY_B) {
 		kb_close();
+		g_tell_to[0] = 0;
 		g_tab_dirty = 1;
 		return;
 	}
@@ -9439,7 +9596,9 @@ static void pad(u32 down)
 
 		if (!had)
 			step_target(1);
-		if (had || g_target < 0)
+		if (had && npc(g_target))
+			talk_to(g_target);
+		else if (had || g_target < 0)
 			open_menu();
 	}
 	if (down & KEY_B && !g_engaged)
@@ -9491,7 +9650,7 @@ static void tab_touch(int px)
 
 static void ui_touch(int px, int py)
 {
-	u8 top[8], slots[XI_BAG_SLOTS];
+	u8 top[DOS], slots[XI_BAG_SLOTS];
 	int k;
 
 	if (!g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
@@ -9952,6 +10111,72 @@ static int ability_window(int key, float y)
 	return 1;
 }
 
+/*
+ * A piece of gear's kind and races as the game's details give them:
+ * "(Club) All Races", a weapon by its skill, armour by its slot
+ */
+static const char *kind_line(u16 id)
+{
+	static const char *const skill[] = {
+		"",	     "Hand-to-Hand", "Dagger",
+		"Sword",     "Great Sword",  "Axe",
+		"Great Axe", "Scythe",	     "Polearm",
+		"Katana",    "Great Katana", "Club",
+		"Staff",
+	};
+	static const char *const slot[16] = {
+		"Main",	   "Sub",  "Ranged", "Ammo", "Head",  "Body",
+		"Hands",   "Legs", "Feet",   "Neck", "Waist", "Earring",
+		"Earring", "Ring", "Ring",   "Back",
+	};
+	static const char *const race[9] = {
+		"",	  "Hume M", "Hume F", "Elvaan M", "Elvaan F",
+		"Taru M", "Taru F", "Mithra", "Galka",
+	};
+	static char line[96];
+	u16 races, level;
+	u32 jobs;
+	u8 sk;
+	u16 slots = gear_slots(id, &races, &level, &jobs);
+	int at, k = 0;
+
+	line[0] = 0;
+	if (!slots)
+		return line;
+	item_flags(id, &sk);
+	while (k < 15 && !(slots >> k & 1))
+		++k;
+	at = snprintf(line, sizeof(line), "(%s) ",
+		      sk && sk < ARRAY_SIZE(skill) ? skill[sk] :
+		      sk == 25			   ? "Archery" :
+		      sk == 26			   ? "Marksmanship" :
+		      sk == 27			   ? "Throwing" :
+						     slot[k]);
+	if (!races || (races & 0x1FE) == 0x1FE) {
+		snprintf(line + at, sizeof(line) - at, "All Races");
+		return line;
+	}
+	for (int r = 1; r <= 8 && at < (int)sizeof(line) - 12; ++r)
+		if (races >> r & 1)
+			at += snprintf(line + at, sizeof(line) - at, "%s ",
+				       race[r]);
+	return line;
+}
+
+/* Rare and Ex, ending at x, as the game marks them */
+static void badges(u16 id, float x, float y)
+{
+	u8 sk;
+	u16 flags = item_flags(id, &sk);
+
+	if (flags & 0x4000)
+		x -= ui_print_small(x - ui_small_width("Ex"), y, "Ex",
+				    UI_GOLD) +
+		     6;
+	if (flags & 0x8000)
+		ui_print_small(x - ui_small_width("Rare"), y, "Rare", UI_GOLD);
+}
+
 static int item_window(u16 id, float y)
 {
 	char text[512], jobs[160] = "";
@@ -9976,12 +10201,14 @@ static int item_window(u16 id, float y)
 		if (all)
 			snprintf(jobs + at, sizeof(jobs) - at, "All Jobs");
 	}
-	snprintf(text, sizeof(text), "%s%s%s", jobs, jobs[0] ? "\n" : "",
+	snprintf(text, sizeof(text), "%s%s%s%s%s", kind_line(id),
+		 kind_line(id)[0] ? "\n" : "", jobs, jobs[0] ? "\n" : "",
 		 strcmp(desc, "?") ? desc : "");
 	wrap_talk(text, TALK_W - 20);
 	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
 	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
 	ui_print(14, y + 4, item_name(id), UI_GOLD);
+	badges(id, 4 + TALK_W - 10, y + 5);
 	for (int k = 0; k < TALK_LINES && k < g_nwrapped; ++k)
 		ui_print(14, y + 20 + k * TALK_LINE_H, g_wrapped[k], UI_WHITE);
 	return 1;
@@ -10110,6 +10337,92 @@ static void compass(void)
 	ui_print_small(17, y, line, UI_WHITE);
 }
 
+/*
+ * Our status effects' icons along the top of the left, in the order the
+ * server lists them, as the game's, with no timers (it has none):
+ * tools/status3ds.py's status_icons.bin, one grid of every effect's.
+ * Where they end, for the casting bar under them.
+ */
+#define EFFECT_ICON 14.0f
+#define EFFECTS_A_ROW 20
+static C3D_Tex g_effect_tex;
+static u32 g_effect_icon, g_effect_grid, g_neffect_icons;
+
+static void load_effect_icons(const char *path)
+{
+	size_t size = 0;
+	u8 *f = read_all(path, &size, 0);
+	u32 h[7];
+
+	if (!f || size < 36 || memcmp(f, "XS3C0001", 8))
+		goto done;
+	memcpy(h, f + 8, sizeof(h));
+	if (36 + (size_t)h[6] > size ||
+	    !C3D_TexInit(&g_effect_tex, h[4], h[5],
+			 h[3] ? GPU_RGBA4 : GPU_RGB565))
+		goto done;
+	memcpy(g_effect_tex.data, f + 36,
+	       h[6] < g_effect_tex.size ? h[6] : g_effect_tex.size);
+	C3D_TexFlush(&g_effect_tex);
+	C3D_TexSetFilter(&g_effect_tex, GPU_LINEAR, GPU_LINEAR);
+	ui_texture("effects", &g_effect_tex, h[4], h[5]);
+	g_neffect_icons = h[0];
+	g_effect_icon = h[1];
+	g_effect_grid = h[2];
+done:
+	free(f);
+}
+
+static float effect_icons(void)
+{
+	float y = 4;
+	int n = 0;
+
+	for (int i = 0; g_effect_grid && i < XI_EFFECTS; ++i) {
+		u16 e = g_zone.effects[i];
+		float u, v, x;
+
+		/* 0x0FF none; 0, KO, is shown as being dead instead */
+		if (e == 0x0FF || !e || e >= g_neffect_icons)
+			continue;
+		u = (float)(e % g_effect_grid * g_effect_icon);
+		v = (float)(e / g_effect_grid * g_effect_icon);
+		x = 4 + n % EFFECTS_A_ROW * (EFFECT_ICON + 1);
+		y = 4 + n / EFFECTS_A_ROW * (EFFECT_ICON + 1);
+		ui_image(x, y, x + EFFECT_ICON, y + EFFECT_ICON, "effects", u,
+			 v, u + g_effect_icon, v + g_effect_icon);
+		++n;
+	}
+	return n ? y + EFFECT_ICON + 4 : 4;
+}
+
+/*
+ * The game's "Casting Time": a window at the top of the left whose bar
+ * fills over the spell's own casting time (spellinfo.bin), from our
+ * start (0x028 category 8) till it is cast or stopped (cast_begun())
+ */
+
+static void cast_bar(float y)
+{
+	u32 gone = (u32)(osGetTime() - g_cast_from);
+	int pct;
+	char v[8];
+
+	if (!g_cast_from || !g_cast_ms)
+		return;
+	if (gone > g_cast_ms + 500) {
+		g_cast_from = 0;
+		return;
+	}
+	pct = gone >= g_cast_ms ? 100 : (int)(gone * 100 / g_cast_ms);
+	ui_fill(6, y + 2, 4 + 120 - 2, y + 30 - 2, HUD_SHADE);
+	ui_frame(4, y, 120, 30, 1.0f, 0);
+	ui_print_small(10, y + 3, "Casting Time", UI_WHITE);
+	snprintf(v, sizeof(v), "%d%%", pct);
+	ui_print_small(4 + 120 - 6 - ui_small_width(v), y + 3, v, UI_WHITE);
+	gauge(10, y + 19, 120 - 12, 4, pct, 100, 0xE8C060FFu);
+}
+
 static void hud(void)
 {
 	const struct xi_stats *s = &g_zone.stats;
@@ -10134,6 +10447,7 @@ static void hud(void)
 		return;
 	}
 	compass();
+	cast_bar(effect_icons());
 	hud_window(x, y, HUD_H, 0);
 	snprintf(name, sizeof(name), "%s", me ? me->name : "");
 	fit_small(name, sizeof(name), 54);
@@ -10245,6 +10559,7 @@ int main(void)
 		g_spell_info = read_all("sdmc:/3ds/xinet/spellinfo.bin",
 					&g_spell_info_size, 0);
 		load_gear("sdmc:/3ds/xinet/equip.bin");
+		load_effect_icons("sdmc:/3ds/xinet/status_icons.bin");
 		g_ui = ui_open("sdmc:/3ds/xinet/ui.pak", g_u_proj, g_u_view,
 			       g_u_uv);
 		log_line("ui %s\n", g_ui ? "open" : "not open");

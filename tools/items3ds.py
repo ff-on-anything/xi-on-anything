@@ -27,11 +27,14 @@ bits at +0x0E), the slots it fits (16 bits at +0x10, bit n the slot
 neck, waist, two ears, two rings, back), the races (16 bits at +0x12,
 bit n race n, 0 for any) and the jobs (32 bits at +0x14, bit n job n).
 Checked against LandSandBoat's item_equipment table: 15,359 of its
-15,528 items agree, and its jobs are these shifted down a bit.
+15,528 items agree, and its jobs are these shifted down a bit. Every
+item has its flags at +0x04 (0x8000 Rare, 0x4000 Ex), and a weapon its
+skill at +0x22 (3,813 of LandSandBoat's 3,899 weapons agree).
 
-  <out>/equip.bin   "XE3E0001", the items, then each item that fits a
-                    slot, by number: its number, slots, races and level
-                    (16 bits each) and jobs (32 bits)
+  <out>/equip.bin   "XE3E0002", the items, then each item by number:
+                    its number, slots (0 for an item that is not gear),
+                    races and level (16 bits each), jobs (32 bits),
+                    flags (16 bits), skill (8 bits) and a byte of nothing
 
 Made from your own game files. Keep them on your own console.
 """
@@ -108,12 +111,13 @@ def name_of(item):
 
 
 GEAR = 0x0E  # level, slots, races, then jobs
+FLAGS, SKILL = 0x04, 0x22
 MOST_LEVEL = 150  # past it, the words are not gear's
 
 
 def items(files):
-    """Each item's name, description and, for gear, (slots, races,
-    level, jobs)."""
+    """Each item's name, description and (slots, races, level, jobs,
+    flags, skill), the first four 0 for an item that is not gear."""
     found, gear, descs = {}, {}, {}
     for number in FILES:
         path = files.path(number)
@@ -134,8 +138,11 @@ def items(files):
                 descs[key] = readable(texts[DESCRIPTION])
             level, slots, races = struct.unpack_from('<3H', item, GEAR)
             jobs = struct.unpack_from('<I', item, GEAR + 6)[0]
-            if slots and level <= MOST_LEVEL:
-                gear[key] = (slots, races, level, jobs)
+            flags = struct.unpack_from('<H', item, FLAGS)[0]
+            if not slots or level > MOST_LEVEL:
+                slots, races, level, jobs = 0, 0, 0, 0
+            gear[key] = (slots, races, level, jobs, flags,
+                         item[SKILL] if slots & 3 else 0)
     return found, gear, descs
 
 
@@ -159,10 +166,11 @@ def main():
     write_names(os.path.join(args.out, 'items.bin'), found)
     write_names(os.path.join(args.out, 'descs.bin'), descs)
     with open(os.path.join(args.out, 'equip.bin'), 'wb') as f:
-        f.write(b'XE3E0001' + struct.pack('<I', len(gear)))
+        f.write(b'XE3E0002' + struct.pack('<I', len(gear)))
         for number in sorted(gear):
-            f.write(struct.pack('<4HI', number, *gear[number]))
-    print(f'{len(found)} item names, {len(gear)} pieces of gear in '
+            f.write(struct.pack('<4HIHBx', number, *gear[number]))
+    print(f'{len(found)} item names, '
+          f'{sum(1 for g in gear.values() if g[0])} pieces of gear in '
           f'{args.out}')
 
 

@@ -535,6 +535,15 @@ static void read_own_status(struct xi_zone *z, const uint8_t *m, size_t n)
 		return;
 	z->hpp = m[42];
 	z->status = m[48];
+	/*
+	 * the effects: a byte each in the 32 before our id, each's top two
+	 * bits two bits apiece in the 8 bytes at +0x4C
+	 */
+	for (int i = 0; n >= 0x54 && i < XI_EFFECTS; ++i)
+		z->effects[i] =
+			(uint16_t)(m[4 + i] |
+				   ((m[0x4C + i / 4] >> (2 * (i % 4)) & 3)
+				    << 8));
 	if (z->self_index < XI_ENTITIES) {
 		z->entity[z->self_index].status = m[48];
 		z->entity[z->self_index].hpp = m[42];
@@ -1028,6 +1037,35 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 		}
 	}
 	return 1;
+}
+
+void xi_zone_tell(struct xi_zone *z, const char *to, const char *text)
+{
+	uint8_t m[136];
+	size_t n = strlen(text), size;
+
+	(void)z;
+	if (n > sizeof(m) - 24)
+		n = sizeof(m) - 24;
+	/* the name (15 bytes) at +5, the text and its zero at +20 */
+	size = (20 + n + 1 + 3) & ~(size_t)3;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0B6, size, 0);
+	memcpy(m + 5, to, strnlen(to, 15));
+	memcpy(m + 20, text, n);
+	queue(m, size);
+}
+
+void xi_zone_trade_ask(struct xi_zone *z, uint32_t id, uint16_t index)
+{
+	uint8_t m[12];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x032, sizeof(m), 0);
+	wr32(m + 4, id);
+	wr16(m + 8, index);
+	queue(m, sizeof(m));
 }
 
 void xi_zone_say(struct xi_zone *z, int kind, const char *text)
