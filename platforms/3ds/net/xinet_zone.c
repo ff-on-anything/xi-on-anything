@@ -298,11 +298,15 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 	if (e->id != rd32(m + 4)) {
 		e->kind = XI_NONE;
 		e->name[0] = 0;
+		e->claim = 0;
 	}
 	e->id = rd32(m + 4);
 	e->is_player = 0;
 	e->seen = 1;
 	read_head(e, m);
+	/* SendFlg's ClaimID, or General, which it comes with too */
+	if (flags & 0x06)
+		e->claim = rd32(m + 44);
 	/*
 	 * the name after the model, or after the Look of one dressed; a
 	 * trust's first 0x00E (flags 0x57, 1 at +24) has it there unasked

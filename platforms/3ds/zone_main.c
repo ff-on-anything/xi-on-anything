@@ -3152,13 +3152,23 @@ static void draw_doors(const C3D_Mtx *view, int pass, u32 *tris)
 	}
 }
 
+/*
+ * How many times faster than the game's Vana'diel's time runs here
+ * (xizone.cfg's time_speed, 1 but to test the sky by)
+ */
+static int g_time_speed = 1;
+
+/* Earth seconds from Vana'diel's epoch, as the server last told them */
+static double vana_now(void)
+{
+	return g_zone.vana_seconds +
+	       (double)(xi_ms() - g_zone.vana_ms) / 1000.0 * g_time_speed;
+}
+
 /* Vana'diel's hour, 0 to 24: an hour is 144 Earth seconds from its epoch */
 static float vana_hour(void)
 {
-	double s = g_zone.vana_seconds +
-		   (double)(xi_ms() - g_zone.vana_ms) / 1000.0;
-
-	return (float)fmod(s / 144.0, 24.0);
+	return (float)fmod(vana_now() / 144.0, 24.0);
 }
 
 static u8 mix(unsigned int a, unsigned int b, int shift, float k)
@@ -3410,7 +3420,8 @@ static void sky_sprite(const float at[3], float size, C3D_Tex *tex, float u0,
 	C3D_Mtx place;
 	u32 tris = 0;
 
-	if (p.z > -0.5f)
+	/* the view looks down +z (Mtx_LookAt's left-handed) */
+	if (p.z < 0.5f)
 		return;
 	Mtx_Identity(&place);
 	Mtx_Translate(&place, p.x, p.y, p.z, true);
@@ -3432,13 +3443,84 @@ static void sky_sprite(const float at[3], float size, C3D_Tex *tex, float u0,
  * sets at 18:00; the moon is across the sky from it, its phase by the
  * Vana'diel day (an 84-day cycle of 12 phases, the first new).
  */
+/*
+ * The hour's light (sky_lighting()): the world's tint and the characters' in
+ * the combiner's second stage, and the fog, the GPU's own, as the zone's
+ * file gives it. The fog also thickens to whole from FOG_EDGE of the draw
+ * distance to its end, where the world stops being drawn.
+ */
+#define FOG_EDGE 0.8f
+#define NO_TINT 0xFFFFFFu
+static struct sky_light g_light;
+static int g_lit; /* g_light is this frame's */
+static C3D_FogLut g_fog_lut;
+static float g_fog_made[3] = { -1.0f, -1.0f, -1.0f }; /* start, end, far */
+
+/* 0xRRGGBB as the GPU's constants take it, 0xAABBGGRR */
+static u32 abgr_of(u32 rgb)
+{
+	return 0xFF000000u | (rgb & 0xFF) << 16 | (rgb & 0xFF00) |
+	       (rgb >> 16 & 0xFF);
+}
+
+/* what is drawn next, times rgb (NO_TINT: as it is) */
+static void tint(u32 rgb)
+{
+	C3D_TexEnv *e = C3D_GetTexEnv(1);
+
+	C3D_TexEnvInit(e);
+	if (!g_lit || rgb == NO_TINT)
+		return;
+	C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, 0);
+	C3D_TexEnvFunc(e, C3D_RGB, GPU_MODULATE);
+	/* 0xFF is twice the light: the game lights above the textures' own */
+	C3D_TexEnvScale(e, C3D_RGB, GPU_TEVSCALE_2);
+	C3D_TexEnvColor(e, abgr_of(rgb));
+}
+
+static void fog(int on)
+{
+	float start = g_light.fog_start, end = g_light.fog_end;
+
+	if (!on || !g_lit) {
+		C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+		return;
+	}
+	if (fabsf(start - g_fog_made[0]) > 0.5f ||
+	    fabsf(end - g_fog_made[1]) > 0.5f || g_far != g_fog_made[2]) {
+		float data[256];
+
+		/* as citro3d's FogLut_Exp, by distance: 1 clear, 0 fog */
+		for (int i = 0; i <= 128; ++i) {
+			float x = FogLut_CalcZ(i / 128.0f, 0.5f, g_far);
+			float game = end > start ? (end - x) / (end - start) :
+						   1.0f;
+			float edge = (g_far - x) / (g_far * (1.0f - FOG_EDGE));
+			float v = fminf(1.0f, fmaxf(0.0f, fminf(game, edge)));
+
+			if (i < 128)
+				data[i] = v;
+			if (i > 0)
+				data[i + 127] = v - data[i - 1];
+		}
+		FogLut_FromArray(&g_fog_lut, data);
+		g_fog_made[0] = start;
+		g_fog_made[1] = end;
+		g_fog_made[2] = g_far;
+	}
+	C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+	C3D_FogColor(abgr_of(g_light.fog));
+	C3D_FogLutBind(&g_fog_lut);
+}
+
+#define CLOUD_SPEED 3.0
+
 static void sky_extras(const C3D_Mtx *view)
 {
-	float hour = vana_hour(), d = g_far * 0.8f;
+	float hour = vana_hour(), d = g_far * 0.7f;
+	double seconds;
 	float sun = (hour - 6.0f) / 12.0f * 3.14159265f;
-	double day = (g_zone.vana_seconds +
-		      (double)(xi_ms() - g_zone.vana_ms) / 1000.0) /
-		     VANA_DAY_SECONDS;
+	double day = vana_now() / VANA_DAY_SECONDS;
 	int phase =
 		(int)fmod(day + 26.0, MOON_CYCLE_DAYS) * 12 / MOON_CYCLE_DAYS;
 
@@ -3459,9 +3541,11 @@ static void sky_extras(const C3D_Mtx *view)
 		if (up < -0.05f || (side && cell < 0) ||
 		    !g_sky_have[side ? SKY_MOON : SKY_SUN])
 			continue;
+		/* a low arc to the south, seen without looking straight up */
 		at[0] = g_pos[0] + cosf(a) * d;
-		at[1] = g_pos[1] + g_up * up * d;
-		at[2] = g_pos[2] - 0.35f * d;
+		at[1] = g_pos[1] + g_up * up * 0.6f * d;
+		at[2] = g_pos[2] - 0.8f * d;
+		tint(NO_TINT);
 		if (side) {
 			sky_sprite(at, d * 0.06f, &g_sky_tex[SKY_MOON],
 				   (cell % 4) * 0.25f, (cell / 4) * 0.25f,
@@ -3476,12 +3560,21 @@ static void sky_extras(const C3D_Mtx *view)
 			       GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA,
 			       GPU_ONE_MINUS_SRC_ALPHA);
 	}
+	/* the clouds move CLOUD_SPEED units a second, the high ones half */
+	seconds = osGetTime() / 1000.0;
+	tint(g_light.world);
 	if (g_sky_have[SKY_HIGH])
 		cloud_layer(view, &g_sky_tex[SKY_HIGH], g_far * 0.85f,
-			    g_far * 0.3f, 2.0f, (float)(day * 40.0));
+			    g_far * 0.25f, 1.0f,
+			    (float)fmod(seconds * CLOUD_SPEED * 0.5 /
+						(g_far * 0.85),
+					1.0));
 	if (g_sky_have[SKY_CLOUDS])
 		cloud_layer(view, &g_sky_tex[SKY_CLOUDS], g_far * 0.85f,
-			    g_far * 0.18f, 3.0f, (float)(day * 90.0));
+			    g_far * 0.12f, 1.5f,
+			    (float)fmod(seconds * CLOUD_SPEED * 1.5 /
+						(g_far * 0.85),
+					1.0));
 }
 
 static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
@@ -3497,6 +3590,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 	sky(target);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
 	C3D_CullFace(GPU_CULL_NONE);
+	g_lit = g_zone.vana_ms && sky_lighting(vana_hour(), "fine", &g_light);
 	sky_extras(&view);
 	g_comb = -1;
 
@@ -3505,6 +3599,8 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 	*tris = 0;
 	for (int pass = 0; pass < 2; ++pass) {
 		set_pass(pass);
+		tint(g_light.world);
+		fog(1);
 		/* the Mog House's room is not in the town's pack: not drawn */
 		for (u32 i = 0; !g_zone.in_mog_house && i < g_head->ncell;
 		     ++i) {
@@ -3533,6 +3629,8 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		if (!pass && !g_zone.in_mog_house)
 			draw_flocks(&view, tris);
 		if (pass) {
+			/* effects make their own light */
+			tint(NO_TINT);
 			draw_dust(&view, tris);
 			draw_effects(&view, tris);
 			draw_world_fx(&view, tris);
@@ -3549,6 +3647,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		g_cdraws = 0;
 		g_ctris = 0;
 		if (g_chars_on) {
+			tint(g_light.people);
 			chars_draw(&proj, &view, &g_cdraws, &g_ctris);
 			anim_draw(&proj, &view, &g_cdraws, &g_ctris);
 			gear_draw(&proj, &view, &g_cdraws, &g_ctris);
@@ -3561,6 +3660,8 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 			g_comb = -1;
 		}
 	}
+	tint(NO_TINT);
+	fog(0);
 }
 
 /*
@@ -3668,17 +3769,39 @@ static void standins(const C3D_Mtx *view)
 }
 
 /*
- * Names over heads on the top screen (citro2d, the system's font): of
- * the characters within NAME_RANGE, and always of the target, with a
- * marker over it. Positions go through the projection the top screen's
- * is (Mtx_PerspTilt) before its turn for the screen.
+ * Names over heads, as the game draws them: in its small italic letters
+ * (font/font), spaced out, over everyone drawn, ours too. Players' are
+ * white, NPCs' green, and monsters' pale yellow, red once we or our
+ * party claim them, or magenta when someone else has. A name shrinks
+ * with its distance, though not as fast as the body under it, and the
+ * target has the cursor over it. Doors, signs and the like have none.
+ * Positions go through the projection the top screen's is
+ * (Mtx_PerspTilt) before its turn for the screen; the HUD draws them
+ * (tags_draw()), under its windows.
  */
-#define NAME_RANGE 20.0f
 #define NAME_HEIGHT 2.2f /* above the feet, when its model is not posed */
-/* above or below us by more, on another floor: no name */
-#define NAME_FLOOR 4.0f
-static C2D_TextBuf g_names;
+#define TAG_PLAYER 0xECE8ECFFu
+#define TAG_NPC 0xB0E8B0FFu
+#define TAG_MONSTER 0xE8E8B0FFu
+#define TAG_OURS 0xE87070FFu
+#define TAG_THEIRS 0xE870E8FFu
+/* a name's height in pixels at TAG_NEAR, and the least and most */
+#define TAG_PX 9.0f
+#define TAG_NEAR 6.0f
+#define TAG_PX_LEAST 6.0f
+#define TAG_PX_MOST 10.0f
+#define TAG_LETTER 11.0f /* the letters' height in their texture */
+#define TAGS 96
+struct tag {
+	float x, y, px, depth;
+	u32 rgba;
+	u8 cursor;
+	char name[24];
+};
+static struct tag g_tags[TAGS];
+static int g_ntags;
 static const char *npc_name(u32 id);
+static int in_party(int i);
 
 /*
  * Whether a character other than skip stands between the camera and
@@ -3727,46 +3850,57 @@ static int behind_someone(const float *head, int skip)
 #define NAME_TESTS_EVERY 6
 static u8 g_name_hidden[XI_ENTITIES];
 
-static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
+/* whether we or our party have claimed monster e */
+static int claimed_by_us(const struct xi_entity *e)
+{
+	if (!e->claim)
+		return 0;
+	if (g_zone.login && e->claim == g_zone.login->character)
+		return 1;
+	for (int k = 0; k < g_zone.nmembers; ++k)
+		if (g_zone.member[k].id == e->claim)
+			return 1;
+	return 0;
+}
+
+static u32 tag_colour(const struct xi_entity *e)
+{
+	if (e->is_player)
+		return TAG_PLAYER;
+	if (!e->monster)
+		return TAG_NPC;
+	return !e->claim	? TAG_MONSTER :
+	       claimed_by_us(e) ? TAG_OURS :
+				  TAG_THEIRS;
+}
+
+static void names(const C3D_Mtx *view)
 {
 	C3D_Mtx proj, vp;
-	u32 me = g_zone.login ? g_zone.login->character : 0;
 
-	if (!g_names)
-		g_names = C2D_TextBufNew(1024);
-	if (!g_names)
-		return;
 	Mtx_Persp(&proj, C3D_AngleFromDegrees(55.0f), C3D_AspectRatioTop, 0.5f,
 		  g_far, true);
 	Mtx_Multiply(&vp, &proj, view);
-	C2D_TextBufClear(g_names);
-	C2D_Prepare();
-	C2D_SceneBegin(target);
-	for (int i = 0; i < XI_ENTITIES; ++i) {
+	g_ntags = 0;
+	for (int i = 0; i < XI_ENTITIES && g_ntags < TAGS; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
-		float dx = e->pos[0] - g_me[0], dz = e->pos[2] - g_me[2];
+		const float *at = i == g_zone.self_index ? g_me : e->pos;
+		float dx = at[0] - g_pos[0], dz = at[2] - g_pos[2];
 		C3D_FVec p;
-		u32 colour = i == g_target ? C2D_Color32(255, 240, 60, 255) :
-			     crystal(e)	   ? C2D_Color32(80, 230, 255, 255) :
-			     e->is_player  ? C2D_Color32(140, 190, 255, 255) :
-			     e->monster	   ? C2D_Color32(255, 110, 90, 255) :
-					     C2D_Color32(140, 255, 140, 255);
 		float x, y, top;
-		C2D_Text text;
+		struct tag *t;
 		/*
-		 * the server's name, else the zone's list's; doors and such
-		 * show theirs only when targeted, as the target's cursor
-		 * shows whether there is a name or not
+		 * a player's name from the server, an NPC's from the zone's
+		 * list, else the server's (a trust's, a pet's); doors and such
+		 * have none, and show only the target's cursor
 		 */
-		const char *name = e->name[0] ? e->name : npc_name(e->id);
+		const char *listed = e->is_player ? NULL : npc_name(e->id);
+		const char *name = listed && listed[0] ? listed : e->name;
 
-		if (!name || (e->kind == XI_OTHER && i != g_target))
+		if (!name || e->kind == XI_OTHER)
 			name = "";
-		if (!e->seen || e->hidden || e->id == me ||
-		    (!name[0] && i != g_target) ||
-		    (i != g_target &&
-		     (dx * dx + dz * dz > NAME_RANGE * NAME_RANGE ||
-		      fabsf(e->pos[1] - g_me[1]) > NAME_FLOOR)))
+		if (!e->seen || e->hidden || (!name[0] && i != g_target) ||
+		    dx * dx + dz * dz > g_far * g_far)
 			continue;
 		top = gear_top(e->id);
 		top = top ? top + 0.3f * (top > 0 ? 1.0f : -1.0f) :
@@ -3776,8 +3910,7 @@ static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
 		 * it, or behind someone: no name, and only the target's cursor
 		 */
 		if ((g_frame + (u32)i) % NAME_TESTS_EVERY == 0) {
-			float head[3] = { e->pos[0], e->pos[1] + top,
-					  e->pos[2] };
+			float head[3] = { at[0], at[1] + top, at[2] };
 
 			g_name_hidden[i] =
 				(col_ready() && !g_zone.in_mog_house &&
@@ -3789,36 +3922,66 @@ static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
 				continue;
 			name = "";
 		}
-		p = Mtx_MultiplyFVec4(&vp, FVec4_New(e->pos[0], e->pos[1] + top,
-						     e->pos[2], 1.0f));
+		p = Mtx_MultiplyFVec4(&vp, FVec4_New(at[0], at[1] + top, at[2],
+						     1.0f));
 		if (p.w <= 0.1f)
 			continue;
 		x = (p.x / p.w + 1.0f) * 200.0f;
 		y = (1.0f - p.y / p.w) * 120.0f;
 		if (x < -50.0f || x > 450.0f || y < -20.0f || y > 260.0f)
 			continue;
-		if (name[0]) {
-			C2D_TextParse(&text, g_names, name);
-			C2D_TextOptimize(&text);
-			C2D_DrawText(&text, C2D_WithColor | C2D_AlignCenter, x,
-				     y - 14.0f, 0.5f, 0.45f, 0.45f, colour);
-		}
-		if (i == g_target)
-			C2D_DrawTriangle(x - 6.0f, y - 26.0f, colour, x + 6.0f,
-					 y - 26.0f, colour, x, y - 18.0f,
-					 colour, 0.5f);
+		t = &g_tags[g_ntags++];
+		t->x = x;
+		t->y = y;
+		t->depth = p.w;
+		t->px = fminf(TAG_PX_MOST,
+			      fmaxf(TAG_PX_LEAST,
+				    TAG_PX * powf(TAG_NEAR / p.w, 0.7f)));
+		t->rgba = tag_colour(e);
+		t->cursor = i == g_target;
+		snprintf(t->name, sizeof(t->name), "%s", name);
 	}
-	C2D_Flush();
-	/*
-	 * the zone's shader and its state back, for the map: its combiner
-	 * has one stage, and passes the others by
-	 */
-	C3D_BindProgram(&g_prog);
-	set_attributes();
-	C3D_CullFace(GPU_CULL_NONE);
-	for (int i = 1; i < 6; ++i)
-		C3D_TexEnvInit(C3D_GetTexEnv(i));
-	g_comb = -1;
+}
+
+/* the target's cursor, its point at x, y: px tall */
+static void tag_cursor(float x, float y, float px)
+{
+	int h = (int)(px * 0.8f);
+
+	for (int r = 0; r < h; ++r) {
+		float half = (h - r) * 0.55f;
+
+		ui_fill(x - half, y - h + r, x + half, y - h + r + 1,
+			0xF0E0C0FFu);
+		if (half > 2.0f)
+			ui_fill(x - half + 1.5f, y - h + r, x + half - 1.5f,
+				y - h + r + 1, 0xE8A060FFu);
+	}
+}
+
+/* names(), the farthest first, so the nearer are over them */
+static void tags_draw(void)
+{
+	for (int i = 1; i < g_ntags; ++i)
+		for (int j = i; j > 0 && g_tags[j].depth > g_tags[j - 1].depth;
+		     --j) {
+			struct tag t = g_tags[j];
+
+			g_tags[j] = g_tags[j - 1];
+			g_tags[j - 1] = t;
+		}
+	for (int i = 0; i < g_ntags; ++i) {
+		const struct tag *t = &g_tags[i];
+		float scale = t->px / TAG_LETTER, track = t->px * 0.25f;
+		float w = ui_spaced_width(t->name, scale, track) - track;
+		float y = t->y - t->px - 2.0f;
+
+		if (t->name[0])
+			ui_print_spaced(t->x - w / 2.0f, y, t->name, scale,
+					track, t->rgba);
+		if (t->cursor)
+			tag_cursor(t->x, t->name[0] ? y - 2.0f : t->y, t->px);
+	}
 }
 
 /*
@@ -5245,6 +5408,18 @@ static void load_npc_names(u16 zone)
 
 static const char *npc_name(u32 id)
 {
+	/* the list is in the order of the zone's indices, which ids end in */
+	u32 at = id & 0xFFF;
+
+	if (at < g_nnpc_names) {
+		u8 *r = g_npc_names + at * NPC_RECORD;
+
+		if ((r[28] | r[29] << 8 | r[30] << 16 | (u32)r[31] << 24) ==
+		    id) {
+			r[27] = 0;
+			return (const char *)r;
+		}
+	}
 	for (u32 k = 0; k < g_nnpc_names; ++k) {
 		u8 *r = g_npc_names + k * NPC_RECORD;
 
@@ -7982,6 +8157,8 @@ static void config_save(void)
 		"map_close=%d\nkeyboard=%d\n",
 		(int)g_far, (int)g_lod, g_music_level, g_effect_level,
 		g_chars_on, g_gmap_close, g_kb_full);
+	if (g_time_speed > 1)
+		fprintf(f, "time_speed=%d\n", g_time_speed);
 	fclose(f);
 }
 
@@ -8001,6 +8178,8 @@ static void config_load(void)
 			v = atoi(eq + 1);
 			if (!strcmp(line, "far") && v > 0)
 				g_far = (float)v;
+			else if (!strcmp(line, "time_speed") && v > 0)
+				g_time_speed = v;
 			else if (!strcmp(line, "lod") && v > 0)
 				g_lod = (float)v;
 			else if (!strcmp(line, "music"))
@@ -9010,8 +9189,7 @@ static void time_text(void)
 	static const char *const month[] = { "Jan", "Feb", "Mar", "Apr",
 					     "May", "Jun", "Jul", "Aug",
 					     "Sep", "Oct", "Nov", "Dec" };
-	double s = g_zone.vana_seconds +
-		   (double)(xi_ms() - g_zone.vana_ms) / 1000.0;
+	double s = vana_now();
 	u64 minutes = (u64)(s * 25.0 / 60.0), days = minutes / 1440;
 	int moon = (int)((days + MOON_START) % MOON_DAYS);
 	int full = (int)((abs(42 - moon) * 100 + 21) / 42);
@@ -12091,9 +12269,7 @@ static void compass(void)
 	ui_image(cx - 3, cy - 3, cx + 3, cy + 3, "marker", 48, 21, 54, 27);
 	if (!g_zone.vana_ms)
 		return;
-	minutes = (u64)((g_zone.vana_seconds +
-			 (double)(xi_ms() - g_zone.vana_ms) / 1000.0) *
-			25.0 / 60.0);
+	minutes = (u64)(vana_now() * 25.0 / 60.0);
 	if (!our_square(square, sizeof(square)))
 		square[0] = 0;
 	snprintf(line, sizeof(line), "%02u:%02u %s",
@@ -12201,6 +12377,7 @@ static void hud(void)
 
 	ui_screen(UI_TOP);
 	ui_clear();
+	tags_draw();
 	/* an event's item (0x93) shows over its talk */
 	if (talk_window()) {
 		item_window((u16)ev_item(), 4);
@@ -12425,7 +12602,9 @@ int main(void)
 
 		dpart[0] += d0 - t2;
 		if (g_net && g_chars_on && !ev_camera_held())
-			names(target, &view);
+			names(&view);
+		else
+			g_ntags = 0;
 		u64 d1 = svcGetSystemTick();
 
 		dpart[1] += d1 - d0;

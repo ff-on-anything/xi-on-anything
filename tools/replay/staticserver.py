@@ -116,7 +116,9 @@ DEFAULT_CHAR = {
     # them too)
     'buffs': [],
     # NPCs of one model beside the character: each {"model", "name",
-    # "dx", "dz", "monster"}; a monster is one to fight and cast at
+    # "dx", "dz", "monster", "claim", "index"}; a monster is one to fight
+    # and cast at, claimed by the id "claim" when it is there; "index" is
+    # its place in the zone's list of NPCs, which names it
     'npcs': [],
     # spells the character casts by itself at the first monster of npcs,
     # one each "every" seconds, round and round: {"spells": [[spell,
@@ -617,15 +619,18 @@ def basic_message(actor, target, actor_index, target_index, message,
                                   message))
 
 
-def npc_packet(index, model, pos, flags=0x1F, name='NPC', monster=False):
+def npc_packet(index, model, pos, flags=0x1F, name='NPC', monster=False,
+               claim=0, ident=None):
     """0x00E: an NPC of one model (SubKind 0) where pos is, a monster
-    to fight if monster (Flags1's MonsterFlag); flags 0x20 takes it
-    away."""
+    to fight if monster (Flags1's MonsterFlag), claimed by the id claim
+    (0 none); flags 0x20 takes it away. Its id is ident, else made of
+    index alone."""
     b = bytearray(0x4C)
-    struct.pack_into('<IHBBfff', b, 0, 0x01000000 | index, index, flags, 0,
-                     *pos)
+    struct.pack_into('<IHBBfff', b, 0, ident or 0x01000000 | index,
+                     index & 0xFFF, flags, 0, *pos)
     struct.pack_into('<BBBB', b, 0x18, 40, 40, 100, 0)
     b[0x1C] = 1 if monster else 0
+    struct.pack_into('<I', b, 0x28, claim)
     struct.pack_into('<HH', b, 0x2C, 0, model)
     b[0x30:0x40] = cstr(name, 16)
     return sub(0x00E, b)
@@ -1007,11 +1012,14 @@ class ZoneSession:
         self.start_autocast()
         self.start_autoattack()
         self.start_brawl()
-        q += [npc_packet(0x300 + k, n['model'],
+        q += [npc_packet(n.get('index', 0x300 + k), n['model'],
                          (self.pos[0] + n.get('dx', 0.0), self.pos[1],
                           self.pos[2] + n.get('dz', 4.0)),
                          name=n.get('name', 'NPC'),
-                         monster=n.get('monster', False))
+                         monster=n.get('monster', False),
+                         claim=n.get('claim', 0),
+                         ident=0x01000000 | self.zone << 12 | n['index']
+                         if 'index' in n else None)
               for k, n in enumerate(c.get('npcs') or [])]
         # the item containers in the order the game expects them, then
         # "all loaded"

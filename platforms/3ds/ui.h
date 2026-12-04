@@ -62,6 +62,13 @@ float ui_char_width(char c);
  */
 float ui_print_small(float x, float y, const char *s, u32 rgba);
 float ui_small_width(const char *s);
+/*
+ * The small letters scale times their size, track pixels further apart
+ * (the names over heads): what it adds to x.
+ */
+float ui_print_spaced(float x, float y, const char *s, float scale, float track,
+		      u32 rgba);
+float ui_spaced_width(const char *s, float scale, float track);
 /* The pointing hand, its tip at x, in the middle of a row y to y + h. */
 void ui_hand(float x, float y, float h);
 /* The picture on the bottom screen, or the text console back. */

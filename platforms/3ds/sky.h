@@ -18,3 +18,16 @@ int sky_zone(const char *dir, int zone);
  */
 int sky_at(float hour, const char *weather, unsigned int colour[SKY_COLOURS],
 	   float height[SKY_COLOURS]);
+
+/*
+ * The light at hour in weather: the world's tint and the characters'
+ * (0xRRGGBB, 0xFF twice the textures' own light), the fog's colour
+ * (0xRRGGBB) and where it starts and ends. 0 when the zone's file has no
+ * light (an old one), or no sky.
+ */
+struct sky_light {
+	unsigned int world, people, fog;
+	float fog_start, fog_end;
+};
+
+int sky_lighting(float hour, const char *weather, struct sky_light *out);

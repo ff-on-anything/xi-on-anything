@@ -29,7 +29,7 @@
 #define IMAGES 128
 #define SHEETS 8
 #define QUADS 1024
-#define TOP_QUADS 512
+#define TOP_QUADS 1536
 #define MAP_QUADS 512
 #define VERTEX 16
 #define POS_SUB 4.0f
@@ -348,6 +348,54 @@ float ui_print_small(float x, float y, const char *s, u32 rgba)
 float ui_small_width(const char *s)
 {
 	return (float)ui_menu_text_width(s);
+}
+
+float ui_print_spaced(float x, float y, const char *s, float scale, float track,
+		      u32 rgba)
+{
+	float from = x;
+	u8 c[4];
+
+	colour(c, rgba);
+	for (; *s; ++s) {
+		const UiGlyph *g = ui_menu_glyph(*s);
+		UiQuad *q;
+
+		if (!g) {
+			x += 4 * scale + track;
+			continue;
+		}
+		if (g_cur->n < g_cur->max) {
+			q = &g_cur->quad[g_cur->n++];
+			memset(q, 0, sizeof(*q));
+			q->x0 = x;
+			q->y0 = y + (g->v - g->top) * scale;
+			q->x1 = x + g->w * scale;
+			q->y1 = q->y0 + g->h * scale;
+			q->u0 = g->u;
+			q->v0 = g->v;
+			q->u1 = g->u + g->w;
+			q->v1 = g->v + g->h;
+			for (int v = 0; v < 4; ++v)
+				memcpy(q->color[v], c, 4);
+			q->image = "font";
+			q->blend = UI_BLEND_ALPHA;
+		}
+		x += (g->w - 1) * scale + track;
+	}
+	return x - from;
+}
+
+float ui_spaced_width(const char *s, float scale, float track)
+{
+	float w = 0.0f;
+
+	for (; *s; ++s) {
+		const UiGlyph *g = ui_menu_glyph(*s);
+
+		w += (g ? g->w - 1 : 4) * scale + track;
+	}
+	return w;
 }
 
 void ui_hand(float x, float y, float h)

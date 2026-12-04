@@ -123,6 +123,8 @@ struct xi_entity {
 	uint8_t speed, speed_base;
 	/* its HP in percent, and what it does: 0 nothing, 1 fights, 3 dead */
 	uint8_t hpp, status;
+	/* who has claimed it (0x00E's ClaimID), 0 no one */
+	uint32_t claim;
 	char name[16];
 	/*
 	 * a pet or trust just called: its first 0x00E says so (flags3's

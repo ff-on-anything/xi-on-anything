@@ -13,18 +13,27 @@ In each, from +0x6C, are the sky's eight colours from the horizon up
 each is, 0 at the horizon and 1 overhead (floats). The fog's colour is
 at +0x18.
 
+Its light is in two blocks of 0x20 bytes, the characters' from +0x0C and
+the world's from +0x2C: the sun's colour, the moon's, the ambient light's
+and the fog's (red, green, blue, then one not used), where the fog ends
+and where it starts (floats), and how bright the light is (a float).
+
 Written for the 3DS:
 
   <out>/zones/<zone>.sky
-    "XS3S0001", the records (16 bits), 2 bytes not used; then each
+    "XS3S0002", the records (16 bits), 2 bytes not used; then each
     record: its weather (4 characters), its time (16 bits, minutes from
     midnight), 2 bytes not used, the eight colours (red, green, blue, 0),
-    their eight heights (floats), the fog's colour (red, green, blue, 0)
+    their eight heights (floats), the fog's colour (red, green, blue, 0),
+    then the world's tint and the characters' (red, green, blue, 0: the
+    ambient light and half the sun's and moon's, times its brightness
+    and LIGHT, 255 twice the textures' own), and where the fog starts and
+    ends (floats)
 
 The zone file also has the sky's pictures, image chunks named by what
 they are: "suny_e01" fair weather's clouds, "fine_a01" high thin ones,
-"moonshap" the moon's phases (in cells of a 4 by 4 grid) and "lf01"
-the sun's glow (its top's largest shape) among a lens flare's pieces.
+"moonshap" the moon's phases (in cells of a 4 by 4 grid), and "lf01"
+the sun among a lens flare's pieces: its bottom half's bright shape.
 
   <out>/zones/<zone>.skx   "XK3S0001", then the clouds, the high
     clouds, the moon and the sun, each a texture: its format (0 RGB565,
@@ -36,6 +45,7 @@ the sun's glow (its top's largest shape) among a lens flare's pieces.
 Made from your own game files. Keep them on your own console.
 """
 import argparse
+import math
 import os
 import struct
 import sys
@@ -46,21 +56,49 @@ import xidat  # noqa: E402  pylint: disable=wrong-import-position
 import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
-MAGIC = b'XS3S0001'
+MAGIC = b'XS3S0002'
 ZONES = 300
 LOOK = 0x2F
 FOLDER = 0x01
 END = 0x00
 SKY, HEIGHTS, FOG = 0x6C, 0x8C, 0x18
 COLOURS = 8
+# the light's two blocks, and in each: sun, moon, ambient, fog's reach,
+# brightness
+CHARACTERS, WORLD = 0x0C, 0x2C
+SUN, MOON, AMBIENT, FOG_END, FOG_START, BRIGHT = 0, 4, 8, 0x10, 0x14, 0x18
+# a light of 1 for each 0x80 the colours add to, so that Buburimu's noon is
+# as bright as the PC draws it (1.3 times its textures)
+LIGHT = 0.41 / 0x80
 
 
 def colour(b, at):
     return bytes(b[at:at + 3]) + b'\0'
 
 
+def light(b, block):
+    """A block's light: its ambient and half its sun and moon, times its
+    brightness and LIGHT, as (red, green, blue) floats (1 the textures'
+    own)."""
+    k = struct.unpack_from('<f', b, block + BRIGHT)[0] * LIGHT
+    return tuple((b[block + AMBIENT + c] +
+                  (b[block + SUN + c] + b[block + MOON + c]) / 2) * k
+                 for c in range(3))
+
+
+def tints(found):
+    """Each record's world and character tints as bytes, 255 twice the
+    textures' own light."""
+    out = []
+    for block in (5, 6):
+        out.append([bytes(min(255, round(127.5 * v)) for v in r[block]) +
+                    b'\0' for r in found])
+    return list(zip(*out))
+
+
 def records(data):
-    """(weather, minutes, sky colours, heights, fog) of each hour."""
+    """(weather, minutes, sky colours, heights, fog, world light,
+    characters' light, fog's start and end) of each hour."""
     path, out = [], []
     for at, name, kind, size in xidat.chunks(data):
         if kind == FOLDER:
@@ -75,8 +113,11 @@ def records(data):
             minutes = int(name[:2]) * 60 + int(name[2:])
             sky = b''.join(colour(b, SKY + 4 * i) for i in range(COLOURS))
             heights = b[HEIGHTS:HEIGHTS + 4 * COLOURS]
+            start, end = struct.unpack_from('<2f', b, WORLD + FOG_START), \
+                struct.unpack_from('<f', b, WORLD + FOG_END)[0]
             out.append((path[-1][:4].ljust(4), minutes, sky, heights,
-                        colour(b, FOG)))
+                        colour(b, FOG), light(b, WORLD), light(b, CHARACTERS),
+                        start[0], end))
     return out
 
 
@@ -112,15 +153,20 @@ def shrink(rows):
 
 
 def sun_glow(rows):
-    """The lens flare's top shape (the sun's glow), cut out and square."""
-    top = rows[:len(rows) // 2]
-    lit = [(x, y) for y, row in enumerate(top) for x, p in enumerate(row)
-           if p[3] > 24]
+    """The lens flare's sun (its bottom half's bright shape: the image is
+    opaque, its light added), cut out and square."""
+    low = rows[len(rows) // 2:]
+    lit = [(x, y) for y, row in enumerate(low) for x, p in enumerate(row)
+           if p[3] > 24 and max(p[:3]) > 90]
     if not lit:
         return None
     x0, x1 = min(p[0] for p in lit), max(p[0] for p in lit) + 1
     y0, y1 = min(p[1] for p in lit), max(p[1] for p in lit) + 1
-    return zone3ds.resize([row[x0:x1] for row in top[y0:y1]], 64, 64)
+    sun = zone3ds.resize([row[x0:x1] for row in low[y0:y1]], 64, 64)
+    # to nothing at a circle's edge, as its light is added
+    return [[tuple(int(c * max(0.0, 1.0 - math.hypot(x - 31.5, y - 31.5) /
+                                 32.0)) for c in p[:3]) + (p[3],)
+             for x, p in enumerate(row)] for y, row in enumerate(sun)]
 
 
 def moon_cells(rows):
@@ -180,8 +226,11 @@ def main():
         if not found:
             continue
         write_sky_images(data, os.path.join(out, f'{zone}.skx'))
-        body = b''.join(w.encode('latin-1') + struct.pack('<HH', m, 0) +
-                        s + h + g for w, m, s, h, g in sorted(found))
+        found.sort()
+        body = b''.join(r[0].encode('latin-1') + struct.pack('<HH', r[1], 0) +
+                        r[2] + r[3] + r[4] + world + people +
+                        struct.pack('<2f', r[7], r[8])
+                        for r, (world, people) in zip(found, tints(found)))
         with open(os.path.join(out, f'{zone}.sky'), 'wb') as f:
             f.write(MAGIC + struct.pack('<HH', len(found), 0) + body)
         made += 1
