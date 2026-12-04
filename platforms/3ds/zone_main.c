@@ -5023,9 +5023,10 @@ static int targetable(int i)
 {
 	const struct xi_entity *e = &g_zone.entity[i];
 
-	/* a monster alive, or an NPC to talk to */
-	return e->seen && !e->hidden && !e->is_player && e->kind != XI_NONE &&
-	       e->status != 2 && e->status != 3;
+	/* alive and shown, and not us: a monster, an NPC or another player */
+	return e->seen && !e->hidden && i != g_zone.self_index &&
+	       (e->is_player || e->kind != XI_NONE) && e->status != 2 &&
+	       e->status != 3;
 }
 
 static int monster(int i)
@@ -5173,7 +5174,131 @@ static int g_ui;
 struct row {
 	char left[64], right[32];
 	u32 colour;
+	u16 icon; /* an item whose icon shows before it; 0 for none */
 };
+
+/*
+ * Items' icons (tools/items3ds.py's item_icons.bin): its index of item
+ * numbers is read at the start, an icon as its row shows. Those shown
+ * are kept in one texture of ICON_CELLS cells, the least lately shown
+ * giving its cell to the next. An icon is stored as the PICA200 tiles
+ * its own texture would have (2 by 2 of 8 by 8), copied whole into the
+ * cell's.
+ */
+#define ICON_PX 16
+#define ICON_TEX 128
+#define ICON_CELLS ((ICON_TEX / ICON_PX) * (ICON_TEX / ICON_PX))
+#define ICON_BYTES (ICON_PX * ICON_PX * 2)
+static C3D_Tex g_icon_tex;
+static FILE *g_icon_file;
+static u16 *g_icon_index;
+static u32 g_nicons, g_icon_tick;
+static u16 g_icon_item[ICON_CELLS];
+static u32 g_icon_used[ICON_CELLS];
+
+static void load_item_icons(const char *path)
+{
+	u8 head[16];
+	u32 n, px;
+
+	g_icon_file = fopen(path, "rb");
+	if (!g_icon_file || fread(head, 1, 16, g_icon_file) != 16 ||
+	    memcmp(head, "XI3C0001", 8))
+		goto fail;
+	memcpy(&n, head + 8, 4);
+	memcpy(&px, head + 12, 4);
+	g_icon_index = malloc(4 * (size_t)n);
+	if (px != ICON_PX || !g_icon_index ||
+	    fread(g_icon_index, 4, n, g_icon_file) != n ||
+	    !C3D_TexInit(&g_icon_tex, ICON_TEX, ICON_TEX, GPU_RGBA4))
+		goto fail;
+	memset(g_icon_tex.data, 0, g_icon_tex.size);
+	C3D_TexFlush(&g_icon_tex);
+	C3D_TexSetFilter(&g_icon_tex, GPU_LINEAR, GPU_LINEAR);
+	ui_texture("icons", &g_icon_tex, ICON_TEX, ICON_TEX);
+	g_nicons = n;
+	return;
+fail:
+	free(g_icon_index);
+	g_icon_index = NULL;
+	if (g_icon_file)
+		fclose(g_icon_file);
+	g_icon_file = NULL;
+}
+
+/* where item's icon is in the file's icons, or -1 (index: 2 words each) */
+static int icon_place(u16 item)
+{
+	u32 lo = 0, hi = g_nicons;
+
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		u16 number = g_icon_index[2 * mid];
+
+		if (number == item)
+			return (int)mid;
+		if (number < item)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return -1;
+}
+
+/* item's icon's cell, read into the texture if it is not there; or -1 */
+static int icon_cell(u16 item)
+{
+	u8 icon[ICON_BYTES];
+	int cell = 0, at;
+	u32 cols = ICON_TEX / ICON_PX, x, ytop;
+
+	if (!g_nicons || !item)
+		return -1;
+	for (int c = 0; c < ICON_CELLS; ++c) {
+		if (g_icon_item[c] == item) {
+			g_icon_used[c] = ++g_icon_tick;
+			return c;
+		}
+		if (g_icon_used[c] < g_icon_used[cell])
+			cell = c;
+	}
+	at = icon_place(item);
+	if (at < 0 ||
+	    fseek(g_icon_file, 16 + 4 * (long)g_nicons + (long)at * ICON_BYTES,
+		  SEEK_SET) ||
+	    fread(icon, 1, ICON_BYTES, g_icon_file) != ICON_BYTES)
+		return -1;
+	/* its four tiles into the cell's: rows of tiles count from below */
+	x = (u32)cell % cols * ICON_PX;
+	ytop = (u32)cell / cols * ICON_PX;
+	for (u32 ty = 0; ty < ICON_PX / 8; ++ty)
+		for (u32 tx = 0; tx < ICON_PX / 8; ++tx) {
+			u32 row = ty + (ICON_TEX - ytop - ICON_PX) / 8;
+			u32 col = tx + x / 8;
+
+			memcpy((u8 *)g_icon_tex.data +
+				       (row * (ICON_TEX / 8) + col) * 128,
+			       icon + (ty * (ICON_PX / 8) + tx) * 128, 128);
+		}
+	C3D_TexFlush(&g_icon_tex);
+	g_icon_item[cell] = item;
+	g_icon_used[cell] = ++g_icon_tick;
+	return cell;
+}
+
+/* item's icon, ICON_PX square, its top left at x, y */
+static void item_icon(u16 item, float x, float y)
+{
+	int cell = icon_cell(item);
+	float u, v;
+
+	if (cell < 0)
+		return;
+	u = (float)(cell % (ICON_TEX / ICON_PX) * ICON_PX);
+	v = (float)(cell / (ICON_TEX / ICON_PX) * ICON_PX);
+	ui_image(x, y, x + ICON_PX, y + ICON_PX, "icons", u, v, u + ICON_PX,
+		 v + ICON_PX);
+}
 
 typedef void (*row_of)(int k, struct row *r);
 
@@ -5235,19 +5360,22 @@ static void page_list(const char *title, const char *corner, int n, int at,
 		ui_print(TEXT_X, LIST_Y + 7, empty, UI_GREY);
 	for (int r = 0; r < PAGE_ROWS && top + r < n; ++r) {
 		int k = top + r;
-		float y = LIST_Y + 4 + r * ROW_H, rw;
-		struct row w = { "", "", UI_WHITE };
+		float y = LIST_Y + 4 + r * ROW_H, rw, text_x;
+		struct row w = { "", "", UI_WHITE, 0 };
 		u32 c;
 
 		row(k, &w);
 		c = k == at ? UI_GOLD : w.colour;
 		fit(w.right, sizeof(w.right), LIST_W / 2);
 		rw = ui_print_width(w.right);
-		fit(w.left, sizeof(w.left), LIST_X + LIST_W - 24 - rw - TEXT_X);
+		text_x = w.icon ? TEXT_X + ICON_PX + 4 : TEXT_X;
+		fit(w.left, sizeof(w.left), LIST_X + LIST_W - 24 - rw - text_x);
 		if (k == at)
 			ui_fill(LIST_X + 4, y, LIST_X + LIST_W - 14, y + ROW_H,
 				LIT);
-		ui_print(TEXT_X, y + 3, w.left, c);
+		if (w.icon)
+			item_icon(w.icon, TEXT_X, y + (ROW_H - ICON_PX) / 2);
+		ui_print(text_x, y + 3, w.left, c);
 		ui_print(LIST_X + LIST_W - 18 - rw, y + 3, w.right, c);
 		if (k == at)
 			ui_hand(TEXT_X - 4, y, ROW_H);
@@ -7166,6 +7294,7 @@ static void item_row(int k, struct row *r)
 	inventory(slots);
 	it = &g_zone.bag[0][slots[k]];
 	snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+	r->icon = it->id;
 	if (it->count > 1)
 		snprintf(r->right, sizeof(r->right), "x%lu",
 			 (unsigned long)it->count);
@@ -7379,6 +7508,7 @@ static void pick_row(int k, struct row *r)
 	at = worn_in(g_pick[k].bag, g_pick[k].slot);
 	snprintf(r->left, sizeof(r->left), "%s",
 		 item_name(g_zone.bag[g_pick[k].bag][g_pick[k].slot].id));
+	r->icon = g_zone.bag[g_pick[k].bag][g_pick[k].slot].id;
 	if (at == g_pick_slot) {
 		snprintf(r->right, sizeof(r->right), "Now");
 	} else if (at >= 0) {
@@ -9260,6 +9390,9 @@ static void menu_row(int k, struct row *r)
 			int slot = g_menu_ids[k], o = offered(slot);
 			unsigned long have = g_zone.bag[0][slot].count;
 
+			if (slot)
+				r->icon = g_zone.bag[0][slot].id;
+
 			if (o >= 0) {
 				snprintf(r->right, sizeof(r->right),
 					 "%lu of %lu",
@@ -9315,9 +9448,11 @@ static void page_menu(int n)
 	page_list(title, hp, g_menu_list ? g_menu_n : n, g_menu_at, g_menu_top,
 		  menu_row, "None known.",
 		  g_ptrade && g_menu_list == DO_TRADE ?
-			  "A: offer  L/R: how many  Y: confirm  B: cancel" :
+			  "A: offer  L/R: count  Y: confirm  B: cancel" :
 		  g_menu_list == DO_TRADE ?
 			  "A: offer  Left/Right: how many  Y: hand over" :
+		  g_menu_list == DO_ABILITY && g_magic_kind == ABIL_TRAIT ?
+			  "B: back" :
 		  g_menu_list && !choosing_kind() ?
 			  "A: on target  Y: on you  B: back" :
 			  "A: choose  B: back");
@@ -9561,12 +9696,14 @@ static void shop_row(int k, struct row *r)
 		const struct xi_shop_item *it = &g_zone.shop[k];
 
 		snprintf(r->left, sizeof(r->left), "%s", item_name(it->item));
+		r->icon = it->item;
 		snprintf(r->right, sizeof(r->right), "%lu gil",
 			 (unsigned long)it->price);
 		return;
 	}
 	snprintf(r->left, sizeof(r->left), "%s",
 		 item_name(g_zone.bag[0][g_sell_slots[k]].id));
+	r->icon = g_zone.bag[0][g_sell_slots[k]].id;
 	if (g_zone.bag[0][g_sell_slots[k]].count > 1)
 		snprintf(r->right, sizeof(r->right), "%lu",
 			 (unsigned long)g_zone.bag[0][g_sell_slots[k]].count);
@@ -9741,6 +9878,7 @@ static void bag_row(int k, struct row *r)
 	const struct xi_item *it = &g_zone.bag[g_bag][g_bag_slots[k]];
 
 	snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+	r->icon = it->id;
 	if (it->count > 1)
 		snprintf(r->right, sizeof(r->right), "%lu",
 			 (unsigned long)it->count);
@@ -11649,6 +11787,7 @@ int main(void)
 					&g_spell_info_size, 0);
 		load_gear("sdmc:/3ds/xinet/equip.bin");
 		load_effect_icons("sdmc:/3ds/xinet/status_icons.bin");
+		load_item_icons("sdmc:/3ds/xinet/item_icons.bin");
 		g_ui = ui_open("sdmc:/3ds/xinet/ui.pak", g_u_proj, g_u_view,
 			       g_u_uv);
 		log_line("ui %s\n", g_ui ? "open" : "not open");

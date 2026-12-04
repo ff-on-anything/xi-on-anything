@@ -42,7 +42,8 @@ void ui_frame(float x, float y, float w, float h, float scale, int lit);
 void ui_fill(float x0, float y0, float x1, float y1, u32 rgba);
 /*
  * A texture of the caller's, width by height texels, to draw as image
- * name; NULL takes it away. The caller keeps it while it is drawn.
+ * name (8 letters at most); NULL takes it away. The caller keeps it while
+ * it is drawn.
  */
 void ui_texture(const char *name, C3D_Tex *tex, u32 width, u32 height);
 /* Image name's texels u0, v0 to u1, v1 at x0, y0 to x1, y1. */

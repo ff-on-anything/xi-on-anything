@@ -36,6 +36,17 @@ skill at +0x22 (3,813 of LandSandBoat's 3,899 weapons agree).
                     races and level (16 bits each), jobs (32 bits),
                     flags (16 bits), skill (8 bits) and a byte of nothing
 
+Each item's icon is at +0x280: its size (32 bits), a byte, a 16-byte
+name, a BITMAPINFOHEADER of a 32 by 32 picture of 8 bits a pixel, its
+256 colours (blue, green, red, alpha to 0x80) and its pixels, rows from
+the bottom up. Each is halved for the 3DS's small screens.
+
+  <out>/item_icons.bin   "XI3C0001", the icons, ICON (32 bits each),
+                         then each icon's item number (16 bits, 16 bits
+                         of nothing) by number, then the icons in that
+                         order: ICON by ICON RGBA4, in the PICA200's
+                         tiles (tools/zone3ds.py's tile())
+
 Made from your own game files. Keep them on your own console.
 """
 import argparse
@@ -45,6 +56,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 FILES = (73, 74, 75, 76, 77, 91, 55667, 55668, 55670, 55671)
 ITEM = 0xC00
@@ -146,6 +158,75 @@ def items(files):
     return found, gear, descs
 
 
+ICON_AT, ICON_SIZE, ICON = 0x280, 32, 16
+
+
+def icon_rows(item):
+    """An item's icon as RGBA rows, top row first; None when it has
+    none."""
+    head = ICON_AT + 4 + 1 + 16
+    width, height, _, bits = struct.unpack_from('<iiHH', item, head + 4)
+    if (width, height, bits) != (ICON_SIZE, ICON_SIZE, 8):
+        return None
+    colours = head + 40
+    pixels = colours + 256 * 4
+    rows = []
+    for y in range(ICON_SIZE):
+        src = pixels + (ICON_SIZE - 1 - y) * ICON_SIZE
+        row = []
+        for x in range(ICON_SIZE):
+            c = colours + item[src + x] * 4
+            row.append((item[c + 2], item[c + 1], item[c],
+                        min(255, item[c + 3] * 2)))
+        rows.append(row)
+    return rows
+
+
+def halve(rows):
+    """Each 2 by 2 block as one pixel: its colour weighted by alpha."""
+    out = []
+    for y in range(0, len(rows), 2):
+        row = []
+        for x in range(0, len(rows[0]), 2):
+            px = [rows[y + j][x + i] for j in (0, 1) for i in (0, 1)]
+            a = sum(p[3] for p in px)
+            if a:
+                row.append(tuple(sum(p[c] * p[3] for p in px) // a
+                                 for c in range(3)) + (a // 4,))
+            else:
+                row.append((0, 0, 0, 0))
+        out.append(row)
+    return out
+
+
+def icons(files):
+    """Each named item's icon, as ICON by ICON tiled RGBA4 texels."""
+    found = {}
+    for number in FILES:
+        path = files.path(number)
+        if not path or not os.path.exists(path):
+            continue
+        with open(path, 'rb') as f:
+            data = unturn(f.read())
+        for at in range(0, len(data) - ITEM + 1, ITEM):
+            item = data[at:at + ITEM]
+            name = name_of(item)
+            rows = icon_rows(item) if name and name != '.' else None
+            if rows:
+                key = struct.unpack_from('<I', item, 0)[0] & 0xffff
+                found[key] = zone3ds.tile(halve(rows), True)
+    return found
+
+
+def write_icons(path, found):
+    with open(path, 'wb') as f:
+        f.write(b'XI3C0001' + struct.pack('<2I', len(found), ICON))
+        for number in sorted(found):
+            f.write(struct.pack('<HH', number, 0))
+        for number in sorted(found):
+            f.write(found[number])
+
+
 def write_names(path, found):
     index, text = bytearray(), bytearray()
     for number in sorted(found):
@@ -165,6 +246,9 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     write_names(os.path.join(args.out, 'items.bin'), found)
     write_names(os.path.join(args.out, 'descs.bin'), descs)
+    found_icons = icons(xifiles.Files(args.game))
+    write_icons(os.path.join(args.out, 'item_icons.bin'), found_icons)
+    print(f'{len(found_icons)} icons')
     with open(os.path.join(args.out, 'equip.bin'), 'wb') as f:
         f.write(b'XE3E0002' + struct.pack('<I', len(gear)))
         for number in sorted(gear):
