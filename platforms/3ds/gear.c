@@ -17,6 +17,7 @@
  * farther one past 20, the nearest MAX_DRAWN, posing before the frame.
  */
 #include "gear.h"
+#include "iolock.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -30,6 +31,11 @@
 #define AFAR 10.0f
 #define AFARTHER 20.0f
 #define MAX_DRAWN 60
+/*
+ * the characters in full that are nearest: those past them drawn as
+ * the farther ones are, as a crowd's draws outlast the frame
+ */
+#define FULL_MOST 8
 #define MAX_BONES 128
 #define SAME_GROUP 0x100
 #define SLOTS 9
@@ -262,21 +268,85 @@ static int parse_race(struct race *r, const u8 *p)
 	return 1;
 }
 
+/*
+ * A battle file is read by a thread of its own, as the card may be busy
+ * with others' reads for a second or more; the main thread parses it
+ * once read. Until then its kind fights in its other motions
+ * (playable()). A file's state: BATTLE_NONE, then asked, read (its bytes
+ * in g_battle_file), then made.
+ */
+enum { BATTLE_NONE, BATTLE_ASKED, BATTLE_READ, BATTLE_MADE };
+static u32 g_battle_state[RACES + 1][256]; /* __atomic */
+static u8 *g_battle_file[RACES + 1][256];
+static size_t g_battle_size[RACES + 1][256];
+static LightEvent g_battle_event;
+static Thread g_battle_reader;
+static int g_battle_quit; /* __atomic */
+
+static void battle_reader(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&g_battle_quit, __ATOMIC_ACQUIRE)) {
+		LightEvent_Wait(&g_battle_event);
+		for (int race = 1; race <= RACES; ++race)
+			for (int kind = 0; kind < 256; ++kind) {
+				char path[160];
+
+				if (__atomic_load_n(&g_battle_state[race][kind],
+						    __ATOMIC_ACQUIRE) !=
+				    BATTLE_ASKED)
+					continue;
+				snprintf(path, sizeof(path),
+					 "%s/battle/%d/%d.xr", g_dir, race,
+					 kind);
+				io_lock();
+				g_battle_file[race][kind] = read_all(
+					path, &g_battle_size[race][kind], 0);
+				io_unlock();
+				__atomic_store_n(&g_battle_state[race][kind],
+						 BATTLE_READ, __ATOMIC_RELEASE);
+			}
+	}
+}
+
+/* race's battle motions of kind: NULL while they are read, or if none */
 static const struct race *load_battle(int race, int kind)
 {
-	struct race *b = g_battle[race][kind];
-	char path[160];
-	size_t size = 0;
+	struct race *b;
+	u32 state =
+		__atomic_load_n(&g_battle_state[race][kind], __ATOMIC_ACQUIRE);
 
-	if (b)
-		return b->blob ? b : NULL;
-	b = g_battle[race][kind] = calloc(1, sizeof(*b));
-	if (!b)
+	if (state == BATTLE_MADE)
+		return g_battle[race][kind] && g_battle[race][kind]->blob ?
+			       g_battle[race][kind] :
+			       NULL;
+	if (state == BATTLE_NONE && g_battle_reader) {
+		__atomic_store_n(&g_battle_state[race][kind], BATTLE_ASKED,
+				 __ATOMIC_RELEASE);
+		LightEvent_Signal(&g_battle_event);
 		return NULL;
-	snprintf(path, sizeof(path), "%s/battle/%d/%d.xr", g_dir, race, kind);
-	b->blob = read_all(path, &size, 0);
-	if (!b->blob || size < 20 || memcmp(b->blob, RACE_MAGIC, 8) ||
-	    !parse_race(b, b->blob + 8)) {
+	}
+	if (state == BATTLE_ASKED)
+		return NULL;
+	if (state == BATTLE_NONE) {
+		char path[160];
+
+		snprintf(path, sizeof(path), "%s/battle/%d/%d.xr", g_dir, race,
+			 kind);
+		g_battle_file[race][kind] =
+			read_all(path, &g_battle_size[race][kind], 0);
+	}
+	g_battle_state[race][kind] = BATTLE_MADE;
+	b = g_battle[race][kind] = calloc(1, sizeof(*b));
+	if (!b) {
+		free(g_battle_file[race][kind]);
+		g_battle_file[race][kind] = NULL;
+		return NULL;
+	}
+	b->blob = g_battle_file[race][kind];
+	g_battle_file[race][kind] = NULL;
+	if (!b->blob || g_battle_size[race][kind] < 20 ||
+	    memcmp(b->blob, RACE_MAGIC, 8) || !parse_race(b, b->blob + 8)) {
 		free(b->blob);
 		b->blob = NULL;
 		return NULL;
@@ -299,10 +369,16 @@ static const struct race *battle_of(struct kind *k)
 	u32 model = k->look[6] & 0xfff;
 
 	if (!k->battle_read && k->race >= 1 && k->race <= RACES) {
-		k->battle_read = 1;
-		if (model < g_nbkinds[k->race])
-			k->battle =
-				load_battle(k->race, g_bkinds[k->race][model]);
+		int kind = model < g_nbkinds[k->race] ?
+				   g_bkinds[k->race][model] :
+				   -1;
+
+		k->battle = kind >= 0 ? load_battle(k->race, kind) : NULL;
+		/* asked for and not read yet: asked again next time */
+		k->battle_read = kind < 0 ||
+				 __atomic_load_n(&g_battle_state[k->race][kind],
+						 __ATOMIC_ACQUIRE) ==
+					 BATTLE_MADE;
 	}
 	return k->battle;
 }
@@ -929,6 +1005,15 @@ int gear_open(const char *dir)
 	u32 *bin;
 
 	snprintf(g_dir, sizeof(g_dir), "%s", dir);
+	if (!g_battle_reader) {
+		s32 prio = 0x30;
+
+		LightEvent_Init(&g_battle_event, RESET_ONESHOT);
+		svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+		/* above the main thread: it mostly waits on the card */
+		g_battle_reader = threadCreate(battle_reader, NULL, 32 * 1024,
+					       prio - 1, -2, false);
+	}
 	snprintf(path, sizeof(path), "%s/tables.bin", dir);
 	t = read_all(path, &size, 0);
 	n = 8 + 4 * (RACES + 1) + sizeof(g_gear);
@@ -1276,7 +1361,10 @@ static int by_depth(const void *a, const void *b)
 	return (d > 0.0f) - (d < 0.0f);
 }
 
-/* the characters past the nearest MAX_DRAWN in view are left out */
+/*
+ * the characters past the nearest MAX_DRAWN in view are left out, and
+ * those past the nearest FULL_MOST drawn as farther ones
+ */
 static void keep_nearest(void)
 {
 	static float w[CHARS];
@@ -1285,13 +1373,19 @@ static void keep_nearest(void)
 	for (int i = 0; i < CHARS; ++i)
 		if (g_char[i].used && g_char[i].seen != OUT)
 			w[n++] = g_char[i].depth;
-	if (n <= MAX_DRAWN)
+	if (n <= FULL_MOST)
 		return;
 	qsort(w, n, sizeof(*w), by_depth);
-	for (int i = 0; i < CHARS; ++i)
-		if (g_char[i].used && g_char[i].seen != OUT &&
-		    g_char[i].depth > w[MAX_DRAWN - 1])
-			g_char[i].seen = OUT;
+	for (int i = 0; i < CHARS; ++i) {
+		struct gchar *c = &g_char[i];
+
+		if (!c->used || c->seen == OUT)
+			continue;
+		if (n > MAX_DRAWN && c->depth > w[MAX_DRAWN - 1])
+			c->seen = OUT;
+		else if (c->seen == NEAR && c->depth > w[FULL_MOST - 1])
+			c->seen = NEAR + 1;
+	}
 }
 
 /*
@@ -1457,6 +1551,17 @@ void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 					   draws, tris);
 	}
 	C3D_TexEnvInit(C3D_GetTexEnv(1));
+}
+
+void gear_stop(void)
+{
+	if (!g_battle_reader)
+		return;
+	__atomic_store_n(&g_battle_quit, 1, __ATOMIC_RELEASE);
+	LightEvent_Signal(&g_battle_event);
+	threadJoin(g_battle_reader, U64_MAX);
+	threadFree(g_battle_reader);
+	g_battle_reader = NULL;
 }
 
 u32 gear_models(void)

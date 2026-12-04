@@ -36,6 +36,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import socket
 import ssl
@@ -103,8 +104,9 @@ DEFAULT_CHAR = {
     # synthesis change it (a synthesis makes one of its first ingredient)
     'items': [],
     # other players beside the character, to see them drawn: each
-    # {"name", "race", "face", "dx", "dz"} in the character's gear, and
-    # "party": {"hp", "mp", "tp", "hpp", "mpp"} for one in the party
+    # {"name", "race", "face", "dx", "dz"} in the character's gear, its
+    # own main hand model if "main", and "party": {"hp", "mp", "tp",
+    # "hpp", "mpp"} for one in the party
     'others': [],
     # trusts in our party, sent as LandSandBoat sends them (a dynamic
     # entity, its first 0x00E the long one with flags 0x57): each
@@ -118,14 +120,31 @@ DEFAULT_CHAR = {
     'npcs': [],
     # spells the character casts by itself at the first monster of npcs,
     # one each "every" seconds, round and round: {"spells": [[spell,
-    # animation], ...], "every": 10}. An entry of four is a weapon skill
-    # or job ability: [category (3 or 6), its number, animation, message]
+    # animation], ...], "every": 10}. An entry of four is a weapon skill,
+    # job ability or ranged shot: [category (3, 6 or 2), its number,
+    # animation, message]
     'autocast': {},
     # the character engaged with the first monster of npcs, a melee
     # round each "every" seconds while it is not casting, round the
     # messages (1 a hit, 67 a critical hit, 15 a miss): {"every": 3,
-    # "messages": [1, 67, 15]}
+    # "messages": [1, 67, 15]}. A message may be [message, added], added
+    # as action_packet's: [1, [1, 0, 20, 163]] a hit with en-fire's burst
     'autoattack': {},
+    # a fight of the other players and the monsters of npcs, to load the
+    # client: each "every" seconds one of them acts. A player swings at a
+    # monster (a hit, a critical hit, a miss or a hit with en-fire), or
+    # one time in "skill_one_in" uses a weapon skill of "skills" ([number,
+    # animation] each) or casts a spell of "spells" ([spell, animation]
+    # each); a monster swings at a player or the character.
+    # {"every": 0.4, "skill_one_in": 8, "skills": [], "spells": []}
+    'brawl': {},
+    # the abilities known (0x0AC), each kind a list of numbers: {"job":
+    # [...], "skills": [...], "pet": [...], "traits": [...]}. A job
+    # ability used starts a recast of RECAST_SECONDS (0x119).
+    'abilities': {},
+    # a trust spell's model when it calls its trust: {"940": 3044}; any
+    # other is TRUST_MODEL
+    'trust_models': {},
     # how long a spell takes to cast, in seconds; None: CAST_SECONDS
     'cast_seconds': None,
     'zone': 246,
@@ -533,9 +552,19 @@ def put_bits(buf, at, n, value):
 # skill 3, a pet's 3, a dancer's 2, a rune fencer's 3)
 RESULT_KIND = {1: 1, 2: 2, 3: 3, 6: 2, 11: 3, 13: 3, 14: 2, 15: 3}
 ATTACK_FOURCC = 0x306B7461  # "atk0": a melee round's argument
+RECAST_SECONDS = 60
+# a trade's steps (0x022, 0x033), and what the other player offers
+TRADE_OPEN, TRADE_CANCEL, TRADE_CONFIRM, TRADE_DONE = 0, 1, 2, 9
+TRADE_ITEM = 4096  # a Fire Crystal, twelve of them
 # a hit's recoil: light, a critical's heavy
 HITS = {1: 1, 67: 3, 352: 1, 353: 3}
 CRITICALS = (67, 353)
+
+
+# the trust spells, and the model of one not in trust_models (Semih
+# Lafihna's, as CatsEyeXI sends her)
+TRUST_SPELLS = (896, 1023)
+TRUST_MODEL = 3044
 
 
 def action_packet(actor, category, arg, target, anim, message, value,
@@ -630,6 +659,9 @@ class ZoneSession:
         self.items = None  # the inventory, [id, count] from slot 1
         self.synth = None  # the slots a synthesis under way uses
         self.checks = 0
+        self.recasts = {}  # each ability recast timer's end
+        self.trade_with = None  # (id, index) of the one we trade with
+        self.trade_counter = 0
         self.status = 0  # 33 while resting
         self.casting_until = 0.0
         self.logout_timer = None
@@ -741,6 +773,25 @@ class ZoneSession:
             else:
                 self.say(f'zone line {rect:#x}: unknown (start the server with --sql for zone lines)')
                 self.queue.append(sub(0x052, bytes(4)))  # release the client's controls
+        # a trade with one of the config's other players, who takes it
+        elif t == 0x032:
+            other, index = struct.unpack_from('<IH', p, 4)
+            self.trade_with = (other, index)
+            later = threading.Timer(1.0, self.trade_open)
+            later.daemon = True
+            later.start()
+        elif t == 0x033 and self.trade_with:
+            self.trade_answer(struct.unpack_from('<I', p, 4)[0])
+        elif t == 0x034 and self.trade_with:
+            count, item = struct.unpack_from('<IH', p, 4)
+            self.trade_counter += 1
+            self.queue.append(sub(0x025, struct.pack(
+                '<IHBB', count, item, p[11], p[10])))
+        # a job ability or weapon skill from the menu
+        elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] in (7, 9):
+            self.use_ability(struct.unpack_from('<H', p, 0x0A)[0],
+                             struct.unpack_from('<H', p, 0x0C)[0],
+                             struct.unpack_from('<I', p, 4)[0])
         # a spell from the menu
         elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] == 3:
             spell = struct.unpack_from('<H', p, 0x0C)[0]
@@ -798,6 +849,11 @@ class ZoneSession:
                 self.change_zone(zone, pos)
             elif words and words[0] == 'pos' and len(words) >= 4:
                 self.change_zone(self.zone, [float(v) for v in words[1:4]] + [int(words[4]) if len(words) > 4 else self.pos[3]])
+            elif words and words[0] == 'trade':
+                # the first other player asks us to trade
+                self.trade_with = (0x00100001, TARGID + 1)
+                self.queue.append(sub(0x021, struct.pack(
+                    '<IH2x', *self.trade_with)))
             elif words and words[0] == 'where':
                 self.say(f'{self.srv.zones.name(self.zone)} ({self.zone}): {self.pos[0]:.2f} {self.pos[1]:.2f} '
                          f'{self.pos[2]:.2f} rot {self.pos[3]}')
@@ -833,14 +889,38 @@ class ZoneSession:
         # the start's argument is "ca" (0x6163), as a real server's
         self.queue.append(action_packet(me, 8, CAST_START, target, 0,
                                         3 if target == me else 327, spell))
-        timer = threading.Timer(
-            self.srv.char.get('cast_seconds') or self.CAST_SECONDS,
-            lambda: self.queue.append(action_packet(
+
+        def finish():
+            self.queue.append(action_packet(
                 me, 4, spell, target, anim,
-                7 if target == me else 2, 10 if target == me else 50)))
+                7 if target == me else 2, 10 if target == me else 50))
+            if TRUST_SPELLS[0] <= spell <= TRUST_SPELLS[1]:
+                self.queue.append(self.summoned_trust(spell))
+
+        timer = threading.Timer(
+            self.srv.char.get('cast_seconds') or self.CAST_SECONDS, finish)
         timer.daemon = True
         timer.start()
         log('zone', f'{self.addr} casts {spell} (animation {anim})')
+
+    def summoned_trust(self, spell):
+        """0x00E: the trust a trust spell calls, beside the character. Its
+        PetNewFlag (0x04 at +0x24) makes the client play the trust's
+        arrival, but only when the entity is new to it."""
+        x, y, z, rot = self.pos
+        self.summoned = getattr(self, 'summoned', 0) + 1
+        index = 0x720 + self.summoned % 0x1E0  # each new to the client
+        b = bytearray(0x4C)
+        struct.pack_into('<IHBBfff', b, 0,
+                         0x01000000 | (self.zone << 12) | index, index, 0x1F,
+                         int(rot) & 255, x + 1.5 + self.summoned % 3, y,
+                         z + 1.5)
+        struct.pack_into('<BBBB', b, 0x18, 40, 40, 100, 0)
+        b[0x21], b[0x23], b[0x24] = 0x08, 0x08, 0x45
+        model = (self.srv.char.get('trust_models') or {}).get(str(spell))
+        struct.pack_into('<HH', b, 0x2C, 0, model or TRUST_MODEL)
+        b[0x30:0x40] = cstr(f'Trust{spell}', 16)
+        return sub(0x00E, b)
 
     def change_zone(self, zone, pos):
         self.zone = zone
@@ -908,7 +988,7 @@ class ZoneSession:
         spells = b'\xff' * 128 if c.get('all_spells') else bytes(128)
         q += [sub(0x0AA, spells),
               sub(0x0AE, bytes(8)),            # no mounts
-              sub(0x0AC, bytes(224)),          # no abilities or weapon skills
+              sub(0x0AC, self.abilities_known()),
               self.char_sync(),
               sub(0x08C, bytes(8)),            # no merits
               self.blacklist()]
@@ -919,6 +999,7 @@ class ZoneSession:
         q += self.trust_packets()
         self.start_autocast()
         self.start_autoattack()
+        self.start_brawl()
         q += [npc_packet(0x300 + k, n['model'],
                          (self.pos[0] + n.get('dx', 0.0), self.pos[1],
                           self.pos[2] + n.get('dz', 4.0)),
@@ -949,9 +1030,10 @@ class ZoneSession:
             if len(entry) == 4:
                 category, number, anim, message = entry
                 me = self.srv.char['char_id']
+                at_foe = category in (2, 3)
                 self.queue.append(action_packet(
-                    me, category, number, target if category == 3 else me,
-                    anim, message, 50 if category == 3 else 0))
+                    me, category, number, target if at_foe else me,
+                    anim, message, 50 if at_foe else 0))
             else:
                 self.cast(entry[0], entry[1], target)
             timer = threading.Timer(auto.get('every', 10), loop, (k + 1,))
@@ -977,14 +1059,128 @@ class ZoneSession:
             if self.status != ENGAGED:
                 self.set_status(ENGAGED)
             if time.time() >= self.casting_until:
-                message = messages[k % len(messages)]
+                message, added = messages[k % len(messages)], None
+                if isinstance(message, list):
+                    message, added = message[0], tuple(message[1])
                 self.queue.append(action_packet(
-                    me, 1, 0, target, 0, message, 0 if message == 15 else 20))
+                    me, 1, 0, target, 0, message, 0 if message == 15 else 20,
+                    added=added))
                 k += 1
             timer = threading.Timer(auto.get('every', 3), loop, (k,))
             timer.daemon = True
             timer.start()
         timer = threading.Timer(auto.get('every', 3), loop)
+        timer.daemon = True
+        timer.start()
+
+    def trade_step(self, kind):
+        """0x022: a step of the trade, by the other player."""
+        return sub(0x022, struct.pack('<IIH2x', self.trade_with[0], kind,
+                                      self.trade_with[1]))
+
+    def trade_open(self):
+        """The trade's window opened, and the other's offer in it."""
+        if not self.trade_with:
+            return
+        self.trade_counter = 1
+        self.queue += [self.trade_step(TRADE_OPEN),
+                       sub(0x023, struct.pack(
+                           '<IHHBB24s2x', 12, self.trade_counter,
+                           TRADE_ITEM, 0, 0, bytes(24)))]
+
+    def trade_answer(self, kind):
+        """0x033: the window taken up, let go, or confirmed; the other
+        player confirms too, and it is done."""
+        if kind == TRADE_OPEN:
+            self.trade_open()
+        elif kind == TRADE_CONFIRM:
+            self.queue += [self.trade_step(TRADE_CONFIRM),
+                           self.trade_step(TRADE_DONE)]
+            self.trade_with = None
+        else:
+            self.queue.append(self.trade_step(TRADE_CANCEL))
+            self.trade_with = None
+
+    def abilities_known(self):
+        """0x0AC: the config's abilities as its four bit tables."""
+        a = self.srv.char.get('abilities') or {}
+        b = bytearray(224)
+        for kind, at in (('skills', 0), ('job', 64), ('pet', 128),
+                         ('traits', 192)):
+            for i in a.get(kind, []):
+                b[at + i // 8] |= 1 << (i % 8)
+        return bytes(b)
+
+    def use_ability(self, action, number, target):
+        """A job ability (9) or weapon skill (7): its action, and for an
+        ability a recast in 0x119 (its timer id the number's low byte)."""
+        me = self.srv.char['char_id']
+        if action == 7:
+            self.queue.append(action_packet(me, 3, number, target, 1,
+                                            185, 300))
+            return
+        self.queue.append(action_packet(me, 6, number, me, 0, 100, 0))
+        self.recasts[number & 0xFF] = time.time() + RECAST_SECONDS
+        b = bytearray(0x100)
+        now = time.time()
+        live = [(t, int(end - now)) for t, end in self.recasts.items()
+                if end > now][:31]
+        for k, (timer, left) in enumerate(live):
+            struct.pack_into('<HBBH', b, 8 * k, left, 0, timer, 0)
+        self.queue.append(sub(0x119, bytes(b)))
+
+    def start_brawl(self):
+        """The config's brawl: the other players and the monsters fight,
+        one of them acting each "every" seconds."""
+        brawl = self.srv.char.get('brawl') or {}
+        monsters = [0x01000000 | (0x300 + k) for k, n in
+                    enumerate(self.srv.char.get('npcs') or [])
+                    if n.get('monster')]
+        players = [0x00100001 + k for k, _ in
+                   enumerate(self.srv.char.get('others') or [])]
+        if not brawl or not monsters or not players:
+            return
+        me = self.srv.char['char_id']
+        rng = random.Random(1)
+
+        def player_turn():
+            actor = rng.choice(players)
+            target = monsters[players.index(actor) % len(monsters)]
+            if rng.randrange(brawl.get('skill_one_in', 8)) == 0:
+                if brawl.get('skills') and rng.random() < 0.5:
+                    number, anim = rng.choice(brawl['skills'])
+                    return action_packet(actor, 3, number, target, anim,
+                                         185, rng.randrange(100, 900))
+                if brawl.get('spells'):
+                    number, anim = rng.choice(brawl['spells'])
+                    return action_packet(actor, 4, number, target, anim,
+                                         2, rng.randrange(50, 400))
+            roll = rng.random()
+            if roll < 0.15:
+                return action_packet(actor, 1, 0, target, 0, 15, 0)
+            if roll < 0.3:
+                return action_packet(actor, 1, 0, target, 0, 67,
+                                     rng.randrange(60, 120))
+            added = (1, 0, rng.randrange(5, 30), 163) if roll > 0.85 \
+                else None
+            return action_packet(actor, 1, 0, target, 0, 1,
+                                 rng.randrange(20, 60), added=added)
+
+        def monster_turn():
+            actor = rng.choice(monsters)
+            target = rng.choice(players + [me])
+            message = 15 if rng.random() < 0.3 else 1
+            return action_packet(actor, 1, 0, target, 0, message,
+                                 0 if message == 15 else
+                                 rng.randrange(5, 40))
+
+        def loop():
+            self.queue.append(player_turn() if rng.random() < 0.65
+                              else monster_turn())
+            timer = threading.Timer(brawl.get('every', 0.4), loop)
+            timer.daemon = True
+            timer.start()
+        timer = threading.Timer(brawl.get('every', 0.4), loop)
         timer.daemon = True
         timer.start()
 
@@ -1210,6 +1406,8 @@ class ZoneSession:
         for k, o in enumerate(self.srv.char.get('others') or []):
             looks = self.looks()
             looks[0] = o.get('face', 0) | (o.get('race', 1) << 8)
+            if 'main' in o:
+                looks[6] = o['main'] + 0x6000
             b = bytearray(0x68)
             struct.pack_into('<IHBBfff', b, 0, 0x00100001 + k,
                              TARGID + 1 + k, 0x1F, int(rot) & 255,

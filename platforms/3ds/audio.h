@@ -21,6 +21,9 @@ void audio_music(int number);
  */
 int audio_effect(int number);
 
+/* 1 when the effects have their own thread, 0 when they play at once */
+int audio_effects_queued(void);
+
 enum {
 	AUDIO_OFF = 1, /* no DSP */
 	AUDIO_NO_FILE, /* not on the card */

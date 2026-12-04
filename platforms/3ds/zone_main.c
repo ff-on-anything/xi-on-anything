@@ -47,6 +47,7 @@
 #include "gear.h"
 #include "homepoint.h"
 #include "net/session.h"
+#include "iolock.h"
 #include "kb.h"
 #include "ui.h"
 
@@ -2070,7 +2071,12 @@ static void draw_effects(const C3D_Mtx *view, u32 *tris)
  * each frame's batches with their textures, light added or blended as
  * recorded. RFX_SPELLS spells' files kept, RFX_PLAYS playing.
  */
-#define RFX_SPELLS 6
+#define RFX_SPELLS 32
+/*
+ * the bytes the effects kept may take: a melee hit's is a tenth of a
+ * weapon skill's, so they are kept by size, the least used let go
+ */
+#define RFX_KEPT (8u << 20)
 #define RFX_PLAYS 4
 /* a world recording's number: WORLD_RFX and its model's */
 #define WORLD_RFX 100000
@@ -2098,6 +2104,8 @@ static struct rfx_spell {
 	C3D_Tex tex[RFX_TEXTURES];
 	struct rfx_batch *batch; /* all frames' */
 	u32 *first; /* each frame's first batch; first[nframes] the end */
+	u32 lead_ms; /* from where it lands to its first drawing */
+	u32 bytes; /* its file's, as made: what keeping it takes */
 } g_rfx[RFX_SPELLS];
 /* a playing effect follows its caster and target, where last seen */
 static struct rfx_play {
@@ -2127,29 +2135,58 @@ static void rfx_forget(struct rfx_spell *r)
 /* the last rfx_load failed for want of memory, not of its file */
 static int g_rfx_short;
 
-static int rfx_load(struct rfx_spell *r, int number)
+/*
+ * An effect's file: compressed (tools/lz11.py, its first byte 0x11) it is
+ * decompressed as it is read, so that only what it makes is held
+ */
+static u8 *read_rfx(const char *path, size_t *size)
 {
-	char path[64];
-	size_t size = 0, at = 12, geo_bytes = 0, pass;
-	u8 *f;
+	FILE *f = fopen(path, "rb");
+	decompressType type;
+	size_t n = 0;
+	u8 *out = NULL;
+	int c;
+
+	if (!f)
+		return NULL;
+	c = fgetc(f);
+	rewind(f);
+	if (c != DECOMPRESS_LZ11) {
+		fclose(f);
+		return read_all(path, size, 0);
+	}
+	if (decompressHeader(&type, &n, decompressCallback_Stdio, f, 0) >= 0 &&
+	    type == DECOMPRESS_LZ11 && n) {
+		rewind(f);
+		out = malloc(n);
+		if (out &&
+		    !decompress(out, n, decompressCallback_Stdio, f, 0)) {
+			free(out);
+			out = NULL;
+		}
+	}
+	fclose(f);
+	*size = n;
+	return out;
+}
+
+static void rfx_path(int number, char *path, size_t size)
+{
+	if (number >= WORLD_RFX)
+		snprintf(path, size, "sdmc:/3ds/xinet/world/%d.rfx",
+			 number - WORLD_RFX);
+	else
+		snprintf(path, size, "sdmc:/3ds/xinet/spells/%d.rfx", number);
+}
+
+/* effect number made from its file's bytes f, which stay the caller's */
+static int rfx_load(struct rfx_spell *r, int number, const u8 *f, size_t size)
+{
+	size_t at = 12, geo_bytes = 0, pass;
 	u32 n;
 	int ok = 0;
 
-	if (number >= WORLD_RFX)
-		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/world/%d.rfx",
-			 number - WORLD_RFX);
-	else
-		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/spells/%d.rfx",
-			 number);
-	f = read_all(path, &size, 0);
-	if (!f) {
-		FILE *there = fopen(path, "rb");
-
-		g_rfx_short = there != NULL;
-		if (there)
-			fclose(there);
-	}
-	if (!f || size < 12 || memcmp(f, "XR3F0001", 8))
+	if (size < 12 || memcmp(f, "XR3F0001", 8))
 		goto done;
 	memcpy(&n, f + 8, 4);
 	for (u32 i = 0; i < n; ++i) {
@@ -2253,30 +2290,161 @@ static int rfx_load(struct rfx_spell *r, int number)
 			r->first[r->nframes] = k;
 		}
 	}
+	for (u32 fr = r->part; fr < r->nframes; ++fr)
+		if (r->first[fr + 1] > r->first[fr]) {
+			r->lead_ms = (fr - r->part) * 1000u / r->fps;
+			break;
+		}
 	if (r->geo)
 		GSPGPU_FlushDataCache(r->geo, geo_bytes);
 	r->number = number;
 	ok = 1;
 done:
-	free(f);
 	return ok;
 }
 
-static struct rfx_spell *rfx_spell(int number)
-{
-	struct rfx_spell *old = &g_rfx[0];
+/*
+ * The effects' files are read by a thread of their own, as a large one
+ * takes the card a few hundred milliseconds; the main thread makes each
+ * from its bytes (rfx_take()). A slot is the main thread's while free,
+ * read or missing, and the reader's while wanted.
+ */
+enum { RFX_FREE, RFX_WANTED, RFX_READ, RFX_MISSING };
+#define RFX_ASKS 8
+static struct {
+	int number;
+	u32 state; /* __atomic */
+	u8 *file;
+	size_t size;
+} g_rfx_ask[RFX_ASKS];
+static LightEvent g_rfx_event;
+static Thread g_rfx_reader;
+static int g_rfx_quit; /* __atomic */
+/* effects with no file, not asked for again */
+#define RFX_NONE 32
+static int g_rfx_none[RFX_NONE], g_rfx_nones;
+/*
+ * Effects played before their file was read, started once it is: as
+ * late as the reading took, so they keep time with their sounds
+ */
+static struct rfx_wait {
+	int number;
+	u32 caster, id;
+	float at[3];
+	u64 asked;
+} g_rfx_wait[RFX_PLAYS];
+/* one asked for longer ago than this is not started when it comes */
+#define RFX_LATE_MS 1500
 
-	for (int i = 0; i < RFX_SPELLS; ++i) {
+static void rfx_reader(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&g_rfx_quit, __ATOMIC_ACQUIRE)) {
+		LightEvent_Wait(&g_rfx_event);
+		for (int i = 0; i < RFX_ASKS; ++i) {
+			char path[64];
+
+			if (__atomic_load_n(&g_rfx_ask[i].state,
+					    __ATOMIC_ACQUIRE) != RFX_WANTED)
+				continue;
+			rfx_path(g_rfx_ask[i].number, path, sizeof(path));
+			io_lock();
+			g_rfx_ask[i].file = read_rfx(path, &g_rfx_ask[i].size);
+			io_unlock();
+			__atomic_store_n(&g_rfx_ask[i].state,
+					 g_rfx_ask[i].file ? RFX_READ :
+							     RFX_MISSING,
+					 __ATOMIC_RELEASE);
+		}
+	}
+}
+
+static void start_rfx_reader(void)
+{
+	s32 prio = 0x30;
+
+	LightEvent_Init(&g_rfx_event, RESET_ONESHOT);
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	/*
+	 * above the main thread, on its core: it mostly waits on the card,
+	 * and so takes the core only for a moment between its reads
+	 */
+	g_rfx_reader =
+		threadCreate(rfx_reader, NULL, 32 * 1024, prio - 1, -2, false);
+}
+
+static void stop_rfx_reader(void)
+{
+	if (!g_rfx_reader)
+		return;
+	__atomic_store_n(&g_rfx_quit, 1, __ATOMIC_RELEASE);
+	LightEvent_Signal(&g_rfx_event);
+	threadJoin(g_rfx_reader, U64_MAX);
+	threadFree(g_rfx_reader);
+	g_rfx_reader = NULL;
+	for (int i = 0; i < RFX_ASKS; ++i) {
+		free(g_rfx_ask[i].file);
+		g_rfx_ask[i].file = NULL;
+		g_rfx_ask[i].state = RFX_FREE;
+	}
+}
+
+static struct rfx_spell *rfx_kept(int number)
+{
+	for (int i = 0; i < RFX_SPELLS; ++i)
 		if (g_rfx[i].first && g_rfx[i].number == number) {
 			g_rfx[i].used = ++g_rfx_tick;
 			return &g_rfx[i];
 		}
-		if (g_rfx[i].used < old->used)
+	return NULL;
+}
+
+/* number made from its file f in a slot of g_rfx, the least used's */
+/* the least used effect kept and not playing, or NULL */
+static struct rfx_spell *rfx_idle(void)
+{
+	struct rfx_spell *old = NULL;
+
+	for (int i = 0; i < RFX_SPELLS; ++i) {
+		int playing = 0;
+
+		if (!g_rfx[i].first)
+			continue;
+		for (int k = 0; k < RFX_PLAYS; ++k)
+			playing |= g_rfx_play[k].s == &g_rfx[i];
+		if (!playing && (!old || g_rfx[i].used < old->used))
 			old = &g_rfx[i];
 	}
+	return old;
+}
+
+static struct rfx_spell *rfx_make(int number, const u8 *f, size_t size)
+{
+	struct rfx_spell *old = NULL;
+	u64 from = svcGetSystemTick();
+	u32 kept = 0;
+
+	for (int i = 0; i < RFX_SPELLS; ++i)
+		kept += g_rfx[i].first ? g_rfx[i].bytes : 0;
+	/* room made for it: the least used let go while over the budget */
+	while (kept + size > RFX_KEPT) {
+		struct rfx_spell *idle = rfx_idle();
+
+		if (!idle)
+			break;
+		kept -= idle->bytes;
+		rfx_forget(idle);
+	}
+	for (int i = 0; i < RFX_SPELLS && !old; ++i)
+		if (!g_rfx[i].first)
+			old = &g_rfx[i];
+	if (!old)
+		old = rfx_idle();
+	if (!old)
+		return NULL;
 	rfx_forget(old);
 	g_rfx_short = 0;
-	if (!rfx_load(old, number)) {
+	if (!rfx_load(old, number, f, size)) {
 		rfx_forget(old);
 		if (!g_rfx_short)
 			return NULL;
@@ -2291,25 +2459,72 @@ static struct rfx_spell *rfx_spell(int number)
 		}
 		log_line("recorded effect %d: no room, others let go\n",
 			 number);
-		if (!rfx_load(old, number)) {
+		if (!rfx_load(old, number, f, size)) {
 			rfx_forget(old);
 			return NULL;
 		}
 	}
 	old->used = ++g_rfx_tick;
+	old->bytes = (u32)size;
+	log_line("recorded effect %d made in %lu ms\n", number,
+		 (unsigned long)((svcGetSystemTick() - from) /
+				 (SYSCLOCK_ARM11 / 1000)));
 	return old;
 }
 
 /*
- * animation number's recorded effect from caster to target id, if its
- * file is here
+ * Effect number when it is made, else NULL: then its file is asked for,
+ * once, unless it has none
  */
-static void rfx_play(int number, u32 caster, u32 id, const float *at)
+static struct rfx_spell *rfx_spell(int number)
 {
-	struct rfx_spell *r = rfx_spell(number);
+	struct rfx_spell *r = rfx_kept(number);
+	int free_slot = -1;
+
+	if (r)
+		return r;
+	for (int i = 0; i < g_rfx_nones && i < RFX_NONE; ++i)
+		if (g_rfx_none[i] == number)
+			return NULL;
+	if (!g_rfx_reader) {
+		char path[64];
+		size_t size = 0;
+		u8 *f;
+
+		rfx_path(number, path, sizeof(path));
+		f = read_rfx(path, &size);
+		if (!f) {
+			g_rfx_none[g_rfx_nones++ % RFX_NONE] = number;
+			return NULL;
+		}
+		r = rfx_make(number, f, size);
+		free(f);
+		return r;
+	}
+	for (int i = 0; i < RFX_ASKS; ++i) {
+		u32 state =
+			__atomic_load_n(&g_rfx_ask[i].state, __ATOMIC_ACQUIRE);
+
+		if (state != RFX_FREE && g_rfx_ask[i].number == number)
+			return NULL;
+		if (state == RFX_FREE && free_slot < 0)
+			free_slot = i;
+	}
+	if (free_slot >= 0) {
+		g_rfx_ask[free_slot].number = number;
+		__atomic_store_n(&g_rfx_ask[free_slot].state, RFX_WANTED,
+				 __ATOMIC_RELEASE);
+		LightEvent_Signal(&g_rfx_event);
+	}
+	return NULL;
+}
+
+static void rfx_start(struct rfx_spell *r, u32 caster, u32 id, const float *at,
+		      float late)
+{
 	struct rfx_play *slot = &g_rfx_play[0];
 
-	if (!r || !r->nframes || !r->fps)
+	if (!r->nframes || !r->fps)
 		return;
 	for (int i = 0; i < RFX_PLAYS; ++i)
 		if (!g_rfx_play[i].s) {
@@ -2322,9 +2537,74 @@ static void rfx_play(int number, u32 caster, u32 id, const float *at)
 	memcpy(slot->at, at, sizeof(slot->at));
 	memcpy(slot->from, place_of(caster) ? place_of(caster) : at,
 	       sizeof(slot->from));
-	slot->t = r->part < r->nframes ? (float)r->part / r->fps : 0.0f;
-	log_line("recorded effect %d: %lu frames\n", number,
-		 (unsigned long)r->nframes);
+	slot->t =
+		(r->part < r->nframes ? (float)r->part / r->fps : 0.0f) + late;
+}
+
+/*
+ * animation number's recorded effect from caster to target id, if its
+ * file is here: at once when it is made, else once its file is read
+ */
+static void rfx_play(int number, u32 caster, u32 id, const float *at)
+{
+	struct rfx_spell *r = rfx_spell(number);
+	struct rfx_wait *w = &g_rfx_wait[0];
+
+	if (r) {
+		rfx_start(r, caster, id, at, 0.0f);
+		log_line("recorded effect %d: %lu frames\n", number,
+			 (unsigned long)r->nframes);
+		return;
+	}
+	for (int i = 0; i < RFX_PLAYS; ++i)
+		if (!g_rfx_wait[i].number) {
+			w = &g_rfx_wait[i];
+			break;
+		}
+	w->number = number;
+	w->caster = caster;
+	w->id = id;
+	memcpy(w->at, at, sizeof(w->at));
+	w->asked = osGetTime();
+}
+
+/* the files read since the last frame made, and what waits on them begun */
+static void rfx_take(void)
+{
+	u64 now = osGetTime();
+
+	for (int i = 0; i < RFX_ASKS; ++i) {
+		u32 state =
+			__atomic_load_n(&g_rfx_ask[i].state, __ATOMIC_ACQUIRE);
+		int number = g_rfx_ask[i].number;
+		struct rfx_spell *r = NULL;
+
+		if (state != RFX_READ && state != RFX_MISSING)
+			continue;
+		if (state == RFX_READ)
+			r = rfx_make(number, g_rfx_ask[i].file,
+				     g_rfx_ask[i].size);
+		else
+			g_rfx_none[g_rfx_nones++ % RFX_NONE] = number;
+		free(g_rfx_ask[i].file);
+		g_rfx_ask[i].file = NULL;
+		__atomic_store_n(&g_rfx_ask[i].state, RFX_FREE,
+				 __ATOMIC_RELEASE);
+		for (int k = 0; k < RFX_PLAYS; ++k) {
+			struct rfx_wait *w = &g_rfx_wait[k];
+
+			if (w->number != number)
+				continue;
+			w->number = 0;
+			if (r && now - w->asked < RFX_LATE_MS) {
+				rfx_start(r, w->caster, w->id, w->at,
+					  (now - w->asked) / 1000.0f);
+				log_line("recorded effect %d: %lu ms late\n",
+					 number,
+					 (unsigned long)(now - w->asked));
+			}
+		}
+	}
 }
 
 /*
@@ -2340,8 +2620,8 @@ static struct {
 static void effect(int number);
 
 /*
- * A player's melee round: the PC client plays this one sound for a hit, a
- * miss or a critical hit, whatever the weapon, as the swing lands
+ * A player's melee miss, or a hit by a weapon with no recorded sounds:
+ * the swing as it lands. A recorded hit plays its weapon's sounds.
  */
 #define SWING_SOUND 5054
 #define SWING_MS 200
@@ -3132,6 +3412,14 @@ static int behind_someone(const float *head, int skip)
 	return 0;
 }
 
+/*
+ * Whether each entity's name is hidden behind the zone or someone: the
+ * tests are made every NAME_TESTS_EVERY frames, a different few
+ * entities each frame, as a crowd's took milliseconds each frame
+ */
+#define NAME_TESTS_EVERY 6
+static u8 g_name_hidden[XI_ENTITIES];
+
 static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
 {
 	C3D_Mtx proj, vp;
@@ -3178,27 +3466,21 @@ static void names(C3D_RenderTarget *target, const C3D_Mtx *view)
 			    NAME_HEIGHT * g_up;
 		/*
 		 * behind a wall or a floor of the zone's, as the camera sees
-		 * it: no name, and only the target's cursor
+		 * it, or behind someone: no name, and only the target's cursor
 		 */
-		if (col_ready() && !g_zone.in_mog_house) {
+		if ((g_frame + (u32)i) % NAME_TESTS_EVERY == 0) {
 			float head[3] = { e->pos[0], e->pos[1] + top,
 					  e->pos[2] };
 
-			if (col_ray(g_pos, head, 1) < 0.98f) {
-				if (i != g_target)
-					continue;
-				name = "";
-			}
+			g_name_hidden[i] =
+				(col_ready() && !g_zone.in_mog_house &&
+				 col_ray(g_pos, head, 1) < 0.98f) ||
+				behind_someone(head, i);
 		}
-		{
-			float head[3] = { e->pos[0], e->pos[1] + top,
-					  e->pos[2] };
-
-			if (behind_someone(head, i)) {
-				if (i != g_target)
-					continue;
-				name = "";
-			}
+		if (g_name_hidden[i]) {
+			if (i != g_target)
+				continue;
+			name = "";
 		}
 		p = Mtx_MultiplyFVec4(&vp, FVec4_New(e->pos[0], e->pos[1] + top,
 						     e->pos[2], 1.0f));
@@ -3788,11 +4070,19 @@ static void map_on(int on)
 enum { TAB_MAIN, TAB_MAP, TAB_CHAT, TAB_PARTY, TAB_LS, TAB_DEBUG, TABS };
 static int g_tab, g_last_tab, g_main;
 
+/*
+ * Whether tab's console text is on the screen. Text no screen shows
+ * is not printed: the console draws each letter, a log's rows take
+ * tens of milliseconds, and set_tab() prints it all again.
+ */
+static int console_shows(int tab)
+{
+	return g_tab == tab && !g_main && !g_map && !ui_shown();
+}
+
 static void on_tab(int tab)
 {
-	consoleSelect(g_tab == tab && !g_main && !g_map && !ui_shown() ?
-			      g_text :
-			      &g_hidden);
+	consoleSelect(console_shows(tab) ? g_text : &g_hidden);
 }
 
 static void set_tab(int tab);
@@ -3819,24 +4109,96 @@ static u8 g_unmade[XI_ENTITIES];
 static FILE *g_log;
 
 /* a line in sdmc:/3ds/xinet/zone_log.txt, which is kept short */
+/*
+ * The log's lines wait in memory, and a thread of its own writes them
+ * every LOG_EVERY_MS: a write to the card waits for any other thread's
+ * read, which can take hundreds of milliseconds. Lines past LOG_WAITING
+ * bytes before the thread writes are lost.
+ */
+#define LOG_WAITING (32u << 10)
+#define LOG_EVERY_MS 500
+static char g_log_wait[LOG_WAITING];
+static u32 g_log_waits;
+static LightLock g_log_lock;
+static Thread g_log_writer;
+static int g_log_quit; /* __atomic */
+
+/* what waits written, by the writer and at the end */
+static void log_write(void)
+{
+	static char out[LOG_WAITING];
+	u32 n;
+
+	LightLock_Lock(&g_log_lock);
+	n = g_log_waits;
+	memcpy(out, g_log_wait, n);
+	g_log_waits = 0;
+	LightLock_Unlock(&g_log_lock);
+	if (n && g_log) {
+		io_lock();
+		fwrite(out, 1, n, g_log);
+		fflush(g_log);
+		io_unlock();
+	}
+}
+
+static void log_writer(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&g_log_quit, __ATOMIC_ACQUIRE)) {
+		svcSleepThread(LOG_EVERY_MS * 1000000LL);
+		log_write();
+	}
+}
+
+static void log_close(void)
+{
+	if (g_log_writer) {
+		__atomic_store_n(&g_log_quit, 1, __ATOMIC_RELEASE);
+		threadJoin(g_log_writer, U64_MAX);
+		threadFree(g_log_writer);
+		g_log_writer = NULL;
+	}
+	log_write();
+}
+
 static void log_line(const char *fmt, ...)
 {
 	static u32 lines;
+	char line[256];
 	va_list ap;
+	int n;
 
 	/* the run before's log is kept beside this one's */
 	if (!g_log) {
+		s32 prio = 0x30;
+
 		remove("sdmc:/3ds/xinet/zone_log_prev.txt");
 		rename("sdmc:/3ds/xinet/zone_log.txt",
 		       "sdmc:/3ds/xinet/zone_log_prev.txt");
 		g_log = fopen("sdmc:/3ds/xinet/zone_log.txt", "w");
+		LightLock_Init(&g_log_lock);
+		svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+		g_log_writer = threadCreate(log_writer, NULL, 32 * 1024,
+					    prio + 1, -2, false);
 	}
 	if (!g_log || ++lines > 8000)
 		return;
 	va_start(ap, fmt);
-	vfprintf(g_log, fmt, ap);
+	n = vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
-	fflush(g_log);
+	if (n < 0)
+		return;
+	if ((size_t)n >= sizeof(line))
+		n = sizeof(line) - 1;
+	LightLock_Lock(&g_log_lock);
+	if (g_log_waits + n <= LOG_WAITING) {
+		memcpy(g_log_wait + g_log_waits, line, n);
+		g_log_waits += n;
+	}
+	LightLock_Unlock(&g_log_lock);
+	if (!g_log_writer)
+		log_write();
 }
 /* characters drawn, and of the NPCs those in player gear and the others */
 static u32 g_players, g_dressed, g_modelled, g_models_drawn;
@@ -4616,6 +4978,8 @@ static const char *shown_name(const struct xi_entity *e)
 static void show_done(void)
 {
 	g_tab_dirty = 1;
+	if (!console_shows(TAB_MAIN))
+		return;
 	on_tab(TAB_MAIN);
 	for (u32 k = 0; k < DONE_LINES; ++k) {
 		u32 n = g_ndone > DONE_LINES ? g_ndone - DONE_LINES + k : k;
@@ -5313,6 +5677,8 @@ static void show_log(int which)
 	u32 n = g_logs[which].n;
 
 	g_tab_dirty = 1;
+	if (!console_shows(TAB_CHAT + which))
+		return;
 	on_tab(TAB_CHAT + which);
 	for (u32 r = 0; r < CHAT_ROWS; ++r) {
 		u32 k = n > CHAT_ROWS ? n - CHAT_ROWS + r : r;
@@ -5506,7 +5872,7 @@ static int in_party(int i)
 
 /*
  * A basic message's text, its codes (tools/messages3ds.py) filled in
- * from it: entity 1 the actor, 2 the target; value 1 and 2 its numbers
+ * from it: entity 1 the actor, 2 the target; values 1 to 3 its numbers
  */
 static void basic_text(const struct xi_basic *b, char *out, size_t size)
 {
@@ -5529,9 +5895,7 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 			u8 k = (u8)*t++;
 
 			who = k == 1 ? b->actor : b->target;
-			value = k == 1 ? b->number[0] :
-				k == 2 ? b->number[1] :
-					 0;
+			value = k >= 1 && k <= 3 ? b->number[k - 1] : 0;
 		}
 		if (c == 1) {
 			/* "The " but for a player */
@@ -5651,43 +6015,222 @@ static int deals_damage(u16 message)
 /*
  * A weapon skill's or job ability's recorded effect: WS_RFX + its category
  * 3 animation (weapon skills, and abilities such as Jump that come as
- * one), JA_RFX + its category 6 animation
+ * one), JA_RFX + its category 6 animation, and DANCE_RFX and RUNE_RFX + a
+ * dancer's (14) or rune fencer's (15). ADDED_RFX + an added effect's kind
+ * (an en-spell's burst), RANGED_RFX + the ranged weapon's skill.
  */
 #define WS_RFX 30000
 #define JA_RFX 31000
+#define ADDED_RFX 32000
+#define RANGED_RFX 33000
+#define DANCE_RFX 34000
+#define RUNE_RFX 35000
+/* a trust or pet arriving where it stands */
+#define ARRIVAL_RFX 36000
+#define SKILL_BOW 25
 
-static void action_effect(const struct xi_action *a)
+static void effect_on(int number, u32 actor, u32 on)
 {
-	u32 on = a->target ? a->target : a->actor;
-	int number = (a->category == 3 ? WS_RFX : JA_RFX) + a->anim;
 	const float *at = place_of(on);
 
 	if (!at)
 		return;
-	rfx_play(number, a->actor, on, at);
+	rfx_play(number, actor, on, at);
 	spell_sounds(number);
 }
 
-static void melee_spark(const struct xi_action *a)
+static void action_effect(const struct xi_action *a)
+{
+	int base = a->category == 3  ? WS_RFX :
+		   a->category == 14 ? DANCE_RFX :
+		   a->category == 15 ? RUNE_RFX :
+				       JA_RFX;
+
+	effect_on(base + a->anim, a->actor, a->target ? a->target : a->actor);
+}
+
+/*
+ * Our ranged weapon's skill (25 bow, 26 gun, 27 throwing). Others' is not
+ * sent, only its model, so theirs shows as a bow's.
+ */
+static int ranged_skill(u32 actor)
+{
+	const struct xi_worn *w = &g_zone.worn[2];
+	const u8 *r;
+
+	if (actor != g_login.character || !w->slot || w->bag >= XI_BAGS ||
+	    w->slot >= XI_BAG_SLOTS || g_gear_row < 16)
+		return SKILL_BOW;
+	r = gear_row(g_zone.bag[w->bag][w->slot].id);
+	return r && r[14] >= SKILL_BOW && r[14] <= SKILL_BOW + 2 ? r[14] :
+								   SKILL_BOW;
+}
+
+/* an added effect's line: its value the message's third number */
+static void added_text(const struct xi_action *a)
+{
+	struct xi_basic b = {
+		a->actor, a->target, { 0, 0, a->added_value }, a->added_message
+	};
+	char line[200];
+
+	if (!a->added_message ||
+	    !strcmp(name_in(&g_messages, a->added_message), "?"))
+		return;
+	basic_text(&b, line, sizeof(line));
+	say_lines(line);
+}
+
+/*
+ * A melee hit lands as its swing reaches the target: the target
+ * flinches and cries then, as the spark shows and its sounds play
+ * (its effect's lead_ms). LATER_HITS wait at once.
+ */
+#define LATER_HITS 8
+static struct {
+	u64 due;
+	u32 id; /* 0: none waiting */
+} g_later_hit[LATER_HITS];
+
+static void hit_later(u32 id, u32 ms)
+{
+	for (int i = 0; i < LATER_HITS; ++i)
+		if (!g_later_hit[i].id) {
+			g_later_hit[i].due = osGetTime() + ms;
+			g_later_hit[i].id = id;
+			return;
+		}
+	gear_play(id, GEAR_HIT);
+	monster_heard(id, MONSTER_IS_HIT);
+}
+
+static void hits_due(void)
+{
+	u64 now = osGetTime();
+
+	for (int i = 0; i < LATER_HITS; ++i)
+		if (g_later_hit[i].id && now >= g_later_hit[i].due) {
+			gear_play(g_later_hit[i].id, GEAR_HIT);
+			monster_heard(g_later_hit[i].id, MONSTER_IS_HIT);
+			g_later_hit[i].id = 0;
+		}
+}
+
+/* how long effect number takes to reach where it lands, if made */
+static u32 rfx_lead(int number)
+{
+	const struct rfx_spell *r = number ? rfx_kept(number) : NULL;
+
+	return r ? r->lead_ms : 0;
+}
+
+/* our hit's and critical hit's effects read before the first lands */
+static void melee_ahead(const struct xi_entity *e)
+{
+	int kind = gear_battle_kind(e->race, e->look);
+
+	if (kind < 0)
+		return;
+	rfx_spell(MELEE_RFX + kind * 2);
+	rfx_spell(MELEE_RFX + kind * 2 + 1);
+}
+
+/* a player's melee hit's effect: its number, or 0 when it has none */
+static int melee_spark(const struct xi_action *a)
 {
 	const float *at = place_of(a->target);
 
 	for (int i = 0; at && i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
-		int kind;
+		int kind, number;
 
 		if (!e->seen || e->id != a->actor || !e->is_player)
 			continue;
 		kind = gear_battle_kind(e->race, e->look);
-		if (kind >= 0)
-			rfx_play(MELEE_RFX + kind * 2 + (a->message == 67),
-				 a->actor, a->target, at);
-		return;
+		if (kind < 0)
+			return 0;
+		number = MELEE_RFX + kind * 2 + (a->crit || a->message == 67);
+		rfx_play(number, a->actor, a->target, at);
+		return number;
 	}
+	return 0;
 }
 
 static u64 g_cast_from;
 static u32 g_cast_ms;
+/*
+ * When each of our spells can be cast again (osGetTime()): its recast
+ * from when it was cast, as the spell's data gives it. The server does
+ * not send spells' recasts, and what shortens them is not counted.
+ */
+#define SPELLS_KNOWN 1024
+static u64 g_spell_ready[SPELLS_KNOWN];
+
+/* the milliseconds till spell id can be cast again, 0 when it can */
+static u64 g_recasts_shown;
+
+/*
+ * Our job abilities' recasts. 0x119 names its timers by the game's
+ * recast ids, not by ability: the timer that starts after an ability is
+ * used is taken as that ability's (one more than its id; 0 not known).
+ */
+static u8 g_ability_timer[1024];
+static u16 g_ability_used;
+static u64 g_ability_used_at, g_recasts_at;
+static u32 g_recasts_seen;
+static u8 g_timer_was[256];
+
+static void ability_used(u16 id)
+{
+	g_ability_used = id;
+	g_ability_used_at = osGetTime();
+}
+
+/* 0x119 taken: a timer new since the last one is the ability's used */
+static void recasts_came(void)
+{
+	u8 running[256] = { 0 };
+
+	if (g_zone.recasts == g_recasts_seen)
+		return;
+	g_recasts_seen = g_zone.recasts;
+	g_recasts_at = osGetTime();
+	for (int i = 0; i < 31; ++i)
+		if (g_zone.recast_left[i])
+			running[g_zone.recast_id[i]] = 1;
+	if (g_ability_used && g_ability_used < 1024 &&
+	    g_recasts_at - g_ability_used_at < 3000)
+		for (int t = 0; t < 256; ++t)
+			if (running[t] && !g_timer_was[t]) {
+				g_ability_timer[g_ability_used] = (u8)(t + 1);
+				g_ability_used = 0;
+				break;
+			}
+	memcpy(g_timer_was, running, sizeof(running));
+}
+
+/* the milliseconds till job ability id can be used again, as known */
+static u32 ability_wait(u16 id)
+{
+	u64 gone = osGetTime() - g_recasts_at;
+
+	if (id >= 1024 || !g_ability_timer[id])
+		return 0;
+	for (int i = 0; i < 31; ++i)
+		if (g_zone.recast_id[i] == g_ability_timer[id] - 1 &&
+		    g_zone.recast_left[i] * 1000u > gone)
+			return (u32)(g_zone.recast_left[i] * 1000u - gone);
+	return 0;
+}
+
+static u32 spell_wait(u16 id)
+{
+	u64 now = osGetTime();
+
+	return id < SPELLS_KNOWN && g_spell_ready[id] > now ?
+		       (u32)(g_spell_ready[id] - now) :
+		       0;
+}
 
 /* our spell begun (its number the value), or stopped */
 static void cast_begun(const struct xi_action *a)
@@ -5730,9 +6273,14 @@ static void battle(void)
 		const struct xi_action *a =
 			&g_zone.actions[g_actions_seen % XI_ACTIONS];
 		int hit = a->message == 1 || a->message == 67;
+		/* a ranged attack's hit, critical or not */
+		int shot = a->category == 2 &&
+			   (a->message == 352 || a->message == 353);
 		char line[200];
 
-		int played = -1, flinched = -1;
+		int played = -1, flinched = -1, spark = 0;
+		u32 lead = 0;
+		u64 from = svcGetSystemTick();
 
 		/*
 		 * a melee round (1) or a monster's skill (11); a spell begun
@@ -5754,6 +6302,10 @@ static void battle(void)
 			cast_begun(a);
 		else if (a->category == 4 && a->actor == me)
 			g_cast_from = 0;
+		if (a->category == 4 && a->actor == me &&
+		    a->arg < SPELLS_KNOWN && spell_row((u16)a->arg))
+			g_spell_ready[a->arg] =
+				osGetTime() + spell_row((u16)a->arg)[5] * 250u;
 		else if (a->category == 4 && casting(a->actor, 0) >= 0)
 			played = gear_play(a->actor, GEAR_CAST_END);
 		/*
@@ -5761,13 +6313,16 @@ static void battle(void)
 		 * weapon's battle kind (MELEE_RFX + kind * 2, + 1 critical)
 		 */
 		if (a->category == 1 && hit && a->target)
-			melee_spark(a);
+			spark = melee_spark(a);
 		/* the sounds: a player's swing, a monster's cry and its hurt */
-		if (a->category == 1 && is_player(a->actor))
+		lead = rfx_lead(spark);
+		if (spark)
+			spell_sounds(spark);
+		else if (a->category == 1 && is_player(a->actor))
 			sound_later(SWING_SOUND, SWING_MS);
 		if (a->category == 1 || a->category == 11)
 			monster_heard(a->actor, MONSTER_ATTACKS);
-		if (a->target && (hit || deals_damage(a->message)))
+		if (a->target && (hit || deals_damage(a->message)) && !lead)
 			monster_heard(a->target, MONSTER_IS_HIT);
 		/*
 		 * a spell finished on its target: its effect there. Off until
@@ -5788,14 +6343,26 @@ static void battle(void)
 				spell_sounds(a->anim);
 			}
 		}
-		if ((a->category == 3 || a->category == 6) && a->anim)
+		if ((a->category == 3 || a->category == 6 ||
+		     a->category == 14 || a->category == 15) &&
+		    a->anim)
 			action_effect(a);
-		if (a->target &&
-		    (hit || (a->category == 3 && deals_damage(a->message))))
+		if (shot && a->target)
+			effect_on(RANGED_RFX + ranged_skill(a->actor), a->actor,
+				  a->target);
+		if (a->added && a->target)
+			effect_on(ADDED_RFX + a->added, a->actor, a->target);
+		if (a->target && lead)
+			hit_later(a->target, lead);
+		else if (a->target &&
+			 (hit || shot ||
+			  (a->category == 3 && deals_damage(a->message))))
 			flinched = gear_play(a->target, GEAR_HIT);
-		log_line("action %08lx %u/%u on %08lx: %lu, played %d %d\n",
+		log_line("action %08lx %u/%u on %08lx: %lu, %d %d, %lu ms\n",
 			 a->actor, a->category, a->message, a->target, a->value,
-			 played, flinched);
+			 played, flinched,
+			 (unsigned long)((svcGetSystemTick() - from) /
+					 (SYSCLOCK_ARM11 / 1000)));
 		if (a->actor == me && a->target)
 			g_foe = a->target;
 		else if (a->target == me)
@@ -5839,6 +6406,8 @@ static void battle(void)
 			say_lines(line);
 		else
 			say_long(line);
+		if (a->added)
+			added_text(a);
 	}
 }
 
@@ -5848,6 +6417,8 @@ static void show_health(void)
 	const struct xi_entity *foe = NULL;
 
 	g_tab_dirty = 1;
+	if (!console_shows(TAB_MAIN))
+		return;
 	on_tab(TAB_MAIN);
 	if (we_are_dead())
 		printf("\x1b[2;0Hyou are dead: A, A returns home\x1b[K\n");
@@ -5873,8 +6444,39 @@ static void show_health(void)
 	on_tab(TAB_DEBUG);
 }
 
+/*
+ * A frame whose work before drawing took long: how long each part took,
+ * mark the ticks at its start, after the net, the cells, the crowd and
+ * the gear, then mark[4] where the net began and mark[5] its end
+ */
+static void trades(void);
+
+#define SLOW_MS 30
+/* net_frame's last: the poll, the entities, battle(), the rest */
+static u64 g_net_part[4];
+
+static void slow_frame(const u64 mark[6])
+{
+	const float tick_ms = 1000.0f / SYSCLOCK_ARM11;
+
+	if ((mark[5] - mark[0]) * tick_ms < SLOW_MS)
+		return;
+	log_line("slow frame: input %.1f, net %.1f, cells %.1f, ",
+		 (mark[4] - mark[0]) * tick_ms, (mark[1] - mark[4]) * tick_ms,
+		 (mark[2] - mark[1]) * tick_ms);
+	log_line("crowd %.1f, gear %.1f ms ", (mark[3] - mark[2]) * tick_ms,
+		 (mark[5] - mark[3]) * tick_ms);
+	log_line("(net: poll %.1f, entities %.1f, ", g_net_part[0] * tick_ms,
+		 g_net_part[1] * tick_ms);
+	log_line("battle %.1f, the rest %.1f)\n", g_net_part[2] * tick_ms,
+		 g_net_part[3] * tick_ms);
+}
+
 static void net_frame(float dt)
 {
+	u64 tick = svcGetSystemTick(), was;
+
+	memset(g_net_part, 0, sizeof(g_net_part));
 	if (!xi_zone_poll(&g_zone, 0)) {
 		on_tab(TAB_MAIN);
 		printf("\x1b[18;0Hnetwork: %s\x1b[K\n", g_zone.err);
@@ -5950,6 +6552,9 @@ static void net_frame(float dt)
 		}
 		g_walking = 1;
 	}
+	was = tick;
+	tick = svcGetSystemTick();
+	g_net_part[0] = tick - was;
 	g_players = g_dressed = g_modelled = g_models_drawn = 0;
 	gear_focus(g_me);
 	for (int i = 0; i < XI_ENTITIES; ++i) {
@@ -6063,6 +6668,10 @@ static void net_frame(float dt)
 				heap_free_kb(),
 				(unsigned long)(linearSpaceFree() / 1024));
 		}
+		if (ok && e->arriving) {
+			g_zone.entity[i].arriving = 0;
+			effect_on(ARRIVAL_RFX, e->id, e->id);
+		}
 		if (log || ok)
 			g_model_was[i] = e->model;
 		if (log)
@@ -6078,6 +6687,8 @@ static void net_frame(float dt)
 				gear_play(e->id, GEAR_REST_END);
 			} else if (status == 1 && !g_status[i]) {
 				gear_play(e->id, GEAR_DRAW);
+				if (e->id == g_login.character)
+					melee_ahead(e);
 			} else if (!status && g_status[i] == 1) {
 				gear_play(e->id, GEAR_SHEATHE);
 			}
@@ -6094,9 +6705,15 @@ static void net_frame(float dt)
 				++g_models_drawn;
 		}
 	}
+	was = tick;
+	tick = svcGetSystemTick();
+	g_net_part[1] = tick - was;
 	if (g_placed && g_walking && !g_logout_ms)
 		check_lines();
 	battle();
+	was = tick;
+	tick = svcGetSystemTick();
+	g_net_part[2] = tick - was;
 	basic_messages();
 	events();
 	run_event();
@@ -6104,6 +6721,8 @@ static void net_frame(float dt)
 	shops();
 	music();
 	chats();
+	trades();
+	g_net_part[3] = svcGetSystemTick() - tick;
 }
 
 static void gear_crowd(void)
@@ -6554,21 +7173,6 @@ static void item_row(int k, struct row *r)
 		r->colour = WORN_COLOUR;
 }
 
-static void worn_row(int k, struct row *r)
-{
-	const struct xi_worn *w = &g_zone.worn[k];
-	const struct xi_item *it = w->slot && w->bag < XI_BAGS &&
-						   w->slot < XI_BAG_SLOTS ?
-					   &g_zone.bag[w->bag][w->slot] :
-					   NULL;
-
-	snprintf(r->left, sizeof(r->left), "%s",
-		 it && it->id ? item_name(it->id) : "-");
-	snprintf(r->right, sizeof(r->right), "%s", g_slot_name[k]);
-	if (!it || !it->id)
-		r->colour = UI_GREY;
-}
-
 static void page_items(void)
 {
 	u8 slots[XI_BAG_SLOTS];
@@ -6581,10 +7185,116 @@ static void page_items(void)
 		  "No items.", "A: use  Y: on target  SELECT: sort");
 }
 
+/*
+ * The game's grid of the 16 slots, by row: weapons, then head, neck and
+ * ears, body, hands and rings, back, waist, legs and feet. g_main_at is
+ * the slot (as g_slot_name), its cell where it shows.
+ */
+#define EQ_X 104
+#define EQ_Y 32
+#define EQ_W 52
+#define EQ_H 44
+static const u8 g_cell_slot[16] = {
+	0, 1, 2, 3, 4, 9, 11, 12, 5, 6, 13, 14, 15, 10, 7, 8,
+};
+
+static int slot_cell(int slot)
+{
+	for (int c = 0; c < 16; ++c)
+		if (g_cell_slot[c] == slot)
+			return c;
+	return 0;
+}
+
+/* the cell under a touch, or -1 */
+static int worn_cell_at(int px, int py)
+{
+	int col = (px - EQ_X) / EQ_W, row = (py - EQ_Y) / EQ_H;
+
+	if (px < EQ_X || py < EQ_Y || col > 3 || row > 3)
+		return -1;
+	return row * 4 + col;
+}
+
+/* the D-pad about the grid, round at its edges */
+static void worn_move(u32 down)
+{
+	int c = slot_cell(g_main_at);
+
+	if (down & KEY_DRIGHT)
+		c = c / 4 * 4 + (c + 1) % 4;
+	if (down & KEY_DLEFT)
+		c = c / 4 * 4 + (c + 3) % 4;
+	if (down & KEY_DDOWN)
+		c = (c + 4) % 16;
+	if (down & KEY_DUP)
+		c = (c + 12) % 16;
+	g_main_at = g_cell_slot[c];
+}
+
 static void page_worn(void)
 {
-	page_list("Equipment", "", 16, g_main_at, g_main_top, worn_row, "",
-		  "A: change  B: back  X: close");
+	static const char *const stat[7] = { "STR", "DEX", "VIT", "AGI",
+					     "INT", "MND", "CHR" };
+	const struct xi_stats *s = &g_zone.stats;
+	char jobs[32], v[32];
+
+	jobs_text(jobs, sizeof(jobs));
+	backdrop("Equipment", jobs);
+	/* the stats, beside the grid */
+	ui_frame(LIST_X, EQ_Y - 2, EQ_X - LIST_X - 4, 4 * EQ_H + 4, 1.0f, 1);
+	snprintf(v, sizeof(v), "%ld", (long)s->hp_max);
+	ui_print_small(14, EQ_Y + 4, "HP", UI_GREY);
+	ui_print_small(EQ_X - 12 - ui_small_width(v), EQ_Y + 4, v, UI_WHITE);
+	snprintf(v, sizeof(v), "%ld", (long)s->mp_max);
+	ui_print_small(14, EQ_Y + 18, "MP", UI_GREY);
+	ui_print_small(EQ_X - 12 - ui_small_width(v), EQ_Y + 18, v, UI_WHITE);
+	for (int i = 0; i < 7; ++i) {
+		float y = EQ_Y + 38 + 14 * i;
+
+		snprintf(v, sizeof(v), s->bonus[i] ? "%u%+d" : "%u", s->base[i],
+			 s->bonus[i]);
+		ui_print_small(14, y, stat[i], UI_GREY);
+		ui_print_small(EQ_X - 12 - ui_small_width(v), y, v, UI_WHITE);
+	}
+	/* the slots: each its name, and the name of what is worn there */
+	for (int c = 0; c < 16; ++c) {
+		int slot = g_cell_slot[c];
+		float x = EQ_X + (c % 4) * EQ_W, y = EQ_Y + (c / 4) * EQ_H;
+		const struct xi_worn *w = &g_zone.worn[slot];
+		const struct xi_item *it =
+			w->slot && w->bag < XI_BAGS && w->slot < XI_BAG_SLOTS ?
+				&g_zone.bag[w->bag][w->slot] :
+				NULL;
+		char name[40];
+
+		ui_fill(x + 1, y + 1, x + EQ_W - 1, y + EQ_H - 1,
+			slot == g_main_at ? LIT : 0x10182890u);
+		ui_print_small(x + 4, y + 3, g_slot_name[slot],
+			       slot == g_main_at ? UI_GOLD : UI_GREY);
+		snprintf(name, sizeof(name), "%s",
+			 it && it->id ? item_name(it->id) : "");
+		/* two lines of what is worn, cut where it will not fit */
+		{
+			char second[40] = "";
+			size_t n = strlen(name);
+
+			fit_small(name, sizeof(name), EQ_W - 6);
+			if (strlen(name) < n && it && it->id) {
+				snprintf(second, sizeof(second), "%s",
+					 item_name(it->id) + strlen(name));
+				fit_small(second, sizeof(second), EQ_W - 6);
+			}
+			ui_print_small(x + 3, y + 17, name, UI_WHITE);
+			ui_print_small(x + 3, y + 29, second, UI_WHITE);
+		}
+	}
+	snprintf(v, sizeof(v), "Gil %lu",
+		 (unsigned long)g_zone.bag[0][0].count);
+	ui_print_small(EQ_X + 4 * EQ_W - ui_small_width(v), EQ_Y + 4 * EQ_H + 6,
+		       v, UI_WHITE);
+	ui_print(12, 218, "A: change  B: back  X: close", UI_GREY);
+	ui_show(1);
 }
 
 /*
@@ -8130,6 +8840,12 @@ static void main_pad(u32 down)
 			show_main();
 		return;
 	}
+	if (g_ui && g_main == MAIN_WORN &&
+	    down & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)) {
+		worn_move(down);
+		show_main();
+		return;
+	}
 	list_move(down, n, g_ui ? PAGE_ROWS : MAIN_ROWS, &g_main_at,
 		  &g_main_top);
 	if (g_main == MAIN_CONFIG) {
@@ -8197,6 +8913,12 @@ static int g_menu_at, g_menu_top, g_menu_n;
 static u16 g_menu_ids[1024];
 /* where each list's cursor was */
 static int g_list_at[DOS], g_list_top[DOS];
+/*
+ * in each Magic school and Abilities kind ([0] and [1]): where it was,
+ * KINDS_MOST more than either has
+ */
+#define KINDS_MOST 16
+static int g_kind_at[2][KINDS_MOST], g_kind_top[2][KINDS_MOST];
 
 static int known(int what, u16 *ids);
 static void talk_to(int i);
@@ -8212,6 +8934,12 @@ static int npc(int i);
 static u8 g_offer_slot[XI_TRADE_SLOTS];
 static u32 g_offer_count[XI_TRADE_SLOTS];
 static int g_noffer;
+/*
+ * A trade with another player: open, with whom, asked of us and not yet
+ * answered, and who has confirmed it as it stands
+ */
+static int g_ptrade, g_trade_prompt, g_we_ok, g_they_ok;
+static u32 g_trade_with;
 
 /* a list of the first page's, its cursor where it was */
 static void list_enter(int what)
@@ -8270,8 +8998,6 @@ static int menu_top(u8 *what)
 		what[n++] = DO_CHAT;
 	what[n++] = DO_MAGIC;
 	what[n++] = DO_ABILITY;
-	if (g_engaged)
-		what[n++] = DO_SKILL;
 	if (trust_permit())
 		what[n++] = DO_TRUST;
 	what[n++] = DO_BAGS;
@@ -8339,6 +9065,26 @@ static const char *const magic_kind_name[MAGIC_KINDS] = {
 	"Blue Magic", "Geomancy", "Trust",     "Other",
 };
 
+/*
+ * Abilities' kinds, as the game's Abilities: each a bit table of 0x0AC's
+ * and its names' place in abilities.bin. A pet command is used as job
+ * ability 512 and its number; traits are only read.
+ */
+enum { ABIL_JOB, ABIL_SKILL, ABIL_PET, ABIL_TRAIT, ABIL_KINDS };
+static const char *const ability_kind_name[ABIL_KINDS] = {
+	"Job Abilities", "Weapon Skills", "Pet Commands", "Job Traits"
+};
+static const u16 ability_names_at[ABIL_KINDS] = { 512, 0, 1024, 1536 };
+
+static const u8 *ability_bits(int kind, int *nbits)
+{
+	*nbits = kind == ABIL_TRAIT ? 256 : 512;
+	return kind == ABIL_JOB	  ? g_zone.job_abilities :
+	       kind == ABIL_SKILL ? g_zone.weapon_skills :
+	       kind == ABIL_PET	  ? g_zone.pet_abilities :
+				    g_zone.traits;
+}
+
 static int magic_kind(u16 id)
 {
 	const u8 *r;
@@ -8391,9 +9137,29 @@ static int known(int what, u16 *ids)
 				ids[n++] = (u16)i;
 		return n;
 	}
-	const u8 *bits = what == DO_MAGIC   ? g_zone.spells :
-			 what == DO_ABILITY ? g_zone.job_abilities :
-					      g_zone.weapon_skills;
+	if (what == DO_ABILITY) {
+		int n = 0, nbits;
+
+		for (int k = 0; k < ABIL_KINDS; ++k) {
+			const u8 *bits = ability_bits(k, &nbits);
+
+			if (g_magic_kind >= 0 && k != g_magic_kind)
+				continue;
+			for (int i = 1; i < nbits; ++i) {
+				if (!((bits[i / 8] >> (i % 8)) & 1))
+					continue;
+				/* while a kind is chosen: the kinds held */
+				if (g_magic_kind < 0) {
+					ids[n++] = (u16)k;
+					break;
+				}
+				ids[n++] = (u16)i;
+			}
+		}
+		return n;
+	}
+	const u8 *bits = what == DO_MAGIC ? g_zone.spells :
+					    g_zone.weapon_skills;
 	int nbits = what == DO_MAGIC ? 1024 : 512, n = 0;
 
 	for (int i = 1; i < nbits; ++i)
@@ -8415,13 +9181,18 @@ static int known(int what, u16 *ids)
 	return n;
 }
 
-/* the Magic list at a kind's spells, or back at the kinds (-1) */
+/*
+ * The Magic or Abilities list at a kind's spells or abilities, or back
+ * at the kinds (-1)
+ */
 static void magic_kind_enter(int kind)
 {
 	g_magic_kind = kind;
-	g_menu_n = known(DO_MAGIC, g_menu_ids);
-	g_menu_at = kind < 0 ? g_list_at[DO_MAGIC] : 0;
-	g_menu_top = kind < 0 ? g_list_top[DO_MAGIC] : 0;
+	g_menu_n = known(g_menu_list, g_menu_ids);
+	g_menu_at = kind < 0 ? g_list_at[g_menu_list] :
+			       g_kind_at[g_menu_list == DO_ABILITY][kind];
+	g_menu_top = kind < 0 ? g_list_top[g_menu_list] :
+				g_kind_top[g_menu_list == DO_ABILITY][kind];
 	list_move(0, g_menu_n, g_ui ? PAGE_ROWS : MENU_ROWS, &g_menu_at,
 		  &g_menu_top);
 }
@@ -8433,10 +9204,16 @@ static const char *known_name(int what, u16 id)
 		return id == 0 ? "Gil" : item_name(g_zone.bag[0][id].id);
 	if (what == DO_MAGIC && g_magic_kind < 0)
 		return id < MAGIC_KINDS ? magic_kind_name[id] : "";
+	if (what == DO_ABILITY && g_magic_kind < 0)
+		return id < ABIL_KINDS ? ability_kind_name[id] : "";
+	if (what == DO_ABILITY)
+		return name_in(&g_ability_names,
+			       ability_names_at[g_magic_kind] + id);
 	return what == DO_MAGIC ? name_in(&g_spell_names, id) :
-				  name_in(&g_ability_names,
-					  what == DO_ABILITY ? 512 + id : id);
+				  name_in(&g_ability_names, id);
 }
+
+static int choosing_kind(void);
 
 static void menu_row(int k, struct row *r)
 {
@@ -8445,6 +9222,40 @@ static void menu_row(int k, struct row *r)
 	if (g_menu_list) {
 		snprintf(r->left, sizeof(r->left), "%s",
 			 known_name(g_menu_list, g_menu_ids[k]));
+		if (g_menu_list == DO_ABILITY && !choosing_kind()) {
+			u32 wait = g_magic_kind == ABIL_JOB ?
+					   ability_wait(g_menu_ids[k]) :
+					   0;
+
+			if (wait)
+				snprintf(r->right, sizeof(r->right),
+					 "%lu:%02lu",
+					 (unsigned long)(wait / 60000),
+					 (unsigned long)(wait / 1000 % 60));
+			if (wait || g_magic_kind == ABIL_TRAIT ||
+			    (g_magic_kind == ABIL_SKILL &&
+			     (g_zone.tp < 1000 || !g_engaged)))
+				r->colour = UI_GREY;
+		}
+		/* a spell: its MP, or how long till it can be cast again */
+		if (g_menu_list == DO_MAGIC && !choosing_kind()) {
+			const u8 *sr = spell_row(g_menu_ids[k]);
+			u32 wait = spell_wait(g_menu_ids[k]);
+			u16 mp = 0;
+
+			if (sr)
+				memcpy(&mp, sr + 2, 2);
+			if (wait)
+				snprintf(r->right, sizeof(r->right),
+					 "%lu:%02lu",
+					 (unsigned long)(wait / 60000),
+					 (unsigned long)(wait / 1000 % 60));
+			else if (mp)
+				snprintf(r->right, sizeof(r->right), "%u MP",
+					 mp);
+			if (wait || mp > g_zone.mp)
+				r->colour = UI_GREY;
+		}
 		if (g_menu_list == DO_TRADE) {
 			int slot = g_menu_ids[k], o = offered(slot);
 			unsigned long have = g_zone.bag[0][slot].count;
@@ -8465,10 +9276,11 @@ static void menu_row(int k, struct row *r)
 	snprintf(r->left, sizeof(r->left), "%s", do_name(top[k]));
 }
 
-/* the Magic list showing its kinds, not spells */
+/* the Magic or Abilities list showing its kinds */
 static int choosing_kind(void)
 {
-	return g_menu_list == DO_MAGIC && g_magic_kind < 0;
+	return (g_menu_list == DO_MAGIC || g_menu_list == DO_ABILITY) &&
+	       g_magic_kind < 0;
 }
 
 /* the command menu as a page of ours: the target's name and HP above */
@@ -8487,6 +9299,9 @@ static void page_menu(int n)
 	if (g_menu_list == DO_MAGIC && g_magic_kind >= 0)
 		snprintf(title, sizeof(title), "%s",
 			 magic_kind_name[g_magic_kind]);
+	else if (g_menu_list == DO_ABILITY && g_magic_kind >= 0)
+		snprintf(title, sizeof(title), "%s",
+			 ability_kind_name[g_magic_kind]);
 	else if (g_menu_list)
 		snprintf(title, sizeof(title), "%s", list_name[g_menu_list]);
 	else
@@ -8494,8 +9309,13 @@ static void page_menu(int n)
 			 t ? shown_name(t) : "Commands");
 	if (t)
 		snprintf(hp, sizeof(hp), "HP %u%%", t->hpp);
+	if (g_ptrade && g_menu_list == DO_TRADE)
+		snprintf(title, sizeof(title), "Trade: %s",
+			 name_of(g_trade_with));
 	page_list(title, hp, g_menu_list ? g_menu_n : n, g_menu_at, g_menu_top,
 		  menu_row, "None known.",
+		  g_ptrade && g_menu_list == DO_TRADE ?
+			  "A: offer  L/R: how many  Y: confirm  B: cancel" :
 		  g_menu_list == DO_TRADE ?
 			  "A: offer  Left/Right: how many  Y: hand over" :
 		  g_menu_list && !choosing_kind() ?
@@ -8508,6 +9328,15 @@ static void show_menu(void)
 	u8 top[DOS];
 	int n = menu_top(top);
 
+	if (g_ui && g_trade_prompt && !g_menu) {
+		char line[48];
+
+		snprintf(line, sizeof(line), "%s wishes to trade.",
+			 name_of(g_trade_with));
+		page_list("Trade", "", 0, 0, 0, menu_row, line,
+			  "A: accept  B: decline");
+		return;
+	}
 	if (g_ui) {
 		if (g_menu)
 			page_menu(n);
@@ -8575,12 +9404,21 @@ static void menu_use(int on_us)
 		  magic_kind(g_menu_ids[g_menu_at]) == MAGIC_TRUST);
 	u32 who = us ? g_login.character : g_zone.entity[g_target].id;
 	u16 index = us ? g_zone.self_index : (u16)g_target;
-	int action = g_menu_list == DO_MAGIC   ? XI_MAGIC :
-		     g_menu_list == DO_ABILITY ? XI_JOB_ABILITY :
-						 XI_WEAPON_SKILL;
+	int skill = g_menu_list == DO_SKILL ||
+		    (g_menu_list == DO_ABILITY && g_magic_kind == ABIL_SKILL);
+	int action = g_menu_list == DO_MAGIC ? XI_MAGIC :
+		     skill		     ? XI_WEAPON_SKILL :
+					       XI_JOB_ABILITY;
+	u16 id = g_menu_ids[g_menu_at];
 
-	xi_zone_use(&g_zone, who, index, action, g_menu_ids[g_menu_at]);
-	log_line("use %d %u on %08lx\n", action, g_menu_ids[g_menu_at], who);
+	if (g_menu_list == DO_ABILITY && g_magic_kind == ABIL_TRAIT)
+		return;
+	if (g_menu_list == DO_ABILITY && g_magic_kind == ABIL_PET)
+		id += 512;
+	if (action == XI_JOB_ABILITY)
+		ability_used(id);
+	xi_zone_use(&g_zone, who, index, action, id);
+	log_line("use %d %u on %08lx\n", action, id, who);
 }
 
 /* a count's step: 1 to 9 by one, then 10 to 90 by ten, and so on */
@@ -8594,8 +9432,38 @@ static u32 count_step(u32 count, int up)
 }
 
 /*
+ * Our offer in a player trade, every slot of its window sent again: gil
+ * (inventory slot 0) as item 0xFFFF, the slots past the offer emptied.
+ * A change takes back both sides' confirming, as the game's does.
+ */
+static void trade_send(void)
+{
+	for (int k = 0; k < XI_TRADE_WINDOW; ++k) {
+		int slot = k < g_noffer ? g_offer_slot[k] : 0;
+
+		xi_zone_trade_put(&g_zone, k,
+				  k >= g_noffer ? 0 :
+				  slot == 0	? 0xFFFF :
+						  g_zone.bag[0][slot].id,
+				  (u8)slot,
+				  k < g_noffer ? g_offer_count[k] : 0);
+	}
+	g_we_ok = g_they_ok = 0;
+}
+
+static void trade_close(void)
+{
+	g_ptrade = 0;
+	g_noffer = 0;
+	g_menu = 0;
+	g_menu_list = 0;
+	show_menu();
+}
+
+/*
  * The trade's list: A puts the slot's item in the offer or takes it out,
- * left and right change how many, Y hands the offer to the target
+ * left and right change how many, Y hands the offer to the target (an
+ * NPC) or confirms it (a player's trade), B lets it go
  */
 static int trade_pad(u32 down)
 {
@@ -8614,6 +9482,8 @@ static int trade_pad(u32 down)
 			g_offer_slot[g_noffer] = (u8)slot;
 			g_offer_count[g_noffer++] = slot == 0 ? 1 : have;
 		}
+		if (g_ptrade)
+			trade_send();
 		return 1;
 	}
 	if (down & (KEY_DLEFT | KEY_DRIGHT) && o >= 0) {
@@ -8624,6 +9494,20 @@ static int trade_pad(u32 down)
 		else if (c > 1)
 			c -= count_step(c, 0);
 		g_offer_count[o] = c > have ? have : c;
+		if (g_ptrade)
+			trade_send();
+		return 1;
+	}
+	if (g_ptrade && down & KEY_Y) {
+		xi_zone_trade_answer(&g_zone, XI_TRADE_CONFIRM);
+		g_we_ok = 1;
+		say_long("You confirm the trade.");
+		return 1;
+	}
+	if (g_ptrade && down & KEY_B) {
+		xi_zone_trade_answer(&g_zone, XI_TRADE_CANCEL);
+		say_long("Trade cancelled.");
+		trade_close();
 		return 1;
 	}
 	if (down & KEY_Y) {
@@ -8949,13 +9833,19 @@ static void menu_pad(u32 down)
 		show_menu();
 		return;
 	}
-	/* a kind's spells start at the top; the kinds' cursor is kept */
-	if (g_menu_list && !(g_menu_list == DO_MAGIC && g_magic_kind >= 0)) {
+	/* where the cursor was: in the list, or in the kind it shows */
+	if (g_magic_kind >= 0 &&
+	    (g_menu_list == DO_MAGIC || g_menu_list == DO_ABILITY)) {
+		g_kind_at[g_menu_list == DO_ABILITY][g_magic_kind] = g_menu_at;
+		g_kind_top[g_menu_list == DO_ABILITY][g_magic_kind] =
+			g_menu_top;
+	} else if (g_menu_list) {
 		g_list_at[g_menu_list] = g_menu_at;
 		g_list_top[g_menu_list] = g_menu_top;
 	}
 	if (down & KEY_B) {
-		if (g_menu_list == DO_MAGIC && g_magic_kind >= 0)
+		if ((g_menu_list == DO_MAGIC || g_menu_list == DO_ABILITY) &&
+		    g_magic_kind >= 0)
 			magic_kind_enter(-1);
 		else if (g_menu_list)
 			g_menu_at = g_menu_top = g_menu_list = 0;
@@ -9022,9 +9912,74 @@ static void trade_ask(int i)
 	char line[64];
 
 	xi_zone_trade_ask(&g_zone, g_zone.entity[i].id, (u16)i);
+	g_trade_with = g_zone.entity[i].id;
 	snprintf(line, sizeof(line), "You offer to trade with %s.",
 		 name_of(g_zone.entity[i].id));
 	say_long(line);
+}
+
+/*
+ * A trade's news from the server: asked of us (a prompt, A or B), opened
+ * (our offer's list, empty), confirmed or taken back by the other,
+ * cancelled, done
+ */
+static void trades(void)
+{
+	static u32 asks, steps, changes;
+	char line[80];
+
+	if (g_zone.trade_asks != asks) {
+		asks = g_zone.trade_asks;
+		g_trade_with = g_zone.trade_from;
+		g_trade_prompt = 1;
+		snprintf(line, sizeof(line), "%s wishes to trade with you.",
+			 name_of(g_trade_with));
+		say_long(line);
+		show_menu();
+	}
+	if (g_zone.trade_changes != changes) {
+		changes = g_zone.trade_changes;
+		g_tab_dirty = 1;
+	}
+	if (g_zone.trade_steps == steps)
+		return;
+	steps = g_zone.trade_steps;
+	switch (g_zone.trade_kind) {
+	case XI_TRADE_OPEN:
+		g_ptrade = 1;
+		g_trade_prompt = 0;
+		g_we_ok = g_they_ok = 0;
+		g_menu = 1;
+		list_enter(DO_TRADE);
+		snprintf(line, sizeof(line), "Trading with %s.",
+			 name_of(g_trade_with));
+		say_long(line);
+		show_menu();
+		break;
+	case XI_TRADE_CONFIRM:
+		if (g_zone.trade_by != g_login.character) {
+			g_they_ok = 1;
+			snprintf(line, sizeof(line), "%s confirms the trade.",
+				 name_of(g_trade_with));
+			say_long(line);
+		}
+		show_menu();
+		break;
+	case XI_TRADE_UNCONFIRM:
+		g_they_ok = 0;
+		show_menu();
+		break;
+	case XI_TRADE_DONE:
+		say_long("Trade complete.");
+		trade_close();
+		break;
+	default:
+		if (g_ptrade || g_trade_prompt)
+			say_long("Trade cancelled.");
+		g_trade_prompt = 0;
+		trade_close();
+		break;
+	}
 }
 
 /* the main menu's Trade: an NPC's trade window, a player asked, or no one */
@@ -9195,17 +10150,24 @@ static int party_cards(struct card *c)
 	}
 	for (int i = 0; i < g_zone.nmembers && n < CARDS; ++i) {
 		const struct xi_member *p = &g_zone.member[i];
-		int here = p->index < XI_ENTITIES && p->zone == g_zone.zone &&
-			   g_zone.entity[p->index].seen &&
-			   g_zone.entity[p->index].id == p->id;
+		int at = p->index < XI_ENTITIES && p->zone == g_zone.zone &&
+					 g_zone.entity[p->index].seen &&
+					 g_zone.entity[p->index].id == p->id ?
+				 p->index :
+				 -1;
 
 		if (p->id == g_login.character)
 			continue;
+		/* a trust's 0x0DD may not give its index or zone: by its id */
+		for (int k = 0; at < 0 && k < XI_ENTITIES; ++k)
+			if (g_zone.entity[k].seen &&
+			    g_zone.entity[k].id == p->id)
+				at = k;
 		c[n].name = p->name;
 		c[n].hp = (long)p->hp;
 		c[n].hpp = p->hpp;
 		c[n].mpp = p->mpp;
-		c[n++].index = here ? p->index : -1;
+		c[n++].index = at;
 	}
 	return n > 1 ? n : 0;
 }
@@ -9466,8 +10428,13 @@ static int held_b(void)
 static void effect(int number)
 {
 	static int logged;
+	u64 from = svcGetSystemTick();
 	int why = audio_effect(number);
+	u32 ms = (u32)((svcGetSystemTick() - from) / (SYSCLOCK_ARM11 / 1000));
 
+	if (ms > 5)
+		log_line("sound %d: asked for in %lu ms\n", number,
+			 (unsigned long)ms);
 	if (logged < 8) {
 		++logged;
 		log_line("sound %d: %s\n", number,
@@ -9586,6 +10553,13 @@ static void pad(u32 down)
 		open_main();
 		return;
 	}
+	if (g_trade_prompt && down & (KEY_A | KEY_B)) {
+		xi_zone_trade_answer(&g_zone, down & KEY_A ? XI_TRADE_OPEN :
+							     XI_TRADE_CANCEL);
+		g_trade_prompt = 0;
+		show_menu();
+		return;
+	}
 	if (g_menu) {
 		menu_pad(down);
 		return;
@@ -9671,6 +10645,14 @@ static void ui_touch(int px, int py)
 		}
 	} else if (g_main == MAIN_TOP) {
 		cmd_touch(px, py);
+	} else if (g_main == MAIN_WORN && g_ui) {
+		k = worn_cell_at(px, py);
+		if (k >= 0 && g_cell_slot[k] == g_main_at) {
+			main_pad(KEY_A);
+		} else if (k >= 0) {
+			g_main_at = g_cell_slot[k];
+			show_main();
+		}
 	} else if (g_main == MAIN_ITEMS || g_main == MAIN_WORN ||
 		   g_main == MAIN_PICK || g_main >= MAIN_QUESTS) {
 		k = page_row_at(px, py,
@@ -9980,6 +10962,13 @@ static u16 detail_item(void)
 		n = inventory(slots);
 		return g_main_at < n ? g_zone.bag[0][slots[g_main_at]].id : 0;
 	}
+	if (g_main == MAIN_WORN && g_main_at < 16) {
+		const struct xi_worn *w = &g_zone.worn[g_main_at];
+
+		return w->slot && w->bag < XI_BAGS && w->slot < XI_BAG_SLOTS ?
+			       g_zone.bag[w->bag][w->slot].id :
+			       0;
+	}
 	if (g_main == MAIN_PICK && g_main_at < g_npick &&
 	    g_pick[g_main_at].bag != PICK_REMOVE)
 		return g_zone.bag[g_pick[g_main_at].bag][g_pick[g_main_at].slot]
@@ -10039,6 +11028,93 @@ static u16 detail_spell(void)
 	return 0;
 }
 
+/*
+ * Synthesis's window on the top screen, as the game's: the crystal, and
+ * the eight slots of what goes in with it, in two rows of four
+ */
+#define SYNTH_CELL_W 92
+#define SYNTH_CELL_H 30
+static int synth_window(float y)
+{
+	const struct xi_item *crystal;
+	float x0 = 14;
+
+	if (g_main != MAIN_SYNTH)
+		return 0;
+	crystal = g_synth_crystal >= 0 ? &g_zone.bag[0][g_synth_crystal] : NULL;
+	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
+	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
+	ui_print(x0, y + 4,
+		 crystal && crystal->id ? item_name(crystal->id) :
+					  "Choose a crystal",
+		 crystal && crystal->id ? UI_GOLD : UI_GREY);
+	for (int k = 0; k < SYNTH_MOST; ++k) {
+		float x = x0 + (k % 4) * SYNTH_CELL_W;
+		float cy = y + 24 + (k / 4) * SYNTH_CELL_H;
+		char name[40] = "";
+
+		ui_fill(x, cy, x + SYNTH_CELL_W - 4, cy + SYNTH_CELL_H - 4,
+			0x10182890u);
+		if (k < g_synth_n)
+			snprintf(name, sizeof(name), "%s",
+				 item_name(g_zone.bag[0][g_synth_slot[k]].id));
+		fit_small(name, sizeof(name), SYNTH_CELL_W - 10);
+		ui_print_small(x + 3, cy + 7, name, UI_WHITE);
+	}
+	return 1;
+}
+
+/*
+ * The trade's window on the top screen: our offer, and a player's
+ * beside it with who has confirmed
+ */
+static int trade_window(float y)
+{
+	float half = TALK_W / 2.0f;
+
+	if (!g_menu || g_menu_list != DO_TRADE)
+		return 0;
+	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
+	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
+	ui_print_small(14, y + 4, g_we_ok ? "You: confirmed" : "You",
+		       g_we_ok ? UI_GOLD : UI_WHITE);
+	for (int k = 0; k < g_noffer && k < XI_TRADE_SLOTS; ++k) {
+		char row[40];
+		int slot = g_offer_slot[k];
+
+		snprintf(row, sizeof(row), "%s x%lu",
+			 slot == 0 ? "Gil" : item_name(g_zone.bag[0][slot].id),
+			 (unsigned long)g_offer_count[k]);
+		fit_small(row, sizeof(row), half - 16);
+		ui_print_small(14, y + 18 + k * 12, row, UI_WHITE);
+	}
+	if (!g_ptrade)
+		return 1;
+	{
+		char who[40];
+
+		snprintf(who, sizeof(who), "%s%s", name_of(g_trade_with),
+			 g_they_ok ? ": confirmed" : "");
+		fit_small(who, sizeof(who), half - 16);
+		ui_print_small(4 + half + 6, y + 4, who,
+			       g_they_ok ? UI_GOLD : UI_WHITE);
+	}
+	for (int k = 0, row_at = 0; k < XI_TRADE_WINDOW; ++k) {
+		char row[40];
+		u16 item = g_zone.trade_item[1][k];
+
+		if (!item || !g_zone.trade_count[1][k])
+			continue;
+		snprintf(row, sizeof(row), "%s x%lu",
+			 item == 0xFFFF ? "Gil" : item_name(item),
+			 (unsigned long)g_zone.trade_count[1][k]);
+		fit_small(row, sizeof(row), half - 16);
+		ui_print_small(4 + half + 6, y + 18 + row_at++ * 12, row,
+			       UI_WHITE);
+	}
+	return 1;
+}
+
 /* a spell's name, cost, times, element, who learns it and description */
 static int spell_window(u16 id, float y)
 {
@@ -10058,9 +11134,14 @@ static int spell_window(u16 id, float y)
 
 		memcpy(&mp, r + 2, 2);
 		at = snprintf(text, sizeof(text),
-			      "MP %u  Cast %.1fs  Recast %.1fs%s%s\n", mp,
+			      "MP %u  Cast %.1fs  Recast %.1fs%s%s", mp,
 			      r[4] / 4.0f, r[5] / 4.0f, r[6] < 8 ? "  " : "",
 			      r[6] < 8 ? element[r[6]] : "");
+		if (spell_wait(id))
+			at += snprintf(text + at, sizeof(text) - at,
+				       "  Next %.0fs",
+				       spell_wait(id) / 1000.0f);
+		at += snprintf(text + at, sizeof(text) - at, "\n");
 		for (int j = 1; j < SPELL_JOBS && at < (int)sizeof(text) - 12;
 		     ++j)
 			if (r[8 + j] != 0xFF)
@@ -10089,8 +11170,8 @@ static int detail_ability(void)
 {
 	if (!g_menu || g_menu_at >= g_menu_n)
 		return 0;
-	if (g_menu_list == DO_ABILITY)
-		return 512 + g_menu_ids[g_menu_at];
+	if (g_menu_list == DO_ABILITY && g_magic_kind >= 0)
+		return ability_names_at[g_magic_kind] + g_menu_ids[g_menu_at];
 	if (g_menu_list == DO_SKILL)
 		return g_menu_ids[g_menu_at];
 	return 0;
@@ -10440,7 +11521,9 @@ static void hud(void)
 		ui_screen(UI_BOTTOM);
 		return;
 	}
-	if (item_window(detail_item(), UI_H - TALK_H - 4) ||
+	if (trade_window(UI_H - TALK_H - 4) ||
+	    synth_window(UI_H - TALK_H - 4) ||
+	    item_window(detail_item(), UI_H - TALK_H - 4) ||
 	    spell_window(detail_spell(), UI_H - TALK_H - 4) ||
 	    ability_window(detail_ability(), UI_H - TALK_H - 4)) {
 		ui_screen(UI_BOTTOM);
@@ -10494,6 +11577,8 @@ int main(void)
 	 * posing the characters before it
 	 */
 	u64 part[4] = { 0 };
+	/* the draw's: the world, names, the tab's page, top, bottom */
+	u64 dpart[5] = { 0 };
 	C3D_Mtx proj, view;
 
 	gfxInitDefault();
@@ -10510,6 +11595,9 @@ int main(void)
 	log_line("audio: %s\n", audio_open("sdmc:/3ds/xinet") ?
 					"on" :
 					"off (no sdmc:/3ds/dspfirm.cdc?)");
+	log_line("sound effects: %s\n", audio_effects_queued() ?
+						"on their own thread" :
+						"played at once");
 	config_load();
 	/*
 	 * A crowd's every draw carries up to 84 uniform vectors of bones:
@@ -10522,6 +11610,7 @@ int main(void)
 	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
 				  DISPLAY_TRANSFER_FLAGS);
 	start_reader();
+	start_rfx_reader();
 	if (!load_shader() || (!load_pack("sdmc:/3ds/xizone/zone.xz3") &&
 			       !load_pack("romfs:/zone.xz3"))) {
 		printf("START quits\n");
@@ -10603,9 +11692,13 @@ int main(void)
 				g_lost = 0;
 			down &= ~(KEY_A | KEY_B);
 		}
+		u64 mark[6];
+
+		mark[0] = svcGetSystemTick();
 		keys(down);
 		g_dt = dt > 0.1f ? 0.1f : dt;
 		play_due_sounds();
+		hits_due();
 		if (g_walking)
 			walk(g_dt);
 		else
@@ -10620,18 +11713,33 @@ int main(void)
 		camera(&proj, &view);
 		if (g_net)
 			net_frame(g_dt);
+		rfx_take();
+		mark[1] = svcGetSystemTick();
 		stream_cells();
+		mark[2] = svcGetSystemTick();
 		if (g_chars_on)
-			anim_pose(&proj, &view, g_dt),
-				gear_pose(&proj, &view, g_dt);
+			anim_pose(&proj, &view, g_dt);
+		mark[3] = svcGetSystemTick();
+		if (g_chars_on)
+			gear_pose(&proj, &view, g_dt);
 		u64 t1 = svcGetSystemTick();
+
+		mark[4] = t0;
+		mark[5] = t1;
+		slow_frame(mark);
 
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 		u64 t2 = svcGetSystemTick();
 
 		render(target, &proj, &view, &cells, &batches, &tris);
+		u64 d0 = svcGetSystemTick();
+
+		dpart[0] += d0 - t2;
 		if (g_net && g_chars_on && !ev_camera_held())
 			names(target, &view);
+		u64 d1 = svcGetSystemTick();
+
+		dpart[1] += d1 - d0;
 		if (g_ui && g_net && tab_page(g_tab)) {
 			static u32 cards_were;
 			u32 now = cards_seen();
@@ -10644,12 +11752,23 @@ int main(void)
 		    !g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
 		    !g_bags)
 			show_tab_page();
+		u64 d2 = svcGetSystemTick();
+
+		dpart[2] += d2 - d1;
 		synth_tick();
 		/* Status's pages, as what they show comes */
 		if (g_ui && g_main == MAIN_STAT_ROWS &&
 		    g_zone.status_changes != g_status_shown) {
 			g_status_shown = g_zone.status_changes;
 			show_main();
+		}
+		recasts_came();
+		/* the lists' recasts, each second they count down */
+		if (g_ui && g_menu &&
+		    (g_menu_list == DO_MAGIC || g_menu_list == DO_ABILITY) &&
+		    osGetTime() / 1000 != g_recasts_shown) {
+			g_recasts_shown = osGetTime() / 1000;
+			show_menu();
 		}
 		/* the time, each second it shows */
 		if (g_ui && g_main == MAIN_INFO_TEXT &&
@@ -10681,12 +11800,17 @@ int main(void)
 		}
 		if (g_map && g_frame % MAP_EVERY == 0)
 			render_map();
+		u64 d3 = svcGetSystemTick();
+
+		dpart[3] += d3 - d2;
 		if (ui_shown()) {
 			ui_render();
 			g_comb = -1;
 		}
 		fit_budget(tris + g_ctris);
 		u64 t3 = svcGetSystemTick();
+
+		dpart[4] += t3 - d3;
 
 		C3D_FrameEnd(0);
 		part[3] += t1 - t0;
@@ -10728,6 +11852,16 @@ int main(void)
 				(unsigned long)(g_geo_bytes >> 10),
 				(unsigned long)(linearSpaceFree() >> 10),
 				heap_free_kb());
+			log_line("  draw: world %.1f (%lu draws), ",
+				 dpart[0] * 1000.0f / SYSCLOCK_ARM11 / frames,
+				 (unsigned long)g_cdraws);
+			log_line("names %.1f, page %.1f, ",
+				 dpart[1] * 1000.0f / SYSCLOCK_ARM11 / frames,
+				 dpart[2] * 1000.0f / SYSCLOCK_ARM11 / frames);
+			log_line("top %.1f, bottom %.1f ms\n",
+				 dpart[3] * 1000.0f / SYSCLOCK_ARM11 / frames,
+				 dpart[4] * 1000.0f / SYSCLOCK_ARM11 / frames);
+			memset(dpart, 0, sizeof(dpart));
 			g_asked_bytes = 0;
 			if (g_net) {
 				printf(NET_STATUS, g_zone.zone,
@@ -10746,6 +11880,11 @@ int main(void)
 out:
 	free_pack();
 	stop_reader();
+	stop_rfx_reader();
+	gear_stop();
+	/* its threads, and the DSP, stopped before the C library ends */
+	audio_close();
+	log_close();
 	C3D_Fini();
 	romfsExit();
 	gfxExit();

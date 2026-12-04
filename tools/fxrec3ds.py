@@ -3,6 +3,7 @@
   py -3.12 tools/fxrec3ds.py <recordings> --out <folder> [--show N]
   py -3.12 tools/fxrec3ds.py <recordings> --out <folder> --sounds <dirs>
   py -3.12 tools/fxrec3ds.py <recordings> --out <folder> --models
+  py -3.12 tools/fxrec3ds.py <folder> --compress
 
 The PC client records with FFXI_FXREC (runtime/portable/winapi/d3d8.c):
 each recording's folder (<recordings>/<spell>/) holds rec.bin, each
@@ -53,6 +54,9 @@ under a doubling one (MODULATE2X) is doubled, which the 3DS does not.
     indices (32 bits),
     origin x, y, z, scale, texture scale u, v and offset u, v (floats),
     the vertices and the indices (padded to 4)
+  Each file is written in LZ11 (tools/lz11.py), as the card reads at
+  about 1.5 MB a second and the effects halve. --compress compresses
+  the .rfx files in a folder (and its world/ and spells/) that are not.
 
 A model's alpha is doubled once more: the PC's shader takes a vertex
 shader's four times over, and a model the 3DS draws from a recording
@@ -77,6 +81,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lz11  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 FPS = 20
@@ -340,7 +345,9 @@ def convert(folder, model=False, melee=False):
                 parts.setdefault(d['tex'], []).extend(d['corners'])
         parts = {tex: line_place(cs, (ox, oy, oz), line)
                  for tex, cs in parts.items() if cs}
-    t, part, k = first, None, 0
+    # from where it lands when it draws nothing yet then: a melee
+    # hit's spark waits there for the swing, as its sounds do
+    t, part, k = min(first, target_from), None, 0
     while t <= last:
         while k + 1 < len(frames) and frames[k + 1][0] <= t:
             k += 1
@@ -397,8 +404,33 @@ def write(path, textures, frames, part):
         frames, part, fps = frames[::2], part // 2, fps // 2
         body = pack_rfx(textures, frames, part, fps)
     with open(path, 'wb') as f:
-        f.write(body)
+        f.write(lz11.compress(body))
     return fps
+
+
+def compress_file(path):
+    """An .rfx file compressed in place, if it is not; its sizes."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    if not data.startswith(b'XR3F'):
+        return len(data), len(data)
+    packed = lz11.compress(data)
+    with open(path + '.tmp', 'wb') as f:
+        f.write(packed)
+    os.replace(path + '.tmp', path)
+    return len(data), len(packed)
+
+
+def compress_all(folder):
+    """Every .rfx under folder compressed, on all the cores."""
+    import multiprocessing  # pylint: disable=import-outside-toplevel
+    paths = sorted(glob.glob(os.path.join(folder, '**', '*.rfx'),
+                             recursive=True))
+    with multiprocessing.Pool() as pool:
+        sizes = pool.map(compress_file, paths, chunksize=4)
+    raw = sum(a for a, _ in sizes)
+    packed = sum(b for _, b in sizes)
+    print(f'{len(paths)} effects: {raw >> 20} MB as {packed >> 20} MB')
 
 
 def pack_rfx(textures, frames, part, fps):
@@ -428,10 +460,18 @@ def pack_rfx(textures, frames, part, fps):
     return body
 
 
+# sound effects numbered from here are an entity's own (101001 a step,
+# 207007 a monster's cry, 501003 a Hume's voice)
+ENTITY_SOUNDS = 100000
+
+
 def read_sounds(folder):
     """A recording's sounds: (ms after the spell lands, effect) pairs.
 
-    The game plays some sounds twice at once: one of each is kept.
+    The game plays some sounds twice at once: one of each is kept. A
+    character's or monster's own sounds (its voice, cries and steps,
+    ENTITY_SOUNDS and up) are those of who was recorded, not of the
+    spell: the client plays each entity's own.
     """
     path = os.path.join(folder, 'se.txt')
     if not os.path.exists(path):
@@ -444,7 +484,7 @@ def read_sounds(folder):
     with open(path, encoding='utf8') as f:
         for line in f:
             ms, se = (int(v) for v in line.split())
-            if se & 0x80000000:
+            if se & 0x80000000 or se >= ENTITY_SOUNDS:
                 continue
             if any(s == se and ms - t < SOUND_TWICE for t, s in sounds):
                 continue
@@ -487,7 +527,12 @@ def main():
                     'or the attacker, each whole')
     ap.add_argument('--models', action='store_true',
                     help='recordings of models (record_world), to world/')
+    ap.add_argument('--compress', action='store_true',
+                    help='compress the .rfx files already in recordings')
     args = ap.parse_args()
+    if args.compress:
+        compress_all(args.recordings)
+        return
     if args.out and args.sounds:
         os.makedirs(os.path.join(args.out, 'spells'), exist_ok=True)
         made = write_sounds(args.sounds,

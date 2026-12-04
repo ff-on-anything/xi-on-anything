@@ -234,6 +234,15 @@ int gwin_is_committed(uint32_t addr)
 #define TAG 0x48500000u
 #define CLASS_LARGE 0xFFFFu
 #define RUN 0x40000u
+/*
+ * Zeroed memory after a large block. On Windows a block that size comes
+ * from a heap segment with more memory after it, so a read past its end
+ * finds bytes there. The game reads past a file's buffer when the file is
+ * cut short (a damaged install's ROM/32/14.DAT, a battle motion file:
+ * its last chunk claims 16 KB more than the file has), and here that read
+ * would fault.
+ */
+#define LARGE_TAIL 0x10000u
 
 static const uint32_t CLASS_SIZE[] = {
 	16,   32,   48,	  64,	80,   96,   112,   128,	  144,	 160,
@@ -299,7 +308,7 @@ uint32_t gheap_alloc(uint32_t size, int zero)
 	unsigned c = class_for((uint32_t)total);
 	uint32_t h;
 	if (c == CLASS_LARGE) {
-		h = gwin_alloc((uint32_t)total);
+		h = gwin_alloc((uint32_t)total + LARGE_TAIL);
 		if (!h)
 			return 0;
 		wr32(h, size);
@@ -384,10 +393,9 @@ uint32_t gheap_realloc(uint32_t p, uint32_t size, int zero, int in_place_only)
 		return 0;
 	uint32_t old = rd32(p - 8);
 	unsigned c = rd32(p - 4) & 0xFFFFu;
-	uint64_t capacity =
-		c == CLASS_LARGE ?
-			(uint64_t)g_res[(p - 8) / GRANULE] * GRANULE :
-			CLASS_SIZE[c];
+	uint64_t large = (uint64_t)g_res[(p - 8) / GRANULE] * GRANULE;
+	uint64_t capacity = c == CLASS_LARGE ? large - LARGE_TAIL :
+					       CLASS_SIZE[c];
 	if ((uint64_t)size + 8 <= capacity) {
 		if (c == CLASS_LARGE &&
 		    !gwin_commit(

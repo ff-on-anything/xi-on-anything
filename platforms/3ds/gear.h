@@ -87,6 +87,8 @@ void gear_focus(const float at[3]);
  * freed: at a zone change, once the GPU is done with them
  */
 void gear_clear(void);
+/* the battle motions' reader stopped, before the program ends */
+void gear_stop(void);
 /* how many models model.pak holds: 0 when it is not there */
 u32 gear_models(void);
 /* how many characters there are, and how many kinds of them */

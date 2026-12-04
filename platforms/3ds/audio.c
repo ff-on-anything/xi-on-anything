@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "audio.h"
+#include "iolock.h"
 
 #define BUFFERS 4
 #define BUFFER_SAMPLES 4096 /* a channel's, a buffer */
@@ -204,7 +205,7 @@ int audio_open(const char *dir)
 	}
 	LightEvent_Init(&g_ask_event, RESET_ONESHOT);
 	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	g_loader = threadCreate(load, NULL, 16 * 1024, prio + 1, -2, false);
+	g_loader = threadCreate(load, NULL, 32 * 1024, prio + 1, -2, false);
 	g_open = 1;
 	return 1;
 }
@@ -328,10 +329,13 @@ static struct effect *effect_of(int number, int *why)
 			old = &g_effect[i];
 	}
 	snprintf(path, sizeof(path), "%s/se/%d.spw", g_dir, number);
+	io_lock();
 	f = fopen(path, "rb");
 	*why = AUDIO_NO_FILE;
-	if (!f)
+	if (!f) {
+		io_unlock();
 		return NULL;
+	}
 	*why = AUDIO_UNREADABLE;
 	fseek(f, 0, SEEK_END);
 	size = ftell(f);
@@ -340,9 +344,11 @@ static struct effect *effect_of(int number, int *why)
 	if (!d || fread(d, 1, size, f) != (size_t)size) {
 		free(d);
 		fclose(f);
+		io_unlock();
 		return NULL;
 	}
 	fclose(f);
+	io_unlock();
 	/* the one let go may still play: its channel stopped first */
 	for (int c = 0; c < EFFECT_CHANNELS; ++c)
 		if (old->pcm && g_effect_wave[c].data_vaddr == old->pcm)
@@ -375,6 +381,11 @@ void audio_volume(float music, float effects)
 }
 
 static void play_effect(int number);
+
+int audio_effects_queued(void)
+{
+	return g_loader != NULL;
+}
 
 int audio_effect(int number)
 {

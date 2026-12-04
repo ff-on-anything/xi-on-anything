@@ -124,6 +124,11 @@ struct xi_entity {
 	/* its HP in percent, and what it does: 0 nothing, 1 fights, 3 dead */
 	uint8_t hpp, status;
 	char name[16];
+	/*
+	 * a pet or trust just called: its first 0x00E says so (flags3's
+	 * PetNewFlag). The client clears it once it shows the arrival.
+	 */
+	uint8_t arriving;
 };
 
 /*
@@ -138,17 +143,34 @@ struct xi_action {
 	uint16_t message;
 	uint16_t anim; /* the first result's animation: the effect it shows */
 	uint32_t value;
+	uint8_t crit;
+	/* its added effect (1-8 elemental damage, 9-23 a status): 0 none */
+	uint8_t added;
+	uint16_t added_message;
+	uint32_t added_value;
 };
 
 #define XI_ACTIONS 16
 
+/* a trade window's slots, gil's among them */
+#define XI_TRADE_WINDOW 10
+/* a trade's steps (0x022, and what we answer in 0x033) */
+enum {
+	XI_TRADE_OPEN,
+	XI_TRADE_CANCEL,
+	XI_TRADE_CONFIRM,
+	XI_TRADE_UNCONFIRM,
+	XI_TRADE_DONE = 9,
+};
+
 /*
  * A basic message (0x029): one line of the game's battle messages, its
  * two numbers filled in (a check's: the level, then what it says of
- * defence and evasion)
+ * defence and evasion). An action's added effect words its value as a
+ * third number.
  */
 struct xi_basic {
-	uint32_t actor, target, number[2];
+	uint32_t actor, target, number[3];
 	uint16_t message;
 };
 
@@ -312,6 +334,30 @@ struct xi_zone {
 	 * ability (0x0AC) by number
 	 */
 	uint8_t spells[128], weapon_skills[64], job_abilities[64];
+	uint8_t pet_abilities[64], traits[32];
+	/*
+	 * the abilities' recasts (0x119): each timer's id and its
+	 * seconds left as sent, one more in recasts each time
+	 */
+	uint8_t recast_id[31];
+	uint16_t recast_left[31];
+	uint32_t recasts;
+	/*
+	 * A trade with another player: who asked us (0x021), what each
+	 * step of it was (0x022, a XI_TRADE_ value, and by whom), what
+	 * each side has put in its window's slots (0x023 theirs, 0x025
+	 * ours) and the count the server keeps of its changes, which our
+	 * confirming names
+	 */
+	uint32_t trade_from;
+	uint16_t trade_from_index;
+	uint32_t trade_asks;
+	uint32_t trade_kind, trade_by;
+	uint32_t trade_steps;
+	uint16_t trade_item[2][XI_TRADE_WINDOW]; /* [0] ours, [1] theirs */
+	uint32_t trade_count[2][XI_TRADE_WINDOW];
+	uint16_t trade_counter;
+	uint32_t trade_changes;
 	/*
 	 * The quest and mission logs (0x056): a bit a quest or mission, by
 	 * the log's type over 8 (XI_LOG_*), and the missions we are on (the
@@ -427,6 +473,14 @@ void xi_zone_say(struct xi_zone *z, int kind, const char *text);
 void xi_zone_tell(struct xi_zone *z, const char *to, const char *text);
 /* Asks the player id at index to trade (0x032) */
 void xi_zone_trade_ask(struct xi_zone *z, uint32_t id, uint16_t index);
+/*
+ * Answers a trade (0x033): XI_TRADE_OPEN takes up one asked of us,
+ * CANCEL ends it, CONFIRM agrees to it as its counter stands
+ */
+void xi_zone_trade_answer(struct xi_zone *z, int step);
+/* Puts count of the item in inventory slot in the trade's slot (0x034) */
+void xi_zone_trade_put(struct xi_zone *z, int slot, uint16_t item,
+		       uint8_t inventory, uint32_t count);
 /*
  * Asks to go through a zone line (0x05E), by its name (4 characters,
  * tools/lines3ds.py), from where we are: the server answers with a zone

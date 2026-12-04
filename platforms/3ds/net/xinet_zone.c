@@ -278,6 +278,7 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 	uint16_t index = rd16(m + 8);
 	uint8_t flags = m[10], sub;
 	struct xi_entity *e;
+	int fresh;
 
 	if (n < 52 || index >= XI_ENTITIES)
 		return;
@@ -286,6 +287,13 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 		e->seen = 0;
 		return;
 	}
+	/*
+	 * PetNewFlag stays set in later updates: the game shows the
+	 * arrival only for an entity new to it
+	 */
+	fresh = !e->seen || e->id != rd32(m + 4);
+	if (fresh)
+		e->arriving = !!(m[40] & 0x04);
 	/* another entity in the slot */
 	if (e->id != rd32(m + 4)) {
 		e->kind = XI_NONE;
@@ -447,9 +455,10 @@ static uint32_t bits(const uint8_t *m, size_t size, uint32_t at, int n)
  * argument (32: the spell, weapon skill or job ability of categories 4,
  * 3 and 6) and more (32); from bit 150 each target: its id (32)
  * and results (4), each result 85 bits with the animation 5 bits in
- * (12), the value 27 bits in (17) and the message 44 bits in (10), then
- * a bit for an added effect (37 more) and one for a reaction (34 more).
- * Only the first target's first result is kept.
+ * (12), its info 17 bits in (5: 2 a critical hit), the value 27 bits
+ * in (17) and the message 44 bits in (10), then a bit for an added
+ * effect (its kind 6, info 4, value 17 and message 10) and one for a
+ * reaction (34 more). Only the first target's first result is kept.
  */
 static void read_action(struct xi_zone *z, const uint8_t *m, size_t n)
 {
@@ -464,11 +473,21 @@ static void read_action(struct xi_zone *z, const uint8_t *m, size_t n)
 	a->message = 0;
 	a->anim = 0;
 	a->value = 0;
+	a->crit = 0;
+	a->added = 0;
+	a->added_message = 0;
+	a->added_value = 0;
 	if (bits(m, n, 72, 6) && bits(m, n, 182, 4)) {
 		a->target = bits(m, n, 150, 32);
 		a->anim = (uint16_t)bits(m, n, 186 + 5, 12);
 		a->value = bits(m, n, 186 + 27, 17);
 		a->message = (uint16_t)bits(m, n, 186 + 44, 10);
+		a->crit = !!(bits(m, n, 186 + 17, 5) & 2);
+		if (bits(m, n, 186 + 85, 1)) {
+			a->added = (uint8_t)bits(m, n, 186 + 86, 6);
+			a->added_value = bits(m, n, 186 + 96, 17);
+			a->added_message = (uint16_t)bits(m, n, 186 + 113, 10);
+		}
 	}
 	++z->nactions;
 }
@@ -797,7 +816,70 @@ static void read_known(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 	} else if (type == 0x0AC && n >= 4 + 128) {
 		memcpy(z->weapon_skills, m + 4, 64);
 		memcpy(z->job_abilities, m + 68, 64);
+		if (n >= 0xE4) {
+			memcpy(z->pet_abilities, m + 0x84, 64);
+			memcpy(z->traits, m + 0xC4, 32);
+		}
 	}
+}
+
+/*
+ * A trade (XiPackets world/server/0x0021 to 0x0025): asked of us (0x021:
+ * who, their index), a step of it (0x022: who, the step, their index),
+ * what they put in (0x023: count, the counter, item, a byte, the slot)
+ * and what we did (0x025: count, item, the slot)
+ */
+static void read_trade(struct xi_zone *z, const uint8_t *m, size_t n, int type)
+{
+	int slot;
+
+	if (type == 0x021 && n >= 0x0C) {
+		z->trade_from = rd32(m + 4);
+		z->trade_from_index = rd16(m + 8);
+		++z->trade_asks;
+	} else if (type == 0x022 && n >= 0x0E) {
+		z->trade_by = rd32(m + 4);
+		z->trade_kind = rd32(m + 8);
+		if (z->trade_kind == XI_TRADE_OPEN) {
+			memset(z->trade_item, 0, sizeof(z->trade_item));
+			memset(z->trade_count, 0, sizeof(z->trade_count));
+			z->trade_counter = 0;
+		}
+		++z->trade_steps;
+	} else if (type == 0x023 && n >= 0x0E) {
+		slot = m[0x0D];
+		z->trade_counter = rd16(m + 8);
+		if (slot < XI_TRADE_WINDOW) {
+			z->trade_count[1][slot] = rd32(m + 4);
+			z->trade_item[1][slot] = rd16(m + 0x0A);
+		}
+		++z->trade_changes;
+	} else if (type == 0x025 && n >= 0x0C) {
+		slot = m[0x0A];
+		if (slot < XI_TRADE_WINDOW) {
+			z->trade_count[0][slot] = rd32(m + 4);
+			z->trade_item[0][slot] = rd16(m + 8);
+		}
+		++z->trade_changes;
+	}
+}
+
+/*
+ * The abilities' recasts (0x119, XiPackets world/server/0x0119): 31
+ * timers from +4, each 8 bytes: seconds left (16 bits), a byte, the
+ * timer's id, then more the server adds to the seconds (16 bits)
+ */
+static void read_recasts(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 4 + 31 * 8)
+		return;
+	for (int i = 0; i < 31; ++i) {
+		const uint8_t *t = m + 4 + 8 * i;
+
+		z->recast_left[i] = (uint16_t)(rd16(t) + rd16(t + 4));
+		z->recast_id[i] = t[3];
+	}
+	++z->recasts;
 }
 
 /* we are put somewhere in the zone (0x065): x, y, z, us, our heading */
@@ -902,6 +984,10 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_bought(z, body + o, size);
 		else if (type == 0x0AA || type == 0x0AC)
 			read_known(z, body + o, size, type);
+		else if (type == 0x119)
+			read_recasts(z, body + o, size);
+		else if (type >= 0x021 && type <= 0x025 && type != 0x024)
+			read_trade(z, body + o, size, type);
 		else if (type == 0x055 || type == 0x056)
 			read_log(z, body + o, size, type);
 		else if (type == 0x029 && size >= 0x1A) {
@@ -912,6 +998,7 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			b->target = rd32(body + o + 8);
 			b->number[0] = rd32(body + o + 0x0C);
 			b->number[1] = rd32(body + o + 0x10);
+			b->number[2] = 0;
 			b->message = rd16(body + o + 0x18) & 0x7FFF;
 		} else if (type == 0x030 && size >= 0x0E) {
 			z->synth_actor = rd32(body + o + 4);
@@ -1054,6 +1141,32 @@ void xi_zone_tell(struct xi_zone *z, const char *to, const char *text)
 	memcpy(m + 5, to, strnlen(to, 15));
 	memcpy(m + 20, text, n);
 	queue(m, size);
+}
+
+void xi_zone_trade_answer(struct xi_zone *z, int step)
+{
+	uint8_t m[12];
+
+	memset(m, 0, sizeof(m));
+	message(m, 0x033, sizeof(m), 0);
+	wr32(m + 4, (uint32_t)step);
+	wr16(m + 8, z->trade_counter);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_trade_put(struct xi_zone *z, int slot, uint16_t item,
+		       uint8_t inventory, uint32_t count)
+{
+	uint8_t m[12];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x034, sizeof(m), 0);
+	wr32(m + 4, count);
+	wr16(m + 8, item);
+	m[10] = inventory;
+	m[11] = (uint8_t)slot;
+	queue(m, sizeof(m));
 }
 
 void xi_zone_trade_ask(struct xi_zone *z, uint32_t id, uint16_t index)
