@@ -12041,7 +12041,7 @@ int main(void)
 		}
 		if (g_ui && g_net && g_tab_dirty && tab_page(g_tab) &&
 		    !g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
-		    !g_bags)
+		    !g_bags && !g_trade_prompt && !g_invite_prompt)
 			show_tab_page();
 		u64 d2 = svcGetSystemTick();
 
