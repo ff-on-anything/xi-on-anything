@@ -164,6 +164,7 @@ def zone(pack, chars=None, char=None):
                             ('platforms/3ds/audio.c', flags),
                             ('platforms/3ds/ui.c', flags),
                             ('platforms/3ds/kb.c', flags),
+                            ('platforms/3ds/hotbar.c', flags),
                             ('platforms/3ds/iolock.c', flags),
                             ('platforms/3ds/chronicle.c', flags),
                             ('platforms/3ds/progress.c', flags),
