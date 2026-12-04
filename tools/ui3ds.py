@@ -59,10 +59,17 @@ def image_pixels(d, at):
         fmt = struct.unpack('<I', fourcc.encode('latin-1'))[0]
         rows = zone3ds.decode_dxt(fmt, w, h, d[src + 12:])
     elif bpp == 8:
+        # kind 0xB1 (some maps): a word before the palette, and the rows
+        # bottom first, as a BMP's
+        bmp = d[p] == 0xB1
+        if bmp:
+            src += 4
         pal, idx = d[src:src + 1024], d[src + 1024:src + 1024 + w * h]
         flat = [(pal[i * 4 + 2], pal[i * 4 + 1], pal[i * 4], pal[i * 4 + 3])
                 for i in idx]
         rows = [flat[y * w:(y + 1) * w] for y in range(h)]
+        if bmp:
+            rows.reverse()
     elif bpp == 32:
         s = d[src:src + w * h * 4]
         flat = [(s[i * 4 + 2], s[i * 4 + 1], s[i * 4], s[i * 4 + 3])

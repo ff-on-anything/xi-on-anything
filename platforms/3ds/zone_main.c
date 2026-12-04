@@ -101,10 +101,14 @@ struct pack_batch {
 
 enum { B_ATEST = 1, B_BLEND = 2, B_CLAMP = 4 };
 /*
- * A recorded effect's batch (not a zone pack's): its vertices' alpha
- * counts, and with B_ALPHA2X is doubled
+ * Its vertices' alpha counts, and with B_ALPHA2X is doubled (0x80 is
+ * whole, as the game's). With B_ALPHA4X the texture's is doubled too: a
+ * zone pack's blended batches, whose textures keep 0x80 for whole. The
+ * grass laid over the ground hides the edges of the dirt under it so.
  */
-enum { B_VALPHA = 8, B_ALPHA2X = 16 };
+enum { B_VALPHA = 8, B_ALPHA2X = 16, B_ALPHA4X = 32 };
+/* how far toward the eye blended ground is drawn, as a share (draw_with) */
+#define GROUND_PULL 0.996f
 
 static u8 *g_pack;
 /*
@@ -495,6 +499,12 @@ static int load_pack(const char *path)
 	g_tex_table = (const struct pack_tex *)(g_head + 1);
 	g_cells = (const struct pack_cell *)(g_tex_table + g_head->ntex);
 	g_batches = (const struct pack_batch *)(g_cells + g_head->ncell);
+	for (u32 i = 0; i < g_head->nbatch; ++i) {
+		struct pack_batch *b = (struct pack_batch *)&g_batches[i];
+
+		if (b->flags & B_BLEND)
+			b->flags |= B_VALPHA | B_ALPHA4X;
+	}
 	g_tex = calloc(g_head->ntex, sizeof(*g_tex));
 	for (u32 i = 0; i < g_head->ntex; ++i)
 		load_texture(i, tex);
@@ -542,9 +552,10 @@ static void set_attributes(void)
  * Texture times vertex colour, twice over: FFXI's vertex colours hold 0.5
  * for full light. Alpha is the texture's (COMB_TEXTURE), or for a
  * recorded effect times the vertex's (COMB_VALPHA), doubled for a
- * model's (COMB_ALPHA2X).
+ * model's (COMB_ALPHA2X), doubled again for blended ground
+ * (COMB_ALPHA4X).
  */
-enum { COMB_PLAIN, COMB_TEXTURE, COMB_VALPHA, COMB_ALPHA2X };
+enum { COMB_PLAIN, COMB_TEXTURE, COMB_VALPHA, COMB_ALPHA2X, COMB_ALPHA4X };
 
 static void set_combiner(int mode)
 {
@@ -564,6 +575,8 @@ static void set_combiner(int mode)
 		C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
 		if (mode == COMB_ALPHA2X)
 			C3D_TexEnvScale(env, C3D_Alpha, GPU_TEVSCALE_2);
+		else if (mode == COMB_ALPHA4X)
+			C3D_TexEnvScale(env, C3D_Alpha, GPU_TEVSCALE_4);
 	} else {
 		C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
 		C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
@@ -1271,6 +1284,18 @@ static void draw_with(const struct pack_batch *b, const u8 *geo,
 							   GPU_REPEAT;
 	C3D_Mtx mv = *view;
 
+	/*
+	 * blended ground a share of its distance nearer the eye, which
+	 * moves it on no pixel: seen low along the ground, the bias alone
+	 * is too little for it
+	 */
+	if (b->flags & B_ALPHA4X) {
+		C3D_Mtx pulled;
+
+		Mtx_Identity(&pulled);
+		Mtx_Scale(&pulled, GROUND_PULL, GROUND_PULL, GROUND_PULL);
+		Mtx_Multiply(&mv, &pulled, view);
+	}
 	Mtx_Translate(&mv, b->org[0], b->org[1], b->org[2], true);
 	Mtx_Scale(&mv, b->scale, b->scale, b->scale);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, &mv);
@@ -1281,6 +1306,7 @@ static void draw_with(const struct pack_batch *b, const u8 *geo,
 		C3D_TexBind(0, tex);
 	}
 	int mode = !textured		? COMB_PLAIN :
+		   b->flags & B_ALPHA4X ? COMB_ALPHA4X :
 		   b->flags & B_ALPHA2X ? COMB_ALPHA2X :
 		   b->flags & B_VALPHA	? COMB_VALPHA :
 					  COMB_TEXTURE;
@@ -3007,10 +3033,18 @@ static void draw_flocks(const C3D_Mtx *view, u32 *tris)
 	}
 }
 
+/*
+ * How much nearer a blended layer is drawn, in depth (1 the near plane):
+ * the grass laid on the ground lies on it, and would lose to it by turns
+ * as the camera moves. The game biases its blended layers so too.
+ */
+#define BLEND_BIAS 3e-5f
+
 static void set_pass(int blended)
 {
+	C3D_DepthMap(true, -1.0f, blended ? BLEND_BIAS : 0.0f);
 	if (blended) {
-		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+		C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
 		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
 			       GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA,
 			       GPU_ONE_MINUS_SRC_ALPHA);
@@ -3188,6 +3222,268 @@ static void sky(C3D_RenderTarget *target)
 		C3D_TexEnvInit(C3D_GetTexEnv(i));
 }
 
+/*
+ * The zone's clouds, sun and moon (tools/sky3ds.py's <zone>.skx): two
+ * cloud layers, each a flat grid over the camera that fades to nothing at
+ * its edge, its texture drifting; the sun's glow and the moon (its phase
+ * a cell of the atlas) facing the camera where they stand in the sky.
+ * All of it is drawn small, inside the draw distance, before the zone and
+ * without depth, so the zone covers it: following the camera, it looks
+ * as far away as the game's.
+ */
+enum { SKY_CLOUDS, SKY_HIGH, SKY_MOON, SKY_SUN, SKY_TEXTURES };
+#define SKY_GRID 8
+#define SKY_GRID_VERTS ((SKY_GRID + 1) * (SKY_GRID + 1))
+#define SKY_GRID_INDICES (SKY_GRID * SKY_GRID * 6)
+#define SKY_QUAD_AT (SKY_GRID_VERTS * 16 + SKY_GRID_INDICES * 2)
+#define SKY_GEO_BYTES (SKY_QUAD_AT + 4 * 16 + 6 * 2)
+#define MOON_CYCLE_DAYS 84
+#define VANA_DAY_SECONDS (144.0 * 24.0)
+static C3D_Tex g_sky_tex[SKY_TEXTURES];
+static int g_sky_have[SKY_TEXTURES];
+static u8 g_moon_cells[16], g_nmoon_cells;
+static u8 *g_sky_geo;
+static int g_sky_bright = -1;
+
+/* the zone's sky pictures; the last zone's buried for the GPU's sake */
+static void sky_images_zone(int zone)
+{
+	char path[64];
+	size_t size = 0, at = 8;
+	u8 *f;
+
+	for (int i = 0; i < SKY_TEXTURES; ++i) {
+		if (g_sky_have[i])
+			fx_bury(&g_sky_tex[i], NULL);
+		g_sky_have[i] = 0;
+	}
+	g_nmoon_cells = 0;
+	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/%d.skx", zone);
+	f = read_all(path, &size, 0);
+	if (!f || size < 8 || memcmp(f, "XK3S0001", 8)) {
+		free(f);
+		return;
+	}
+	for (int i = 0; i < SKY_TEXTURES && at + 16 <= size; ++i) {
+		u32 h[4];
+
+		memcpy(h, f + at, 16);
+		at += 16;
+		if (at + h[3] > size)
+			break;
+		if (h[1] && h[2] &&
+		    C3D_TexInit(&g_sky_tex[i], h[1], h[2],
+				h[0] ? GPU_RGBA4 : GPU_RGB565)) {
+			memcpy(g_sky_tex[i].data, f + at,
+			       h[3] < g_sky_tex[i].size ? h[3] :
+							  g_sky_tex[i].size);
+			C3D_TexFlush(&g_sky_tex[i]);
+			C3D_TexSetFilter(&g_sky_tex[i], GPU_LINEAR, GPU_LINEAR);
+			g_sky_have[i] = 1;
+		}
+		at += h[3];
+	}
+	if (at < size && f[at] <= sizeof(g_moon_cells) &&
+	    at + 1 + f[at] <= size) {
+		g_nmoon_cells = f[at];
+		memcpy(g_moon_cells, f + at + 1, g_nmoon_cells);
+	}
+	free(f);
+}
+
+static void sky_vertex(u8 *v, int x, int y, int z, int u, int w, u8 a)
+{
+	s16 p[6] = { (s16)x, (s16)y, (s16)z, 0, (s16)u, (s16)w };
+
+	memcpy(v, p, 12);
+	v[12] = v[13] = v[14] = 255;
+	v[15] = a;
+}
+
+/* the cloud grid (over -1 to 1, its alpha 0 at the edge) and a quad */
+static int sky_geometry(void)
+{
+	u16 *ix;
+
+	if (g_sky_geo)
+		return 1;
+	g_sky_geo = linearAlloc(SKY_GEO_BYTES);
+	if (!g_sky_geo)
+		return 0;
+	for (int j = 0; j <= SKY_GRID; ++j)
+		for (int i = 0; i <= SKY_GRID; ++i) {
+			float x = 2.0f * i / SKY_GRID - 1.0f;
+			float z = 2.0f * j / SKY_GRID - 1.0f;
+			float r = sqrtf(x * x + z * z);
+			float a = r < 1.0f ? 1.0f - r : 0.0f;
+
+			sky_vertex(g_sky_geo + 16 * (j * (SKY_GRID + 1) + i),
+				   (int)(x * 32767), 0, (int)(z * 32767),
+				   (int)(x * 32767), (int)(z * 32767),
+				   (u8)(a * a * 255));
+		}
+	ix = (u16 *)(g_sky_geo + SKY_GRID_VERTS * 16);
+	for (int j = 0; j < SKY_GRID; ++j)
+		for (int i = 0; i < SKY_GRID; ++i) {
+			u16 k = (u16)(j * (SKY_GRID + 1) + i);
+
+			*ix++ = k;
+			*ix++ = k + 1;
+			*ix++ = k + SKY_GRID + 1;
+			*ix++ = k + 1;
+			*ix++ = k + SKY_GRID + 2;
+			*ix++ = k + SKY_GRID + 1;
+		}
+	/* the quad: up on the screen is v 0, as D3D's */
+	sky_vertex(g_sky_geo + SKY_QUAD_AT, -32767, 32767, 0, 0, 0, 255);
+	sky_vertex(g_sky_geo + SKY_QUAD_AT + 16, 32767, 32767, 0, 32767, 0,
+		   255);
+	sky_vertex(g_sky_geo + SKY_QUAD_AT + 32, 32767, -32767, 0, 32767, 32767,
+		   255);
+	sky_vertex(g_sky_geo + SKY_QUAD_AT + 48, -32767, -32767, 0, 0, 32767,
+		   255);
+	ix = (u16 *)(g_sky_geo + SKY_QUAD_AT + 64);
+	ix[0] = 0;
+	ix[1] = 1;
+	ix[2] = 2;
+	ix[3] = 0;
+	ix[4] = 2;
+	ix[5] = 3;
+	GSPGPU_FlushDataCache(g_sky_geo, SKY_GEO_BYTES);
+	return 1;
+}
+
+/* the clouds' light: day, night, and dawn and dusk between (16ths) */
+static int sky_brightness(float hour)
+{
+	float k = hour < 5.0f || hour > 19.0f ? 0.3f :
+		  hour < 7.0f		      ? 0.3f + 0.35f * (hour - 5.0f) :
+		  hour > 17.0f		      ? 1.0f - 0.35f * (hour - 17.0f) :
+						1.0f;
+
+	return (int)(k * 16.0f);
+}
+
+/* the grid's colour as the light: made again when it changes */
+static void sky_light(int bright)
+{
+	u8 c = (u8)(bright * 255 / 16);
+
+	if (bright == g_sky_bright)
+		return;
+	g_sky_bright = bright;
+	for (int k = 0; k < SKY_GRID_VERTS; ++k)
+		g_sky_geo[16 * k + 12] = g_sky_geo[16 * k + 13] =
+			g_sky_geo[16 * k + 14] = c;
+	GSPGPU_FlushDataCache(g_sky_geo, SKY_GRID_VERTS * 16);
+}
+
+static void cloud_layer(const C3D_Mtx *view, C3D_Tex *tex, float radius,
+			float height, float repeat, float drift)
+{
+	struct pack_batch b = { 0 };
+	u32 tris = 0;
+	float tile = radius / repeat;
+
+	b.flags = B_VALPHA;
+	b.verts = SKY_GRID_VERTS;
+	b.indices = SKY_GRID_INDICES;
+	b.ioff = SKY_GRID_VERTS * 16;
+	b.org[0] = g_pos[0];
+	b.org[1] = g_pos[1] + g_up * height;
+	b.org[2] = g_pos[2];
+	b.scale = radius / 32767.0f;
+	/* the texture held to the ground as we walk, and drifting */
+	b.uvs[0] = b.uvs[1] = repeat / 32767.0f;
+	b.uvo[0] = fmodf(g_pos[0] / tile + drift, 1.0f);
+	b.uvo[1] = fmodf(g_pos[2] / tile, 1.0f);
+	draw_with(&b, g_sky_geo, view, tex, &tris);
+}
+
+/* a sprite of tex's u0, v0 (a size of it wide) at world point at */
+static void sky_sprite(const float at[3], float size, C3D_Tex *tex, float u0,
+		       float v0, float part, const C3D_Mtx *view)
+{
+	struct pack_batch b = { 0 };
+	C3D_FVec p =
+		Mtx_MultiplyFVec4(view, FVec4_New(at[0], at[1], at[2], 1.0f));
+	C3D_Mtx place;
+	u32 tris = 0;
+
+	if (p.z > -0.5f)
+		return;
+	Mtx_Identity(&place);
+	Mtx_Translate(&place, p.x, p.y, p.z, true);
+	b.flags = B_VALPHA | B_CLAMP;
+	b.verts = 4;
+	b.indices = 6;
+	b.voff = SKY_QUAD_AT;
+	b.ioff = SKY_QUAD_AT + 64;
+	b.scale = size / 32767.0f;
+	b.uvs[0] = b.uvs[1] = part / 32767.0f;
+	b.uvo[0] = u0;
+	b.uvo[1] = v0;
+	draw_with(&b, g_sky_geo, &place, tex, &tris);
+}
+
+/*
+ * Clouds, then the sun's glow (light added) and the moon. The sun rises
+ * in the east at 6:00, is highest at noon a little to the south, and
+ * sets at 18:00; the moon is across the sky from it, its phase by the
+ * Vana'diel day (an 84-day cycle of 12 phases, the first new).
+ */
+static void sky_extras(const C3D_Mtx *view)
+{
+	float hour = vana_hour(), d = g_far * 0.8f;
+	float sun = (hour - 6.0f) / 12.0f * 3.14159265f;
+	double day = (g_zone.vana_seconds +
+		      (double)(xi_ms() - g_zone.vana_ms) / 1000.0) /
+		     VANA_DAY_SECONDS;
+	int phase =
+		(int)fmod(day + 26.0, MOON_CYCLE_DAYS) * 12 / MOON_CYCLE_DAYS;
+
+	if (!g_zone.vana_ms || !sky_geometry())
+		return;
+	sky_light(sky_brightness(hour));
+	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
+		       GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA,
+		       GPU_ONE_MINUS_SRC_ALPHA);
+	for (int side = 0; side < 2; ++side) {
+		float a = side ? sun + 3.14159265f : sun;
+		float up = sinf(a), at[3];
+		int cell = side && phase > 0 && phase <= g_nmoon_cells ?
+				   g_moon_cells[phase - 1] :
+				   -1;
+
+		if (up < -0.05f || (side && cell < 0) ||
+		    !g_sky_have[side ? SKY_MOON : SKY_SUN])
+			continue;
+		at[0] = g_pos[0] + cosf(a) * d;
+		at[1] = g_pos[1] + g_up * up * d;
+		at[2] = g_pos[2] - 0.35f * d;
+		if (side) {
+			sky_sprite(at, d * 0.06f, &g_sky_tex[SKY_MOON],
+				   (cell % 4) * 0.25f, (cell / 4) * 0.25f,
+				   0.25f, view);
+			continue;
+		}
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
+			       GPU_ONE, GPU_SRC_ALPHA, GPU_ONE);
+		sky_sprite(at, d * 0.18f, &g_sky_tex[SKY_SUN], 0.0f, 0.0f, 1.0f,
+			   view);
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
+			       GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA,
+			       GPU_ONE_MINUS_SRC_ALPHA);
+	}
+	if (g_sky_have[SKY_HIGH])
+		cloud_layer(view, &g_sky_tex[SKY_HIGH], g_far * 0.85f,
+			    g_far * 0.3f, 2.0f, (float)(day * 40.0));
+	if (g_sky_have[SKY_CLOUDS])
+		cloud_layer(view, &g_sky_tex[SKY_CLOUDS], g_far * 0.85f,
+			    g_far * 0.18f, 3.0f, (float)(day * 90.0));
+}
+
 static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		   const C3D_Mtx *pview, u32 *cells, u32 *batches, u32 *tris)
 {
@@ -3201,6 +3497,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 	sky(target);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
 	C3D_CullFace(GPU_CULL_NONE);
+	sky_extras(&view);
 	g_comb = -1;
 
 	*cells = 0;
@@ -4687,6 +4984,7 @@ static void zone_pack(u16 zone)
 				 "no collision");
 		log_line("zone %u: %s\n", zone,
 			 sky_zone("sdmc:/3ds/xinet", zone) ? "sky" : "no sky");
+		sky_images_zone(zone);
 		if (load_flocks(zone))
 			log_line("zone %u: %lu flocks\n", zone,
 				 (unsigned long)g_nflocks);
