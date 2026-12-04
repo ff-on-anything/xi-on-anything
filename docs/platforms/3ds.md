@@ -1093,3 +1093,50 @@ was listed to wear, and HP, MP and TP read 0 until a hit or a spell.
 `0x0DF` also has our jobs and levels at +0x20, which fill them too.
 
 Not yet checked on the console.
+
+## Cross hotbar
+
+ZL and ZR hold a cross hotbar, as console MMOs have it: hold ZL or ZR
+and press a D-pad or face button to use that slot's action on the
+target. Tapping a trigger and holding it again within 250 ms takes a
+second layer, so there are four layers of eight slots: ZL, ZR, ZLx2 and
+ZRx2. While a layer is held, the D-pad and face buttons are the
+hotbar's alone. ZL and ZR keep their debug uses when not signed in.
+
+The bar is in the middle of the top screen. The HP and target windows
+are 96 pixels wide to make room, our name left to the party card. Each
+layer is two diamonds of slots, the D-pad's and the face buttons'. A
+spell shows its element's
+icon, an item its icon, and anything else the first letters of its
+name. A slot darkens while it cannot be used (on recast, short of MP,
+under 1000 TP for a weapon skill, none of the item left), with its
+recast's seconds. The layer held lights up, and its slots are listed by
+name in the other pair's place, to keep the world above clear.
+
+To set a slot, open a list (Magic, Abilities, Weapon Skills, Items, or
+the Hotbar page's Macros), put the cursor on an entry, hold a layer and
+press the button. Items are kept by item number, so a slot finds the
+item wherever it is in the inventory.
+
+The Main Menu's Hotbar page has three tabs, changed with SELECT:
+
+- Bars: one layer's eight slots (L and R change the layer). A picks a
+  slot up and A on another swaps them. Y empties one.
+- Macros: up to 40, of six lines each, typed on the system keyboard. A
+  macro runs its lines in turn. `/wait N` or a trailing `<wait N>`
+  waits N seconds. Commands: `/ma` (and `/nin`, `/song`), `/ja`, `/pet`,
+  `/ws`, `/item`, `/attack`, `/target`, `/echo`, and chat with `/s`,
+  `/sh`, `/p`, `/l`, `/l2` and `/t name`. A line with no command is
+  said where R's line would go. Targets are `<t>`, `<me>`, `<bt>` and
+  `<p0>` to `<p5>`, and `<t>` and `<me>` in chat become the names. A
+  name is matched, in any case, only against what we know now. A zone
+  change or holding B stops a macro.
+- Presets: up to 16 named sets of all four layers. A loads one, and A
+  on the one loaded renames it. Left and right link it to a job, and it
+  loads when that job comes in. The last row copies the loaded preset
+  into a new one.
+
+All of it is kept in `sdmc:/3ds/xinet/hotbar.cfg` as `name=value`
+lines, written on each change.
+
+Not yet checked on the console.

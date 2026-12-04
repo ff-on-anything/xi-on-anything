@@ -48,6 +48,7 @@
 #include "homepoint.h"
 #include "net/session.h"
 #include "iolock.h"
+#include "hotbar.h"
 #include "kb.h"
 #include "ui.h"
 
@@ -7536,6 +7537,8 @@ enum {
 	MAIN_SYNTH, /* Synthesis: a crystal and what goes in */
 	MAIN_CONFIG, /* our own settings */
 	MAIN_PARTY, /* Party: the party flag, leaving */
+	MAIN_HOTBAR, /* the cross hotbar's bars, macros and presets */
+	MAIN_MACRO, /* one macro's name and lines */
 	MAINS
 };
 #define MAIN_ROWS 24
@@ -7553,6 +7556,7 @@ enum {
 	CMD_ITEMS,
 	CMD_MAGIC,
 	CMD_ABILITIES,
+	CMD_HOTBAR,
 	CMD_PARTY,
 	CMD_LINKSHELL,
 	CMD_MAP,
@@ -7567,22 +7571,25 @@ enum {
 	CMDS
 };
 static const char *const g_cmd_name[CMDS] = {
-	"Status",	"Equipment", "Items",	  "Magic",
-	"Abilities",	"Party",     "Linkshell", "Map",
-	"Quests",	"Missions",  "Key Items", "Region Info",
-	"Current Time", "Synthesis", "Trade",	  "Config",
+	"Status",   "Equipment", "Items",	"Magic",	"Abilities",
+	"Hotbar",   "Party",	 "Linkshell",	"Map",		"Quests",
+	"Missions", "Key Items", "Region Info", "Current Time", "Synthesis",
+	"Trade",    "Config",
 };
 #define CMD_COLS 2
 #define CMD_ROWS ((CMDS + CMD_COLS - 1) / CMD_COLS)
 #define CMD_X 10
-#define CMD_Y 30
+#define CMD_Y 28
 #define CMD_W 146
-#define CMD_H 22
+#define CMD_H 20
 #define CMD_STEP_X 154
-#define CMD_STEP_Y 23
+#define CMD_STEP_Y 21
 static int g_cmd;
 static void open_list(int magic);
 static void main_trade(void);
+static void page_hotbar(void);
+static void hotbar_pad(u32 down);
+static int hotbar_rows(void);
 static void page_party(void);
 static void party_pad(u32 down);
 static int party_rows(void);
@@ -7722,7 +7729,7 @@ static void show_cmds(void)
 		if (i == g_cmd)
 			ui_fill(x + 3, y + 3, x + CMD_W - 3, y + CMD_H - 3,
 				LIT);
-		ui_print(x + 36, y + 3, g_cmd_name[i],
+		ui_print(x + 36, y + 2, g_cmd_name[i],
 			 i == g_cmd ? UI_GOLD : UI_WHITE);
 		if (i == g_cmd)
 			ui_hand(x + 32, y, CMD_H);
@@ -9235,6 +9242,7 @@ static int log_page_rows(void)
 	       g_main == MAIN_STAT_ROWS	  ? stat_rows() :
 	       g_main == MAIN_SYNTH	  ? synth_rows() :
 	       g_main == MAIN_CONFIG	  ? CONFIGS :
+	       g_main >= MAIN_HOTBAR	  ? hotbar_rows() :
 					    0;
 }
 
@@ -9314,6 +9322,8 @@ static void show_main(void)
 			page_config();
 		else if (g_main == MAIN_PARTY)
 			page_party();
+		else if (g_main == MAIN_HOTBAR || g_main == MAIN_MACRO)
+			page_hotbar();
 		else if (g_main >= MAIN_STATUS_MENU)
 			page_stats();
 		else if (g_main >= MAIN_QUESTS)
@@ -9395,6 +9405,9 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_CONFIG) {
 		page_leave();
 		page_enter(MAIN_CONFIG);
+	} else if (g_cmd == CMD_HOTBAR) {
+		page_leave();
+		page_enter(MAIN_HOTBAR);
 	} else if (g_cmd == CMD_SYNTHESIS) {
 		page_leave();
 		page_enter(MAIN_SYNTH);
@@ -9452,15 +9465,21 @@ static void cmd_touch(int px, int py)
 	}
 }
 
-/* the item at slot, on us, or with on_target on the target if there is one */
-static void item_use(int slot, int on_target)
+/* the item at slot on entity t, or on us when t is -1 */
+static void item_on(int slot, int t)
 {
-	int us = !on_target || g_target < 0;
-	u32 who = us ? g_login.character : g_zone.entity[g_target].id;
-	u16 index = us ? g_zone.self_index : (u16)g_target;
+	int us = t < 0;
+	u32 who = us ? g_login.character : g_zone.entity[t].id;
+	u16 index = us ? g_zone.self_index : (u16)t;
 
 	xi_zone_item(&g_zone, who, index, 0, slot);
 	log_line("item %u on %08lx\n", g_zone.bag[0][slot].id, who);
+}
+
+/* the item at slot, on us, or with on_target on the target if there is one */
+static void item_use(int slot, int on_target)
+{
+	item_on(slot, on_target ? g_target : -1);
 }
 
 static void main_pad(u32 down)
@@ -9487,6 +9506,11 @@ static void main_pad(u32 down)
 		cmd_pad(down);
 		if (g_main)
 			show_main();
+		return;
+	}
+	if (g_main == MAIN_HOTBAR || g_main == MAIN_MACRO) {
+		hotbar_pad(down);
+		show_main();
 		return;
 	}
 	if (g_ui && g_main == MAIN_WORN &&
@@ -10078,47 +10102,745 @@ static void open_menu(void)
 			g_menu_at = k;
 }
 
-/* the spell, ability or skill chosen, on the target, or on us */
-static void menu_use(int on_us)
+/*
+ * A spell (XI_MAGIC), weapon skill or job ability on entity t, or on us:
+ * on us too with no t, and, as the game's, when it may not be used on t
+ * but may on us (Enaero on a monster). A pet command is job ability 512
+ * and its number.
+ */
+static void use_on(int action, u16 id, int t, int on_us)
 {
-	int us = on_us || g_target < 0 ||
-		 (g_menu_list == DO_MAGIC &&
-		  magic_kind(g_menu_ids[g_menu_at]) == MAGIC_TRUST);
+	int us = on_us || t < 0 ||
+		 (action == XI_MAGIC && magic_kind(id) == MAGIC_TRUST);
 
-	/* as the game's: a spell on us alone (Enaero) is cast on us */
-	if (!us && g_menu_list == DO_MAGIC) {
-		u16 t = spell_targets(g_menu_ids[g_menu_at]);
-		int fits = monster(g_target) ? t & TARGETS_ENEMY :
-					       t & ~TARGETS_US & ~TARGETS_ENEMY;
+	if (!us && action != XI_WEAPON_SKILL) {
+		u16 can = action == XI_MAGIC ? spell_targets(id) :
+					       ability_targets(id);
+		int fits = monster(t) ? can & TARGETS_ENEMY :
+					can & ~TARGETS_US & ~TARGETS_ENEMY;
 
-		us = t && !fits && (t & TARGETS_US);
+		us = can && !fits && (can & TARGETS_US);
 	}
-	u32 who = us ? g_login.character : g_zone.entity[g_target].id;
-	u16 index = us ? g_zone.self_index : (u16)g_target;
-	int skill = g_menu_list == DO_SKILL ||
-		    (g_menu_list == DO_ABILITY && g_magic_kind == ABIL_SKILL);
-	int action = g_menu_list == DO_MAGIC ? XI_MAGIC :
-		     skill		     ? XI_WEAPON_SKILL :
-					       XI_JOB_ABILITY;
-	u16 id = g_menu_ids[g_menu_at];
+	u32 who = us ? g_login.character : g_zone.entity[t].id;
+	u16 index = us ? g_zone.self_index : (u16)t;
 
-	if (g_menu_list == DO_ABILITY && g_magic_kind == ABIL_TRAIT)
-		return;
-	if (g_menu_list == DO_ABILITY && g_magic_kind == ABIL_PET)
-		id += 512;
-	if (!us && action == XI_JOB_ABILITY) {
-		u16 t = ability_targets(id);
-		int fits = monster(g_target) ? t & TARGETS_ENEMY :
-					       t & ~TARGETS_US & ~TARGETS_ENEMY;
-
-		us = t && !fits && (t & TARGETS_US);
-		who = us ? g_login.character : who;
-		index = us ? g_zone.self_index : index;
-	}
 	if (action == XI_JOB_ABILITY)
 		ability_used(id);
 	xi_zone_use(&g_zone, who, index, action, id);
 	log_line("use %d %u on %08lx\n", action, id, who);
+}
+
+/* the list's entry at the cursor as a hotbar slot; HB_EMPTY for none */
+static struct hb_slot menu_slot(void)
+{
+	struct hb_slot s = { HB_EMPTY, 0 };
+
+	if (!g_menu || !g_menu_list || choosing_kind() || !g_menu_n)
+		return s;
+	s.id = g_menu_ids[g_menu_at];
+	if (g_menu_list == DO_MAGIC)
+		s.kind = HB_MAGIC;
+	else if (g_menu_list == DO_SKILL)
+		s.kind = HB_SKILL;
+	else if (g_menu_list == DO_ABILITY)
+		s.kind = g_magic_kind == ABIL_JOB   ? HB_ABILITY :
+			 g_magic_kind == ABIL_SKILL ? HB_SKILL :
+			 g_magic_kind == ABIL_PET   ? HB_PET :
+						      HB_EMPTY;
+	return s;
+}
+
+/*
+ * The cross hotbar (hotbar.c): ZL or ZR held and a D-pad or face button
+ * uses a slot, or, over a list of what can go in one, sets it. The
+ * slots show over the world (crossbar()) and are kept in HOTBAR_FILE.
+ */
+#define HOTBAR_FILE "sdmc:/3ds/xinet/hotbar.cfg"
+#define BAD_COLOUR 0xFF6E5AFFu
+static struct hotbar g_hb;
+static int g_hb_layer = -1; /* the layer held, or -1 */
+/* the Hotbar page's tab, and the macro its Edit page shows */
+enum { HB_TAB_BARS, HB_TAB_MACROS, HB_TAB_PRESETS, HB_TABS };
+static int g_hb_tab, g_hb_bar, g_hb_edit, g_hb_moving = -1;
+
+static void hotbar_save(void)
+{
+	if (!hb_save(&g_hb, HOTBAR_FILE))
+		log_line("hotbar: %s not written\n", HOTBAR_FILE);
+}
+
+static int bit_of(const u8 *bits, int nbits, int id)
+{
+	return id > 0 && id < nbits && (bits[id / 8] >> (id % 8)) & 1;
+}
+
+/* the first inventory slot that holds item id, or -1 */
+static int item_slot(u16 id)
+{
+	for (int i = 1; i < XI_BAG_SLOTS; ++i)
+		if (g_zone.bag[0][i].id == id && g_zone.bag[0][i].count)
+			return i;
+	return -1;
+}
+
+static const char *slot_name(const struct hb_slot *s)
+{
+	switch (s->kind) {
+	case HB_MAGIC:
+		return name_in(&g_spell_names, s->id);
+	case HB_ABILITY:
+		return name_in(&g_ability_names, 512 + s->id);
+	case HB_PET:
+		return name_in(&g_ability_names, 1024 + s->id);
+	case HB_SKILL:
+		return name_in(&g_ability_names, s->id);
+	case HB_ITEM:
+		return item_name(s->id);
+	case HB_MACRO:
+		return s->id < g_hb.nmacros ? g_hb.macro[s->id].name : "?";
+	default:
+		return "";
+	}
+}
+
+/*
+ * Whether a slot's action may be used now, as the lists grey theirs:
+ * known, off its recast, with the MP or TP for it. *wait is the recast's
+ * milliseconds left.
+ */
+static int slot_ready(const struct hb_slot *s, u32 *wait)
+{
+	const u8 *r;
+	u16 mp = 0;
+
+	*wait = 0;
+	switch (s->kind) {
+	case HB_MAGIC:
+		*wait = spell_wait(s->id);
+		r = spell_row(s->id);
+		if (r)
+			memcpy(&mp, r + 2, 2);
+		return bit_of(g_zone.spells, 1024, s->id) && !*wait &&
+		       mp <= g_zone.mp;
+	case HB_ABILITY:
+		*wait = ability_wait(s->id);
+		return bit_of(g_zone.job_abilities, 512, s->id) && !*wait;
+	case HB_PET:
+		*wait = ability_wait(s->id + 512);
+		return bit_of(g_zone.pet_abilities, 512, s->id) && !*wait;
+	case HB_SKILL:
+		return bit_of(g_zone.weapon_skills, 512, s->id) &&
+		       g_zone.tp >= 1000 && g_engaged;
+	case HB_ITEM:
+		return item_slot(s->id) >= 0;
+	case HB_MACRO:
+		return s->id < g_hb.nmacros;
+	default:
+		return 0;
+	}
+}
+
+static void macro_start(int m);
+
+/*
+ * A slot's action on entity t, or on us. An item goes on us, unless the
+ * target is one of our party.
+ */
+static void slot_use(const struct hb_slot *s, int t, int on_us)
+{
+	char line[64];
+	int slot;
+
+	switch (s->kind) {
+	case HB_MAGIC:
+		use_on(XI_MAGIC, s->id, t, on_us);
+		break;
+	case HB_ABILITY:
+		use_on(XI_JOB_ABILITY, s->id, t, on_us);
+		break;
+	case HB_PET:
+		use_on(XI_JOB_ABILITY, s->id + 512, t, on_us);
+		break;
+	case HB_SKILL:
+		use_on(XI_WEAPON_SKILL, s->id, t, on_us);
+		break;
+	case HB_ITEM:
+		slot = item_slot(s->id);
+		if (slot >= 0) {
+			item_on(slot, !on_us && t >= 0 && in_party(t) ? t : -1);
+		} else {
+			snprintf(line, sizeof(line), "You have no %s.",
+				 item_name(s->id));
+			say_coloured(line, BAD_COLOUR);
+		}
+		break;
+	case HB_MACRO:
+		macro_start(s->id);
+		break;
+	}
+}
+
+/* the spell, ability or skill chosen, on the target, or on us */
+static void menu_use(int on_us)
+{
+	struct hb_slot s = menu_slot();
+
+	slot_use(&s, g_target, on_us);
+}
+
+/*
+ * A macro being run (g_run, -1 for none): its next line, and when that
+ * may go. A zone change stops it.
+ */
+static int g_run = -1, g_run_line;
+static u64 g_run_at;
+static u16 g_run_zone;
+
+static void macro_start(int m)
+{
+	if (m < 0 || m >= g_hb.nmacros)
+		return;
+	g_run = m;
+	g_run_line = 0;
+	g_run_at = 0;
+	g_run_zone = g_zone.zone;
+}
+
+/*
+ * A macro's target as an entity: "t" (and "st"...) the target, "bt" the
+ * monster we fight, "me" and "p0" us (-1), "p1" to "p5" the party in
+ * the order the D-pad goes through it. -2 for none there.
+ */
+static int macro_target(const char *t)
+{
+	int n = 0;
+
+	if (!t[0] || t[0] == 't' || !strncmp(t, "st", 2))
+		return g_target;
+	if (!strcmp(t, "me") || !strcmp(t, "p0"))
+		return -1;
+	if (!strcmp(t, "bt")) {
+		for (int i = 0; i < XI_ENTITIES; ++i)
+			if (g_fought && g_zone.entity[i].seen &&
+			    g_zone.entity[i].id == g_fought)
+				return i;
+		return -2;
+	}
+	if (t[0] != 'p' || t[1] < '1' || t[1] > '5' || t[2])
+		return -2;
+	for (int i = 0; i < g_zone.nmembers; ++i) {
+		const struct xi_member *p = &g_zone.member[i];
+
+		if (p->id == g_login.character || p->index >= XI_ENTITIES ||
+		    !g_zone.entity[p->index].seen ||
+		    g_zone.entity[p->index].id != p->id)
+			continue;
+		if (++n == t[1] - '0')
+			return p->index;
+	}
+	return -2;
+}
+
+/* among the ids we know (bits), the one named name in any case; or -1 */
+static int known_named(const u8 *bits, int nbits, const struct names *t,
+		       u16 names_at, const char *name)
+{
+	for (int i = 1; i < nbits; ++i)
+		if (bit_of(bits, nbits, i) &&
+		    !strcasecmp(name_in(t, (u16)(names_at + i)), name))
+			return i;
+	return -1;
+}
+
+/* the first inventory slot of the item named name, or -1 */
+static int item_named(const char *name)
+{
+	for (int i = 1; i < XI_BAG_SLOTS; ++i)
+		if (g_zone.bag[0][i].id && g_zone.bag[0][i].count &&
+		    !strcasecmp(item_name(g_zone.bag[0][i].id), name))
+			return i;
+	return -1;
+}
+
+/* chat's "<t>" and "<me>" as the names they stand for */
+static void chat_names(const char *s, char *out, size_t size)
+{
+	size_t n = 0;
+
+	while (*s && n + 1 < size) {
+		const char *name = NULL;
+		int skip = 0;
+
+		if (!strncasecmp(s, "<t>", 3) && g_target >= 0) {
+			name = shown_name(&g_zone.entity[g_target]);
+			skip = 3;
+		} else if (!strncasecmp(s, "<me>", 4)) {
+			name = name_of(g_login.character);
+			skip = 4;
+		}
+		if (!name) {
+			out[n++] = *s++;
+			continue;
+		}
+		n += snprintf(out + n, size - n, "%s", name);
+		if (n >= size)
+			n = size - 1;
+		s += skip;
+	}
+	out[n] = 0;
+}
+
+static void macro_say(const struct hb_cmd *c)
+{
+	char text[160], was[sizeof(g_tell_to)];
+	int kind = c->chat;
+
+	chat_names(c->what, text, sizeof(text));
+	if (!text[0])
+		return;
+	/* a line of no command goes where R's would, but never as a tell */
+	if (kind < 0)
+		kind = say_kind() == 3 ? 0 : say_kind();
+	if (kind != 3) {
+		say_to(kind, text);
+		return;
+	}
+	snprintf(was, sizeof(was), "%s", g_tell_to);
+	snprintf(g_tell_to, sizeof(g_tell_to), "%s", c->tell_to);
+	say_to(3, text);
+	snprintf(g_tell_to, sizeof(g_tell_to), "%s", was);
+}
+
+/* one action line of a macro: its name found among what we know */
+static void macro_act(const struct hb_cmd *c)
+{
+	static const struct {
+		int verb, action;
+		u16 names_at, add;
+	} how[] = {
+		{ HB_CAST, XI_MAGIC, 0, 0 },
+		{ HB_JA, XI_JOB_ABILITY, 512, 0 },
+		{ HB_PETV, XI_JOB_ABILITY, 1024, 512 },
+		{ HB_WS, XI_WEAPON_SKILL, 0, 0 },
+	};
+	const u8 *bits = c->verb == HB_JA   ? g_zone.job_abilities :
+			 c->verb == HB_PETV ? g_zone.pet_abilities :
+					      g_zone.weapon_skills;
+	int t = macro_target(c->target), id = -1, k = 0;
+	char line[96];
+
+	if (t == -2) {
+		snprintf(line, sizeof(line), "Macro: no <%s> to target.",
+			 c->target);
+		say_coloured(line, BAD_COLOUR);
+		return;
+	}
+	if (c->verb == HB_USE) {
+		id = item_named(c->what);
+		if (id >= 0)
+			item_on(id, t);
+	} else {
+		while (how[k].verb != c->verb)
+			++k;
+		if (c->verb == HB_CAST)
+			id = known_named(g_zone.spells, 1024, &g_spell_names, 0,
+					 c->what);
+		else
+			id = known_named(bits, 512, &g_ability_names,
+					 how[k].names_at, c->what);
+		if (id >= 0)
+			use_on(how[k].action, (u16)(id + how[k].add), t, t < 0);
+	}
+	if (id < 0) {
+		snprintf(line, sizeof(line), "Macro: you have no \"%s\".",
+			 c->what);
+		say_coloured(line, BAD_COLOUR);
+	}
+}
+
+/* a macro's line done: how long to wait before the next */
+static u32 macro_line(const char *text)
+{
+	struct hb_cmd c;
+	char line[96];
+	int t;
+
+	hb_parse(text, &c);
+	switch (c.verb) {
+	case HB_NONE:
+	case HB_WAIT:
+		break;
+	case HB_BAD:
+		snprintf(line, sizeof(line), "Macro: no command /%s.", c.what);
+		say_coloured(line, BAD_COLOUR);
+		break;
+	case HB_ECHO:
+		say_long(c.what);
+		break;
+	case HB_SAY:
+		macro_say(&c);
+		break;
+	case HB_TARGET:
+	case HB_ATTACK:
+		t = macro_target(c.target);
+		if (t >= 0)
+			g_target = t;
+		else if (t == -1 && c.verb == HB_TARGET)
+			g_target = g_zone.self_index;
+		if (c.verb == HB_ATTACK)
+			fight(!g_engaged);
+		show_health();
+		break;
+	default:
+		macro_act(&c);
+		break;
+	}
+	return c.ms;
+}
+
+/* each frame: the running macro's lines that are due */
+static void macro_tick(void)
+{
+	u64 now = osGetTime();
+
+	while (g_run >= 0 && now >= g_run_at) {
+		if (g_run >= g_hb.nmacros || g_run_line >= HB_LINES ||
+		    g_zone.zone != g_run_zone) {
+			g_run = -1;
+			return;
+		}
+		g_run_at =
+			now + macro_line(g_hb.macro[g_run].line[g_run_line++]);
+	}
+}
+
+/* a job come in: the preset linked to it, if the current one is not */
+static void hotbar_job(void)
+{
+	static u8 job;
+	char line[64];
+
+	if (g_zone.stats.job == job)
+		return;
+	job = g_zone.stats.job;
+	if (!job || g_hb.preset[g_hb.current].job == job)
+		return;
+	for (int k = 0; k < g_hb.npresets; ++k)
+		if (g_hb.preset[k].job == job) {
+			g_hb.current = k;
+			hotbar_save();
+			snprintf(line, sizeof(line), "Hotbar: %s.",
+				 g_hb.preset[k].name);
+			say_long(line);
+			return;
+		}
+}
+
+static int page_is_open(void)
+{
+	return g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags ||
+	       kb_is_open() || ev_state() != EV_OFF || g_trade_prompt ||
+	       g_invite_prompt;
+}
+
+/* what the page open offers to set a slot to: HB_EMPTY for nothing */
+static struct hb_slot bind_source(void)
+{
+	struct hb_slot s = menu_slot();
+	u8 slots[XI_BAG_SLOTS];
+
+	if (g_main == MAIN_ITEMS && g_main_at < inventory(slots)) {
+		s.kind = HB_ITEM;
+		s.id = g_zone.bag[0][slots[g_main_at]].id;
+	} else if (g_main == MAIN_HOTBAR && g_hb_tab == HB_TAB_MACROS &&
+		   g_main_at < g_hb.nmacros) {
+		s.kind = HB_MACRO;
+		s.id = (u16)g_main_at;
+	}
+	return s;
+}
+
+/*
+ * A button pressed with a layer held: the slot used, or set from the
+ * page open. 1 when the buttons were the hotbar's.
+ */
+static int hotbar_press(u32 down)
+{
+	int slot = hb_button_slot(down);
+	struct hb_slot s;
+	char line[80];
+
+	if (slot < 0)
+		return 0;
+	s = bind_source();
+	if (s.kind) {
+		*hb_slot(&g_hb, g_hb_layer, slot) = s;
+		hotbar_save();
+		snprintf(line, sizeof(line), "%s set to %s+%s.", slot_name(&s),
+			 hb_layer_name(g_hb_layer), hb_button_name(slot));
+		say_long(line);
+		effect(EFFECT_CONFIRM);
+		if (g_main)
+			show_main();
+		return 1;
+	}
+	if (!page_is_open())
+		slot_use(hb_slot(&g_hb, g_hb_layer, slot), g_target, 0);
+	return 1;
+}
+
+/*
+ * The Hotbar page (Main Menu): Bars, one layer's eight slots, to move
+ * and empty; Macros, to write and delete, and set with ZL or ZR held;
+ * Presets, to load, copy, link to a job and delete. SELECT goes through
+ * them.
+ */
+static const char *const hb_tab_name[HB_TABS] = { "Bars", "Macros", "Presets" };
+
+static int hotbar_rows(void)
+{
+	return g_main == MAIN_MACRO	 ? HB_LINES + 2 :
+	       g_hb_tab == HB_TAB_BARS	 ? HB_SLOTS :
+	       g_hb_tab == HB_TAB_MACROS ? g_hb.nmacros + 1 :
+					   g_hb.npresets + 1;
+}
+
+static const char *const hb_kind_name[HB_KINDS] = {
+	"", "Magic", "Ability", "Pet", "Weapon skill", "Item", "Macro",
+};
+
+static void hotbar_row(int k, struct row *r)
+{
+	struct hb_preset *p = &g_hb.preset[k < g_hb.npresets ? k : 0];
+
+	if (g_main == MAIN_MACRO) {
+		struct hb_macro *m = &g_hb.macro[g_hb_edit];
+
+		if (k == 0)
+			snprintf(r->left, sizeof(r->left), "Name: %s", m->name);
+		else if (k <= HB_LINES)
+			snprintf(r->left, sizeof(r->left), "%d %s", k,
+				 m->line[k - 1]);
+		else
+			snprintf(r->left, sizeof(r->left), "Run it");
+		return;
+	}
+	if (g_hb_tab == HB_TAB_BARS) {
+		struct hb_slot *s = hb_slot(&g_hb, g_hb_bar, k);
+
+		snprintf(r->left, sizeof(r->left), "%-5s %s", hb_button_name(k),
+			 s->kind ? slot_name(s) : "-");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 hb_kind_name[s->kind < HB_KINDS ? s->kind : 0]);
+		if (s->kind == HB_ITEM)
+			r->icon = s->id;
+		if (k == g_hb_moving)
+			r->colour = UI_GOLD;
+		return;
+	}
+	if (g_hb_tab == HB_TAB_MACROS) {
+		if (k < g_hb.nmacros) {
+			snprintf(r->left, sizeof(r->left), "%s",
+				 g_hb.macro[k].name);
+			snprintf(r->right, sizeof(r->right), "%s",
+				 g_hb.macro[k].line[0]);
+		} else {
+			snprintf(r->left, sizeof(r->left), "New macro");
+			r->colour = UI_GREY;
+		}
+		return;
+	}
+	if (k >= g_hb.npresets) {
+		snprintf(r->left, sizeof(r->left), "New, a copy of this one");
+		r->colour = UI_GREY;
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "%s%s",
+		 k == g_hb.current ? "* " : "", p->name);
+	snprintf(r->right, sizeof(r->right), "< %s >",
+		 p->job ? job_name(p->job) : "any job");
+}
+
+static void page_hotbar(void)
+{
+	char title[40], corner[24];
+	const char *keys;
+
+	if (g_main == MAIN_MACRO) {
+		snprintf(title, sizeof(title), "Macro: %s",
+			 g_hb.macro[g_hb_edit].name);
+		page_list(title, "", hotbar_rows(), g_main_at, g_main_top,
+			  hotbar_row, "", "A: type, or run  B: back");
+		return;
+	}
+	snprintf(title, sizeof(title), "Hotbar: %s", hb_tab_name[g_hb_tab]);
+	corner[0] = 0;
+	if (g_hb_tab == HB_TAB_BARS)
+		snprintf(corner, sizeof(corner), "< %s >",
+			 hb_layer_name(g_hb_bar));
+	else if (g_hb_tab == HB_TAB_PRESETS)
+		snprintf(corner, sizeof(corner), "%d of %d", g_hb.npresets,
+			 HB_PRESETS);
+	else
+		snprintf(corner, sizeof(corner), "%d of %d", g_hb.nmacros,
+			 HB_MACROS);
+	keys = g_hb_tab == HB_TAB_BARS ?
+		       "A: move  Y: empty  L/R: bar  SELECT: tab" :
+	       g_hb_tab == HB_TAB_MACROS ?
+		       "A: edit  Y: delete  ZL/ZR+: set  SELECT: tab" :
+		       "A: load or name  Y: delete  Left/Right: job";
+	page_list(title, corner, hotbar_rows(), g_main_at, g_main_top,
+		  hotbar_row, "", keys);
+}
+
+/* the system keyboard for a name or a macro line: 1 when one was typed */
+static int type_text(const char *hint, char *text, size_t size)
+{
+	SwkbdState kb;
+	char typed[HB_LINE];
+
+	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, (int)size - 1);
+	swkbdSetHintText(&kb, hint);
+	swkbdSetInitialText(&kb, text);
+	g_touch_held = 1;
+	if (swkbdInputText(&kb, typed, sizeof(typed)) != SWKBD_BUTTON_CONFIRM)
+		return 0;
+	snprintf(text, size, "%s", typed);
+	return 1;
+}
+
+static void macro_page_pad(u32 down)
+{
+	struct hb_macro *m = &g_hb.macro[g_hb_edit];
+
+	if (down & KEY_B) {
+		page_enter(MAIN_HOTBAR);
+		return;
+	}
+	if (!(down & KEY_A))
+		return;
+	if (g_main_at == 0 && type_text("macro name", m->name, sizeof(m->name)))
+		hotbar_save();
+	else if (g_main_at > 0 && g_main_at <= HB_LINES &&
+		 type_text("/ma \"Dia\" <t>", m->line[g_main_at - 1], HB_LINE))
+		hotbar_save();
+	else if (g_main_at > HB_LINES)
+		macro_start(g_hb_edit);
+}
+
+static void bars_pad(u32 down)
+{
+	struct hb_slot *s = hb_slot(&g_hb, g_hb_bar, g_main_at), t;
+
+	if (down & (KEY_L | KEY_R)) {
+		g_hb_bar = (g_hb_bar + (down & KEY_R ? 1 : HB_LAYERS - 1)) %
+			   HB_LAYERS;
+		g_hb_moving = -1;
+	}
+	if (down & KEY_Y) {
+		s->kind = HB_EMPTY;
+		g_hb_moving = -1;
+		hotbar_save();
+	}
+	/* A picks a slot up, and A on another puts it there, swapping */
+	if (down & KEY_A && g_hb_moving < 0) {
+		g_hb_moving = g_main_at;
+	} else if (down & KEY_A) {
+		t = *hb_slot(&g_hb, g_hb_bar, g_hb_moving);
+		*hb_slot(&g_hb, g_hb_bar, g_hb_moving) = *s;
+		*s = t;
+		g_hb_moving = -1;
+		hotbar_save();
+	}
+}
+
+static void macros_pad(u32 down)
+{
+	char name[24];
+	int k;
+
+	if (down & KEY_Y && g_main_at < g_hb.nmacros) {
+		if (g_run == g_main_at)
+			g_run = -1;
+		hb_macro_delete(&g_hb, g_main_at);
+		hotbar_save();
+	}
+	if (!(down & KEY_A))
+		return;
+	if (g_main_at >= g_hb.nmacros) {
+		snprintf(name, sizeof(name), "Macro %d", g_hb.nmacros + 1);
+		k = hb_macro_new(&g_hb, name);
+		if (k < 0)
+			return;
+		hotbar_save();
+		g_main_at = k;
+	}
+	g_hb_edit = g_main_at;
+	page_leave();
+	page_enter(MAIN_MACRO);
+	g_main_at = g_main_top = 0;
+}
+
+static void presets_pad(u32 down)
+{
+	struct hb_preset *p = &g_hb.preset[g_main_at];
+	char name[24];
+	int dir = down & KEY_DLEFT ? -1 : down & KEY_DRIGHT ? 1 : 0;
+
+	if (g_main_at >= g_hb.npresets) {
+		snprintf(name, sizeof(name), "Hotbar %d", g_hb.npresets + 1);
+		if (down & KEY_A && type_text("preset name", name, HB_NAME) &&
+		    hb_preset_copy(&g_hb, name) >= 0)
+			hotbar_save();
+		return;
+	}
+	if (dir) {
+		p->job = (u8)((p->job + ARRAY_SIZE(g_jobs) + dir) %
+			      ARRAY_SIZE(g_jobs));
+		hotbar_save();
+	} else if (down & KEY_Y) {
+		hb_preset_delete(&g_hb, g_main_at);
+		hotbar_save();
+	} else if (down & KEY_A && g_main_at != g_hb.current) {
+		g_hb.current = g_main_at;
+		hotbar_save();
+	} else if (down & KEY_A &&
+		   type_text("preset name", p->name, sizeof(p->name))) {
+		hotbar_save();
+	}
+}
+
+static void hotbar_pad(u32 down)
+{
+	u32 move = down & (KEY_DUP | KEY_DDOWN);
+
+	/* the Bars' L and R choose the bar, not a page */
+	if (g_main == MAIN_MACRO || g_hb_tab != HB_TAB_BARS)
+		move |= down & (KEY_L | KEY_R);
+	list_move(move, hotbar_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
+	if (g_main == MAIN_MACRO) {
+		macro_page_pad(down);
+		return;
+	}
+	if (down & KEY_B) {
+		g_hb_moving = -1;
+		page_leave();
+		page_enter(MAIN_TOP);
+		return;
+	}
+	if (down & KEY_SELECT) {
+		g_hb_tab = (g_hb_tab + 1) % HB_TABS;
+		g_hb_moving = -1;
+		g_main_at = g_main_top = 0;
+		return;
+	}
+	if (g_hb_tab == HB_TAB_BARS)
+		bars_pad(down);
+	else if (g_hb_tab == HB_TAB_MACROS)
+		macros_pad(down);
+	else
+		presets_pad(down);
+	list_move(0, hotbar_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
 }
 
 /* a count's step: 1 to 9 by one, then 10 to 90 by ten, and so on */
@@ -11190,6 +11912,7 @@ static void escape(void)
 	g_shop = g_bags = 0;
 	g_noffer = 0;
 	g_asked = g_priced = 0;
+	g_run = -1;
 	forget_said();
 	set_tab(g_tab);
 	show_menu();
@@ -11294,6 +12017,13 @@ static void pad(u32 down)
 		g_tab_dirty = 1;
 		return;
 	}
+	/* ZL or ZR held: the D-pad and face buttons are the hotbar's */
+	if (g_hb_layer >= 0) {
+		if (hotbar_press(down))
+			return;
+		down &= ~(u32)(KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT |
+			       KEY_A | KEY_B | KEY_X | KEY_Y);
+	}
 	/* the menus' sounds, as the game's */
 	if (paged && down & (KEY_DUP | KEY_DDOWN))
 		effect(EFFECT_MOVE);
@@ -11304,7 +12034,8 @@ static void pad(u32 down)
 	else if (down & KEY_X)
 		effect(EFFECT_CONFIRM);
 	/* in a menu, the D-pad held goes on (hidSetRepeatParameters) */
-	if (g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags)
+	if ((g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags) &&
+	    g_hb_layer < 0)
 		down |= hidKeysDownRepeat() &
 			(KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT);
 	/* an event asking for a number: the keyboard's number pad */
@@ -11540,7 +12271,10 @@ static int kb_touches(u32 down)
 
 static void keys(u32 down)
 {
-	if (g_net && g_walking)
+	int hotbar = g_net && g_walking;
+
+	g_hb_layer = hotbar ? hb_layer(hidKeysHeld(), down, osGetTime()) : -1;
+	if (hotbar)
 		pad(down);
 	if (g_touch_held && !(hidKeysHeld() & KEY_TOUCH))
 		g_touch_held = 0;
@@ -11585,6 +12319,8 @@ static void keys(u32 down)
 		g_lod = fmaxf(8.0f, g_lod / 2.0f);
 	if (down & KEY_DRIGHT)
 		g_lod = fminf(1024.0f, g_lod * 2.0f);
+	if (hotbar)
+		return;
 	if (down & KEY_ZL)
 		g_chars_on = !g_chars_on;
 	/* in the zone server's hands: back to our character */
@@ -11603,22 +12339,161 @@ static void keys(u32 down)
 
 /*
  * Over the world on the top screen, as the game's own windows are, small
- * enough to keep the view clear: ours at the foot of its right side (name,
- * HP, MP and TP, each number over its bar) and the target's above it, lit
- * while we fight it. Made each frame, as the world under them is drawn
- * each frame. The party is on the bottom screen.
+ * enough to keep the view clear: ours at the foot of its right side (HP,
+ * MP and TP, each number over its bar; our name is on the party's card)
+ * and the target's above it, lit while we fight it. Made each frame, as
+ * the world under them is drawn each frame. The party is on the bottom
+ * screen. The cross hotbar is in the middle.
  */
-#define HUD_W 168
+#define HUD_W 96
 #define HUD_X (UI_TOP_W - 4 - HUD_W)
 #define HUD_H 24
 #define HUD_Y (UI_H - 4 - HUD_H)
 #define TARGET_H 22
 #define HUD_SHADE 0x10182890u
 
+static void hud_box(float x, float y, float w, float h, int lit)
+{
+	ui_fill(x + 2, y + 2, x + w - 2, y + h - 2, HUD_SHADE);
+	ui_frame(x, y, w, h, 1.0f, lit);
+}
+
 static void hud_window(float x, float y, float h, int lit)
 {
-	ui_fill(x + 2, y + 2, x + HUD_W - 2, y + h - 2, HUD_SHADE);
-	ui_frame(x, y, HUD_W, h, 1.0f, lit);
+	hud_box(x, y, HUD_W, h, lit);
+}
+
+/*
+ * The cross hotbar over the world: two pairs of diamonds, ZL's on the
+ * left and ZR's on the right, each pair a D-pad's four slots and the
+ * face buttons'. The layer held is lit, and its slots' names show in the
+ * other pair's place, to keep the world above clear. A spell shows its
+ * element, an item its icon, anything else its name's first letters.
+ */
+#define XB_SLOT 15.0f
+#define XB_DIAMOND (3 * XB_SLOT)
+#define XB_PAIR (2 * XB_DIAMOND + 4)
+#define XB_W (2 * XB_PAIR + 4)
+#define XB_X ((UI_TOP_W - XB_W) / 2)
+#define XB_Y (UI_H - 20 - XB_DIAMOND)
+#define XB_LINE 13 /* the small letters' */
+
+/* where each of a diamond's four slots is, in slots from its corner */
+static const float xb_place[4][2] = { { 1, 0 }, { 2, 1 }, { 1, 2 }, { 0, 1 } };
+
+static const u32 xb_kind_colour[HB_KINDS] = {
+	0,	     0x3C64B4FFu, 0xB4783CFFu, 0x8C64B4FFu,
+	0xB43C3CFFu, 0x3C8C64FFu, 0x3C9C9CFFu,
+};
+
+static void xb_slot(float x, float y, const struct hb_slot *s, int lit)
+{
+	static const char *const element[8] = {
+		"elfire",   "elice",   "elwind", "elearth",
+		"elthunde", "elwater", "elholy", "eldark",
+	};
+	float e = XB_SLOT - 1;
+	const u8 *r;
+	char text[8];
+	u32 wait;
+
+	ui_fill(x, y, x + XB_SLOT, y + XB_SLOT, lit ? UI_GOLD : 0x9090A0A0u);
+	ui_fill(x + 1, y + 1, x + e, y + e, 0x101828D0u);
+	if (!s->kind)
+		return;
+	r = s->kind == HB_MAGIC ? spell_row(s->id) : NULL;
+	if (r && r[6] < 8) {
+		ui_image(x + 1, y + 1, x + e, y + e, element[r[6]], 0, 0, 16,
+			 16);
+	} else if (s->kind == HB_ITEM && icon_cell(s->id) >= 0) {
+		int cell = icon_cell(s->id);
+		float u = (float)(cell % (ICON_TEX / ICON_PX) * ICON_PX);
+		float v = (float)(cell / (ICON_TEX / ICON_PX) * ICON_PX);
+
+		ui_image(x + 1, y + 1, x + e, y + e, "icons", u, v, u + ICON_PX,
+			 v + ICON_PX);
+	} else {
+		ui_fill(x + 1, y + 1, x + e, y + e, xb_kind_colour[s->kind]);
+		snprintf(text, sizeof(text), "%.2s", slot_name(s));
+		ui_print_small(x + (XB_SLOT - ui_small_width(text)) / 2, y + 1,
+			       text, UI_WHITE);
+	}
+	if (slot_ready(s, &wait))
+		return;
+	ui_fill(x + 1, y + 1, x + e, y + e, 0x000000A0u);
+	if (wait) {
+		snprintf(text, sizeof(text), "%lu",
+			 (unsigned long)((wait + 999) / 1000));
+		ui_print_small(x + (XB_SLOT - ui_small_width(text)) / 2, y + 1,
+			       text, UI_WHITE);
+	}
+}
+
+/* a D-pad slot's mark: its diamond in dots, slot k's lit */
+static void xb_mark(float x, float y, int k)
+{
+	for (int d = 0; d < 4; ++d) {
+		float dx = x + xb_place[d][0] * 2.5f,
+		      dy = y + xb_place[d][1] * 2.5f;
+
+		ui_fill(dx, dy, dx + 2, dy + 2, d == k ? UI_GOLD : 0x9090A0C0u);
+	}
+}
+
+/*
+ * The held layer's eight slots by name, in the pair's place at x: the
+ * D-pad's in the left column, the face buttons' in the right
+ */
+static void xb_names(int layer, float x)
+{
+	static const char *const face[4] = { "X", "A", "B", "Y" };
+	float y = XB_Y - 14, col = (XB_PAIR - 8) / 2;
+	char text[24];
+
+	hud_box(x, y, XB_PAIR, XB_DIAMOND + 14, 1);
+	for (int k = 0; k < HB_SLOTS; ++k) {
+		const struct hb_slot *s = hb_slot(&g_hb, layer, k);
+		float cx = x + 4 + (k / 4) * col,
+		      cy = y + 4 + (k % 4) * XB_LINE;
+		u32 wait;
+
+		if (k < 4)
+			xb_mark(cx, cy + 3, k);
+		else
+			ui_print_small(cx, cy, face[k - 4], UI_GOLD);
+		if (!s->kind)
+			continue;
+		snprintf(text, sizeof(text), "%s", slot_name(s));
+		fit_small(text, sizeof(text), col - 10);
+		ui_print_small(cx + 9, cy, text,
+			       slot_ready(s, &wait) ? UI_WHITE : UI_GREY);
+	}
+}
+
+static void crossbar(void)
+{
+	int held = g_hb_layer;
+
+	for (int side = 0; side < 2; ++side) {
+		int layer = held == side + 2 ? held : side;
+		int lit = held == layer;
+		float x = XB_X + side * (XB_PAIR + 4);
+		const char *name = hb_layer_name(layer);
+
+		if (held >= 0 && !lit) {
+			xb_names(held, x);
+			continue;
+		}
+		ui_print_small(x + (XB_PAIR - ui_small_width(name)) / 2,
+			       XB_Y - 14, name, lit ? UI_GOLD : UI_WHITE);
+		for (int k = 0; k < HB_SLOTS; ++k) {
+			float dx = x + (k / 4) * (XB_DIAMOND + 4);
+
+			xb_slot(dx + xb_place[k % 4][0] * XB_SLOT,
+				XB_Y + xb_place[k % 4][1] * XB_SLOT,
+				hb_slot(&g_hb, layer, k), lit);
+		}
+	}
 }
 
 static u32 name_colour(int i)
@@ -12369,9 +13244,6 @@ static void cast_bar(float y)
 static void hud(void)
 {
 	const struct xi_stats *s = &g_zone.stats;
-	const struct xi_entity *me = g_zone.self_index < XI_ENTITIES ?
-					     &g_zone.entity[g_zone.self_index] :
-					     NULL;
 	float x = HUD_X, y = HUD_Y, w;
 	char name[24], v[24];
 
@@ -12394,22 +13266,20 @@ static void hud(void)
 	}
 	compass();
 	cast_bar(effect_icons());
+	crossbar();
 	hud_window(x, y, HUD_H, 0);
-	snprintf(name, sizeof(name), "%s", me ? me->name : "");
-	fit_small(name, sizeof(name), 54);
-	ui_print_small(x + 5, y + 4, name, UI_WHITE);
 	snprintf(v, sizeof(v), "%ld", our_hp());
-	ui_print_small(x + 91 - ui_small_width(v), y + 4, v, UI_WHITE);
-	gauge(x + 5, y + 17, 86, 3, our_hp(), s->hp_max, HP_COLOUR);
+	ui_print_small(x + 35 - ui_small_width(v), y + 4, v, UI_WHITE);
+	gauge(x + 5, y + 17, 30, 3, our_hp(), s->hp_max, HP_COLOUR);
 	if (s->mp_max) {
 		snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.mp);
-		ui_print_small(x + 126 - ui_small_width(v), y + 4, v, UI_WHITE);
+		ui_print_small(x + 61 - ui_small_width(v), y + 4, v, UI_WHITE);
 	}
-	gauge(x + 96, y + 17, 30, 3, (long)g_zone.mp, s->mp_max, MP_COLOUR);
+	gauge(x + 39, y + 17, 22, 3, (long)g_zone.mp, s->mp_max, MP_COLOUR);
 	snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.tp);
-	ui_print_small(x + 164 - ui_small_width(v), y + 4, v,
+	ui_print_small(x + 91 - ui_small_width(v), y + 4, v,
 		       g_zone.tp >= 1000 ? TP_COLOUR : UI_WHITE);
-	gauge(x + 131, y + 17, 33, 3, (long)g_zone.tp, TP_MOST, TP_COLOUR);
+	gauge(x + 65, y + 17, 26, 3, (long)g_zone.tp, TP_MOST, TP_COLOUR);
 
 	if (g_target >= 0) {
 		const struct xi_entity *t = &g_zone.entity[g_target];
@@ -12418,11 +13288,11 @@ static void hud(void)
 		hud_window(x, y, TARGET_H, g_engaged);
 		snprintf(v, sizeof(v), "%u%%", t->hpp);
 		w = ui_small_width(v);
-		ui_print_small(x + 164 - w, y + 3, v, UI_WHITE);
+		ui_print_small(x + 91 - w, y + 3, v, UI_WHITE);
 		snprintf(name, sizeof(name), "%s", shown_name(t));
-		fit_small(name, sizeof(name), 150 - w);
+		fit_small(name, sizeof(name), 82 - w);
 		ui_print_small(x + 5, y + 3, name, name_colour(g_target));
-		gauge(x + 5, y + 16, 158, 3, t->hpp, 100, HP_COLOUR);
+		gauge(x + 5, y + 16, 86, 3, t->hpp, 100, HP_COLOUR);
 	}
 	ui_screen(UI_BOTTOM);
 }
@@ -12462,6 +13332,7 @@ int main(void)
 						"on their own thread" :
 						"played at once");
 	config_load();
+	hb_load(&g_hb, HOTBAR_FILE);
 	/*
 	 * A crowd's every draw carries up to 84 uniform vectors of bones:
 	 * about 1.4 KB of commands each, past citro3d's default buffer.
@@ -12631,6 +13502,8 @@ int main(void)
 			show_main();
 		}
 		recasts_came();
+		macro_tick();
+		hotbar_job();
 		/* the lists' recasts, each second they count down */
 		if (g_ui && g_menu &&
 		    (g_menu_list == DO_MAGIC || g_menu_list == DO_ABILITY) &&
