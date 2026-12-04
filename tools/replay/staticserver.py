@@ -849,6 +849,13 @@ class ZoneSession:
                 self.change_zone(zone, pos)
             elif words and words[0] == 'pos' and len(words) >= 4:
                 self.change_zone(self.zone, [float(v) for v in words[1:4]] + [int(words[4]) if len(words) > 4 else self.pos[3]])
+            elif words and words[0] == 'invite':
+                # the first other player invites us to a party (0x0DC)
+                other = (self.srv.char.get('others') or [{}])[0]
+                self.queue.append(sub(0x0DC, struct.pack(
+                    '<IHBB16sH2x', 0x00100001, TARGID + 1, 0, 0,
+                    cstr(other.get('name', 'Other0'), 16),
+                    other.get('race', 1))))
             elif words and words[0] == 'trade':
                 # the first other player asks us to trade
                 self.trade_with = (0x00100001, TARGID + 1)
@@ -1419,7 +1426,22 @@ class ZoneSession:
             out.append(sub(0x00D, b))
             if o.get('party'):
                 out.append(self.party_line(k, o))
+        if any(o.get('party') for o in self.srv.char.get('others') or []):
+            out.append(self.own_party_line())
         return out
+
+    def own_party_line(self):
+        """0x0DD: the character in its own party, as its leader (GAttr
+        bit 2, at +0x10 of the body)."""
+        c = self.srv.char
+        b = bytearray(0x3C)
+        struct.pack_into('<4II', b, 0, c['char_id'], c['hp'], c['mp'], 0,
+                         4)
+        struct.pack_into('<H', b, 0x14, TARGID)
+        b[0x19], b[0x1A] = 100, 100
+        struct.pack_into('<H', b, 0x1C, self.zone)
+        b[0x24:0x34] = cstr(c['name'], 16)
+        return sub(0x0DD, b)
 
     def trust_packets(self):
         """Each trust: its first 0x00E, an update after, and its 0x0DD."""

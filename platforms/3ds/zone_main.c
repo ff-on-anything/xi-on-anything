@@ -5986,6 +5986,23 @@ static int casting(u32 id, int begun)
 }
 
 /* us or a party member's, as targets the D-pad's up and down reach */
+/*
+ * Whether we lead our party, or have none: then we may invite. Not in
+ * the game's menus (it invites from Search, or /pcmd add), but on the
+ * 3DS a player's target menu offers it, as typing is slow.
+ */
+static int we_lead(void)
+{
+	int others = 0;
+
+	for (int k = 0; k < g_zone.nmembers; ++k) {
+		if (g_zone.member[k].id == g_login.character)
+			return g_zone.member[k].leader;
+		++others;
+	}
+	return !others;
+}
+
 static int in_party(int i)
 {
 	if (i == g_zone.self_index)
@@ -6578,6 +6595,7 @@ static void show_health(void)
  * the gear, then mark[4] where the net began and mark[5] its end
  */
 static void trades(void);
+static void invites(void);
 
 #define SLOW_MS 30
 /* net_frame's last: the poll, the entities, battle(), the rest */
@@ -6850,6 +6868,7 @@ static void net_frame(float dt)
 	music();
 	chats();
 	trades();
+	invites();
 	g_net_part[3] = svcGetSystemTick() - tick;
 }
 
@@ -7028,6 +7047,7 @@ enum {
 	MAIN_STAT_ROWS, /* one of them: levels, skills, currencies... */
 	MAIN_SYNTH, /* Synthesis: a crystal and what goes in */
 	MAIN_CONFIG, /* our own settings */
+	MAIN_PARTY, /* Party: the party flag, leaving */
 	MAINS
 };
 #define MAIN_ROWS 24
@@ -7075,6 +7095,10 @@ static const char *const g_cmd_name[CMDS] = {
 static int g_cmd;
 static void open_list(int magic);
 static void main_trade(void);
+static void page_party(void);
+static void party_pad(u32 down);
+static int party_rows(void);
+static void party_command(int what, int i);
 
 static void page_enter(int page)
 {
@@ -8797,6 +8821,8 @@ static void show_main(void)
 			page_synth();
 		else if (g_main == MAIN_CONFIG)
 			page_config();
+		else if (g_main == MAIN_PARTY)
+			page_party();
 		else if (g_main >= MAIN_STATUS_MENU)
 			page_stats();
 		else if (g_main >= MAIN_QUESTS)
@@ -8888,11 +8914,12 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_TRADE) {
 		shut_main();
 		main_trade();
+	} else if (g_cmd == CMD_PARTY) {
+		page_leave();
+		page_enter(MAIN_PARTY);
 	} else {
 		shut_main();
-		set_tab(g_cmd == CMD_PARTY     ? TAB_PARTY :
-			g_cmd == CMD_LINKSHELL ? TAB_LS :
-						 TAB_MAP);
+		set_tab(g_cmd == CMD_LINKSHELL ? TAB_LS : TAB_MAP);
 	}
 }
 
@@ -8959,6 +8986,7 @@ static void main_pad(u32 down)
 	    g_main == MAIN_ITEMS	? inventory(slots) :
 	    g_ui && g_main == MAIN_WORN ? 16 :
 	    g_main == MAIN_PICK		? g_npick :
+	    g_main == MAIN_PARTY	? party_rows() :
 					  log_page_rows();
 	if (down & KEY_X || (g_ui && g_main == MAIN_TOP && down & KEY_B)) {
 		shut_main();
@@ -8980,6 +9008,8 @@ static void main_pad(u32 down)
 		  &g_main_top);
 	if (g_main == MAIN_CONFIG) {
 		config_pad(down);
+	} else if (g_main == MAIN_PARTY) {
+		party_pad(down);
 	} else if (g_main == MAIN_SYNTH) {
 		synth_pad(down);
 	} else if (g_main >= MAIN_STATUS_MENU) {
@@ -9033,6 +9063,9 @@ enum {
 	DO_BAGS,
 	DO_TRUST,
 	DO_CHAT,
+	DO_INVITE,
+	DO_KICK,
+	DO_LEADER,
 	DOS
 };
 #define MENU_ROWS 6
@@ -9069,6 +9102,8 @@ static int g_noffer;
  * answered, and who has confirmed it as it stands
  */
 static int g_ptrade, g_trade_prompt, g_we_ok, g_they_ok;
+/* a party invite come and not yet answered */
+static int g_invite_prompt;
 static u32 g_trade_with;
 
 /* a list of the first page's, its cursor where it was */
@@ -9135,6 +9170,15 @@ static int menu_top(u8 *what)
 		what[n++] = DO_TRADE;
 	if (monster(g_target) || other_player(g_target))
 		what[n++] = DO_CHECK;
+	if (other_player(g_target) && we_lead())
+		what[n++] = DO_INVITE;
+	/* a member of ours, not us, when we lead */
+	if (g_target >= 0 && g_target != g_zone.self_index &&
+	    g_zone.entity[g_target].is_player && in_party(g_target) &&
+	    we_lead()) {
+		what[n++] = DO_KICK;
+		what[n++] = DO_LEADER;
+	}
 	return n;
 }
 
@@ -9154,6 +9198,9 @@ static const char *do_name(int what)
 		"Items",
 		"Trust",
 		"Chat",
+		"Invite to party",
+		"Kick from party",
+		"Make leader",
 	};
 
 	return name[what];
@@ -9463,6 +9510,15 @@ static void show_menu(void)
 	u8 top[DOS];
 	int n = menu_top(top);
 
+	if (g_ui && g_invite_prompt && !g_menu) {
+		char line[48];
+
+		snprintf(line, sizeof(line), "%s invites you.",
+			 g_zone.invite_name);
+		page_list("Party", "", 0, 0, 0, menu_row, line,
+			  "A: join  B: decline");
+		return;
+	}
 	if (g_ui && g_trade_prompt && !g_menu) {
 		char line[48];
 
@@ -10027,6 +10083,10 @@ static void menu_pad(u32 down)
 		} else if (what == DO_CHAT) {
 			g_menu = 0;
 			tell(g_target);
+		} else if (what == DO_INVITE || what == DO_KICK ||
+			   what == DO_LEADER) {
+			party_command(what, g_target);
+			g_menu = 0;
 		} else if (what == DO_TRADE && other_player(g_target)) {
 			g_menu = 0;
 			trade_ask(g_target);
@@ -10118,6 +10178,89 @@ static void trades(void)
 		trade_close();
 		break;
 	}
+}
+
+/* a party command on the player at entity i, and what it says */
+static void party_command(int what, int i)
+{
+	const char *name = name_of(g_zone.entity[i].id);
+	char line[64];
+
+	if (what == DO_INVITE) {
+		xi_zone_invite(&g_zone, g_zone.entity[i].id, (u16)i);
+		snprintf(line, sizeof(line), "You invite %s to your party.",
+			 name);
+	} else if (what == DO_KICK) {
+		xi_zone_kick(&g_zone, name);
+		snprintf(line, sizeof(line), "You remove %s from the party.",
+			 name);
+	} else {
+		xi_zone_make_leader(&g_zone, name);
+		snprintf(line, sizeof(line), "You make %s the party leader.",
+			 name);
+	}
+	say_long(line);
+}
+
+/*
+ * The Party page: the game's party flag (Seek Party), and leaving, which
+ * the game does with /pcmd leave
+ */
+static int g_seeking;
+
+static int party_rows(void)
+{
+	return g_zone.nmembers > 1 ? 2 : 1;
+}
+
+static void party_row(int k, struct row *r)
+{
+	if (k == 0) {
+		snprintf(r->left, sizeof(r->left), "Seek Party");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_seeking ? "On" : "Off");
+	} else {
+		snprintf(r->left, sizeof(r->left), "Leave Party");
+	}
+}
+
+static void page_party(void)
+{
+	page_list("Party", "", party_rows(), g_main_at, g_main_top, party_row,
+		  "", "A: choose  B: back  X: close");
+}
+
+static void party_pad(u32 down)
+{
+	if (down & KEY_B) {
+		page_leave();
+		page_enter(MAIN_TOP);
+	} else if (down & KEY_A && g_main_at == 0) {
+		g_seeking = !g_seeking;
+		xi_zone_seek_party(&g_zone, g_seeking);
+		say_long(g_seeking ? "You are seeking a party." :
+				     "You are no longer seeking a party.");
+	} else if (down & KEY_A && g_main_at == 1) {
+		xi_zone_leave_party(&g_zone);
+		say_long("You leave the party.");
+		shut_main();
+	}
+}
+
+/* an invite come: a prompt, A joins and B declines */
+static void invites(void)
+{
+	static u32 seen;
+	char line[64];
+
+	if (g_zone.invites == seen)
+		return;
+	seen = g_zone.invites;
+	g_invite_prompt = 1;
+	snprintf(line, sizeof(line), "%s asks you to join a party.",
+		 g_zone.invite_name);
+	say_long(line);
+	show_menu();
 }
 
 /* the main menu's Trade: an NPC's trade window, a player asked, or no one */
@@ -10691,6 +10834,14 @@ static void pad(u32 down)
 		open_main();
 		return;
 	}
+	if (g_invite_prompt && down & (KEY_A | KEY_B)) {
+		xi_zone_invite_answer(&g_zone, !!(down & KEY_A));
+		say_long(down & KEY_A ? "You join the party." :
+					"You decline the invite.");
+		g_invite_prompt = 0;
+		show_menu();
+		return;
+	}
 	if (g_trade_prompt && down & (KEY_A | KEY_B)) {
 		xi_zone_trade_answer(&g_zone, down & KEY_A ? XI_TRADE_OPEN :
 							     XI_TRADE_CANCEL);
@@ -10797,6 +10948,7 @@ static void ui_touch(int px, int py)
 				g_main == MAIN_ITEMS ? inventory(slots) :
 				g_main == MAIN_WORN  ? 16 :
 				g_main == MAIN_PICK  ? g_npick :
+				g_main == MAIN_PARTY ? party_rows() :
 						       log_page_rows(),
 				g_main_top);
 		if (k >= 0 && k == g_main_at) {

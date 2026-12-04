@@ -251,6 +251,7 @@ struct xi_member {
 	uint32_t hp, mp, tp;
 	uint16_t index, zone;
 	uint8_t hpp, mpp;
+	uint8_t leader; /* the party's leader (0x0DD's GAttr bit 2) */
 	char name[17];
 };
 
@@ -358,6 +359,10 @@ struct xi_zone {
 	uint32_t trade_count[2][XI_TRADE_WINDOW];
 	uint16_t trade_counter;
 	uint32_t trade_changes;
+	/* a party invite (0x0DC): from whom, one more each time */
+	uint32_t invite_from;
+	char invite_name[17];
+	uint32_t invites;
 	/*
 	 * The quest and mission logs (0x056): a bit a quest or mission, by
 	 * the log's type over 8 (XI_LOG_*), and the missions we are on (the
@@ -471,6 +476,20 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms);
 void xi_zone_say(struct xi_zone *z, int kind, const char *text);
 /* Tells a player by name a line of chat (0x0B6) */
 void xi_zone_tell(struct xi_zone *z, const char *to, const char *text);
+/* Invites the player id at index to our party (0x06E) */
+void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index);
+/* Joins the party we were invited to, or declines it (0x074) */
+void xi_zone_invite_answer(struct xi_zone *z, int join);
+/* Leaves our party (0x06F) */
+void xi_zone_leave_party(struct xi_zone *z);
+/*
+ * Our party's leader: kicks a member by name (0x071), or makes one the
+ * leader (0x077)
+ */
+void xi_zone_kick(struct xi_zone *z, const char *name);
+void xi_zone_make_leader(struct xi_zone *z, const char *name);
+/* Shows us as seeking a party, or not (0x0DC's party flag) */
+void xi_zone_seek_party(struct xi_zone *z, int on);
 /* Asks the player id at index to trade (0x032) */
 void xi_zone_trade_ask(struct xi_zone *z, uint32_t id, uint16_t index);
 /*

@@ -592,6 +592,7 @@ static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 	p->index = rd16(m + 24);
 	p->hpp = m[29];
 	p->mpp = m[30];
+	p->leader = (rd32(m + 20) >> 2) & 1;
 	p->zone = rd16(m + 32);
 	memcpy(p->name, m + 40, 16);
 	p->name[16] = 0;
@@ -865,6 +866,20 @@ static void read_trade(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 }
 
 /*
+ * A party invite (0x0DC, XiPackets world/server/0x00DC): who, their
+ * index, two bytes, then their name (16)
+ */
+static void read_invite(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	if (n < 28)
+		return;
+	z->invite_from = rd32(m + 4);
+	memcpy(z->invite_name, m + 12, 16);
+	z->invite_name[16] = 0;
+	++z->invites;
+}
+
+/*
  * The abilities' recasts (0x119, XiPackets world/server/0x0119): 31
  * timers from +4, each 8 bytes: seconds left (16 bits), a byte, the
  * timer's id, then more the server adds to the seconds (16 bits)
@@ -986,6 +1001,8 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_known(z, body + o, size, type);
 		else if (type == 0x119)
 			read_recasts(z, body + o, size);
+		else if (type == 0x0DC)
+			read_invite(z, body + o, size);
 		else if (type >= 0x021 && type <= 0x025 && type != 0x024)
 			read_trade(z, body + o, size, type);
 		else if (type == 0x055 || type == 0x056)
@@ -1141,6 +1158,78 @@ void xi_zone_tell(struct xi_zone *z, const char *to, const char *text)
 	memcpy(m + 5, to, strnlen(to, 15));
 	memcpy(m + 20, text, n);
 	queue(m, size);
+}
+
+/*
+ * The party's commands (XiPackets world/client/0x006E, 0x006F, 0x0071,
+ * 0x0074, 0x0077, 0x00DC): kind 0 is the party, not the alliance
+ */
+void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index)
+{
+	uint8_t m[12];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x06E, sizeof(m), 0);
+	wr32(m + 4, id);
+	wr16(m + 8, index);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_invite_answer(struct xi_zone *z, int join)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x074, sizeof(m), 0);
+	m[4] = join ? 1 : 0;
+	queue(m, sizeof(m));
+}
+
+void xi_zone_leave_party(struct xi_zone *z)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x06F, sizeof(m), 0);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_kick(struct xi_zone *z, const char *name)
+{
+	uint8_t m[28];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x071, sizeof(m), 0);
+	strncpy((char *)m + 12, name, 15);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_make_leader(struct xi_zone *z, const char *name)
+{
+	uint8_t m[24];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x077, sizeof(m), 0);
+	strncpy((char *)m + 4, name, 16);
+	queue(m, sizeof(m));
+}
+
+/* the party flag (bit 0 of the settings), SetFlg 1 turning it on, 2 off */
+void xi_zone_seek_party(struct xi_zone *z, int on)
+{
+	uint8_t m[20];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0DC, sizeof(m), 0);
+	wr32(m + 4, 1);
+	m[16] = on ? 1 : 2;
+	queue(m, sizeof(m));
 }
 
 void xi_zone_trade_answer(struct xi_zone *z, int step)
