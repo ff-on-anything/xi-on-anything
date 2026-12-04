@@ -371,6 +371,23 @@ struct xi_zone {
 	 * type 0xFFFF one). logs counts those that came.
 	 */
 	uint8_t log[XI_LOGS][32], missions[32];
+	/* The Voracious Resurgence's mission (the type 0xFFFE log) */
+	uint8_t voracious[32];
+	/* the key item tables come (a bit each), and the bags all (0x01D) */
+	uint8_t key_seen, bags_ready;
+	/* the event a zone-in plays (0x00A), 0 none, and zone-ins counted */
+	uint16_t zonein_event;
+	uint32_t zone_ins;
+	/*
+	 * Records of Eminence: sparks, deeds and the gates' bytes (0x110),
+	 * the objectives set, each its id (bits 0-11, 0 none) and count from
+	 * bit 12 (0x111: 0-29 ours, 42 and 63 the special and timed ones),
+	 * the records done, a bit each by id (0x112, a quarter at a time),
+	 * our Unity (0x061); roe_changes moves with any of them
+	 */
+	uint32_t roe_sparks, roe_slot[64], roe_changes;
+	uint16_t roe_deeds;
+	uint8_t roe_gate[8], roe_done[512], roe_quarters, unity;
 	uint32_t logs;
 	/* the key items we have, a bit each, 512 a table (0x055) */
 	uint8_t key_items[XI_KEY_TABLES][64];
@@ -584,6 +601,8 @@ void xi_zone_synth(struct xi_zone *z, uint16_t crystal, int crystal_slot, int n,
 		   const uint16_t *items, const uint8_t *slots);
 /* A message that asks the server for something and says no more */
 void xi_zone_ask(struct xi_zone *z, uint16_t type);
+/* A Records of Eminence objective set (0x10C) or taken off (0x10D) */
+void xi_zone_roe(struct xi_zone *z, uint16_t id, int set);
 /* The server sorts a bag (0x03A) and sends its items again */
 void xi_zone_sort(struct xi_zone *z, int bag);
 /* Checks an entity (0x0DD): a monster's answer is a basic message */

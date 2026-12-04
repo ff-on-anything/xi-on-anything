@@ -834,6 +834,8 @@ class ZoneSession:
             self.queue.append(basic_message(
                 self.srv.char['char_id'], target, TARGID, index,
                 170 + self.checks % 9, 10, 64 + self.checks % 8))
+        elif t in (0x10C, 0x10D):  # a record set, or taken off
+            self.roe_set(struct.unpack_from('<H', p, 4)[0], t == 0x10C)
         elif t == 0x03C:  # the blacklist
             self.queue.append(self.blacklist())
         elif t == 0x0E7:  # /logout, /shutdown: again, stopped
@@ -861,6 +863,13 @@ class ZoneSession:
                     '<IHBB16sH2x', 0x00100001, TARGID + 1, 0, 0,
                     cstr(other.get('name', 'Other0'), 16),
                     other.get('race', 1))))
+            elif words and words[0] == 'roe' and len(words) >= 3:
+                # a record's count: !roe <id> <count>, done at its goal
+                rid, count = int(words[1], 0), int(words[2], 0)
+                for k, v in enumerate(self.roe_slots):
+                    if v & 0xFFF == rid:
+                        self.roe_slots[k] = rid | count << 12
+                self.queue += self.roe_packets()
             elif words and words[0] == 'trade':
                 # the first other player asks us to trade
                 self.trade_with = (0x00100001, TARGID + 1)
@@ -883,7 +892,8 @@ class ZoneSession:
             else:
                 self.say('commands: !zone <id> [x y z [rot]], '
                          '!pos <x> <y> <z> [rot], !where, !time <hour>, '
-                         '!buffs [id ...], !cast <spell> [animation]')
+                         '!buffs [id ...], !cast <spell> [animation], '
+                         '!roe <record> <count>')
         except ValueError:
             self.say('numbers, please')
 
@@ -1012,6 +1022,7 @@ class ZoneSession:
         self.start_autocast()
         self.start_autoattack()
         self.start_brawl()
+        q += self.roe_packets()
         q += [npc_packet(n.get('index', 0x300 + k), n['model'],
                          (self.pos[0] + n.get('dx', 0.0), self.pos[1],
                           self.pos[2] + n.get('dz', 4.0)),
@@ -1437,6 +1448,40 @@ class ZoneSession:
         if any(o.get('party') for o in self.srv.char.get('others') or []):
             out.append(self.own_party_line())
         return out
+
+    def roe_packets(self):
+        """Records of Eminence: sparks (0x110), the records set and their
+        counts (0x111), the records done, a quarter each (0x112). The
+        config's "roe_done" lists the done; "roe_set" those set."""
+        c = self.srv.char
+        if not hasattr(self, 'roe_slots'):
+            self.roe_slots = [0] * 64
+            for k, rid in enumerate((c.get('roe_set') or [])[:30]):
+                self.roe_slots[k] = rid
+        done = bytearray(512)
+        for rid in c.get('roe_done') or []:
+            if 0 <= rid < 4096:
+                done[rid >> 3] |= 1 << (rid & 7)
+        out = [sub(0x110, struct.pack('<IHH8B', c.get('sparks', 1000), 0, 0,
+                                      *([0] * 8))),
+               sub(0x111, struct.pack('<64I', *self.roe_slots))]
+        out += [sub(0x112, bytes(done[128 * q:128 * (q + 1)]) +
+                    struct.pack('<HH', q, 0)) for q in range(4)]
+        return out
+
+    def roe_set(self, rid, on):
+        """0x10C or 0x10D: the record set in a free slot, or taken off."""
+        self.roe_packets()
+        slots = self.roe_slots
+        if on and all(v & 0xFFF != rid for v in slots[:30]):
+            free = [k for k in range(30) if not slots[k]]
+            if free:
+                slots[free[0]] = rid
+        elif not on:
+            self.roe_slots = [0 if v & 0xFFF == rid else v for v in slots]
+        what = 'set' if on else 'taken off'
+        log('zone', f'record {rid} {what}')
+        self.queue += self.roe_packets()[:2]
 
     def own_party_line(self):
         """0x0DD: the character in its own party, as its leader (GAttr

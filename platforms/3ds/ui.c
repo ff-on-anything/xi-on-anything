@@ -30,7 +30,7 @@
 #define SHEETS 8
 #define QUADS 1024
 #define TOP_QUADS 1536
-#define MAP_QUADS 512
+#define MAP_QUADS 2048
 #define VERTEX 16
 #define POS_SUB 4.0f
 #define UV_SUB 8.0f

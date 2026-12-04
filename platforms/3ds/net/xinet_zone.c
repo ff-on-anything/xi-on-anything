@@ -218,6 +218,9 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 		for (int i = 0; i < 5; ++i)
 			z->music[i] = rd16(m + 0x56 + 2 * i);
 	z->in_mog_house = n >= 0x84 && rd32(m + 0x80) == 1;
+	/* EventNum (+0x62) 0: the zone-in plays no event */
+	z->zonein_event = n >= 0x66 && rd16(m + 0x62) ? rd16(m + 0x64) : 0;
+	++z->zone_ins;
 	if (!z->logged_in) {
 		uint8_t ok[12], ask[8];
 
@@ -665,10 +668,33 @@ static void read_worn(struct xi_zone *z, const uint8_t *m, size_t n)
 	++z->bag_changes;
 }
 
+/* Records of Eminence (0x110, 0x111, 0x112): offsets from the header */
+static void read_roe(struct xi_zone *z, const uint8_t *m, size_t n, int type)
+{
+	if (type == 0x110 && n >= 0x14) {
+		z->roe_sparks = rd32(m + 4) & 0xFFFFFF;
+		z->roe_deeds = rd16(m + 8);
+		memcpy(z->roe_gate, m + 0x0C, 8);
+	} else if (type == 0x111 && n >= 4 + 4 * 64) {
+		for (int i = 0; i < 64; ++i)
+			z->roe_slot[i] = rd32(m + 4 + 4 * i);
+	} else if (type == 0x112 && n >= 0x86 && rd16(m + 0x84) < 4) {
+		memcpy(z->roe_done + 128 * rd16(m + 0x84), m + 4, 128);
+		z->roe_quarters |= (uint8_t)(1u << rd16(m + 0x84));
+	} else {
+		return;
+	}
+	++z->roe_changes;
+}
+
 static void read_stats(struct xi_zone *z, const uint8_t *m, size_t n)
 {
 	struct xi_stats *s = &z->stats;
 
+	if (n >= 0x5C) {
+		z->unity = m[0x58] & 31;
+		++z->roe_changes;
+	}
 	if (n < 52)
 		return;
 	s->hp_max = (int32_t)rd32(m + 4);
@@ -798,8 +824,10 @@ static void read_log(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 
 	if (type == 0x055 && n >= 0x88) {
 		t = m[0x84];
-		if (t < XI_KEY_TABLES)
+		if (t < XI_KEY_TABLES) {
 			memcpy(z->key_items[t], m + 4, 64);
+			z->key_seen |= (uint8_t)(1u << t);
+		}
 		return;
 	}
 	if (n < 0x26)
@@ -807,6 +835,8 @@ static void read_log(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 	t = rd16(m + 0x24);
 	if (t == 0xFFFF)
 		memcpy(z->missions, m + 4, 32);
+	else if (t == 0xFFFE)
+		memcpy(z->voracious, m + 4, 32);
 	else if (t / 8 < XI_LOGS)
 		memcpy(z->log[t / 8], m + 4, 32);
 	else
@@ -967,6 +997,10 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_event(z, body + o, size, type == 0x034);
 		else if (type == 0x05C)
 			read_event_numbers(z, body + o, size);
+		else if (type == 0x01D)
+			z->bags_ready = 1;
+		else if (type >= 0x110 && type <= 0x112)
+			read_roe(z, body + o, size, type);
 		else if (type == 0x052)
 			++z->event_answers;
 		else if (type == 0x037)
@@ -1449,6 +1483,17 @@ void xi_zone_ask(struct xi_zone *z, uint16_t type)
 	(void)z;
 	memset(m, 0, sizeof(m));
 	message(m, type, sizeof(m), 0);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_roe(struct xi_zone *z, uint16_t id, int set)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, set ? 0x10C : 0x10D, sizeof(m), 0);
+	wr16(m + 4, id);
 	queue(m, sizeof(m));
 }
 

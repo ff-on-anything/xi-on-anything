@@ -30,6 +30,7 @@
 #include <citro3d.h>
 
 #include <math.h>
+#include <sys/stat.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,8 @@
 #include "collide.h"
 #include "audio.h"
 #include "sky.h"
+#include "chronicle.h"
+#include "progress.h"
 #include "event.h"
 #include "gear.h"
 #include "homepoint.h"
@@ -1048,6 +1051,7 @@ static int event_camera(float dt)
 }
 
 static void say_long(const char *line);
+static void chr_watch(void);
 
 static void walk(float dt)
 {
@@ -4109,12 +4113,9 @@ static const float g_gmap_zooms[] = { 0.46875f, 0.75f, 1.0f, 1.5f, 2.0f };
 #define GMAP_SQUARES 15
 #define GMAP_BUTTON_H 26.0f
 #define GMAP_DRAG 4
-enum { GB_IN, GB_OUT, GB_CENTER, GB_MAPS, GMAP_BUTTONS };
+enum { GB_IN, GB_OUT, GB_CENTER, GB_MAPS, GB_PIN, GB_DRAW, GMAP_BUTTONS };
 static const char *const g_gmap_button[GMAP_BUTTONS] = {
-	"+",
-	"-",
-	"Recenter",
-	"Maps",
+	"+", "-", "Recenter", "Maps", "Pin", "Draw",
 };
 static int g_gmap_zoom = -1; /* -1 till the config says */
 static int g_gmap_follow = 1;
@@ -4123,6 +4124,210 @@ static int g_gmap_zone = -1; /* a zone's map picked, or -1: ours */
 static int g_gmap_list, g_gmap_list_top;
 static u16 g_gmap_rows[256]; /* the maps listed, by place in g_gmaps */
 static int g_gmap_nrows;
+
+/*
+ * Our own marks on the game's maps: pins and drawn strokes in the map's
+ * texels, by zone and map, kept for each character in NOTES_DIR/<its
+ * id>.bin: records of the zone (16 bits), the map and the kind (a byte
+ * each), how many points (16 bits), then each point's x and y (16 bits).
+ */
+#define NOTES_DIR "sdmc:/3ds/xinet/notes"
+#define MARKS 512
+#define MARK_POINTS 16384
+#define PIN_REACH 6.0f /* a tap this near a pin, in pixels, takes it */
+enum { MARK_PIN, MARK_STROKE };
+struct mark {
+	u16 zone;
+	u8 number, kind;
+	u16 first, n;
+};
+static struct mark g_marks[MARKS];
+static int g_nmarks, g_npoints;
+static u16 g_point[MARK_POINTS][2];
+static u32 g_marks_of = 0xFFFFFFFFu; /* the character whose they are */
+
+static void marks_path(char *path, size_t size)
+{
+	snprintf(path, size, NOTES_DIR "/%lu.bin",
+		 (unsigned long)(g_zone.login ? g_zone.login->character : 0));
+}
+
+/* the character's marks, read once they are wanted */
+static void marks_load(void)
+{
+	u32 who = g_zone.login ? g_zone.login->character : 0;
+	char path[64];
+	size_t size = 0, at = 0;
+	u8 *f;
+
+	if (who == g_marks_of)
+		return;
+	g_marks_of = who;
+	g_nmarks = g_npoints = 0;
+	marks_path(path, sizeof(path));
+	f = read_all(path, &size, 0);
+	while (f && at + 6 <= size && g_nmarks < MARKS) {
+		struct mark *m = &g_marks[g_nmarks];
+		u16 n;
+
+		memcpy(&m->zone, f + at, 2);
+		m->number = f[at + 2];
+		m->kind = f[at + 3];
+		memcpy(&n, f + at + 4, 2);
+		at += 6;
+		if (at + 4u * n > size || g_npoints + n > MARK_POINTS)
+			break;
+		m->first = (u16)g_npoints;
+		m->n = n;
+		memcpy(g_point[g_npoints], f + at, 4u * n);
+		g_npoints += n;
+		at += 4u * n;
+		++g_nmarks;
+	}
+	free(f);
+}
+
+static void marks_save(void)
+{
+	char path[64];
+	FILE *f;
+
+	mkdir(NOTES_DIR, 0777);
+	marks_path(path, sizeof(path));
+	f = fopen(path, "wb");
+	if (!f)
+		return;
+	for (int i = 0; i < g_nmarks; ++i) {
+		const struct mark *m = &g_marks[i];
+
+		fwrite(&m->zone, 2, 1, f);
+		fwrite(&m->number, 1, 1, f);
+		fwrite(&m->kind, 1, 1, f);
+		fwrite(&m->n, 2, 1, f);
+		fwrite(g_point[m->first], 4, m->n, f);
+	}
+	fclose(f);
+}
+
+/* a new mark at texel x, y: its place, or -1 when there is no room */
+static int mark_add(u16 zone, u8 number, u8 kind, float x, float y)
+{
+	struct mark *m;
+
+	if (g_nmarks == MARKS || g_npoints == MARK_POINTS)
+		return -1;
+	m = &g_marks[g_nmarks];
+	m->zone = zone;
+	m->number = number;
+	m->kind = kind;
+	m->first = (u16)g_npoints;
+	m->n = 1;
+	g_point[g_npoints][0] = (u16)x;
+	g_point[g_npoints++][1] = (u16)y;
+	return g_nmarks++;
+}
+
+/* a point onto the last mark, a stroke */
+static void mark_point(float x, float y)
+{
+	struct mark *m;
+
+	if (!g_nmarks || g_npoints == MARK_POINTS)
+		return;
+	m = &g_marks[g_nmarks - 1];
+	if (m->n == 0xFFFF)
+		return;
+	g_point[g_npoints][0] = (u16)x;
+	g_point[g_npoints++][1] = (u16)y;
+	++m->n;
+}
+
+static void mark_remove(int i)
+{
+	struct mark *m = &g_marks[i];
+	int first = m->first, n = m->n;
+
+	memmove(g_point[first], g_point[first + n],
+		sizeof(g_point[0]) * (g_npoints - first - n));
+	g_npoints -= n;
+	memmove(m, m + 1, sizeof(*m) * (g_nmarks - i - 1));
+	--g_nmarks;
+	for (int k = 0; k < g_nmarks; ++k)
+		if (g_marks[k].first > first)
+			g_marks[k].first -= (u16)n;
+}
+
+/* every mark on map number of zone gone */
+static void marks_clear(u16 zone, u8 number)
+{
+	for (int i = g_nmarks - 1; i >= 0; --i)
+		if (g_marks[i].zone == zone && g_marks[i].number == number)
+			mark_remove(i);
+	marks_save();
+}
+
+/*
+ * The map as last drawn: where its texel 0, 0 is on the screen, its
+ * zoom, and which it is, for a tap's texel
+ */
+static float g_gmap_x0, g_gmap_y0, g_gmap_scale = 1.0f;
+static const struct game_map *g_gmap_shown;
+/* 0 the map moves under a drag; GB_PIN or GB_DRAW, what a touch marks */
+static int g_gmap_mode;
+/* the map was opened from a guide's link: B goes back to it */
+static int g_map_from_guide;
+
+/* the pin within PIN_REACH of a tap at texel x, y, or -1 */
+static int pin_at(float x, float y)
+{
+	float reach = PIN_REACH / g_gmap_scale;
+
+	for (int i = 0; g_gmap_shown && i < g_nmarks; ++i) {
+		const struct mark *m = &g_marks[i];
+
+		if (m->kind == MARK_PIN && m->zone == g_gmap_shown->zone &&
+		    m->number == g_gmap_shown->number &&
+		    fabsf(g_point[m->first][0] - x) <= reach &&
+		    fabsf(g_point[m->first][1] - y) <= reach)
+			return i;
+	}
+	return -1;
+}
+
+/* the marks on map m, from x0, y0 at zoom k */
+static void draw_marks(const struct game_map *m, float x0, float y0, float k)
+{
+	for (int i = 0; i < g_nmarks; ++i) {
+		const struct mark *w = &g_marks[i];
+		const u16 *p = g_point[w->first];
+
+		if (w->zone != m->zone || w->number != m->number)
+			continue;
+		if (w->kind == MARK_PIN) {
+			float x = x0 + p[0] * k, y = y0 + p[1] * k;
+
+			ui_fill(x - 4, y - 1, x + 4, y + 1, 0x000000FFu);
+			ui_fill(x - 1, y - 4, x + 1, y + 4, 0x000000FFu);
+			ui_fill(x - 3, y - 3, x + 3, y + 3, 0xFFC830FFu);
+			ui_fill(x - 1, y - 1, x + 1, y + 1, 0x804000FFu);
+			continue;
+		}
+		for (int j = 0; j < w->n; ++j) {
+			const u16 *a = j ? g_point[w->first + j - 1] : p;
+			const u16 *b = g_point[w->first + j];
+			float dx = (b[0] - a[0]) * k, dy = (b[1] - a[1]) * k;
+			int steps = (int)(sqrtf(dx * dx + dy * dy) / 1.5f) + 1;
+
+			for (int s = 0; s < steps; ++s) {
+				float x = x0 + a[0] * k + dx * s / steps;
+				float y = y0 + a[1] * k + dy * s / steps;
+
+				ui_fill(x - 1, y - 1, x + 1, y + 1,
+					0xE83030FFu);
+			}
+		}
+	}
+}
 
 static const char *map_zone_name(u16 zone);
 static void draw_tab_row(void);
@@ -4203,7 +4408,7 @@ static float gmap_k(void)
 
 static void gmap_button_box(int b, float *y0, float *y1)
 {
-	*y0 = 30.0f + b * (GMAP_BUTTON_H + 6.0f);
+	*y0 = 30.0f + b * (GMAP_BUTTON_H + 4.0f);
 	*y1 = *y0 + GMAP_BUTTON_H;
 }
 
@@ -4247,6 +4452,12 @@ static int render_game_map(void)
 	ui_clear();
 	ui_image(x0, y0, x0 + size, y0 + size, GMAP_NAME, 0.0f, 0.0f,
 		 (float)GMAP_SIZE, (float)GMAP_SIZE);
+	g_gmap_x0 = x0;
+	g_gmap_y0 = y0;
+	g_gmap_scale = k;
+	g_gmap_shown = m;
+	marks_load();
+	draw_marks(m, x0, y0, k);
 	for (int i = 0; ours && i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
 		u32 rgba = i == g_target ? 0xFFFF00FFu :
@@ -4283,16 +4494,20 @@ static int render_game_map(void)
 		0x00000090u);
 	ui_print(GMAP_EDGE + 4, GMAP_H - 21, square, UI_WHITE);
 	for (int b = 0; b < GMAP_BUTTONS; ++b) {
+		/* while marking, Maps clears the map's marks */
+		const char *label = b == GB_MAPS && g_gmap_mode ?
+					    "Clear" :
+					    g_gmap_button[b];
+		int lit = (b == GB_MAPS && g_gmap_list && !g_gmap_mode) ||
+			  b == g_gmap_mode;
 		float b0, b1;
 
 		gmap_button_box(b, &b0, &b1);
 		ui_fill(GMAP_BUTTON_X, b0, GMAP_BUTTON_X + GMAP_BUTTON_W, b1,
-			b == GB_MAPS && g_gmap_list ? 0x806020D0u :
-						      0x00000090u);
-		ui_print(GMAP_BUTTON_X + (GMAP_BUTTON_W -
-					  ui_print_width(g_gmap_button[b])) /
-						 2.0f,
-			 b0 + 5.0f, g_gmap_button[b], UI_WHITE);
+			lit ? 0x806020D0u : 0x00000090u);
+		ui_print(GMAP_BUTTON_X +
+				 (GMAP_BUTTON_W - ui_print_width(label)) / 2.0f,
+			 b0 + 4.0f, label, UI_WHITE);
 	}
 	if (g_gmap_list) {
 		ui_fill(4, 24, GMAP_BUTTON_X - 4,
@@ -4365,13 +4580,33 @@ static void gmap_tap(int px, int py)
 				g_gmap_pick = -1;
 				g_gmap_follow = 1;
 			}
-			if (b == GB_MAPS) {
+			if (b == GB_MAPS && g_gmap_mode && g_gmap_shown) {
+				marks_clear(g_gmap_shown->zone,
+					    g_gmap_shown->number);
+			} else if (b == GB_MAPS) {
 				g_gmap_list = !g_gmap_list;
 				if (g_gmap_list)
 					gmap_list_make();
 			}
+			if (b == GB_PIN || b == GB_DRAW) {
+				g_gmap_mode = g_gmap_mode == b ? 0 : b;
+				g_gmap_list = 0;
+			}
 			return;
 		}
+		return;
+	}
+	if (g_gmap_mode == GB_PIN && !g_gmap_list && g_gmap_shown) {
+		float x = (px - g_gmap_x0) / g_gmap_scale;
+		float y = (py - g_gmap_y0) / g_gmap_scale;
+		int at = pin_at(x, y);
+
+		if (at >= 0)
+			mark_remove(at);
+		else if (x >= 0 && y >= 0 && x < GMAP_SIZE && y < GMAP_SIZE)
+			mark_add(g_gmap_shown->zone, g_gmap_shown->number,
+				 MARK_PIN, x, y);
+		marks_save();
 		return;
 	}
 	if (g_gmap_list && py >= 28) {
@@ -4394,13 +4629,15 @@ static void gmap_tap(int px, int py)
  */
 static void gmap_touch(void)
 {
-	static int held, moved, sx, sy, lx, ly;
+	static int held, moved, sx, sy, lx, ly, drawing;
 	touchPosition t;
 
 	if (!(hidKeysHeld() & KEY_TOUCH)) {
-		if (held && !moved)
+		if (held && !moved && !drawing)
 			gmap_tap(sx, sy);
-		held = 0;
+		if (drawing)
+			marks_save();
+		held = drawing = 0;
 		return;
 	}
 	hidTouchRead(&t);
@@ -4415,6 +4652,27 @@ static void gmap_touch(void)
 	}
 	if (abs(t.px - sx) > GMAP_DRAG || abs(t.py - sy) > GMAP_DRAG)
 		moved = 1;
+	if (moved && g_gmap_mode == GB_DRAW && !g_gmap_list && g_gmap_shown &&
+	    sx < GMAP_BUTTON_X) {
+		float x = (t.px - g_gmap_x0) / g_gmap_scale;
+		float y = (t.py - g_gmap_y0) / g_gmap_scale;
+
+		x = fminf(fmaxf(x, 0.0f), GMAP_SIZE - 1);
+		y = fminf(fmaxf(y, 0.0f), GMAP_SIZE - 1);
+		if (!drawing) {
+			drawing = mark_add(g_gmap_shown->zone,
+					   g_gmap_shown->number, MARK_STROKE,
+					   (sx - g_gmap_x0) / g_gmap_scale,
+					   (sy - g_gmap_y0) / g_gmap_scale) >=
+				  0;
+		}
+		if (drawing && (abs(t.px - lx) >= 2 || abs(t.py - ly) >= 2)) {
+			mark_point(x, y);
+			lx = t.px;
+			ly = t.py;
+		}
+		return;
+	}
 	if (moved && g_gmap_list) {
 		int rows = (sy - t.py) / GMAP_ROW_H;
 		int most = g_gmap_nrows - GMAP_LIST_ROWS;
@@ -5496,6 +5754,7 @@ static void say_coloured(const char *line, u32 colour)
 
 static void say_long(const char *line)
 {
+	prog_chat(line);
 	say_coloured(line, LOG_COLOUR);
 }
 
@@ -5658,6 +5917,8 @@ struct row {
 	char left[64], right[32];
 	u32 colour;
 	u16 icon; /* an item whose icon shows before it; 0 for none */
+	u8 bar; /* 1 and a percentage, a bar under the row; 0 none */
+	u8 crest; /* 1 and a cell of Chronicle's crests before it; 0 none */
 };
 
 /*
@@ -5851,15 +6112,31 @@ static void page_list(const char *title, const char *corner, int n, int at,
 		c = k == at ? UI_GOLD : w.colour;
 		fit(w.right, sizeof(w.right), LIST_W / 2);
 		rw = ui_print_width(w.right);
-		text_x = w.icon ? TEXT_X + ICON_PX + 4 : TEXT_X;
+		text_x = w.icon || w.crest ? TEXT_X + ICON_PX + 4 : TEXT_X;
 		fit(w.left, sizeof(w.left), LIST_X + LIST_W - 24 - rw - text_x);
 		if (k == at)
 			ui_fill(LIST_X + 4, y, LIST_X + LIST_W - 14, y + ROW_H,
 				LIT);
 		if (w.icon)
 			item_icon(w.icon, TEXT_X, y + (ROW_H - ICON_PX) / 2);
+		if (w.crest) {
+			float u = (w.crest - 1) % 8 * 32.0f;
+			float v = (w.crest - 1) / 8 * 32.0f;
+
+			ui_image(TEXT_X - 2, y + 1, TEXT_X + ICON_PX + 2,
+				 y + 21, "crests", u, v, u + 32, v + 32);
+		}
 		ui_print(text_x, y + 3, w.left, c);
 		ui_print(LIST_X + LIST_W - 18 - rw, y + 3, w.right, c);
+		if (w.bar) {
+			float x0 = text_x, x1 = LIST_X + LIST_W - 18;
+
+			ui_fill(x0, y + ROW_H - 3, x1, y + ROW_H - 1,
+				0x00000080u);
+			ui_fill(x0, y + ROW_H - 3,
+				x0 + (x1 - x0) * (w.bar - 1) / 100.0f,
+				y + ROW_H - 1, 0x60C0E8FFu);
+		}
 		if (k == at)
 			ui_hand(TEXT_X - 4, y, ROW_H);
 	}
@@ -6254,6 +6531,7 @@ static void events(void)
 	if (g_zone.events == g_events_seen)
 		return;
 	g_events_seen = g_zone.events;
+	prog_event(g_zone.zone, ev->id, (const u32 *)ev->num);
 	log_line(
 		"event %u from %08lx, numbers %ld %ld %ld %ld %ld %ld %ld %08lx\n",
 		ev->id, ev->npc, (long)ev->num[0], (long)ev->num[1],
@@ -6328,6 +6606,9 @@ static void chat_line(u8 kind, const char *line)
 {
 	u32 c = chat_colour(kind);
 
+	/* NPCs', events' and the game's own lines, for the steps */
+	if (!kind)
+		prog_chat(line);
 	say_coloured(line, c);
 	add_log(0, line, c);
 	if (kind == 4)
@@ -7352,6 +7633,7 @@ static void net_frame(float dt)
 	events();
 	run_event();
 	talks();
+	chr_watch();
 	shops();
 	music();
 	chats();
@@ -7536,6 +7818,12 @@ enum {
 	MAIN_SYNTH, /* Synthesis: a crystal and what goes in */
 	MAIN_CONFIG, /* our own settings */
 	MAIN_PARTY, /* Party: the party flag, leaving */
+	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
+	MAIN_CHR_AREA, /* an area's entries */
+	MAIN_CHR_GUIDE, /* an entry's guide */
+	MAIN_CHR_LINKS, /* the quests and missions its page links to */
+	MAIN_ROE_SUBS, /* Records: a category's sub-categories */
+	MAIN_ROE_OBJS, /* a sub-category's objectives */
 	MAINS
 };
 #define MAIN_ROWS 24
@@ -9295,6 +9583,1685 @@ static void log_pad(u32 down)
 	g_main_at = g_main_top = 0;
 }
 
+/*
+ * Chronicle's pages (chronicle.c, tools/chronicle3ds.py), for Quests and
+ * Missions when chronicle.bin is on the card: a tab's areas, each with
+ * how much of it is done and a bar, then what is under way; an area's
+ * entries, under way first, then those not started, then those done; and
+ * an entry's guide, scrolled with the D-pad. Y turns the home page's tab
+ * and an area's filter.
+ */
+#define CHR_PATH "sdmc:/3ds/xinet/chronicle.bin"
+#define CHR_ROWS 2048
+#define CHR_NOWS 256
+#define CHR_PAGES "sdmc:/3ds/xinet/chronicle_pages.bin"
+#define CHR_LINES 4000
+#define CHR_PAGE_W (LIST_W - 30)
+#define CHR_ICON_W 17.0f /* an item's icon in a line, and a gap */
+#define CHR_LINE_H 17
+#define CHR_SEEN ((PAGE_ROWS * ROW_H - 8) / CHR_LINE_H)
+#define CHR_NOW_COLOUR 0x80D8FFFFu
+enum {
+	CHR_ALL,
+	CHR_SHOW_NOW,
+	CHR_SHOW_NOT,
+	CHR_SHOW_DONE,
+	CHR_SHOW_HIDDEN,
+	CHR_FILTERS
+};
+static const char *const g_chr_filter[CHR_FILTERS] = {
+	"All", "Under way", "Not started", "Done", "Hidden",
+};
+static const char *const g_chr_said[] = { "Not started", "Under way", "Done",
+					  "Can no longer be done" };
+static int g_chr_kind, g_chr_area, g_chr_show;
+static int g_chr_back = MAIN_CHR_HOME; /* where B goes from a guide */
+static struct {
+	u8 area;
+	u16 at;
+} g_chr_now[CHR_NOWS];
+static int g_chr_nnow;
+static u16 g_chr_rows[CHR_ROWS];
+/*
+ * An entry by kind, area and number: the guide's links (its page's "L"
+ * line), the guide shown, and those followed to it, for B
+ */
+#define CHR_LINKS 64
+#define CHR_HISTORY 8
+struct chr_to {
+	u8 kind, which;
+	u16 id;
+};
+static struct chr_to g_chr_link[CHR_LINKS], g_chr_here, g_chr_hist[CHR_HISTORY];
+static int g_chr_nlinks, g_chr_nhist;
+/*
+ * The zones the guide's page shows a map of (its "M" lines, which map,
+ * 1 the first) and links to (its "Z" line, 0), after its links
+ */
+#define CHR_MAPS 32
+static struct {
+	char zone[40];
+	u8 number;
+} g_chr_map[CHR_MAPS];
+static int g_chr_nmaps;
+/*
+ * Entries we pinned as what we are on (shown on the top screen with their
+ * next step) and those we hid from the lists: ours alone, the server is
+ * not told. Kept for each character in NOTES_DIR/<its id>.chr: how many
+ * pinned and hidden (16 bits each), then each as a struct chr_to.
+ */
+#define CHR_PINS 3
+#define CHR_HIDES 512
+static struct chr_to g_chr_pin[CHR_PINS], g_chr_hide[CHR_HIDES];
+static int g_chr_npins, g_chr_nhides;
+static u32 g_chr_kept_of = 0xFFFFFFFFu;
+
+static void chr_kept_path(char *path, size_t size)
+{
+	snprintf(path, size, NOTES_DIR "/%lu.chr",
+		 (unsigned long)(g_zone.login ? g_zone.login->character : 0));
+}
+
+static void chr_kept_load(void)
+{
+	u32 who = g_zone.login ? g_zone.login->character : 0;
+	char path[64];
+	size_t size = 0;
+	u8 *f;
+	u16 n[2];
+
+	if (who == g_chr_kept_of)
+		return;
+	g_chr_kept_of = who;
+	g_chr_npins = g_chr_nhides = 0;
+	chr_kept_path(path, sizeof(path));
+	f = read_all(path, &size, 0);
+	if (f && size >= 4) {
+		memcpy(n, f, 4);
+		if (n[0] <= CHR_PINS && n[1] <= CHR_HIDES &&
+		    4 + (n[0] + n[1]) * sizeof(struct chr_to) <= size) {
+			g_chr_npins = n[0];
+			g_chr_nhides = n[1];
+			memcpy(g_chr_pin, f + 4, n[0] * sizeof(struct chr_to));
+			memcpy(g_chr_hide, f + 4 + n[0] * sizeof(struct chr_to),
+			       n[1] * sizeof(struct chr_to));
+		}
+	}
+	free(f);
+}
+
+static void chr_kept_save(void)
+{
+	u16 n[2] = { (u16)g_chr_npins, (u16)g_chr_nhides };
+	char path[64];
+	FILE *f;
+
+	mkdir(NOTES_DIR, 0777);
+	chr_kept_path(path, sizeof(path));
+	f = fopen(path, "wb");
+	if (!f)
+		return;
+	fwrite(n, 4, 1, f);
+	fwrite(g_chr_pin, sizeof(struct chr_to), g_chr_npins, f);
+	fwrite(g_chr_hide, sizeof(struct chr_to), g_chr_nhides, f);
+	fclose(f);
+}
+
+/* where to is in list (n long), or -1 */
+static int chr_find_to(const struct chr_to *list, int n, int kind, int which,
+		       u16 id)
+{
+	for (int i = 0; i < n; ++i)
+		if (list[i].kind == kind && list[i].which == which &&
+		    list[i].id == id)
+			return i;
+	return -1;
+}
+
+static int chr_hidden(int kind, int which, u16 id)
+{
+	chr_kept_load();
+	return chr_find_to(g_chr_hide, g_chr_nhides, kind, which, id) >= 0;
+}
+
+/* to in or out of list (n long, at most most): 1 when it is in now */
+static int chr_toggle(struct chr_to *list, int *n, int most, struct chr_to to)
+{
+	int at = chr_find_to(list, *n, to.kind, to.which, to.id);
+
+	if (at >= 0) {
+		memmove(list + at, list + at + 1,
+			sizeof(*list) * (*n - at - 1));
+		--*n;
+	} else if (*n < most) {
+		list[(*n)++] = to;
+	} else {
+		/* a pin past the last takes the oldest's place */
+		memmove(list, list + 1, sizeof(*list) * (most - 1));
+		list[most - 1] = to;
+	}
+	chr_kept_save();
+	return at < 0;
+}
+static int g_chr_nrows;
+/*
+ * Chronicle's crests (tools/chronicle3ds.py's chronicle_crests.bin): a
+ * cell for each story and quest area, and the Records', 0xFF none
+ */
+#define CHR_CRESTS "sdmc:/3ds/xinet/chronicle_crests.bin"
+static C3D_Tex g_crest_tex;
+static u8 g_crest_cell[33];
+
+static void crests_load(void)
+{
+	size_t size = 0;
+	u8 *f = read_all(CHR_CRESTS, &size, 0);
+	u16 w, h;
+
+	if (!f || size < 48 || memcmp(f, "XC3K0001", 8)) {
+		free(f);
+		return;
+	}
+	memcpy(&w, f + 8, 2);
+	memcpy(&h, f + 10, 2);
+	if (size >= 52u + 2u * w * h &&
+	    C3D_TexInit(&g_crest_tex, w, h, GPU_RGBA4)) {
+		memcpy(g_crest_tex.data, f + 52, 2u * w * h);
+		C3D_TexFlush(&g_crest_tex);
+		C3D_TexSetFilter(&g_crest_tex, GPU_LINEAR, GPU_LINEAR);
+		ui_texture("crests", &g_crest_tex, w, h);
+		memcpy(g_crest_cell, f + 12, sizeof(g_crest_cell));
+	}
+	free(f);
+}
+
+/* a row's crest for kind's area k (k 32: the Records'), 0 none */
+static u8 chr_crest(int kind, int k)
+{
+	int at = k == 32 ? 32 : 16 * kind + k;
+
+	return at < 33 && g_crest_cell[at] != 0xFF ?
+		       (u8)(g_crest_cell[at] + 1) :
+		       0;
+}
+
+static int chr_ready(void)
+{
+	if (!chr_loaded() && chr_load(CHR_PATH)) {
+		memset(g_crest_cell, 0xFF, sizeof(g_crest_cell));
+		crests_load();
+	}
+	return chr_loaded();
+}
+
+/* an area list's search: what is typed, and the keyboard open for it */
+static char g_chr_query[40];
+static int g_chr_searching;
+
+/* whether name has query in it, case aside */
+static int chr_matches(const char *name)
+{
+	size_t n = strlen(g_chr_query);
+
+	for (; *name; ++name)
+		if (!strncasecmp(name, g_chr_query, n))
+			return 1;
+	return !n;
+}
+
+/*
+ * The step tracker, from sign-in: what the game shows us is kept even
+ * while no page of Chronicle's is open
+ */
+#define CHR_STEPS "sdmc:/3ds/xinet/chronicle_steps.bin"
+static void chr_watch(void)
+{
+	static int tried;
+	static u32 zone_ins;
+
+	if (!g_zone.login)
+		return;
+	if (!tried) {
+		tried = 1;
+		if (chr_ready())
+			prog_load(CHR_STEPS);
+	}
+	if (g_zone.zone_ins != zone_ins) {
+		zone_ins = g_zone.zone_ins;
+		prog_zonein(g_zone.zone, g_zone.zonein_event);
+	}
+	prog_tick(&g_zone);
+}
+
+static int percent(int part, int whole)
+{
+	return whole ? part * 100 / whole : 0;
+}
+
+/* what is under way in the tab's areas, for the home page */
+static void chr_find_now(void)
+{
+	g_chr_nnow = 0;
+	for (int k = 0; k < chr_areas(g_chr_kind); ++k) {
+		const struct chr_area *a = chr_area(g_chr_kind, k);
+
+		for (int i = 0; i < a->n && g_chr_nnow < CHR_NOWS; ++i) {
+			const struct chr_entry *e = chr_entry(a, i);
+
+			if (!(e->flags & CHR_FLAG_HIDDEN) &&
+			    !chr_hidden(g_chr_kind, k, e->id) &&
+			    chr_status(&g_zone, a, e) == CHR_NOW) {
+				g_chr_now[g_chr_nnow].area = (u8)k;
+				g_chr_now[g_chr_nnow++].at = (u16)i;
+			}
+		}
+	}
+}
+
+static int chr_home_rows(void)
+{
+	return chr_areas(g_chr_kind) + (g_chr_nnow ? 1 + g_chr_nnow : 0);
+}
+
+#define CHR_STEPS_MOST 96
+
+/* a row's right: what is said, then its steps done of those there are */
+static void chr_right(struct row *r, const struct chr_area *a,
+		      const struct chr_entry *e, const char *said)
+{
+	struct prog_sum sum;
+
+	if (prog_steps(&g_zone, a, e, NULL, 0, &sum) && sum.total)
+		snprintf(r->right, sizeof(r->right), "%s %d/%d", said, sum.done,
+			 sum.total);
+	else
+		snprintf(r->right, sizeof(r->right), "%s", said);
+}
+
+static void chr_home_row(int k, struct row *r)
+{
+	int n = chr_areas(g_chr_kind), done, now, total;
+
+	if (k < n) {
+		const struct chr_area *a = chr_area(g_chr_kind, k);
+
+		chr_count(&g_zone, a, &done, &now, &total);
+		snprintf(r->left, sizeof(r->left), "%s", chr_text(a->name));
+		snprintf(r->right, sizeof(r->right), "%d/%d  %d%%", done, total,
+			 percent(done, total));
+		r->bar = (u8)(1 + percent(done, total));
+		r->crest = chr_crest(g_chr_kind, k);
+	} else if (k == n) {
+		snprintf(r->left, sizeof(r->left), "In progress");
+		r->colour = UI_GREY;
+	} else {
+		const struct chr_area *a =
+			chr_area(g_chr_kind, g_chr_now[k - n - 1].area);
+		const struct chr_entry *e =
+			chr_entry(a, g_chr_now[k - n - 1].at);
+
+		snprintf(r->left, sizeof(r->left), "%s", chr_text(e->name));
+		chr_right(r, a, e,
+			  *chr_text(e->code) ? chr_text(e->code) :
+					       chr_text(a->name));
+		r->colour = CHR_NOW_COLOUR;
+	}
+}
+
+/* a name as zones are matched by: lower case, letters and digits */
+static void folded(const char *s, char *out, size_t size)
+{
+	size_t n = 0;
+
+	for (; *s && n + 1 < size; ++s)
+		if ((*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9'))
+			out[n++] = *s;
+		else if (*s >= 'A' && *s <= 'Z')
+			out[n++] = (char)(*s - 'A' + 'a');
+	out[n] = 0;
+}
+
+/* the zone named name (as the game names it), or -1 */
+static int zone_named(const char *name)
+{
+	char want[48], have[48];
+
+	folded(name, want, sizeof(want));
+	for (int z = 0; z < 1024; ++z) {
+		folded(map_zone_name((u16)z), have, sizeof(have));
+		if (have[0] && !strcmp(want, have))
+			return z;
+	}
+	return -1;
+}
+
+static void set_tab(int tab);
+
+/*
+ * The game's map of the guide's map k: on the Map tab, B back to the
+ * guide. The page's map 2 is the zone's second, when it has one.
+ */
+static void chr_open_map(int k)
+{
+	int zone = zone_named(g_chr_map[k].zone);
+	int number = g_chr_map[k].number ? g_chr_map[k].number - 1 : 0;
+
+	if (zone < 0 || !game_map((u16)zone, 0))
+		return;
+	if (!game_map((u16)zone, (u8)number))
+		number = 0;
+	g_gmap_zone = zone;
+	g_gmap_pick = number;
+	g_gmap_follow = 1;
+	g_gmap_list = 0;
+	g_gmap_mode = 0;
+	page_leave();
+	page_enter(MAIN_CHR_GUIDE);
+	shut_main();
+	set_tab(TAB_MAP);
+	g_map_from_guide = 1;
+}
+
+/* one of the guide's links: the entry's name and where it is */
+static void chr_link_row(int k, struct row *r)
+{
+	const struct chr_to *to = &g_chr_link[k < CHR_LINKS ? k : 0];
+	const struct chr_area *a;
+
+	if (k >= g_chr_nlinks) {
+		int m = k - g_chr_nlinks;
+
+		snprintf(r->left, sizeof(r->left), "Map: %s",
+			 g_chr_map[m].zone);
+		if (g_chr_map[m].number > 1)
+			snprintf(r->right, sizeof(r->right), "%u",
+				 g_chr_map[m].number);
+		r->colour = zone_named(g_chr_map[m].zone) >= 0 ? 0x8CE296FFu :
+								 UI_GREY;
+		return;
+	}
+	a = chr_area(to->kind, to->which);
+
+	snprintf(r->left, sizeof(r->left), "?");
+	for (int i = 0; a && i < a->n; ++i) {
+		const struct chr_entry *e = chr_entry(a, i);
+
+		if (e->id != to->id)
+			continue;
+		snprintf(r->left, sizeof(r->left), "%s", chr_text(e->name));
+		/* a mission's story is long: its code alone, when it has one */
+		snprintf(r->right, sizeof(r->right), "%s",
+			 *chr_text(e->code)	? chr_text(e->code) :
+			 to->kind == CHR_QUESTS ? chr_text(a->name) :
+						  "");
+		r->colour = 0xC4ACFFFFu;
+		break;
+	}
+}
+
+/* the area's entries as Chronicle sorts them, the filter's alone */
+static void chr_list(void)
+{
+	const struct chr_area *a = chr_area(g_chr_kind, g_chr_area);
+	static const int order[] = { CHR_NOW, CHR_NOT, CHR_DONE };
+
+	g_chr_nrows = 0;
+	for (int o = 0; o < 3; ++o) {
+		if (g_chr_show != CHR_ALL && g_chr_show != CHR_SHOW_HIDDEN &&
+		    g_chr_show != o + 1)
+			continue;
+		for (int i = 0; a && i < a->n && g_chr_nrows < CHR_ROWS; ++i) {
+			const struct chr_entry *e = chr_entry(a, i);
+			int hid = chr_hidden(g_chr_kind, g_chr_area, e->id);
+
+			if (!(e->flags & CHR_FLAG_HIDDEN) &&
+			    hid == (g_chr_show == CHR_SHOW_HIDDEN) &&
+			    chr_matches(chr_text(e->name)) &&
+			    chr_status(&g_zone, a, e) == order[o])
+				g_chr_rows[g_chr_nrows++] = (u16)i;
+		}
+	}
+}
+
+static void chr_area_row(int k, struct row *r)
+{
+	const struct chr_area *a = chr_area(g_chr_kind, g_chr_area);
+	const struct chr_entry *e = chr_entry(a, g_chr_rows[k]);
+	int status = chr_status(&g_zone, a, e);
+
+	snprintf(r->left, sizeof(r->left), "%s", chr_text(e->name));
+	if (status == CHR_NOW)
+		chr_right(r, a, e,
+			  *chr_text(e->code) ? chr_text(e->code) : "Under way");
+	else
+		snprintf(r->right, sizeof(r->right), "%s",
+			 *chr_text(e->code) ? chr_text(e->code) :
+			 status == CHR_DONE ? "Done" :
+					      "");
+	r->colour = status == CHR_NOW  ? CHR_NOW_COLOUR :
+		    status == CHR_DONE ? UI_GREY :
+					 UI_WHITE;
+}
+
+/*
+ * The guide's text: its own lines, then the page's, in g_chr_buf, each
+ * line a part of it with where it starts on the screen and the colour it
+ * starts in. In the text ESC and a letter turn the colour (chr_colour()).
+ */
+enum { ESC = 0x1b };
+struct chr_line {
+	u32 at;
+	u16 len;
+	u8 x, rule, mark; /* mark: a step's STEP_*, 0 none */
+	char colour;
+};
+static struct chr_line g_chr_line[CHR_LINES];
+/* each line of the page: the first of the guide's lines it made */
+#define CHR_PAGE_LINES 4096
+static u16 g_chr_page_line[CHR_PAGE_LINES];
+static char *g_chr_buf;
+static u32 g_chr_used, g_chr_size;
+static int g_chr_nlines, g_chr_top;
+
+/* Chronicle's colours (its ui/kit.lua) by the page's letters */
+static u32 chr_colour(char c)
+{
+	switch (c) {
+	case 'n':
+		return 0x82CAFFFFu; /* an NPC */
+	case 'z':
+		return 0x8CE296FFu; /* a zone */
+	case 'i':
+		return 0xFFCD78FFu; /* an item */
+	case 'k':
+		return 0xFFD65CFFu; /* a key item */
+	case 'm':
+		return 0xFF8E82FFu; /* a monster */
+	case 'q':
+		return 0xC4ACFFFFu; /* a quest or mission */
+	case 's':
+		return 0x78D6FFFFu; /* a spell */
+	case 'p':
+		return 0xD6D8E8FFu; /* another page */
+	case 'c':
+		return 0x76E8E8FFu; /* a place on the map */
+	case 'r':
+		return 0xFF766AFFu;
+	case 'g':
+		return 0xE3C36FFFu;
+	case 'l':
+		return 0xFFE096FFu; /* a field's label */
+	case 'd':
+		return 0x96A0B2FFu;
+	case 'R':
+		return 0xFFBA76FFu;
+	case 'E':
+		return 0x96C8FFFFu;
+	default:
+		return 0xCDD3DEFFu;
+	}
+}
+
+/* n bytes of s onto the guide's text */
+static void chr_cat(const char *s, u32 n)
+{
+	if (g_chr_used + n > g_chr_size)
+		n = g_chr_size - g_chr_used;
+	memcpy(g_chr_buf + g_chr_used, s, n);
+	g_chr_used += n;
+}
+
+/*
+ * The guide's text from at to its end, wrapped into lines from x across,
+ * those after the first from hang, in colour first
+ */
+static void chr_wrap(u32 at, float x, float hang, char colour)
+{
+	const char *s = g_chr_buf;
+	u32 i = at, end = g_chr_used;
+
+	while (i < end && g_chr_nlines < CHR_LINES) {
+		float room = CHR_PAGE_W - x, used = 0.0f;
+		u32 k = i, space = 0;
+		char c = colour, c_space = colour;
+		struct chr_line *l = &g_chr_line[g_chr_nlines++];
+
+		while (k < end) {
+			float w;
+
+			/* an item's icon: ESC, I and its number in hex */
+			if (s[k] == ESC && k + 5 < end && s[k + 1] == 'I') {
+				if (used + CHR_ICON_W > room && k > i)
+					break;
+				used += CHR_ICON_W;
+				k += 6;
+				continue;
+			}
+			if (s[k] == ESC && k + 1 < end) {
+				c = s[k + 1];
+				k += 2;
+				continue;
+			}
+			w = ui_char_width(s[k]);
+			if (used + w > room && k > i)
+				break;
+			if (s[k] == ' ') {
+				space = k;
+				c_space = c;
+			}
+			used += w;
+			++k;
+		}
+		if (k < end && space > i) {
+			k = space;
+			c = c_space;
+		}
+		l->at = i;
+		l->len = (u16)(k - i);
+		l->x = (u8)x;
+		l->rule = 0;
+		l->mark = 0;
+		l->colour = colour;
+		colour = c;
+		for (i = k; i < end && s[i] == ' '; ++i)
+			;
+		x = hang;
+	}
+}
+
+/* a line of the guide's own: s (with colour codes) from x */
+static void chr_add(const char *s, float x, float hang, char colour)
+{
+	u32 at = g_chr_used;
+
+	chr_cat(s, strlen(s));
+	chr_wrap(at, x, hang, colour);
+}
+
+static void chr_blank(int rule)
+{
+	if (g_chr_nlines < CHR_LINES) {
+		struct chr_line *l = &g_chr_line[g_chr_nlines++];
+
+		memset(l, 0, sizeof(*l));
+		l->rule = (u8)rule;
+	}
+}
+
+/* a page's line (tools/chronicle3ds.py says what each kind is) */
+static void chr_page_line(const char *s, u32 n)
+{
+	char kind = s[0];
+	int depth = n > 1 ? s[1] - '0' : 0;
+	u32 at = g_chr_used;
+	float x = 6.0f + 12.0f * depth;
+	const char *text = s + 2, *tab;
+	u32 len = n > 2 ? n - 2 : 0;
+
+	switch (kind) {
+	case 'M':
+	case 'Z':
+		for (const char *p = text;
+		     p < text + len && g_chr_nmaps < CHR_MAPS;) {
+			const char *end = memchr(p, kind == 'M' ? '\t' : ';',
+						 text + len - p);
+			size_t n = end ? (size_t)(end - p) :
+					 (size_t)(text + len - p);
+			int dup = 0;
+
+			for (int i = 0; i < g_chr_nmaps; ++i)
+				dup |= strlen(g_chr_map[i].zone) == n &&
+				       !memcmp(g_chr_map[i].zone, p, n) &&
+				       (kind == 'Z' ||
+					g_chr_map[i].number == atoi(end + 1));
+			if (!dup && n < sizeof(g_chr_map[0].zone)) {
+				memcpy(g_chr_map[g_chr_nmaps].zone, p, n);
+				g_chr_map[g_chr_nmaps].zone[n] = 0;
+				g_chr_map[g_chr_nmaps++].number =
+					kind == 'M' && end ? (u8)atoi(end + 1) :
+							     0;
+			}
+			if (kind == 'M' || !end)
+				break;
+			p = end + 1;
+		}
+		if (kind == 'Z')
+			return;
+		chr_cat("[Map: ", 6);
+		chr_cat(text, (u32)strcspn(text, "\t"));
+		chr_cat("]  Y: links", 11);
+		chr_wrap(at, 0, 10, 'z');
+		return;
+	case 'L':
+		g_chr_nlinks = 0;
+		for (const char *p = text;
+		     p < text + len && g_chr_nlinks < CHR_LINKS;) {
+			unsigned int k, w, id;
+
+			if (sscanf(p, "%u,%u,%u", &k, &w, &id) == 3) {
+				g_chr_link[g_chr_nlinks].kind = (u8)k;
+				g_chr_link[g_chr_nlinks].which = (u8)w;
+				g_chr_link[g_chr_nlinks++].id = (u16)id;
+			}
+			p = memchr(p, ';', text + len - p);
+			if (!p)
+				break;
+			++p;
+		}
+		return;
+	case 'h':
+	case 'T':
+	case 'x':
+		if (g_chr_nlines)
+			chr_blank(0);
+		chr_cat(kind == 'T' ? "== " :
+			kind == 'x' ? "[ " :
+				      "",
+			3 * (kind != 'h'));
+		chr_cat(text, len);
+		chr_cat(kind == 'T' ? " ==" : " ]",
+			3 * (kind == 'T') + 2 * (kind == 'x'));
+		chr_wrap(at, 0, 0, 'g');
+		return;
+	case 'b':
+		chr_cat("- ", 2);
+		chr_cat(text, len);
+		chr_wrap(at, x, x + ui_print_width("- "), 't');
+		return;
+	case 'o':
+		chr_cat(text, len);
+		chr_wrap(at, x, x + ui_print_width("1. "), 't');
+		return;
+	case 'k':
+		tab = memchr(text, '\t', len);
+		if (!tab)
+			break;
+		chr_cat("\x1bl", 2);
+		chr_cat(text, (u32)(tab - text));
+		chr_cat(": \x1bt", 4);
+		chr_cat(tab + 1, len - (u32)(tab - text) - 1);
+		chr_wrap(at, 0, 10, 'l');
+		return;
+	case 't':
+	case 'u':
+		for (u32 i = 0; i < len; ++i)
+			if (text[i] == '\t')
+				chr_cat(" | ", 3);
+			else
+				chr_cat(text + i, 1);
+		chr_wrap(at, 0, 10, kind == 'u' ? 'g' : 't');
+		return;
+	case 'f':
+		chr_cat("[Picture: ", 10);
+		chr_cat(text, len);
+		chr_cat("]", 1);
+		chr_wrap(at, 0, 10, 'd');
+		return;
+	case 'r':
+		chr_blank(1);
+		return;
+	case 's':
+		chr_cat(text, len);
+		chr_wrap(at, 0, 0, 'l');
+		return;
+	}
+	chr_cat(text, len);
+	chr_wrap(at, 0, 0, 't');
+}
+
+/* a labelled line of the entry's own, when there is something to say */
+static void chr_field(const char *label, const char *s)
+{
+	char line[512];
+
+	if (!*s)
+		return;
+	snprintf(line, sizeof(line), "\x1bl%s: \x1bt%s", label, s);
+	chr_add(line, 0, 10, 'l');
+}
+
+/* how many of item id we hold in any bag */
+static u32 chr_held(u16 id)
+{
+	u32 n = 0;
+
+	for (int b = 0; b < XI_BAGS; ++b)
+		for (int i = 0; i < XI_BAG_SLOTS; ++i)
+			if (g_zone.bag[b][i].id == id)
+				n += g_zone.bag[b][i].count;
+	return n;
+}
+
+static int have_key_item(u16 id);
+
+/*
+ * Entry i of area k's guide: where we stand and what it needs of what we
+ * hold, then its walkthrough page, or without one what is known of it
+ */
+static void chr_guide(int k, int i)
+{
+	const struct chr_area *a = chr_area(g_chr_kind, k);
+	const struct chr_entry *e = chr_entry(a, i);
+	char line[512], where[160];
+	u32 bytes = 0;
+	char *page = chr_page(CHR_PAGES, a, e, &bytes);
+	struct prog_step steps[CHR_STEPS_MOST];
+	struct prog_sum sum;
+	int nsteps, pl = 0;
+
+	g_chr_area = k;
+	g_chr_nlines = g_chr_top = g_chr_nlinks = g_chr_nmaps = 0;
+	g_chr_used = 0;
+	g_chr_here.kind = (u8)g_chr_kind;
+	g_chr_here.which = (u8)k;
+	g_chr_here.id = e->id;
+	free(g_chr_buf);
+	g_chr_size = bytes + bytes / 2 + 8192;
+	g_chr_buf = malloc(g_chr_size);
+	if (!g_chr_buf) {
+		free(page);
+		return;
+	}
+	snprintf(g_log_title, sizeof(g_log_title), "%s", chr_text(e->name));
+	nsteps = prog_steps(&g_zone, a, e, steps, CHR_STEPS_MOST, &sum);
+	snprintf(line, sizeof(line), "%s%s%s", chr_text(e->code),
+		 *chr_text(e->code) ? "  " : "",
+		 g_chr_said[chr_status(&g_zone, a, e)]);
+	if (sum.total)
+		snprintf(line + strlen(line), sizeof(line) - strlen(line),
+			 "  %d/%d steps", sum.done, sum.total);
+	chr_add(line, 0, 0, 'g');
+	chr_kept_load();
+	snprintf(line, sizeof(line), "%s  %s",
+		 chr_find_to(g_chr_pin, g_chr_npins, g_chr_kind, k, e->id) >=
+				 0 ?
+			 "SELECT: unpin" :
+			 "SELECT: pin to the top screen",
+		 chr_hidden(g_chr_kind, k, e->id) ? "START: unhide" :
+						    "START: hide");
+	chr_add(line, 0, 0, 'd');
+	for (int r = 0; r < e->nreqs; ++r) {
+		const struct chr_req *q = chr_req(e, r);
+		int have;
+
+		if (!q)
+			break;
+		have = q->key_item ? have_key_item(q->id) :
+				     chr_held(q->id) >= q->count;
+		if (q->key_item)
+			snprintf(line, sizeof(line), "Needs: %s (key item%s)",
+				 name_in(&g_key_item_names, q->id),
+				 have ? ", held" : "");
+		else
+			snprintf(line, sizeof(line),
+				 "Needs: %u x %s (%lu held)", q->count,
+				 item_name(q->id),
+				 (unsigned long)chr_held(q->id));
+		chr_add(line, 0, 10, have ? 'z' : 'd');
+	}
+	if (page) {
+		for (const char *p = page; *p; ++pl) {
+			size_t n = strcspn(p, "\n");
+
+			if (pl < CHR_PAGE_LINES)
+				g_chr_page_line[pl] = (u16)g_chr_nlines;
+			chr_page_line(p, (u32)n);
+			p += n + (p[n] == '\n');
+		}
+		free(page);
+		/* each step's mark on the first line of its bullet */
+		for (int t = 0; t < nsteps; ++t) {
+			int at = steps[t].line;
+
+			if (!steps[t].shown || at < 0 || at >= pl ||
+			    at >= CHR_PAGE_LINES ||
+			    g_chr_page_line[at] >= g_chr_nlines)
+				continue;
+			g_chr_line[g_chr_page_line[at]].mark = steps[t].shown;
+		}
+		return;
+	}
+	snprintf(where, sizeof(where), "%s%s%s%s%s%s", chr_text(e->npc),
+		 *chr_text(e->npc) && *chr_text(e->zone) ? " - " : "",
+		 chr_text(e->zone), *chr_text(e->place) ? " (" : "",
+		 chr_text(e->place), *chr_text(e->place) ? ")" : "");
+	chr_field("Start", where);
+	chr_add(chr_text(e->desc), 0, 0, 't');
+	chr_field("Reward", chr_text(e->reward));
+	chr_field("Fame", chr_text(e->fame));
+	chr_field("Title", chr_text(e->title));
+	chr_field("Before", chr_text(e->before));
+	chr_field("After", chr_text(e->after));
+	for (int t = 0; t < e->nsteps; ++t) {
+		snprintf(line, sizeof(line), "%d. %s", t + 1, chr_step(e, t));
+		chr_add(line, 6, 6 + ui_print_width("1. "), 't');
+	}
+}
+
+/* one of the guide's lines at y, run by run of a colour */
+static void chr_draw_line(const struct chr_line *l, float y)
+{
+	const char *s = g_chr_buf + l->at;
+	float x = LIST_X + 10 + l->x;
+	char run[128], c = l->colour;
+	int n = 0;
+
+	if (l->rule) {
+		ui_fill(LIST_X + 10, y + 8, LIST_X + LIST_W - 20, y + 9,
+			0x8A7C4F96u);
+		return;
+	}
+	/* a step: done green, the next a gold arrow, still to do grey */
+	if (l->mark == STEP_DONE) {
+		ui_fill(LIST_X + 3, y + 5, LIST_X + 9, y + 11, 0x8CE296FFu);
+	} else if (l->mark == STEP_NEXT) {
+		for (int i = 0; i < 4; ++i)
+			ui_fill(LIST_X + 3 + i, y + 4 + i, LIST_X + 4 + i,
+				y + 12 - i, UI_GOLD);
+	} else if (l->mark == STEP_TODO) {
+		ui_fill(LIST_X + 3, y + 5, LIST_X + 9, y + 11, 0x96A0B2FFu);
+		ui_fill(LIST_X + 4, y + 6, LIST_X + 8, y + 10, 0x18203CFFu);
+	}
+	for (u32 i = 0; i <= l->len; ++i) {
+		int code = i < l->len && s[i] == ESC;
+
+		if ((i == l->len || code || n == (int)sizeof(run) - 1) && n) {
+			run[n] = 0;
+			ui_print(x, y, run, chr_colour(c));
+			x += ui_print_width(run);
+			n = 0;
+		}
+		if (i == l->len)
+			break;
+		if (code && i + 5 < l->len && s[i + 1] == 'I') {
+			char hex[5] = { s[i + 2], s[i + 3], s[i + 4], s[i + 5],
+					0 };
+
+			item_icon((u16)strtoul(hex, NULL, 16), x, y);
+			x += CHR_ICON_W;
+			i += 5;
+			continue;
+		}
+		if (code) {
+			if (i + 1 < l->len)
+				c = s[++i];
+			continue;
+		}
+		run[n++] = s[i];
+	}
+}
+
+/*
+ * Records of Eminence (tools/chronicle3ds.py's chronicle_roe.bin, from
+ * Chronicle's roe/): the menu's categories, their sub-categories and
+ * objectives, and each record by id. Where we stand with one is the
+ * server's (xinet's roe_*): done (0x112), set and its count (0x111), or
+ * hidden by a gate: a record to have done, a byte of 0x110, our Unity.
+ * A on an objective's page sets it (0x10C), Y takes it off (0x10D).
+ */
+#define ROE_PATH "sdmc:/3ds/xinet/chronicle_roe.bin"
+#define ROE_RECORDS 4096
+#define ROE_RECORD 40
+#define ROE_NODE 16
+#define ROE_CURRENT 32 /* the game's list: 63, 42, then 0 to 29 */
+enum { ROE_NOT, ROE_SET, ROE_DONE, ROE_AGAIN, ROE_LOCKED };
+static const char *const g_roe_said[] = { "", "Set", "Done", "Set again",
+					  "Locked" };
+static u8 *g_roe;
+static size_t g_roe_size;
+static u16 g_roe_ncats, g_roe_nsubs;
+static u32 g_roe_nlisted, g_roe_ngates;
+static int g_roe_cat, g_roe_sub, g_roe_id = -1; /* the guide's, or -1 */
+static u16 g_roe_current[ROE_CURRENT];
+static int g_roe_ncurrent;
+static u32 g_roe_shown; /* xinet's roe_changes the page shows */
+
+static int roe_ready(void)
+{
+	if (g_roe)
+		return 1;
+	g_roe = read_all(ROE_PATH, &g_roe_size, 0);
+	if (!g_roe || g_roe_size < 20 || memcmp(g_roe, "XC3R0001", 8)) {
+		free(g_roe);
+		g_roe = NULL;
+		return 0;
+	}
+	memcpy(&g_roe_ncats, g_roe + 8, 2);
+	memcpy(&g_roe_nsubs, g_roe + 10, 2);
+	memcpy(&g_roe_nlisted, g_roe + 12, 4);
+	memcpy(&g_roe_ngates, g_roe + 16, 4);
+	return 1;
+}
+
+static const u8 *roe_cat(int k)
+{
+	return g_roe + 20 + (size_t)ROE_NODE * k;
+}
+
+static const u8 *roe_sub(int k)
+{
+	return roe_cat(g_roe_ncats) + (size_t)ROE_NODE * k;
+}
+
+static u16 roe_listed(u32 k)
+{
+	u16 id;
+
+	memcpy(&id, roe_sub(g_roe_nsubs) + 2 * k, 2);
+	return id;
+}
+
+static u32 roe_gate(u32 k)
+{
+	u32 g;
+
+	memcpy(&g, roe_sub(g_roe_nsubs) + 2 * g_roe_nlisted + 4 * k, 4);
+	return g;
+}
+
+static const u8 *roe_record(int id)
+{
+	return roe_sub(g_roe_nsubs) + 2 * g_roe_nlisted + 4 * g_roe_ngates +
+	       (size_t)ROE_RECORD * id;
+}
+
+static u32 roe_word(const u8 *p, int at)
+{
+	u32 v;
+
+	memcpy(&v, p + at, 4);
+	return v;
+}
+
+static const char *roe_text(u32 at)
+{
+	const u8 *base = roe_record(ROE_RECORDS);
+
+	return base + at < g_roe + g_roe_size ? (const char *)base + at : "";
+}
+
+static int roe_is_done(int id)
+{
+	return id >= 0 && id < ROE_RECORDS &&
+	       g_zone.roe_done[id >> 3] >> (id & 7) & 1;
+}
+
+/* its slot among those set, or -1 */
+static int roe_slot(int id)
+{
+	for (int i = 0; i < 64; ++i)
+		if ((int)(g_zone.roe_slot[i] & 0xFFF) == id && id)
+			return i;
+	return -1;
+}
+
+/* whether gates n from at all pass, as the client ANDs them */
+static int roe_gates_pass(u32 at, int n)
+{
+	for (int i = 0; i < n; ++i) {
+		u32 g = roe_gate(at + i), kind = g >> 16, v = g & 0xFFFF;
+
+		if ((kind == 1 && g_zone.roe_quarters == 15 &&
+		     !roe_is_done((int)v)) ||
+		    (kind == 6 &&
+		     g_zone.roe_gate[(v >> 8) & 7] != (v & 0xFF)) ||
+		    (kind == 7 && g_zone.unity && g_zone.unity != v))
+			return 0;
+	}
+	return 1;
+}
+
+static int roe_status(int id, const u8 *sub, const u8 *cat)
+{
+	const u8 *r = roe_record(id);
+	int slot = roe_slot(id), done = roe_is_done(id);
+
+	if (done && slot >= 0)
+		return ROE_AGAIN;
+	if (done)
+		return ROE_DONE;
+	if (slot >= 0)
+		return ROE_SET;
+	if (!roe_gates_pass(roe_word(r, 28), r[32]) ||
+	    (sub && !roe_gates_pass(roe_word(sub, 8), sub[12])) ||
+	    (cat && !roe_gates_pass(roe_word(cat, 8), cat[12])))
+		return ROE_LOCKED;
+	return ROE_NOT;
+}
+
+/* a sub-category's objectives done, of those not locked */
+static void roe_count_sub(const u8 *sub, const u8 *cat, int *done, int *total)
+{
+	u16 first, n;
+
+	memcpy(&first, sub + 4, 2);
+	memcpy(&n, sub + 6, 2);
+	for (u32 k = first; k < (u32)first + n && k < g_roe_nlisted; ++k) {
+		int st = roe_status(roe_listed(k), sub, cat);
+
+		*total += st != ROE_LOCKED;
+		*done += st == ROE_DONE || st == ROE_AGAIN;
+	}
+}
+
+static void roe_count_cat(int c, int *done, int *total)
+{
+	const u8 *cat = roe_cat(c);
+	u16 first, n;
+
+	memcpy(&first, cat + 4, 2);
+	memcpy(&n, cat + 6, 2);
+	for (int k = first; k < first + n && k < g_roe_nsubs; ++k)
+		roe_count_sub(roe_sub(k), cat, done, total);
+}
+
+/* the objectives set, in the game's order */
+static void roe_find_current(void)
+{
+	static const int head[] = { 63, 42 };
+
+	g_roe_ncurrent = 0;
+	for (int i = -2; i < 30; ++i) {
+		int id =
+			(int)(g_zone.roe_slot[i < 0 ? head[i + 2] : i] & 0xFFF);
+
+		if (id)
+			g_roe_current[g_roe_ncurrent++] = (u16)id;
+	}
+}
+
+static void roe_name_row(int id, struct row *r)
+{
+	int slot = roe_slot(id), st = roe_status(id, NULL, NULL);
+	u32 goal = roe_word(roe_record(id), 8);
+
+	snprintf(r->left, sizeof(r->left), "%s",
+		 roe_text(roe_word(roe_record(id), 0)));
+	if (st == ROE_SET || st == ROE_AGAIN)
+		snprintf(r->right, sizeof(r->right), "%lu/%lu",
+			 (unsigned long)(g_zone.roe_slot[slot] >> 12),
+			 (unsigned long)goal);
+	else
+		snprintf(r->right, sizeof(r->right), "%s", g_roe_said[st]);
+	r->colour = st == ROE_SET || st == ROE_AGAIN ? CHR_NOW_COLOUR :
+		    st == ROE_DONE		     ? UI_GREY :
+		    st == ROE_LOCKED		     ? 0x707888FFu :
+						       UI_WHITE;
+}
+
+static int roe_home_rows(void)
+{
+	return g_roe_ncats + 1 + g_roe_ncurrent;
+}
+
+static void roe_home_row(int k, struct row *r)
+{
+	int done = 0, total = 0;
+
+	if (k < g_roe_ncats) {
+		roe_count_cat(k, &done, &total);
+		snprintf(r->left, sizeof(r->left), "%s",
+			 roe_text(roe_word(roe_cat(k), 0)));
+		r->crest = chr_crest(0, 32);
+		snprintf(r->right, sizeof(r->right), "%d/%d  %d%%", done, total,
+			 percent(done, total));
+		r->bar = (u8)(1 + percent(done, total));
+	} else if (k == g_roe_ncats) {
+		snprintf(r->left, sizeof(r->left), "Current");
+		snprintf(r->right, sizeof(r->right), "%d/30", g_roe_ncurrent);
+		r->colour = UI_GREY;
+	} else {
+		roe_name_row(g_roe_current[k - g_roe_ncats - 1], r);
+	}
+}
+
+static int roe_sub_rows(void)
+{
+	u16 n;
+
+	memcpy(&n, roe_cat(g_roe_cat) + 6, 2);
+	return n;
+}
+
+static void roe_sub_row(int k, struct row *r)
+{
+	u16 first;
+	int done = 0, total = 0;
+	const u8 *sub;
+
+	memcpy(&first, roe_cat(g_roe_cat) + 4, 2);
+	sub = roe_sub(first + k);
+	roe_count_sub(sub, roe_cat(g_roe_cat), &done, &total);
+	snprintf(r->left, sizeof(r->left), "%s", roe_text(roe_word(sub, 0)));
+	snprintf(r->right, sizeof(r->right), "%d/%d", done, total);
+	r->bar = (u8)(1 + percent(done, total));
+}
+
+static int roe_obj_rows(void)
+{
+	u16 n;
+
+	memcpy(&n, roe_sub(g_roe_sub) + 6, 2);
+	return n;
+}
+
+static int roe_obj_at(int k)
+{
+	u16 first;
+
+	memcpy(&first, roe_sub(g_roe_sub) + 4, 2);
+	return roe_listed(first + k);
+}
+
+static void roe_obj_row(int k, struct row *r)
+{
+	roe_name_row(roe_obj_at(k), r);
+}
+
+/* record id's page, in the guide's lines */
+static void roe_guide(int id)
+{
+	const u8 *r = roe_record(id);
+	int slot = roe_slot(id), st = roe_status(id, NULL, NULL);
+	char line[512];
+
+	g_roe_id = id;
+	g_roe_shown = g_zone.roe_changes;
+	g_chr_nlines = g_chr_top = g_chr_nlinks = g_chr_nmaps = 0;
+	g_chr_used = 0;
+	free(g_chr_buf);
+	g_chr_size = 8192;
+	g_chr_buf = malloc(g_chr_size);
+	if (!g_chr_buf)
+		return;
+	snprintf(g_log_title, sizeof(g_log_title), "%s",
+		 roe_text(roe_word(r, 0)));
+	if (slot >= 0)
+		snprintf(line, sizeof(line), "%s  %lu/%lu", g_roe_said[st],
+			 (unsigned long)(g_zone.roe_slot[slot] >> 12),
+			 (unsigned long)roe_word(r, 8));
+	else
+		snprintf(line, sizeof(line), "%s%sGoal %lu%s", g_roe_said[st],
+			 *g_roe_said[st] ? "  " : "",
+			 (unsigned long)roe_word(r, 8),
+			 r[33] ? "  (repeatable)" : "");
+	chr_add(line, 0, 0, 'g');
+	chr_add(roe_text(roe_word(r, 4)), 0, 0, 't');
+	snprintf(
+		line, sizeof(line),
+		"\x1blRewards: \x1bt%lu sparks, %lu EXP, %lu CP, %lu accolades",
+		(unsigned long)roe_word(r, 12), (unsigned long)roe_word(r, 16),
+		(unsigned long)roe_word(r, 20), (unsigned long)roe_word(r, 24));
+	chr_add(line, 0, 10, 'l');
+	if (r[34] != 0xFF) {
+		const struct chr_area *a = chr_area(r[34], r[35]);
+		u16 lid;
+
+		memcpy(&lid, r + 36, 2);
+		for (int i = 0; a && i < a->n; ++i)
+			if (chr_entry(a, i)->id == lid) {
+				g_chr_link[0].kind = r[34];
+				g_chr_link[0].which = r[35];
+				g_chr_link[0].id = lid;
+				g_chr_nlinks = 1;
+				snprintf(line, sizeof(line),
+					 "\x1blPart of: \x1bq%s",
+					 chr_text(chr_entry(a, i)->name));
+				chr_add(line, 0, 10, 'l');
+			}
+	}
+	chr_add(st == ROE_LOCKED ?
+			"Not offered yet: another record or a choice opens it." :
+		slot >= 0		 ? "Y: take it off your objectives" :
+		st == ROE_DONE && !r[33] ? "Done, and not to be done again." :
+					   "A: set it as an objective",
+		0, 0, 'd');
+}
+
+static int chr_page_rows(void);
+static int chr_go(struct chr_to to);
+static int chr_open_link(int k);
+static void chr_open_map(int k);
+static int zone_named(const char *name);
+
+/* the name of the entry the guide's link k is to */
+static const char *chr_link_name(int k)
+{
+	const struct chr_area *a =
+		chr_area(g_chr_link[k].kind, g_chr_link[k].which);
+
+	for (int e = 0; a && e < a->n; ++e)
+		if (chr_entry(a, e)->id == g_chr_link[k].id)
+			return chr_text(chr_entry(a, e)->name);
+	return "";
+}
+
+/*
+ * A tap on a guide's line: a quest's or mission's name (violet) opens its
+ * guide, a zone's (green) its map, as the Links page would
+ */
+static int chr_guide_tap(int px, int py)
+{
+	int at = g_chr_top + (py - (LIST_Y + 6)) / CHR_LINE_H;
+	const struct chr_line *l;
+	const char *s;
+	float x;
+	char c, word[64];
+	u32 i = 0;
+
+	if (py < LIST_Y + 6 || at >= g_chr_nlines || g_roe_id >= 0)
+		return 0;
+	l = &g_chr_line[at];
+	s = g_chr_buf + l->at;
+	x = LIST_X + 10 + l->x;
+	c = l->colour;
+	while (i < l->len) {
+		u32 start = i;
+		int n = 0;
+		float w = 0.0f;
+
+		if (s[i] == ESC && i + 5 < l->len && s[i + 1] == 'I') {
+			x += CHR_ICON_W;
+			i += 6;
+			continue;
+		}
+		if (s[i] == ESC && i + 1 < l->len) {
+			c = s[i + 1];
+			i += 2;
+			continue;
+		}
+		for (; i < l->len && s[i] != ESC; ++i)
+			if (n + 1 < (int)sizeof(word))
+				word[n++] = s[i];
+		word[n] = 0;
+		w = ui_print_width(word);
+		if (px >= x && px < x + w && (c == 'q' || c == 'z')) {
+			char want[64], have[64];
+
+			folded(word, want, sizeof(want));
+			for (int k = 0; c == 'q' && k < g_chr_nlinks; ++k) {
+				folded(chr_link_name(k), have, sizeof(have));
+				if (!strcmp(want, have) ||
+				    (want[0] && strstr(have, want) == have))
+					return chr_open_link(k);
+			}
+			for (int k = 0; c == 'z' && k < g_chr_nmaps; ++k) {
+				folded(g_chr_map[k].zone, have, sizeof(have));
+				if (!strcmp(want, have)) {
+					chr_open_map(k);
+					return 1;
+				}
+			}
+			return 0;
+		}
+		x += w;
+		(void)start;
+	}
+	return 0;
+}
+
+static void page_chr_guide(void)
+{
+	float y = LIST_Y + 6, bar_h = PAGE_ROWS * ROW_H - 4;
+
+	backdrop(g_log_title, "");
+	ui_frame(LIST_X, LIST_Y, LIST_W, PAGE_ROWS * ROW_H + 8, 1.0f, 1);
+	for (int i = g_chr_top; i < g_chr_nlines && i < g_chr_top + CHR_SEEN;
+	     ++i, y += CHR_LINE_H)
+		chr_draw_line(&g_chr_line[i], y);
+	if (g_chr_nlines > CHR_SEEN) {
+		float x = LIST_X + LIST_W - 11, top = LIST_Y + 6;
+
+		ui_fill(x, top, x + 4, top + bar_h, 0x00000060u);
+		ui_fill(x, top + bar_h * g_chr_top / g_chr_nlines, x + 4,
+			top + bar_h * (g_chr_top + CHR_SEEN) / g_chr_nlines,
+			UI_GOLD);
+	}
+	ui_print(12, 218,
+		 g_roe_id >= 0 ? "A: set  Y: take off  B: back" :
+		 g_chr_nlinks + g_chr_nmaps ?
+				 "D-pad, L/R: scroll  Y: links  B: back" :
+				 "D-pad: scroll  L/R: page  B: back",
+		 UI_GREY);
+	ui_show(1);
+}
+
+static void page_chr(void)
+{
+	char corner[64], title[64];
+	int done = 0, total = 0;
+
+	if (g_main == MAIN_CHR_GUIDE) {
+		page_chr_guide();
+		return;
+	}
+	if (g_main == MAIN_CHR_LINKS) {
+		page_list(g_log_title, "Links", g_chr_nlinks + g_chr_nmaps,
+			  g_main_at, g_main_top, chr_link_row, "None",
+			  "A: open  B: back");
+		return;
+	}
+	if (g_main == MAIN_CHR_HOME && g_chr_kind == CHR_KINDS) {
+		roe_find_current();
+		for (int k = 0; k < g_roe_ncats; ++k)
+			roe_count_cat(k, &done, &total);
+		snprintf(corner, sizeof(corner), "%d/%d  %d%%", done, total,
+			 percent(done, total));
+		page_list("Records", corner, roe_home_rows(), g_main_at,
+			  g_main_top, roe_home_row, "",
+			  "A: open  Y: Missions  B: back");
+		return;
+	}
+	if (g_main == MAIN_ROE_SUBS || g_main == MAIN_ROE_OBJS) {
+		const u8 *node = g_main == MAIN_ROE_SUBS ? roe_cat(g_roe_cat) :
+							   roe_sub(g_roe_sub);
+
+		snprintf(title, sizeof(title), "%s",
+			 roe_text(roe_word(node, 0)));
+		page_list(title, "", chr_page_rows(), g_main_at, g_main_top,
+			  g_main == MAIN_ROE_SUBS ? roe_sub_row : roe_obj_row,
+			  "None", "A: open  B: back");
+		return;
+	}
+	if (g_main == MAIN_CHR_HOME) {
+		for (int k = 0; k < chr_areas(g_chr_kind); ++k) {
+			int d, now, t;
+
+			chr_count(&g_zone, chr_area(g_chr_kind, k), &d, &now,
+				  &t);
+			done += d;
+			total += t;
+		}
+		snprintf(corner, sizeof(corner), "%d/%d  %d%%", done, total,
+			 percent(done, total));
+		page_list(g_chr_kind == CHR_QUESTS ? "Quests" : "Missions",
+			  corner, chr_home_rows(), g_main_at, g_main_top,
+			  chr_home_row, "",
+			  g_chr_kind == CHR_QUESTS ?
+				  "A: open  Y: Records  B: back" :
+				  "A: open  Y: Quests  B: back");
+		return;
+	}
+	chr_count(&g_zone, chr_area(g_chr_kind, g_chr_area), &done, &(int){ 0 },
+		  &total);
+	snprintf(title, sizeof(title), "%s",
+		 chr_text(chr_area(g_chr_kind, g_chr_area)->name));
+	snprintf(corner, sizeof(corner), "%d%%  %s", percent(done, total),
+		 g_chr_query[0] ? g_chr_query : g_chr_filter[g_chr_show]);
+	page_list(title, corner, g_chr_nrows, g_main_at, g_main_top,
+		  chr_area_row, "None", "A: guide  Y: show  SELECT: find");
+	if (g_chr_searching) {
+		ui_fill(6, 96, UI_W - 6, 214, 0x101828F0u);
+		ui_print(12, 98, "Find:", UI_GOLD);
+		ui_print(60, 98, kb_text(), UI_WHITE);
+		kb_draw(8, 116, UI_W - 16, 96);
+		ui_show(1);
+	}
+}
+
+/*
+ * The pinned entries on the top screen, at its top left: each its name,
+ * then its next step (the walkthrough's first, till steps are tracked)
+ */
+static void chr_pins_draw(void)
+{
+	float y = 4.0f;
+
+	chr_kept_load();
+	if (!g_chr_npins || !chr_ready())
+		return;
+	for (int p = 0; p < g_chr_npins; ++p) {
+		const struct chr_area *a =
+			chr_area(g_chr_pin[p].kind, g_chr_pin[p].which);
+		char name[64], next[64];
+
+		for (int i = 0; a && i < a->n; ++i) {
+			const struct chr_entry *e = chr_entry(a, i);
+
+			if (e->id != g_chr_pin[p].id)
+				continue;
+			struct prog_sum sum;
+
+			snprintf(name, sizeof(name), "%s", chr_text(e->name));
+			if (prog_steps(&g_zone, a, e, NULL, 0, &sum) &&
+			    sum.total) {
+				snprintf(name + strlen(name),
+					 sizeof(name) - strlen(name), "  %d/%d",
+					 sum.done, sum.total);
+				snprintf(next, sizeof(next), "Next: %s %s",
+					 sum.next ? sum.next : "-", sum.count);
+			} else {
+				snprintf(next, sizeof(next), "Next: %s",
+					 e->nsteps ? chr_step(e, 0) : "-");
+			}
+			fit_small(name, sizeof(name), 236);
+			fit_small(next, sizeof(next), 236);
+			ui_fill(2, y - 1, 244, y + 27, 0x00000070u);
+			ui_print_small(4, y, name, UI_GOLD);
+			ui_print_small(4, y + 13, next, UI_WHITE);
+			y += 30.0f;
+			break;
+		}
+	}
+}
+
+static int chr_page_rows(void)
+{
+	if (g_chr_kind == CHR_KINDS && g_main == MAIN_CHR_HOME)
+		return roe_home_rows();
+	if (g_main == MAIN_ROE_SUBS)
+		return roe_sub_rows();
+	if (g_main == MAIN_ROE_OBJS)
+		return roe_obj_rows();
+	return g_main == MAIN_CHR_HOME	? chr_home_rows() :
+	       g_main == MAIN_CHR_AREA	? g_chr_nrows :
+	       g_main == MAIN_CHR_LINKS ? g_chr_nlinks + g_chr_nmaps :
+					  0;
+}
+
+static void chr_open_guide(int k, int i, int back)
+{
+	g_chr_nhist = 0;
+	chr_guide(k, i);
+	g_chr_back = back;
+	page_leave();
+	page_enter(MAIN_CHR_GUIDE);
+}
+
+/* the guide's link k followed, B coming back: 1 when it opened */
+static int chr_open_link(int k)
+{
+	if (g_chr_nhist == CHR_HISTORY)
+		memmove(g_chr_hist, g_chr_hist + 1,
+			sizeof(g_chr_hist) - sizeof(*g_chr_hist));
+	if (g_chr_nhist < CHR_HISTORY)
+		++g_chr_nhist;
+	g_chr_hist[g_chr_nhist - 1] = g_chr_here;
+	if (chr_go(g_chr_link[k]))
+		return 1;
+	--g_chr_nhist;
+	return 0;
+}
+
+/* the guide of entry to, on the guide's page: 0 when there is none */
+static int chr_go(struct chr_to to)
+{
+	const struct chr_area *a = chr_area(to.kind, to.which);
+
+	for (int i = 0; a && i < a->n; ++i)
+		if (chr_entry(a, i)->id == to.id) {
+			g_chr_kind = to.kind;
+			chr_guide(to.which, i);
+			page_leave();
+			page_enter(MAIN_CHR_GUIDE);
+			return 1;
+		}
+	return 0;
+}
+
+/* the buttons on Chronicle's pages, after list_move */
+static void chr_pad(u32 down)
+{
+	int n = chr_areas(g_chr_kind);
+
+	if (g_main == MAIN_CHR_GUIDE && g_roe_id >= 0) {
+		int most = g_chr_nlines > CHR_SEEN ? g_chr_nlines - CHR_SEEN :
+						     0;
+
+		g_chr_top += down & KEY_DDOWN ? 1 : down & KEY_DUP ? -1 : 0;
+		g_chr_top = g_chr_top < 0    ? 0 :
+			    g_chr_top > most ? most :
+					       g_chr_top;
+		if (down & KEY_A && roe_status(g_roe_id, NULL, NULL) == ROE_NOT)
+			xi_zone_roe(&g_zone, (u16)g_roe_id, 1);
+		else if (down & KEY_Y && roe_slot(g_roe_id) >= 0)
+			xi_zone_roe(&g_zone, (u16)g_roe_id, 0);
+		else if (down & KEY_B) {
+			g_roe_id = -1;
+			page_leave();
+			page_enter(g_chr_back);
+		}
+		return;
+	}
+	if (g_main == MAIN_ROE_SUBS || g_main == MAIN_ROE_OBJS ||
+	    (g_main == MAIN_CHR_HOME && g_chr_kind == CHR_KINDS)) {
+		int at = g_main_at, back = g_main;
+
+		if (down & KEY_B) {
+			page_leave();
+			page_enter(g_main == MAIN_ROE_OBJS ? MAIN_ROE_SUBS :
+				   g_main == MAIN_ROE_SUBS ? MAIN_CHR_HOME :
+							     MAIN_TOP);
+		} else if (down & KEY_Y && g_main == MAIN_CHR_HOME) {
+			g_chr_kind = CHR_MISSIONS;
+			chr_find_now();
+			g_main_at = g_main_top = 0;
+		} else if (down & KEY_A && g_main == MAIN_CHR_HOME &&
+			   at < g_roe_ncats) {
+			g_roe_cat = at;
+			page_leave();
+			page_enter(MAIN_ROE_SUBS);
+			g_main_at = g_main_top = 0;
+		} else if (down & KEY_A && g_main == MAIN_ROE_SUBS) {
+			u16 first;
+
+			memcpy(&first, roe_cat(g_roe_cat) + 4, 2);
+			g_roe_sub = first + at;
+			page_leave();
+			page_enter(MAIN_ROE_OBJS);
+			g_main_at = g_main_top = 0;
+		} else if (down & KEY_A &&
+			   (g_main == MAIN_ROE_OBJS || at > g_roe_ncats)) {
+			roe_guide(g_main == MAIN_ROE_OBJS ?
+					  roe_obj_at(at) :
+					  g_roe_current[at - g_roe_ncats - 1]);
+			g_chr_back = back;
+			page_leave();
+			page_enter(MAIN_CHR_GUIDE);
+		}
+		return;
+	}
+
+	if (g_main == MAIN_CHR_LINKS) {
+		if (down & KEY_A && g_main_at < g_chr_nlinks) {
+			chr_open_link(g_main_at);
+		} else if (down & KEY_A && g_main_at >= g_chr_nlinks &&
+			   g_main_at < g_chr_nlinks + g_chr_nmaps) {
+			chr_open_map(g_main_at - g_chr_nlinks);
+		} else if (down & KEY_B) {
+			page_leave();
+			page_enter(MAIN_CHR_GUIDE);
+		}
+		return;
+	}
+	if (g_main == MAIN_CHR_GUIDE && down & KEY_Y &&
+	    g_chr_nlinks + g_chr_nmaps) {
+		page_leave();
+		page_enter(MAIN_CHR_LINKS);
+		g_main_at = g_main_top = 0;
+		return;
+	}
+	if (g_main == MAIN_CHR_GUIDE && down & (KEY_SELECT | KEY_START)) {
+		const struct chr_area *a =
+			chr_area(g_chr_here.kind, g_chr_here.which);
+
+		for (int i = 0; a && i < a->n; ++i)
+			if (chr_entry(a, i)->id == g_chr_here.id) {
+				int top = g_chr_top;
+
+				if (down & KEY_SELECT)
+					chr_toggle(g_chr_pin, &g_chr_npins,
+						   CHR_PINS, g_chr_here);
+				else
+					chr_toggle(g_chr_hide, &g_chr_nhides,
+						   CHR_HIDES, g_chr_here);
+				chr_guide(g_chr_here.which, i);
+				g_chr_top = top;
+				break;
+			}
+		return;
+	}
+	if (g_main == MAIN_CHR_GUIDE && down & KEY_B && g_chr_nhist) {
+		chr_go(g_chr_hist[--g_chr_nhist]);
+		return;
+	}
+	if (g_main == MAIN_CHR_GUIDE) {
+		int most = g_chr_nlines > CHR_SEEN ? g_chr_nlines - CHR_SEEN :
+						     0;
+
+		g_chr_top += down & KEY_DDOWN ? 1 : down & KEY_DUP ? -1 : 0;
+		g_chr_top += down & KEY_R ? CHR_SEEN :
+			     down & KEY_L ? -CHR_SEEN :
+					    0;
+		g_chr_top = g_chr_top < 0    ? 0 :
+			    g_chr_top > most ? most :
+					       g_chr_top;
+		if (down & KEY_B) {
+			page_leave();
+			page_enter(g_chr_back);
+		}
+		return;
+	}
+	if (down & KEY_B) {
+		g_chr_query[0] = 0;
+		page_leave();
+		page_enter(g_main == MAIN_CHR_AREA ? MAIN_CHR_HOME : MAIN_TOP);
+		if (g_main == MAIN_CHR_HOME)
+			chr_find_now();
+		return;
+	}
+	if (g_main == MAIN_CHR_HOME && down & KEY_Y) {
+		/* Missions, Quests, then the Records when they are here */
+		g_chr_kind = g_chr_kind == CHR_MISSIONS ? CHR_QUESTS :
+			     roe_ready()		? CHR_KINDS :
+							  CHR_MISSIONS;
+		chr_find_now();
+		g_main_at = g_main_top = 0;
+	} else if (g_main == MAIN_CHR_HOME && down & KEY_A && g_main_at < n) {
+		g_chr_area = g_main_at;
+		g_chr_show = CHR_ALL;
+		chr_list();
+		page_leave();
+		page_enter(MAIN_CHR_AREA);
+		g_main_at = g_main_top = 0;
+	} else if (g_main == MAIN_CHR_HOME && down & KEY_A && g_main_at > n) {
+		chr_open_guide(g_chr_now[g_main_at - n - 1].area,
+			       g_chr_now[g_main_at - n - 1].at, MAIN_CHR_HOME);
+	} else if (g_main == MAIN_CHR_AREA && down & KEY_SELECT) {
+		/* a search, typed with the keyboard over the list */
+		g_chr_searching = 1;
+		kb_open(1);
+	} else if (g_main == MAIN_CHR_AREA && down & KEY_Y) {
+		g_chr_show = (g_chr_show + 1) % CHR_FILTERS;
+		chr_list();
+		g_main_at = g_main_top = 0;
+	} else if (g_main == MAIN_CHR_AREA && down & KEY_A &&
+		   g_main_at < g_chr_nrows) {
+		chr_open_guide(g_chr_area, g_chr_rows[g_main_at],
+			       MAIN_CHR_AREA);
+	}
+}
+
 static void show_main(void)
 {
 	static const char *const top[] = { "Status", "Items", "Equipment" };
@@ -9314,6 +11281,8 @@ static void show_main(void)
 			page_config();
 		else if (g_main == MAIN_PARTY)
 			page_party();
+		else if (g_main >= MAIN_CHR_HOME)
+			page_chr();
 		else if (g_main >= MAIN_STATUS_MENU)
 			page_stats();
 		else if (g_main >= MAIN_QUESTS)
@@ -9381,6 +11350,12 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_MAGIC || g_cmd == CMD_ABILITIES) {
 		shut_main();
 		open_list(g_cmd == CMD_MAGIC);
+	} else if ((g_cmd == CMD_QUESTS || g_cmd == CMD_MISSIONS) &&
+		   chr_ready()) {
+		g_chr_kind = g_cmd == CMD_QUESTS ? CHR_QUESTS : CHR_MISSIONS;
+		chr_find_now();
+		page_leave();
+		page_enter(MAIN_CHR_HOME);
 	} else if (g_cmd == CMD_QUESTS || g_cmd == CMD_MISSIONS) {
 		page_leave();
 		page_enter(g_cmd == CMD_QUESTS ? MAIN_QUESTS : MAIN_MISSIONS);
@@ -9478,6 +11453,7 @@ static void main_pad(u32 down)
 	    g_ui && g_main == MAIN_WORN ? 16 :
 	    g_main == MAIN_PICK		? g_npick :
 	    g_main == MAIN_PARTY	? party_rows() :
+	    g_main >= MAIN_CHR_HOME	? chr_page_rows() :
 					  log_page_rows();
 	if (down & KEY_X || (g_ui && g_main == MAIN_TOP && down & KEY_B)) {
 		shut_main();
@@ -9503,6 +11479,8 @@ static void main_pad(u32 down)
 		party_pad(down);
 	} else if (g_main == MAIN_SYNTH) {
 		synth_pad(down);
+	} else if (g_main >= MAIN_CHR_HOME) {
+		chr_pad(down);
 	} else if (g_main >= MAIN_STATUS_MENU) {
 		stats_pad(down);
 	} else if (g_main >= MAIN_QUESTS) {
@@ -11111,8 +13089,10 @@ static void draw_tab_row(void)
 
 static void set_tab(int tab)
 {
-	if (tab != TAB_MAP)
+	if (tab != TAB_MAP) {
 		g_last_tab = tab;
+		g_map_from_guide = 0;
+	}
 	g_tab = tab;
 	map_on(tab == TAB_MAP);
 	/* a tab of ours shows now, or once the page over it closes */
@@ -11292,6 +13272,10 @@ static void pad(u32 down)
 		kb_close();
 		g_tell_to[0] = 0;
 		g_tab_dirty = 1;
+		if (g_chr_searching) {
+			g_chr_searching = 0;
+			show_main();
+		}
 		return;
 	}
 	/* the menus' sounds, as the game's */
@@ -11373,6 +13357,14 @@ static void pad(u32 down)
 		else if (had || g_target < 0)
 			open_menu();
 	}
+	if (down & KEY_B && g_map_from_guide && g_tab == TAB_MAP) {
+		g_map_from_guide = 0;
+		set_tab(TAB_MAIN);
+		g_menu = 0;
+		page_enter(MAIN_CHR_GUIDE);
+		show_main();
+		return;
+	}
 	if (down & KEY_B && !g_engaged)
 		g_target = -1;
 	else if (down & KEY_B)
@@ -11451,14 +13443,18 @@ static void ui_touch(int px, int py)
 			g_main_at = g_cell_slot[k];
 			show_main();
 		}
+	} else if (g_main == MAIN_CHR_GUIDE) {
+		if (chr_guide_tap(px, py))
+			show_main();
 	} else if (g_main == MAIN_ITEMS || g_main == MAIN_WORN ||
 		   g_main == MAIN_PICK || g_main >= MAIN_QUESTS) {
 		k = page_row_at(px, py,
-				g_main == MAIN_ITEMS ? inventory(slots) :
-				g_main == MAIN_WORN  ? 16 :
-				g_main == MAIN_PICK  ? g_npick :
-				g_main == MAIN_PARTY ? party_rows() :
-						       log_page_rows(),
+				g_main == MAIN_ITEMS	? inventory(slots) :
+				g_main == MAIN_WORN	? 16 :
+				g_main == MAIN_PICK	? g_npick :
+				g_main == MAIN_PARTY	? party_rows() :
+				g_main >= MAIN_CHR_HOME ? chr_page_rows() :
+							  log_page_rows(),
 				g_main_top);
 		if (k >= 0 && k == g_main_at) {
 			main_pad(KEY_A);
@@ -11512,7 +13508,8 @@ static int kb_touches(u32 down)
 	struct card c[CARDS];
 	int held = !!(hidKeysHeld() & KEY_TOUCH);
 
-	if (!kb_is_open() || !ui_shown() || g_main || g_menu) {
+	if (!kb_is_open() || !ui_shown() || (g_main && !g_chr_searching) ||
+	    g_menu) {
 		touching = 0;
 		return 0;
 	}
@@ -11527,10 +13524,19 @@ static int kb_touches(u32 down)
 		kb_touch(KB_MOVE, last.px, last.py);
 	} else if (touching) {
 		touching = 0;
-		if (kb_touch(KB_UP, last.px, last.py)) {
+		if (kb_touch(KB_UP, last.px, last.py) && g_chr_searching) {
+			snprintf(g_chr_query, sizeof(g_chr_query), "%s",
+				 kb_text());
+			g_chr_searching = 0;
+			kb_close();
+			chr_list();
+			g_main_at = g_main_top = 0;
+		} else if (kb_touch(KB_UP, last.px, last.py)) {
 			say_to(say_kind(), kb_text());
 			kb_close();
 		}
+		if (g_main)
+			show_main();
 	} else {
 		return 0;
 	}
@@ -12378,6 +14384,7 @@ static void hud(void)
 	ui_screen(UI_TOP);
 	ui_clear();
 	tags_draw();
+	chr_pins_draw();
 	/* an event's item (0x93) shows over its talk */
 	if (talk_window()) {
 		item_window((u16)ev_item(), 4);
@@ -12624,6 +14631,20 @@ int main(void)
 
 		dpart[2] += d2 - d1;
 		synth_tick();
+		/* Records' pages, as the server's answers come */
+		if (g_ui && g_zone.roe_changes != g_roe_shown &&
+		    (g_main == MAIN_ROE_SUBS || g_main == MAIN_ROE_OBJS ||
+		     (g_main == MAIN_CHR_HOME && g_chr_kind == CHR_KINDS) ||
+		     (g_main == MAIN_CHR_GUIDE && g_roe_id >= 0))) {
+			int top = g_chr_top;
+
+			g_roe_shown = g_zone.roe_changes;
+			if (g_main == MAIN_CHR_GUIDE) {
+				roe_guide(g_roe_id);
+				g_chr_top = top;
+			}
+			show_main();
+		}
 		/* Status's pages, as what they show comes */
 		if (g_ui && g_main == MAIN_STAT_ROWS &&
 		    g_zone.status_changes != g_status_shown) {
