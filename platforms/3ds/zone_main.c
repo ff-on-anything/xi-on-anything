@@ -2115,6 +2115,12 @@ static struct rfx_play {
 } g_rfx_play[RFX_PLAYS];
 static u32 g_rfx_tick;
 static const u8 *spell_row(u16 id);
+static u16 spell_targets(u16 id);
+static u16 ability_targets(u16 id);
+static const u8 *ability_row(u16 id);
+/* who a spell may target (spellinfo.bin): us, and an enemy */
+#define TARGETS_US 0x01
+#define TARGETS_ENEMY 0x20
 
 static void rfx_forget(struct rfx_spell *r)
 {
@@ -2370,7 +2376,11 @@ static void start_rfx_reader(void)
 	 * and so takes the core only for a moment between its reads
 	 */
 	g_rfx_reader =
-		threadCreate(rfx_reader, NULL, 32 * 1024, prio - 1, -2, false);
+		threadCreate(rfx_reader, NULL, 32 * 1024, prio - 1, 2, false);
+	/* the New 3DS's third core, where decompressing slows nothing */
+	if (!g_rfx_reader)
+		g_rfx_reader = threadCreate(rfx_reader, NULL, 32 * 1024,
+					    prio - 1, -2, false);
 }
 
 static void stop_rfx_reader(void)
@@ -6359,10 +6369,15 @@ static u32 ability_wait(u16 id)
 {
 	u64 gone = osGetTime() - g_recasts_at;
 
-	if (id >= 1024 || !g_ability_timer[id])
+	const u8 *row = id < 1024 ? ability_row(id) : NULL;
+	int timer = row				     ? row[4] :
+		    id < 1024 && g_ability_timer[id] ? g_ability_timer[id] - 1 :
+						       -1;
+
+	if (timer < 0)
 		return 0;
 	for (int i = 0; i < 31; ++i)
-		if (g_zone.recast_id[i] == g_ability_timer[id] - 1 &&
+		if (g_zone.recast_id[i] == timer &&
 		    g_zone.recast_left[i] * 1000u > gone)
 			return (u32)(g_zone.recast_left[i] * 1000u - gone);
 	return 0;
@@ -9593,6 +9608,15 @@ static void menu_use(int on_us)
 	int us = on_us || g_target < 0 ||
 		 (g_menu_list == DO_MAGIC &&
 		  magic_kind(g_menu_ids[g_menu_at]) == MAGIC_TRUST);
+
+	/* as the game's: a spell on us alone (Enaero) is cast on us */
+	if (!us && g_menu_list == DO_MAGIC) {
+		u16 t = spell_targets(g_menu_ids[g_menu_at]);
+		int fits = monster(g_target) ? t & TARGETS_ENEMY :
+					       t & ~TARGETS_US & ~TARGETS_ENEMY;
+
+		us = t && !fits && (t & TARGETS_US);
+	}
 	u32 who = us ? g_login.character : g_zone.entity[g_target].id;
 	u16 index = us ? g_zone.self_index : (u16)g_target;
 	int skill = g_menu_list == DO_SKILL ||
@@ -9606,6 +9630,15 @@ static void menu_use(int on_us)
 		return;
 	if (g_menu_list == DO_ABILITY && g_magic_kind == ABIL_PET)
 		id += 512;
+	if (!us && action == XI_JOB_ABILITY) {
+		u16 t = ability_targets(id);
+		int fits = monster(g_target) ? t & TARGETS_ENEMY :
+					       t & ~TARGETS_US & ~TARGETS_ENEMY;
+
+		us = t && !fits && (t & TARGETS_US);
+		who = us ? g_login.character : who;
+		index = us ? g_zone.self_index : index;
+	}
 	if (action == XI_JOB_ABILITY)
 		ability_used(id);
 	xi_zone_use(&g_zone, who, index, action, id);
@@ -11272,30 +11305,39 @@ static u16 detail_item(void)
  */
 /*
  * What each spell costs and who learns it (tools/skills3ds.py's
- * spellinfo.bin, "XS3S0001"): records of SPELL_ROW bytes by number, its
- * number and MP (16 bits each), casting time and recast in quarter
- * seconds, element and skill (a byte each), then each job's level
- * (0xFF: never)
+ * spellinfo.bin): records by number, its number and MP (16 bits each),
+ * casting time and recast in quarter seconds, element and skill (a byte
+ * each), then each job's level (0xFF: never); in "XS3S0002" then who it
+ * may target (16 bits), "XS3S0001" not
  */
-#define SPELL_ROW 32
 #define SPELL_JOBS 24
 static u8 *g_spell_info;
 static size_t g_spell_info_size;
 
+/* a record's bytes: 0 when the file is not one of ours */
+static size_t spell_row_size(void)
+{
+	if (!g_spell_info || g_spell_info_size < 12)
+		return 0;
+	return !memcmp(g_spell_info, "XS3S0002", 8) ? 34 :
+	       !memcmp(g_spell_info, "XS3S0001", 8) ? 32 :
+						      0;
+}
+
 static const u8 *spell_row(u16 id)
 {
 	u32 n, lo = 0, hi;
+	size_t row = spell_row_size();
 
-	if (!g_spell_info || g_spell_info_size < 12 ||
-	    memcmp(g_spell_info, "XS3S0001", 8))
+	if (!row)
 		return NULL;
 	memcpy(&n, g_spell_info + 8, 4);
-	if (12 + (size_t)n * SPELL_ROW > g_spell_info_size)
+	if (12 + (size_t)n * row > g_spell_info_size)
 		return NULL;
 	hi = n;
 	while (lo < hi) {
 		u32 mid = (lo + hi) / 2;
-		const u8 *r = g_spell_info + 12 + SPELL_ROW * mid;
+		const u8 *r = g_spell_info + 12 + row * mid;
 		u16 number;
 
 		memcpy(&number, r, 2);
@@ -11307,6 +11349,62 @@ static const u8 *spell_row(u16 id)
 			hi = mid;
 	}
 	return NULL;
+}
+
+/* who spell id may target (TARGETS_ bits), 0 when it is not known */
+static u16 spell_targets(u16 id)
+{
+	const u8 *r = spell_row_size() == 34 ? spell_row(id) : NULL;
+	u16 t = 0;
+
+	if (r)
+		memcpy(&t, r + 32, 2);
+	return t;
+}
+
+/*
+ * Each job ability's and pet command's targets and recast timer
+ * (tools/skills3ds.py's abilityinfo.bin, "XA3I0001"): records of 6 bytes
+ * by the number we use it by, its targets (16 bits), its timer (a byte)
+ */
+static u8 *g_ability_info;
+static size_t g_ability_info_size;
+
+static const u8 *ability_row(u16 id)
+{
+	u32 n, lo = 0, hi;
+
+	if (!g_ability_info || g_ability_info_size < 12 ||
+	    memcmp(g_ability_info, "XA3I0001", 8))
+		return NULL;
+	memcpy(&n, g_ability_info + 8, 4);
+	if (12 + (size_t)n * 6 > g_ability_info_size)
+		return NULL;
+	hi = n;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+		const u8 *r = g_ability_info + 12 + 6 * mid;
+		u16 number;
+
+		memcpy(&number, r, 2);
+		if (number == id)
+			return r;
+		if (number < id)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return NULL;
+}
+
+static u16 ability_targets(u16 id)
+{
+	const u8 *r = ability_row(id);
+	u16 t = 0;
+
+	if (r)
+		memcpy(&t, r + 2, 2);
+	return t;
 }
 
 /* the spell under the Magic list's cursor, or 0 */
@@ -11937,6 +12035,8 @@ int main(void)
 			   "sdmc:/3ds/xinet/abilitydescs.bin");
 		g_spell_info = read_all("sdmc:/3ds/xinet/spellinfo.bin",
 					&g_spell_info_size, 0);
+		g_ability_info = read_all("sdmc:/3ds/xinet/abilityinfo.bin",
+					  &g_ability_info_size, 0);
 		load_gear("sdmc:/3ds/xinet/equip.bin");
 		load_effect_icons("sdmc:/3ds/xinet/status_icons.bin");
 		load_item_icons("sdmc:/3ds/xinet/item_icons.bin");

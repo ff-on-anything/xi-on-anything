@@ -1010,9 +1010,16 @@ int gear_open(const char *dir)
 
 		LightEvent_Init(&g_battle_event, RESET_ONESHOT);
 		svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-		/* above the main thread: it mostly waits on the card */
+		/*
+		 * on the New 3DS's third core, else above the main thread on
+		 * its own: it mostly waits on the card
+		 */
 		g_battle_reader = threadCreate(battle_reader, NULL, 32 * 1024,
-					       prio - 1, -2, false);
+					       prio - 1, 2, false);
+		if (!g_battle_reader)
+			g_battle_reader = threadCreate(battle_reader, NULL,
+						       32 * 1024, prio - 1, -2,
+						       false);
 	}
 	snprintf(path, sizeof(path), "%s/tables.bin", dir);
 	t = read_all(path, &size, 0);

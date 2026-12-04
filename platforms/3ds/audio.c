@@ -197,15 +197,23 @@ int audio_open(const char *dir)
 	ndspSetOutputMode(NDSP_OUTPUT_STEREO);
 	LightLock_Init(&g_lock);
 	__atomic_store_n(&g_quit, 0, __ATOMIC_RELEASE);
-	g_thread = threadCreate(run, NULL, 16 * 1024, 0x30, -2, false);
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	/*
+	 * the music's decoding above everything else of ours: it is light,
+	 * and the readers' work would starve it into silence
+	 */
+	g_thread = threadCreate(run, NULL, 16 * 1024, prio - 2, -2, false);
 	if (!g_thread) {
 		linearFree(g_pcm);
 		ndspExit();
 		return 0;
 	}
 	LightEvent_Init(&g_ask_event, RESET_ONESHOT);
-	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-	g_loader = threadCreate(load, NULL, 32 * 1024, prio + 1, -2, false);
+	/* the New 3DS's third core when there is one, else ours */
+	g_loader = threadCreate(load, NULL, 32 * 1024, prio + 1, 2, false);
+	if (!g_loader)
+		g_loader = threadCreate(load, NULL, 32 * 1024, prio + 1, -2,
+					false);
 	g_open = 1;
 	return 1;
 }

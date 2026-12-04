@@ -29,15 +29,25 @@ its casting time and its recast in quarter seconds (8 bits each), then
 from +0x0E a byte a job (job n's at +0x0E + n), the level it learns the
 spell at (0xFF: it does not). The English description is at +0xD1.
 
-  <out>/spellinfo.bin   "XS3S0001", how many, then each spell: its
+  <out>/spellinfo.bin   "XS3S0002", how many, then each spell: its
                         number, MP (16 bits each), casting time, recast,
-                        element, skill (8 bits each), the 24 jobs' levels
+                        element, skill (8 bits each), the 24 jobs' levels,
+                        then who it may target (16 bits: 1 us, 2 a
+                        player, 4 our party, 8 our alliance, 0x10 an
+                        NPC, 0x20 an enemy)
   <out>/spelldescs.bin  as items.bin, each spell's description
 
 Abilities are in file 85 the same way: its number, a byte of type and
-one of icon, its MP (16 bits at +4), then its name at +0x0A and its
-description at +0x2A. Its number is a job ability's (0 to 511) or a
-pet's command's (512 to 767), or 768 and a weapon skill's.
+one of icon, its MP (16 bits at +4), its recast timer (16 bits at +6:
+the id 0x119 names it by), who it may target (16 bits at +8, as a
+spell's), then its name at +0x0A and its description at +0x2A. Its
+number is a job ability's (0 to 511) or a pet's command's (512 to 767),
+or 768 and a weapon skill's.
+
+  <out>/abilityinfo.bin   "XA3I0001", how many, then each job ability
+                          and pet command by its number (16 bits, as
+                          the 3DS uses it): who it may target (16
+                          bits), its recast timer and a byte of nothing
 
   <out>/abilitydescs.bin  as items.bin, by abilities.bin's numbers
                           (512 and a job ability's or pet command's, a
@@ -142,23 +152,35 @@ def turned(block, number):
 
 
 def spell_info(data):
-    """Each spell's (number, mp, cast, recast, element, skill, levels)
-    and its description."""
+    """Each spell's (number, mp, cast, recast, element, skill, levels,
+    targets) and its description."""
     info, descs = [], {}
     for k in range(1, len(data) // SPELL):
         r = turned(data[k * SPELL:(k + 1) * SPELL], k)
         if r is None:
             continue
-        element, _, skill, mp = struct.unpack_from('<4H', r, 4)
+        element, targets, skill, mp = struct.unpack_from('<4H', r, 4)
         levels = r[0x0E:0x0E + JOBS]
         if all(v == 0xFF for v in levels):
             continue
         info.append((k, mp, r[0x0C], r[0x0D], element & 0xFF,
-                     skill & 0xFF, levels))
+                     skill & 0xFF, levels, targets))
         text = r[DESC_AT:DESC_AT + DESC_SIZE].split(b'\0')[0]
         if text:
             descs[k] = text.decode('latin-1')
     return info, descs
+
+
+def ability_info(data):
+    """Each job ability's and pet command's (number, targets, timer)."""
+    out = []
+    for k in range(min(len(data) // SPELL, 768)):
+        r = turned(data[k * SPELL:(k + 1) * SPELL], k)
+        if r is None:
+            continue
+        timer, targets = struct.unpack_from('<2H', r, 6)
+        out.append((k, targets, timer & 0xFF))
+    return out
 
 
 def ability_descs(data):
@@ -203,14 +225,22 @@ def main():
     with open(files.path(SPELL_DATA), 'rb') as f:
         info, descs = spell_info(f.read())
     with open(os.path.join(args.out, 'spellinfo.bin'), 'wb') as f:
-        f.write(b'XS3S0001' + struct.pack('<I', len(info)))
-        for number, mp, cast, recast, element, skill, levels in info:
+        f.write(b'XS3S0002' + struct.pack('<I', len(info)))
+        for (number, mp, cast, recast, element, skill, levels,
+             targets) in info:
             f.write(struct.pack('<2H4B', number, mp, cast, recast, element,
-                                skill) + levels)
+                                skill) + levels + struct.pack('<H', targets))
     write(os.path.join(args.out, 'spelldescs.bin'), descs)
     with open(files.path(ABILITY_DATA), 'rb') as f:
-        found = ability_descs(f.read())
+        data = f.read()
+    found = ability_descs(data)
     write(os.path.join(args.out, 'abilitydescs.bin'), found)
+    abilities = ability_info(data)
+    with open(os.path.join(args.out, 'abilityinfo.bin'), 'wb') as f:
+        f.write(b'XA3I0001' + struct.pack('<I', len(abilities)))
+        for number, targets, timer in abilities:
+            f.write(struct.pack('<2HBx', number, targets, timer))
+    print(f"{len(abilities)} abilities' targets and timers")
     print(f'{len(found)} abilities\' descriptions')
     print(f'{len(info)} spells\' costs and levels')
     for name, number, read in (('keyitems.bin', KEY_ITEMS, key_item_names),
