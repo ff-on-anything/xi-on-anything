@@ -36,6 +36,15 @@ int prog_steps(const struct xi_zone *z, const struct chr_area *a,
 	       const struct chr_entry *e, struct prog_step *out, int max,
 	       struct prog_sum *sum);
 
+/*
+ * Steps done before they could be seen, ticked by hand and kept with the
+ * rest: the next step and those before it on its route, or the last tick
+ * taken back. 1 when there was one to tick or take back.
+ */
+int prog_tick_next(const struct xi_zone *z, const struct chr_area *a,
+		   const struct chr_entry *e);
+int prog_untick(const struct chr_area *a, const struct chr_entry *e);
+
 /* what the game showed, for the steps */
 void prog_event(u16 zone, u16 event, const u32 num[8]);
 void prog_zonein(u16 zone, u16 event);

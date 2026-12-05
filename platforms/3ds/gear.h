@@ -39,6 +39,14 @@ enum {
 	GEAR_REST_START, /* resting (/heal): kneeling, knelt, getting up */
 	GEAR_REST,
 	GEAR_REST_END,
+	/* logging out: kneeling with the hands together, knelt, getting up */
+	GEAR_LOGOUT_START,
+	GEAR_LOGOUT,
+	GEAR_LOGOUT_END,
+	/* synthesis: kneeling to it, while it lasts; fishing, the rod held */
+	GEAR_SYNTH_START,
+	GEAR_SYNTH,
+	GEAR_FISH,
 	GEAR_MOTIONS
 };
 
@@ -66,6 +74,10 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
  */
 float gear_top(u32 id);
 int gear_play(u32 id, int motion);
+/* 1 while a motion gear_play started is still playing */
+int gear_busy(u32 id);
+/* Hides a character, or shows it again */
+void gear_hide(u32 id, int hidden);
 /*
  * A player's main hand's battle kind (tools/gear3ds.py's battle/<race>.xk:
  * 10 for none), by its race and Look; -1 when it is not known

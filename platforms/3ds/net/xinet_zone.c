@@ -320,6 +320,11 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 		memcpy(e->name, m + (sub ? 68 : 52), 15);
 		e->name[15] = 0;
 	}
+	/* a lift (SubKind 3) or a ship (4): its trip */
+	if ((sub == 3 || sub == 4) && n >= 0x40) {
+		e->trip_from = rd32(m + 0x38);
+		e->trip_secs = m[0x3C];
+	}
 	if (!(flags & 0x10) && e->kind != XI_NONE &&
 	    !(e->kind == XI_MODEL && !e->model))
 		return;
@@ -1373,6 +1378,17 @@ void xi_zone_stand(struct xi_zone *z)
 	memset(m, 0, sizeof(m));
 	message(m, 0x0E8, sizeof(m), 0);
 	m[4] = 2;
+	queue(m, sizeof(m));
+}
+
+void xi_zone_rest(struct xi_zone *z)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0E8, sizeof(m), 0);
+	m[4] = 1;
 	queue(m, sizeof(m));
 }
 

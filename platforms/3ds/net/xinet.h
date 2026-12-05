@@ -131,6 +131,13 @@ struct xi_entity {
 	 * PetNewFlag). The client clears it once it shows the arrival.
 	 */
 	uint8_t arriving;
+	/*
+	 * a lift's trip (0x00E's TransportTimestamp and EndTime): when it
+	 * set out, in Earth seconds from Vana'diel's epoch, and how many
+	 * seconds it takes. Its status says the way: 10 up, 11 down.
+	 */
+	uint32_t trip_from;
+	uint8_t trip_secs;
 };
 
 /*
@@ -574,6 +581,8 @@ void xi_zone_move(struct xi_zone *z, uint32_t count, uint8_t from_bag,
 		  uint8_t from_slot, uint8_t to_bag, uint8_t to_slot);
 /* Stops resting (/heal, status 33): 0x0E8, its mode at +4 2 for off. */
 void xi_zone_stand(struct xi_zone *z);
+/* Starts resting (/heal): 0x0E8 with mode 1. */
+void xi_zone_rest(struct xi_zone *z);
 /* Buys count of the shop's item at index in its list (0x083). */
 void xi_zone_shop_buy(struct xi_zone *z, uint16_t index, uint32_t count);
 /*

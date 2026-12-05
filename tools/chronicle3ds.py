@@ -803,8 +803,8 @@ def build_steps(folder, bullets_of):
         table += struct.pack('<BBHII', kind, k, number, at + len(body),
                              len(blob))
         body += blob
-    strings_at = at + len(body)
-    head = head[:-4] + struct.pack('<I', strings_at)
+    head = bytearray(head)
+    struct.pack_into('<I', head, 32, at + len(body))
     return bytes(head) + table + body + strings.blob, len(rows)
 
 

@@ -18,8 +18,9 @@ The pack is what platforms/3ds/zone_main.c draws. It holds:
     hinge. The zone file's object list (its 0x1C chunk, unscrambled as
     tools/collision3ds.py does) names a door's leaves: an object whose
     4 letters at +52 start with "_" is one, where its +16 (x, y, z)
-    says, which matches the instance there; a name ending in "-r" is a
-    right leaf, which turns the other way.
+    says, which matches the instance there. Of a door's two leaves (one
+    tag), the one reaching the other way from its hinge turns the other
+    way (leaf_turns).
 
 Packs are made from your own game files. Keep them on your own console.
 
@@ -37,7 +38,9 @@ Pack layout, little-endian:
   "XZ3P0003" goes on: after the batches, the doors' leaves: how many,
     then each one's tag (4 letters), hinge (x, y, z), which way it
     turns (1 or -1), its first batch and how many (batches no cell
-    lists, whose geometry is the last, together)
+    lists, whose geometry is the last, together). A lift (its tag
+    starts with "@") is kept the same way: where it rests, and in place
+    of the turn how far up or down its other floor is.
   then the texture data and the geometry. A vertex is 16 bytes: x, y, z
   and an unused fourth, then u, v, as 16-bit integers (origin plus scale
   times them), then RGBA bytes. Offsets are from the start of their
@@ -428,11 +431,13 @@ def door_leaves(game, zone_number):
         nodes = struct.unpack_from('<I', b, 4)[0] & 0xFFFFFF
         for i in range(nodes):
             n = b[NODE + i * NODE_SIZE:NODE + (i + 1) * NODE_SIZE]
-            if len(n) < NODE_SIZE or n[TAG:TAG + 1] != b'_':
+            if len(n) < NODE_SIZE or n[TAG:TAG + 1] not in (b'_', b'@'):
                 continue
             name = n[:16].split(b'\0')[0].strip()
             x, y, z = struct.unpack_from('<3f', n, PLACE)
+            lift = n[TAG:TAG + 1] == b'@'
             leaves.append((bytes(n[TAG:TAG + 4]), x, y, z,
+                           0.0 if lift else
                            -1.0 if name.endswith(b'-r') else 1.0))
     return leaves
 
@@ -464,7 +469,84 @@ def leaf_batches(instance, vbs):
     return keyed
 
 
-def convert(dump, out, cell_size, leaves=()):
+# Each zone's lifts, as LandSandBoat's data/zones/<zone>/npcs.yaml has
+# them: the platform's x and z, its lower and upper doors' heights (the
+# floors; up is -y), and whether it is "reversed", its up motion taking it
+# down.
+LIFTS = {
+    237: [(-56.0, 12.0, 0.0, -12.098, False),
+          (-56.0, -12.0, 0.0, -12.098, False)],
+    9: [(300.0, -60.0, 30.0, -2.0, True),
+        (140.0, -340.0, 46.0, 13.5, True),
+        (260.0, 300.0, 46.0, 14.0, True),
+        (270.0, 350.0, 14.074, -1.925, True),
+        (210.0, 290.0, 14.074, -1.925, True),
+        (310.0, 290.0, 14.074, -1.925, True),
+        (250.0, 250.0, 14.074, -1.925, True),
+        (-340.0, -220.0, 46.0, -2.3, True),
+        (-20.0, 20.0, 30.0, -2.15, True),
+        (-340.0, 340.0, 46.0, -2.2, True),
+        (-300.0, 340.0, 46.0, -2.2, True)],
+    141: [(3.938, 98.0, -43.051, -55.284, True)],
+    143: [(179.03, 62.612, -14.194, -36.407, True)],
+    149: [(24.305, -146.155, -4.457, -11.387, True)],
+}
+# a lift's doors stand this far up from its platform, which is its origin
+LIFT_FLOOR = -2.0
+LIFT_NEAR = 3.0
+
+
+def lift_entry(zone, x, y, z):
+    """A lift's tag, floor and trip as the pack keeps them, or None.
+
+    The floor kept is its platform's, its origin, where it rests in the
+    dump; the trip is how far its other door is from the one it rests by
+    (the door nearest LIFT_FLOOR above it); the tag "@up" or "@dn" says
+    which way its up motion (status 10) takes it.
+    """
+    for lx, lz, lower, upper, reversed_ in LIFTS.get(zone, ()):
+        if abs(lx - x) > LIFT_NEAR or abs(lz - z) > LIFT_NEAR:
+            continue
+        rest = min((lower, upper), key=lambda f: abs(f - (y + LIFT_FLOOR)))
+        other = upper if rest == lower else lower
+        return (b'@dn' if reversed_ else b'@up') + bytes(1), y, other - rest
+    return None
+
+
+def leaf_turns(doors, leaves):
+    """Which way each leaf turns, so that a door's leaves open together.
+
+    The leaves of one door (one tag) reach from their hinges toward each
+    other. The game marks the second by its name, by a mirrored scale or
+    by a half turn, so its geometry is what tells: a leaf reaching the
+    other way from the door's first turns the other way.
+    """
+    reach, turns, first = {}, {}, {}
+    for k, keyed in doors.items():
+        sx = sz = n = 0.0
+        for runs in keyed.values():
+            for b in runs:
+                for v in b.verts:
+                    sx += v[0][0]
+                    sz += v[0][2]
+                    n += 1
+        _, x, _, z, _ = leaves[k]
+        reach[k] = (sx / n - x, sz / n - z) if n else (0.0, 0.0)
+    for k in sorted(doors):
+        tag, turn = leaves[k][0], leaves[k][4]
+        if tag[:1] == b'@':
+            continue
+        if tag not in first:
+            first[tag] = k
+            turns[k] = turn
+            continue
+        ref = first[tag]
+        dot = reach[k][0] * reach[ref][0] + reach[k][1] * reach[ref][1]
+        turns[k] = turns[ref] if dot >= 0 else -turns[ref]
+    return turns
+
+
+def convert(dump, out, cell_size, leaves=(), zone_number=None):
     view, textures, vbs, instances = read_dump(dump)
     zone = Zone(cell_size)
     doors = {}
@@ -509,6 +591,7 @@ def convert(dump, out, cell_size, leaves=()):
                  end - starts[BOTH]]
         lo, hi = zone.boxes[cell]
         cell_table.append((lo, hi, lists))
+    turns = leaf_turns(doors, leaves)
     door_table = []
     for k in sorted(doors):
         first = len(batch_table)
@@ -524,7 +607,15 @@ def convert(dump, out, cell_size, leaves=()):
                 batch_table.append((key[0], key[1], len(b.verts),
                                     len(ib) // 2, voff, ioff,
                                     *org, scale, *uvs, *uvo))
-        tag, x, y, z, turn = leaves[k]
+        tag, x, y, z, _ = leaves[k]
+        if tag[:1] == b'@':
+            lift = lift_entry(zone_number, x, y, z)
+            if not lift:
+                del batch_table[first:]
+                continue
+            tag, y, turn = lift
+        else:
+            turn = turns[k]
         door_table.append((tag, x, y, z, turn, first,
                            len(batch_table) - first))
 
@@ -568,7 +659,7 @@ def main():
     leaves = door_leaves(a.game, a.zone) if a.game and a.zone is not None \
         else []
     with open(a.dump, 'rb') as f:
-        convert(f.read(), a.out, a.cell, leaves)
+        convert(f.read(), a.out, a.cell, leaves, a.zone)
 
 
 if __name__ == '__main__':

@@ -22,9 +22,41 @@ int net_server(struct xi_server *server, const struct net_settings *s);
 int net_huffman(struct xi_huffman *h);
 
 /*
- * Signs in with the sign-in remembered on this console (account.c), or
- * one typed on the keyboard when there is none, picks the first character
- * and enters its zone. 1, or 0 with a message in err.
+ * A profile: its name, its server, and the character it enters with
+ * (its place in the account's list). Kept in NET_DIR/profiles.txt as
+ * label|server|character lines; profile k's sign-in is account.bin for
+ * the first, account<k>.bin after.
+ */
+#define NET_PROFILES 8
+struct net_profile {
+	char label[32];
+	char server[128];
+	int character;
+};
+
+/*
+ * The profiles, no more than most of them: how many. With none kept, the
+ * first is made from net.txt's server, with account.bin's sign-in.
+ */
+int net_profiles(struct net_profile *p, int most);
+void net_profiles_save(const struct net_profile *p, int n);
+/* A new profile's name and server, typed in; 0 when cancelled */
+int net_profile_new(struct net_profile *p);
+/* Profile k's sign-in file */
+void net_account_path(int k, char *path, size_t n);
+/*
+ * Signs in to profile p's server with its sign-in (profile k's), or one
+ * typed in when there is none (kept when asked), and lists the
+ * characters. 1, or 0 with a message in err.
+ */
+int net_signin(struct xi_login *l, const struct net_profile *p, int k,
+	       char *err, size_t errn);
+/* Picks character which and enters its zone; 1, or 0 with a message */
+int net_enter(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
+	      int which, char *err, size_t errn);
+/*
+ * Signs in with the first profile and enters with its character, as
+ * net_signin and net_enter: 1, or 0 with a message in err.
  */
 int net_join(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
 	     char *err, size_t errn);

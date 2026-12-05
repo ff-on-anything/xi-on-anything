@@ -19,7 +19,9 @@ word). A message ends at the code 0x7F 0x31. The codes the game uses:
   0x7F 0xB4 k               an item by value k
   0x01 0x05 t 0x82 k 0x80 0x80   a name by value k (its low 7 bits)
                             from table t (0x13 and 0x14 status
-                            effects, 0x27 items)
+                            effects, 0x27 items, 0x41 Records of
+                            Eminence, 0x45 key items)
+  0x87 0xB2, 0x87 0xB3      opening and closing quotes
   0x07                      a new line
   0x1F c                    a colour
 
@@ -36,6 +38,8 @@ simple for the client (each k is one more than the value's number):
   5 k, 6 k, 7 k, 8 k, 9 k   a word, item, spell, ability or status
                   effect, by value k
   0x0A            a new line
+  0x0B k, 0x0C k  a Records of Eminence objective or a key item, by
+                  value k
 
   <out>/messages.bin, <out>/words.bin, <out>/statuses.bin
 
@@ -53,7 +57,7 @@ import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
 MESSAGES, WORDS, STATUSES = 7027, 7021, 55725
 # what a name table's code (0x01 0x05 t) names, as the client's codes
-TABLES = {0x13: 9, 0x14: 9, 0x27: 6}
+TABLES = {0x13: 9, 0x14: 9, 0x27: 6, 0x41: 0x0B, 0x45: 0x0C}
 # value codes: the client's code for each game code
 VALUES = {0x12: 3, 0x05: 5, 0x10: 7, 0x16: 8, 0x13: 9, 0x14: 9}
 LONG_VALUES = {0x97: 3, 0xB4: 6, 0x8F: 8}
@@ -114,6 +118,9 @@ def simple(s):
             out += bytes((VALUES[c], s[at + 1] + 1))
             at += 2
         elif c == 0x1F:
+            at += 2
+        elif c == 0x87 and s[at + 1:at + 2] in (b'\xb2', b'\xb3'):
+            out += b'"'
             at += 2
         elif c == 0x81:  # a two-byte letter: a space or an arrow
             out += b'-> ' if s[at + 1:at + 2] == b'\xa8' else b' '

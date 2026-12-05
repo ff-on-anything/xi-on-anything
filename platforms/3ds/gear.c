@@ -131,6 +131,7 @@ struct gchar {
 	u8 seen, was, posed;
 	C3D_FVec *rows;
 	u32 tint; /* light added, 0xAABBGGRR as a constant colour; 0 none */
+	u8 hidden; /* not drawn: ours, seen from our own eyes */
 };
 
 struct model {
@@ -738,6 +739,13 @@ static int playable(struct kind *k, int m)
 		[GEAR_REST_START] = -1,
 		[GEAR_REST] = GEAR_IDLE,
 		[GEAR_REST_END] = -1,
+		/* a race file from before logging out had its own */
+		[GEAR_LOGOUT_START] = GEAR_REST_START,
+		[GEAR_LOGOUT] = GEAR_REST,
+		[GEAR_LOGOUT_END] = GEAR_REST_END,
+		[GEAR_SYNTH_START] = -1,
+		[GEAR_SYNTH] = GEAR_IDLE,
+		[GEAR_FISH] = GEAR_IDLE,
 	};
 
 	while (m > GEAR_IDLE && !frames_of(k, m))
@@ -1218,6 +1226,21 @@ int gear_play(u32 id, int motion)
 	return 0;
 }
 
+void gear_hide(u32 id, int hidden)
+{
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].id == id)
+			g_char[i].hidden = (u8)hidden;
+}
+
+int gear_busy(u32 id)
+{
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].id == id)
+			return g_char[i].once != 0;
+	return 0;
+}
+
 void gear_clear(void)
 {
 	for (int i = 0; i < CHARS; ++i) {
@@ -1430,7 +1453,7 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 		} else {
 			c->time = fmodf(t, (float)mo->frames);
 		}
-		c->seen = in_view(&pv, c, &c->depth);
+		c->seen = c->hidden ? OUT : in_view(&pv, c, &c->depth);
 	}
 	keep_nearest();
 	for (int i = 0; i < CHARS; ++i) {

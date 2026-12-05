@@ -1,5 +1,6 @@
 /* The 3DS's sign-in and zone, shared by xinet.3dsx and the zone viewer. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -99,26 +100,91 @@ int net_huffman(struct xi_huffman *h)
 	return ok;
 }
 
-int net_join(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
-	     char *err, size_t errn)
+void net_account_path(int k, char *path, size_t n)
+{
+	if (k)
+		snprintf(path, n, NET_DIR "/account%d.bin", k);
+	else
+		snprintf(path, n, NET_DIR "/account.bin");
+}
+
+int net_profiles(struct net_profile *p, int most)
+{
+	FILE *f = fopen(NET_DIR "/profiles.txt", "r");
+	char line[200];
+	int n = 0;
+
+	while (f && n < most && fgets(line, sizeof(line), f)) {
+		char *server, *character;
+
+		line[strcspn(line, "\r\n")] = 0;
+		server = strchr(line, '|');
+		character = server ? strchr(server + 1, '|') : NULL;
+		if (!character)
+			continue;
+		*server++ = 0;
+		*character++ = 0;
+		snprintf(p[n].label, sizeof(p[n].label), "%.31s", line);
+		snprintf(p[n].server, sizeof(p[n].server), "%.127s", server);
+		p[n].character = atoi(character);
+		++n;
+	}
+	if (f)
+		fclose(f);
+	/* the first: net.txt's server and the sign-in already kept */
+	if (!n && most > 0) {
+		struct net_settings st;
+
+		net_settings(&st);
+		snprintf(p[0].label, sizeof(p[0].label), "%.31s", st.server);
+		snprintf(p[0].server, sizeof(p[0].server), "%s", st.server);
+		p[0].character = 0;
+		n = 1;
+		net_profiles_save(p, n);
+	}
+	return n;
+}
+
+void net_profiles_save(const struct net_profile *p, int n)
+{
+	FILE *f;
+
+	mkdir(NET_DIR, 0777);
+	f = fopen(NET_DIR "/profiles.txt", "w");
+	if (!f)
+		return;
+	for (int i = 0; i < n; ++i)
+		fprintf(f, "%s|%s|%d\n", p[i].label, p[i].server,
+			p[i].character);
+	fclose(f);
+}
+
+int net_profile_new(struct net_profile *p)
+{
+	struct net_settings st;
+
+	net_settings(&st);
+	memset(p, 0, sizeof(*p));
+	if (!type_in("Profile name", 0, p->label, sizeof(p->label)))
+		return 0;
+	snprintf(p->server, sizeof(p->server), "%s", st.server);
+	return type_in("Server", 0, p->server, sizeof(p->server));
+}
+
+int net_signin(struct xi_login *l, const struct net_profile *p, int k,
+	       char *err, size_t errn)
 {
 	struct net_settings s;
-	/* one typed in, kept until the app closes for signing in again */
-	static char typed_user[64], typed_password[64];
-	char user[64] = { 0 }, password[64] = { 0 };
-	int ok, remembered, typed = 0;
+	char path[64], user[64] = { 0 }, password[64] = { 0 };
+	int ok, typed;
 
 	net_settings(&s);
+	if (p->server[0])
+		snprintf(s.server, sizeof(s.server), "%s", p->server);
+	net_account_path(k, path, sizeof(path));
 	/* none here, or sealed to another console (an emulator's): ask */
-	remembered = account_load(NET_DIR "/account.bin", user, sizeof(user),
-				  password, sizeof(password));
-	if (!remembered && typed_user[0]) {
-		memcpy(user, typed_user, sizeof(user));
-		memcpy(password, typed_password, sizeof(password));
-		remembered = 1;
-	} else if (!remembered) {
-		typed = 1;
-	}
+	typed = !account_load(path, user, sizeof(user), password,
+			      sizeof(password));
 	if (typed && (!type_in("Name", 0, user, sizeof(user)) ||
 		      !type_in("Password", 1, password, sizeof(password)))) {
 		memset(password, 0, sizeof(password));
@@ -132,18 +198,32 @@ int net_join(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
 		return 0;
 	}
 	ok = xi_signin(l, user, password, err, errn);
-	if (ok && typed) {
-		memcpy(typed_user, user, sizeof(user));
-		memcpy(typed_password, password, sizeof(password));
-		if (ask_remember())
-			account_save(NET_DIR "/account.bin", user, password);
-	}
+	if (ok && typed && ask_remember())
+		account_save(path, user, password);
 	memset(password, 0, sizeof(password));
-	if (!ok || !xi_select(l, 0, err, errn))
+	return ok;
+}
+
+int net_enter(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
+	      int which, char *err, size_t errn)
+{
+	if (which < 0 || which >= l->ncharacters)
+		which = 0;
+	if (!xi_select(l, which, err, errn))
 		return 0;
 	if (!xi_zone_start(z, l, h)) {
 		snprintf(err, errn, "%s", z->err);
 		return 0;
 	}
 	return 1;
+}
+
+int net_join(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,
+	     char *err, size_t errn)
+{
+	struct net_profile p;
+
+	if (!net_profiles(&p, 1) || !net_signin(l, &p, 0, err, errn))
+		return 0;
+	return net_enter(l, z, h, p.character, err, errn);
 }

@@ -41,6 +41,7 @@
 #define LOOKS 8 /* turns towards another, waiting for the viewer */
 #define CHOICES 32
 #define REPLIES 4
+#define CANCELLED 0x40000000u
 /* ops a frame: a script that loops waiting on something not done here */
 #define OPS_A_FRAME 4000
 /* frames to wait on the server before going on without it */
@@ -555,12 +556,21 @@ static void reply(uint32_t option, int update)
 	++g_nreplies;
 }
 
-static void finish(void)
+/*
+ * The end sends Work_Zone[1], which the script sets to its result. A
+ * choice cancelled sends CANCELLED instead, as the PC client does.
+ */
+static void finish_as(uint32_t option)
 {
-	reply((uint32_t)g_zone_w[0], 0);
+	reply(option, 0);
 	g_ev.state = EV_OFF;
 	free(g_ev.block);
 	g_ev.block = NULL;
+}
+
+static void finish(void)
+{
+	finish_as((uint32_t)g_zone_w[1]);
 }
 
 /* lengths of the opcodes that have one length, 0 for the others */
@@ -966,7 +976,7 @@ static int step(void)
 			g_ev.state = EV_RUN;
 			if (g_ev.picked < 0) {
 				g_zone_w[0] = 254;
-				finish();
+				finish_as(CANCELLED);
 				return 0;
 			}
 			g_zone_w[0] = g_ev.number[g_ev.picked - 1];
@@ -1004,7 +1014,7 @@ static int step(void)
 	case 0x43:
 		/*
 		 * an update asks the server with Work_Zone[1], which scripts
-		 * build bit by bit (0x40) just before; the end sends [0]
+		 * build bit by bit (0x40) just before; the end sends it too
 		 */
 		if (code8(1) == 0) {
 			reply((uint32_t)g_zone_w[1], 1);
@@ -1173,7 +1183,7 @@ void ev_abort(void)
 	if (g_ev.state == EV_OFF)
 		return;
 	g_zone_w[0] = 254;
-	finish();
+	finish_as(CANCELLED);
 }
 
 int ev_cutscene(int *file, char name[4])

@@ -79,6 +79,15 @@ MOTIONS = ('idl', 'wlk', 'run')
 LAST = ('ded', 'cor')
 CAST = ('ma0', 'ma1', 'ma2')
 REST = ('si0', 'si1', 'si2')
+# logging out: kneeling with the hands together, held, getting up. The
+# /kneel emote (kne, in the race's emote file EMOTES after its first)
+# goes down and up again, so its halves are the first and the last; the
+# hold is rs0 (in the file HOLD after), or the kneel's middle where a
+# race has none.
+EMOTES, HOLD = 2984, 2988
+# synthesis (ce0 kneeling to it, ce1 while it lasts) and fishing (ye0,
+# the rod held), from the files CRAFT and FISH after the race's first
+CRAFT, FISH = 3013, 2993
 CLASSES = 16
 
 
@@ -263,7 +272,8 @@ def race_file(files, client, race):
     """A race's skeleton and its motions, each in layers: the idle, the
     walk and the run, none in the battle motions' places (a battle file's,
     BATTLE), dying and dead, none in three more of a battle file's, then
-    casting (CAST) and resting (REST), as platforms/3ds/gear.h numbers
+    casting (CAST), resting (REST), logging out (logout_motions),
+    synthesis and fishing (CRAFT, FISH), as platforms/3ds/gear.h numbers
     them."""
     base_number = client.race_files[race]
     base = read(files.path(base_number))
@@ -271,7 +281,7 @@ def race_file(files, client, race):
     datas = [base if k == 0 else read(files.path(base_number + k))
              for _, k in LAYERS]
     out = race_head(skel, len(MOTIONS) + 5 + len(LAST) + 3 + len(CAST) +
-                    len(REST))
+                    len(REST) + 3 + 3)
     for motion in MOTIONS:
         out += motion_blob(skel, [
             char3ds.motion_named(d, f'{motion}{layer}', base)
@@ -286,7 +296,38 @@ def race_file(files, client, race):
             _motion(d, f'{motion}{layer}') or
             _motion(base, f'{motion}{layer}')
             for d, (layer, _) in zip(datas, LAYERS)])
+    for layers in logout_motions(files, base_number):
+        out += motion_blob(skel, layers)
+    for number, motion in ((CRAFT, 'ce0'), (CRAFT, 'ce1'), (FISH, 'ye0')):
+        data = read(files.path(base_number + number))
+        out += motion_blob(skel, [_motion(data, f'{motion}{layer}')
+                                  for layer in (0, 1)] +
+                           [None] * (len(LAYERS) - 2))
     return bytes(out)
+
+
+def _frames(m, first, end):
+    """Frames first to end of a motion, a motion of its own."""
+    if m is None:
+        return None
+    return {'frames': end - first, 'speed': m['speed'],
+            'bones': {b: tuple([c[first:end] for c in chs] for chs in v)
+                      for b, v in m['bones'].items()}}
+
+
+def logout_motions(files, base_number):
+    """Kneeling to log out, held, and getting up, each in LAYERS."""
+    emotes = read(files.path(base_number + EMOTES))
+    hold = read(files.path(base_number + HOLD))
+    kneel = [_motion(emotes, f'kne{layer}') for layer in (0, 1)]
+    mid = min(m['frames'] for m in kneel if m) // 2
+    held = [_motion(hold, f'rs0{layer}') for layer in (0, 1)]
+    if not any(held):
+        held = [_frames(m, mid, mid + 1) for m in kneel]
+    pad = [None] * (len(LAYERS) - 2)
+    return ([_frames(m, 0, mid + 1) for m in kneel] + pad, held + pad,
+            [_frames(m, mid, m['frames']) if m else None
+             for m in kneel] + pad)
 
 
 # A main hand's battle motions: the stance and three attacks. Each race

@@ -75,7 +75,7 @@ uint32_t ev_speaker(void);
  */
 const char *ev_choice(const char **list, int *n, int *at);
 
-/* Ends the event at once, as cancelling it does (254 to the server) */
+/* Ends the event at once, as cancelling it does (0x40000000 to the server) */
 void ev_abort(void);
 
 /* The player goes on from a line, or picks choice k (-1 for none) */

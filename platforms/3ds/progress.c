@@ -45,6 +45,7 @@ enum {
 	T_QUEST,
 	T_MISSION,
 	T_WORD,
+	T_MANUAL, /* steps ticked by hand: the entry's, to step value */
 };
 enum { M_INFERRED = 1, M_RUN1 = 2, M_EQ = 4, M_MIN = 8, M_MAX = 16 };
 /* a matcher's three-way fields: 0 any, 1 false, 2 true */
@@ -1164,13 +1165,17 @@ static void evaluate(const struct mapping *m, const struct obs *list, int n,
 		     struct judged *j)
 {
 	u8 gactive[GROUPS_MOST] = { 0 };
-	int again;
+	int again, ticked = -1;
 
 	memset(j, 0, sizeof(*j));
 	j->run = 1;
 	for (int i = 0; i < n; ++i) {
 		const struct obs *o = &list[i];
 
+		if (o->t == T_MANUAL) {
+			ticked = o->value;
+			continue;
+		}
 		for (int s = 0; s < m->nsteps; ++s)
 			if (m->step[s].count_item &&
 			    o->id == m->step[s].count_item)
@@ -1196,6 +1201,14 @@ static void evaluate(const struct mapping *m, const struct obs *list, int n,
 				gactive[g] = 1;
 			}
 	}
+	/*
+	 * ticked by hand: that step and those before it on its route (its
+	 * group, and the first group, which all routes share)
+	 */
+	for (int s = 0; ticked >= 0 && ticked < m->nsteps && s <= ticked; ++s)
+		if (m->step[s].group == m->step[ticked].group ||
+		    !m->step[s].group)
+			mark(m, j, s, C_OBSERVED, 0);
 	/* snapshots again, for matchers that wait on another step */
 	do {
 		again = 0;
@@ -1300,7 +1313,7 @@ static struct obs *snapshot(const struct xi_zone *z, const struct mapping *m,
 	for (int i = 0; i < g_nobs; ++i) {
 		const struct obs *o = &g_obs[i];
 
-		if ((o->t == T_QUEST &&
+		if (((o->t == T_QUEST || o->t == T_MANUAL) &&
 		     (o->kind != a->kind || o->which != a->which ||
 		      o->entry != e->id)) ||
 		    (o->t == T_MISSION && !(m->lines >> o->line & 1)) ||
@@ -1490,4 +1503,60 @@ int prog_steps(const struct xi_zone *z, const struct chr_area *a,
 	if (sum)
 		*sum = g_cache[c].sum;
 	return g_cache[c].n;
+}
+
+static void tick_to(const struct chr_area *a, const struct chr_entry *e,
+		    int step)
+{
+	struct obs *o;
+
+	if (!g_file || g_of == 0xFFFFFFFFu)
+		return;
+	o = obs_new();
+	if (!o)
+		return;
+	o->t = T_MANUAL;
+	o->kind = (u8)a->kind;
+	o->which = (u8)a->which;
+	o->entry = e->id;
+	o->value = step;
+	keep(o);
+}
+
+int prog_tick_next(const struct xi_zone *z, const struct chr_area *a,
+		   const struct chr_entry *e)
+{
+	struct prog_step st[STEPS_MOST];
+	int n = prog_steps(z, a, e, st, STEPS_MOST, NULL);
+
+	for (int s = 0; s < n && s < STEPS_MOST; ++s)
+		if (st[s].shown == STEP_NEXT) {
+			tick_to(a, e, s);
+			return 1;
+		}
+	return 0;
+}
+
+int prog_untick(const struct chr_area *a, const struct chr_entry *e)
+{
+	struct mapping *m;
+	int ticked = -1, back = -1;
+
+	for (int i = 0; i < g_nobs; ++i)
+		if (g_obs[i].t == T_MANUAL && g_obs[i].kind == a->kind &&
+		    g_obs[i].which == a->which && g_obs[i].entry == e->id)
+			ticked = g_obs[i].value;
+	if (ticked < 0)
+		return 0;
+	m = mapping_read(a->kind, a->which, e->id);
+	if (!m)
+		return 0;
+	for (int s = 0; s < ticked && s < m->nsteps; ++s)
+		if (ticked < m->nsteps &&
+		    (m->step[s].group == m->step[ticked].group ||
+		     !m->step[s].group))
+			back = s;
+	mapping_free(m);
+	tick_to(a, e, back);
+	return 1;
 }

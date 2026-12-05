@@ -160,3 +160,130 @@ unsigned int hp_cost(int from, int to, int rhapsody)
 		return 0;
 	return 500u * g_hp[to].fee / (rhapsody ? 5 : 1);
 }
+
+/*
+ * The survival guides (event 8500), as LandSandBoat's
+ * scripts/globals/teleports/survival_guide_map.lua has them: each one's
+ * word of bits (1 to 4), its bit there, and its zone. The index is the
+ * one the server takes back.
+ */
+static const struct {
+	unsigned char word, bit;
+	unsigned short zone;
+} g_sg[] = {
+	[0] = { 1, 24, 231 }, /* northern_san_doria */
+	[1] = { 1, 25, 234 }, /* bastok_mines */
+	[2] = { 1, 26, 240 }, /* port_windurst */
+	[3] = { 1, 27, 243 }, /* rulude_gardens */
+	[4] = { 3, 19, 26 }, /* tavnazian_safehold */
+	[5] = { 3, 20, 50 }, /* aht_urhgan_whitegate */
+	[6] = { 1, 0, 100 }, /* west_ronfaure */
+	[7] = { 2, 2, 141 }, /* fort_ghelsba */
+	[8] = { 1, 19, 167 }, /* bostaunieux_oubliette */
+	[9] = { 2, 9, 190 }, /* king_ranperres_tomb */
+	[10] = { 1, 28, 102 }, /* la_theine_plateau */
+	[11] = { 1, 1, 103 }, /* valkurm_dunes */
+	[12] = { 1, 30, 108 }, /* konschtat_highlands */
+	[13] = { 2, 12, 193 }, /* ordelles_caves */
+	[14] = { 2, 13, 196 }, /* gusgen_mines */
+	[15] = { 2, 23, 2 }, /* carpenters_landing */
+	[16] = { 1, 2, 104 }, /* jugner_forest */
+	[17] = { 1, 29, 105 }, /* batallia_downs */
+	[18] = { 2, 4, 149 }, /* davoi */
+	[19] = { 1, 21, 195 }, /* the_eldieme_necropolis */
+	[20] = { 1, 3, 106 }, /* north_gustaberg */
+	[21] = { 4, 0, 172 }, /* zeruhn_mines */
+	[22] = { 2, 18, 173 }, /* korroloka_tunnel */
+	[23] = { 2, 10, 191 }, /* dangruf_wadi */
+	[24] = { 1, 4, 109 }, /* pashhow_marshlands */
+	[25] = { 1, 31, 110 }, /* rolanberry_fields */
+	[26] = { 2, 3, 147 }, /* beadeaux */
+	[27] = { 1, 22, 197 }, /* crawlers_nest */
+	[28] = { 1, 5, 115 }, /* west_sarutabaruta */
+	[29] = { 1, 20, 169 }, /* toraimarai_canal */
+	[30] = { 2, 11, 192 }, /* inner_horutoto_ruins */
+	[31] = { 2, 24, 4 }, /* bibiki_bay */
+	[32] = { 2, 0, 117 }, /* tahrongi_canyon */
+	[33] = { 1, 6, 118 }, /* buburimu_peninsula */
+	[34] = { 2, 14, 198 }, /* maze_of_shakhrami */
+	[35] = { 2, 22, 213 }, /* labyrinth_of_onzozo */
+	[36] = { 1, 10, 119 }, /* meriphataud_mountains */
+	[37] = { 2, 1, 120 }, /* sauromugue_champaign */
+	[38] = { 2, 5, 151 }, /* castle_oztroja */
+	[39] = { 1, 23, 200 }, /* garlaige_citadel */
+	[40] = { 1, 7, 111 }, /* beaucedine_glacier */
+	[41] = { 2, 7, 166 }, /* ranguemont_pass */
+	[42] = { 1, 8, 112 }, /* xarcabard */
+	[43] = { 2, 6, 161 }, /* castle_zvahl_baileys */
+	[44] = { 1, 9, 126 }, /* qufim_island */
+	[45] = { 3, 28, 127 }, /* behemoths_dominion */
+	[46] = { 2, 8, 184 }, /* lower_delkfutts_tower */
+	[47] = { 1, 11, 121 }, /* the_sanctuary_of_zitah */
+	[48] = { 2, 15, 122 }, /* romaeve */
+	[49] = { 3, 29, 154 }, /* dragons_aery */
+	[50] = { 1, 12, 114 }, /* eastern_altepa_desert */
+	[51] = { 2, 16, 125 }, /* western_altepa_desert */
+	[52] = { 3, 18, 247 }, /* rabao */
+	[53] = { 1, 13, 113 }, /* cape_teriggan */
+	[54] = { 3, 30, 128 }, /* valley_of_sorrows */
+	[55] = { 2, 19, 174 }, /* kuftal_tunnel */
+	[56] = { 2, 21, 212 }, /* gustav_tunnel */
+	[57] = { 1, 14, 123 }, /* yuhtunga_jungle */
+	[58] = { 2, 20, 176 }, /* sea_serpent_grotto */
+	[59] = { 3, 16, 250 }, /* kazham */
+	[60] = { 3, 17, 252 }, /* norg */
+	[61] = { 1, 15, 124 }, /* yhoator_jungle */
+	[62] = { 2, 17, 159 }, /* temple_of_uggalepih */
+	[63] = { 3, 31, 205 }, /* ifrits_cauldron */
+	[64] = { 1, 17, 130 }, /* ruaun_gardens */
+	[65] = { 1, 18, 11 }, /* oldton_movalpolos */
+	[66] = { 1, 16, 24 }, /* lufaise_meadows */
+	[67] = { 2, 25, 25 }, /* misareaux_coast */
+	[68] = { 2, 26, 27 }, /* phomiuna_aqueducts */
+	[69] = { 2, 27, 28 }, /* sacrarium */
+	[70] = { 2, 28, 51 }, /* wajaom_woodlands */
+	[71] = { 2, 29, 65 }, /* mamook */
+	[72] = { 2, 30, 68 }, /* aydeewa_subterrane */
+	[73] = { 3, 27, 62 }, /* halvung */
+	[74] = { 3, 21, 53 }, /* nashmau */
+	[75] = { 3, 26, 54 }, /* arrapago_reef */
+	[76] = { 3, 25, 79 }, /* caedarva_mire */
+	[77] = { 3, 22, 80 }, /* southern_san_doria_s */
+	[78] = { 2, 31, 81 }, /* east_ronfaure_s */
+	[79] = { 3, 0, 82 }, /* jugner_forest_s */
+	[80] = { 3, 2, 84 }, /* batallia_downs_s */
+	[81] = { 3, 15, 175 }, /* the_eldieme_necropolis_s */
+	[82] = { 3, 23, 87 }, /* bastok_markets_s */
+	[83] = { 3, 3, 88 }, /* north_gustaberg_s */
+	[84] = { 3, 4, 89 }, /* grauberg_s */
+	[85] = { 3, 1, 83 }, /* vunkerl_inlet_s */
+	[86] = { 3, 5, 90 }, /* pashhow_marshlands_s */
+	[87] = { 3, 6, 91 }, /* rolanberry_fields_s */
+	[88] = { 3, 14, 171 }, /* crawlers_nest_s */
+	[89] = { 3, 24, 94 }, /* windurst_waters_s */
+	[90] = { 3, 7, 95 }, /* west_sarutabaruta_s */
+	[91] = { 3, 8, 96 }, /* fort_karugo_narugo_s */
+	[92] = { 3, 9, 97 }, /* meriphataud_mountains_s */
+	[93] = { 3, 10, 98 }, /* sauromugue_champaign_s */
+	[94] = { 3, 13, 164 }, /* garlaige_citadel_s */
+	[95] = { 3, 11, 136 }, /* beaucedine_glacier_s */
+	[96] = { 3, 12, 138 }, /* castle_zvahl_baileys_s */
+	[97] = { 4, 1, 257 }, /* eastern_adoulin */
+};
+
+int sg_count(void)
+{
+	return (int)ARRAY_SIZE(g_sg);
+}
+
+int sg_zone(int i)
+{
+	return i >= 0 && i < sg_count() && g_sg[i].word ? g_sg[i].zone : -1;
+}
+
+int sg_known(int i, const int32_t words[4])
+{
+	if (sg_zone(i) < 0)
+		return 0;
+	return (uint32_t)words[g_sg[i].word - 1] >> g_sg[i].bit & 1;
+}
