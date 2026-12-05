@@ -873,8 +873,8 @@ what we face: our character turns to its target while it fights.
 
 Signed in, the buttons are the game's controller functions, by their
 names as on the Switch: A confirms, B cancels, the D-pad goes from
-target to target, L is Autorun, R the Soft Keyboard (a line said),
-SELECT Hide Menus, Y the Map, START Logout. A targets the nearest
+target to target, L is Autorun, a touch of the log the Soft Keyboard
+(a line said), SELECT Hide Menus, Y the Map, START Logout. A targets the nearest
 monster or NPC, opens the command menu, then takes its item: Attack,
 Disengage, Talk, or Return to home point when we are dead (`0x01A`
 action 11).

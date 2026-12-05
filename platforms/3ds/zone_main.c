@@ -3359,14 +3359,19 @@ static int eyes(C3D_Mtx *left, C3D_Mtx *right)
 
 	for (int i = 0; i < 3; ++i)
 		d += (g_me[i] - g_pos[i]) * (g_me[i] - g_pos[i]);
+	/* each change logged, so the log's frame rates read with or without */
 	if (slider <= 0.0f || !g_right) {
-		if (on)
+		if (on) {
 			gfxSet3D(false);
+			log_line("3d off\n");
+		}
 		on = 0;
 		return 0;
 	}
-	if (!on)
+	if (!on) {
 		gfxSet3D(true);
+		log_line("3d on, slider %.2f\n", slider);
+	}
 	on = 1;
 	focus = fmaxf(FOCUS_LEAST, sqrtf(d));
 	Mtx_PerspStereoTilt(left, C3D_AngleFromDegrees(55.0f),
@@ -4504,8 +4509,17 @@ static int g_gmap_zoom = -1; /* -1 till the config says */
 static int g_gmap_follow = 1;
 static float g_gmap_mid[2];
 static int g_gmap_zone = -1; /* a zone's map picked, or -1: ours */
-static int g_gmap_list, g_gmap_list_top;
-static u16 g_gmap_rows[256]; /* the maps listed, by place in g_gmaps */
+/*
+ * The Maps list: first its groups (this area, then each region), then a
+ * group's maps under a row back to the groups. g_gmap_at is the D-pad's
+ * row.
+ */
+#define GMAP_HERE (-1)
+#define GMAP_OTHER 255
+#define GMAP_BACK (-1)
+static int g_gmap_list, g_gmap_list_top, g_gmap_at;
+static int g_gmap_group = -2; /* the group open, or -2 for the groups */
+static int g_gmap_rows[256]; /* a group, or a map's place in g_gmaps */
 static int g_gmap_nrows;
 
 /*
@@ -4766,20 +4780,90 @@ static int have_key_item(u16 id)
 	return t < XI_KEY_TABLES && g_zone.key_items[t][k >> 3] >> (k & 7) & 1;
 }
 
-/* the maps we may look at: the zone's, then those of key items we hold */
+/*
+ * A map's group, or -2 when we may not look at it: the zone's maps are
+ * ours to look at, and others' when we hold their key item
+ */
+static int gmap_group(const struct game_map *m)
+{
+	int r;
+
+	if (m->zone == g_pack_zone)
+		return GMAP_HERE;
+	if (!m->item || !have_key_item(m->item))
+		return -2;
+	r = zone_region(m->zone);
+	return r < 0 ? GMAP_OTHER : r;
+}
+
+static const char *gmap_group_name(int group)
+{
+	return group == GMAP_HERE  ? "This area" :
+	       group == GMAP_OTHER ? "Other" :
+				     sg_region_name(group);
+}
+
+/* the groups that have maps, or the open group's maps */
 static void gmap_list_make(void)
 {
 	g_gmap_nrows = 0;
-	for (int pass = 0; pass < 2; ++pass)
-		for (u32 i = 0; i < g_ngmaps && g_gmap_nrows < 256; ++i) {
-			const struct game_map *m = &g_gmaps[i];
-			int ours = m->zone == g_pack_zone;
+	g_gmap_list_top = g_gmap_at = 0;
+	if (g_gmap_group != -2) {
+		g_gmap_rows[g_gmap_nrows++] = GMAP_BACK;
+		for (u32 i = 0; i < g_ngmaps && g_gmap_nrows < 256; ++i)
+			if (gmap_group(&g_gmaps[i]) == g_gmap_group)
+				g_gmap_rows[g_gmap_nrows++] = (int)i;
+		return;
+	}
+	for (int g = GMAP_HERE; g <= GMAP_OTHER && g_gmap_nrows < 256; ++g)
+		for (u32 i = 0; i < g_ngmaps; ++i)
+			if (gmap_group(&g_gmaps[i]) == g) {
+				g_gmap_rows[g_gmap_nrows++] = g;
+				break;
+			}
+}
 
-			if (pass ? !ours && m->item && have_key_item(m->item) :
-				   ours)
-				g_gmap_rows[g_gmap_nrows++] = (u16)i;
-		}
-	g_gmap_list_top = 0;
+/* the rows' count of maps in group g */
+static int gmap_group_size(int g)
+{
+	int n = 0;
+
+	for (u32 i = 0; i < g_ngmaps; ++i)
+		n += gmap_group(&g_gmaps[i]) == g;
+	return n;
+}
+
+/* the list's row at: a group opened, back to the groups, or a map shown */
+static void gmap_list_pick(int at)
+{
+	const struct game_map *g;
+
+	if (at < 0 || at >= g_gmap_nrows)
+		return;
+	if (g_gmap_group == -2) {
+		g_gmap_group = g_gmap_rows[at];
+		gmap_list_make();
+		return;
+	}
+	if (g_gmap_rows[at] == GMAP_BACK) {
+		g_gmap_group = -2;
+		gmap_list_make();
+		return;
+	}
+	g = &g_gmaps[g_gmap_rows[at]];
+	g_gmap_zone = g->zone;
+	g_gmap_pick = g->number;
+	g_gmap_follow = 1;
+	g_gmap_list = 0;
+}
+
+/* the D-pad's row kept within the rows shown */
+static void gmap_list_scroll(void)
+{
+	if (g_gmap_at < g_gmap_list_top)
+		g_gmap_list_top = g_gmap_at;
+	if (g_gmap_at >= g_gmap_list_top + GMAP_LIST_ROWS)
+		g_gmap_list_top = g_gmap_at - GMAP_LIST_ROWS + 1;
 }
 
 static float gmap_k(void)
@@ -4896,17 +4980,32 @@ static int render_game_map(void)
 		ui_fill(4, 24, GMAP_BUTTON_X - 4,
 			28 + GMAP_LIST_ROWS * GMAP_ROW_H, 0x101828E0u);
 		for (int r = 0; r < GMAP_LIST_ROWS; ++r) {
-			int at = g_gmap_list_top + r;
-			const struct game_map *g;
+			int at = g_gmap_list_top + r, k;
+			const struct game_map *g = NULL;
+			float y = 28 + r * GMAP_ROW_H;
 			char row[40];
 
 			if (at >= g_gmap_nrows)
 				break;
-			g = &g_gmaps[g_gmap_rows[at]];
-			snprintf(row, sizeof(row), "%.24s %u",
-				 map_zone_name(g->zone), g->number + 1u);
-			ui_print(10, 28 + r * GMAP_ROW_H, row,
-				 g == m ? 0xFFE080FFu : UI_WHITE);
+			k = g_gmap_rows[at];
+			if (at == g_gmap_at)
+				ui_fill(6, y - 2, GMAP_BUTTON_X - 6,
+					y + GMAP_ROW_H - 4, 0x806020D0u);
+			if (g_gmap_group == -2) {
+				snprintf(row, sizeof(row), "%.24s (%d)",
+					 gmap_group_name(k),
+					 gmap_group_size(k));
+			} else if (k == GMAP_BACK) {
+				snprintf(row, sizeof(row), "< %.24s",
+					 gmap_group_name(g_gmap_group));
+			} else {
+				g = &g_gmaps[k];
+				snprintf(row, sizeof(row), "%.24s %u",
+					 map_zone_name(g->zone),
+					 g->number + 1u);
+			}
+			ui_print(10, y, row,
+				 g && g == m ? 0xFFE080FFu : UI_WHITE);
 		}
 		if (!g_gmap_nrows)
 			ui_print(10, 28, "No maps.", UI_WHITE);
@@ -4968,6 +5067,7 @@ static void gmap_tap(int px, int py)
 					    g_gmap_shown->number);
 			} else if (b == GB_MAPS) {
 				g_gmap_list = !g_gmap_list;
+				g_gmap_group = -2;
 				if (g_gmap_list)
 					gmap_list_make();
 			}
@@ -4992,18 +5092,53 @@ static void gmap_tap(int px, int py)
 		marks_save();
 		return;
 	}
-	if (g_gmap_list && py >= 28) {
-		int at = g_gmap_list_top + (py - 28) / GMAP_ROW_H;
+	if (g_gmap_list && py >= 28)
+		gmap_list_pick(g_gmap_list_top + (py - 28) / GMAP_ROW_H);
+}
 
-		if (at < g_gmap_nrows) {
-			const struct game_map *g = &g_gmaps[g_gmap_rows[at]];
+#define GMAP_PAN 4.0f /* pixels a frame the D-pad moves the map */
 
-			g_gmap_zone = g->zone;
-			g_gmap_pick = g->number;
-			g_gmap_follow = 1;
+/*
+ * The D-pad on the Map tab: with the list open, up and down choose a
+ * row, A picks it and B goes back; else it moves the map. 1 when it took
+ * the keys.
+ */
+static int gmap_pad(u32 down, u32 held)
+{
+	float k;
+
+	if (g_gmap_list) {
+		if (down & (KEY_DUP | KEY_DDOWN) && g_gmap_nrows) {
+			g_gmap_at += down & KEY_DDOWN ? 1 : -1;
+			g_gmap_at = (g_gmap_at + g_gmap_nrows) % g_gmap_nrows;
+			gmap_list_scroll();
+		}
+		if (down & KEY_A)
+			gmap_list_pick(g_gmap_at);
+		if (down & KEY_B && g_gmap_group != -2) {
+			g_gmap_group = -2;
+			gmap_list_make();
+		} else if (down & KEY_B) {
 			g_gmap_list = 0;
 		}
+		return !!(down & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT |
+				  KEY_A | KEY_B));
 	}
+	if (!(held & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)))
+		return 0;
+	k = gmap_k();
+	g_gmap_follow = 0;
+	g_gmap_mid[0] += (held & KEY_DRIGHT ? GMAP_PAN :
+			  held & KEY_DLEFT  ? -GMAP_PAN :
+					      0.0f) /
+			 k;
+	g_gmap_mid[1] += (held & KEY_DDOWN ? GMAP_PAN :
+			  held & KEY_DUP   ? -GMAP_PAN :
+					     0.0f) /
+			 k;
+	g_gmap_mid[0] = fminf(fmaxf(g_gmap_mid[0], 0.0f), GMAP_SIZE);
+	g_gmap_mid[1] = fminf(fmaxf(g_gmap_mid[1], 0.0f), GMAP_SIZE);
+	return 1;
 }
 
 /*
@@ -5165,10 +5300,14 @@ static void map_on(int on)
 	if (on)
 		ui_show(0);
 	g_map = on;
+	/*
+	 * Unlinking the bottom screen unlinks whatever is on it. A page
+	 * opened over the map has put the UI's target there, and it stays.
+	 */
 	if (g_map)
 		C3D_RenderTargetSetOutput(g_map_target, GFX_BOTTOM, GFX_LEFT,
 					  MAP_TRANSFER_FLAGS);
-	else
+	else if (g_map_target->linked)
 		C3D_RenderTargetSetOutput(NULL, GFX_BOTTOM, GFX_LEFT, 0);
 }
 
@@ -8499,7 +8638,7 @@ static void show_health(void)
 			       "a monster",
 		       g_zone.entity[g_target].hpp, distance_to(g_target));
 	else
-		printf("\x1b[2;0HA: target, L: autorun, R: say\x1b[K\n");
+		printf("\x1b[2;0HA: target, L: autorun\x1b[K\n");
 
 	for (int i = 0; g_foe && i < XI_ENTITIES; ++i)
 		if (g_zone.entity[i].seen && g_zone.entity[i].id == g_foe)
@@ -16269,7 +16408,7 @@ static void health_lines(char *first, char *second, size_t size)
 				 "a monster",
 			 g_zone.entity[g_target].hpp, distance_to(g_target));
 	else
-		snprintf(first, size, "A: target  L: autorun  R: say");
+		snprintf(first, size, "A: target  L: autorun");
 	snprintf(second, size, "HP %ld  MP %lu  TP %lu", our_hp(),
 		 (unsigned long)g_zone.mp, (unsigned long)g_zone.tp);
 }
@@ -16419,14 +16558,21 @@ static void typed_line(float x, float y, float w)
 }
 
 /*
- * L3 at the log's top left and R3 at its top right (stick_buttons), and
- * between them, while something is pinned, Pin (the pins on the top
- * screen shown or hidden) and Guide (the first pin's walkthrough)
+ * A row over Main's log (stick_buttons): L3 at its left, R3 at its
+ * right but while the flick keys cover it, and between them, while
+ * something is pinned, Pin (the pins on the top screen shown or hidden)
+ * and Guide (the first pin's walkthrough)
  */
 #define STICK_W 52
 #define STICK_H 16
 #define PIN_BUTTON_X (UI_W / 2 - STICK_W - 3)
 #define GUIDE_BUTTON_X (UI_W / 2 + 3)
+
+/* R3's button, but where the flick keys cover it */
+static int r3_shown(void)
+{
+	return !kb_is_open() || kb_is_full();
+}
 
 static int stick_at(int px, int py)
 {
@@ -16437,7 +16583,9 @@ static int stick_at(int px, int py)
 	if (g_chr_npins && px >= GUIDE_BUTTON_X &&
 	    px < GUIDE_BUTTON_X + STICK_W)
 		return 6;
-	return px < 6 + STICK_W ? 3 : px >= UI_W - 6 - STICK_W ? 4 : 0;
+	if (px >= UI_W - 6 - STICK_W)
+		return r3_shown() ? 4 : 0;
+	return px < 6 + STICK_W ? 3 : 0;
 }
 
 static void stick_button(float x, const char *label, int lit)
@@ -16451,7 +16599,8 @@ static void stick_button(float x, const char *label, int lit)
 static void stick_buttons(void)
 {
 	stick_button(6, g_target >= 0 ? "L3 Lock" : "L3 Heal", g_lock);
-	stick_button(UI_W - 6 - STICK_W, "R3 View", g_first);
+	if (r3_shown())
+		stick_button(UI_W - 6 - STICK_W, "R3 View", g_first);
 	if (g_chr_npins) {
 		stick_button(PIN_BUTTON_X, "Pin", !g_chr_pins_off);
 		stick_button(GUIDE_BUTTON_X, "Guide", 0);
@@ -16559,7 +16708,7 @@ static void show_tab_page(void)
 	char first[64], second[64];
 	struct card cards[CARDS];
 	int ncards, rows, which;
-	float top;
+	float top, log_y;
 
 	g_tab_dirty = 0;
 	ui_screen(UI_BOTTOM);
@@ -16580,20 +16729,22 @@ static void show_tab_page(void)
 		top = 26;
 	}
 	ui_frame(4, top, UI_W - 8, TABS_Y - 2 - top, 1.0f, 0);
-	rows = (int)((TABS_Y - 12 - top) / LOG_ROW_H);
+	/* Main's log starts under its row of L3, Pin, Guide and R3 */
+	log_y = top + 5 + (g_tab == TAB_MAIN ? STICK_H + 2 : 0);
+	rows = (int)((TABS_Y - 7 - log_y) / LOG_ROW_H);
 	which = g_tab == TAB_MAIN ? 0 : 1 + g_tab - TAB_CHAT;
 	if (kb_is_open() && kb_is_full()) {
 		/* QWERTY across the log, what is typed over it */
-		typed_line(12, top + 5, UI_W - 24);
-		kb_draw(8, top + 5 + LOG_ROW_H + 2, UI_W - 16,
-			TABS_Y - 8 - (top + 5 + LOG_ROW_H + 2));
+		typed_line(12, log_y, UI_W - 24);
+		kb_draw(8, log_y + LOG_ROW_H + 2, UI_W - 16,
+			TABS_Y - 8 - (log_y + LOG_ROW_H + 2));
 	} else if (kb_is_open()) {
 		/* flick keys at the log's right, for the right thumb */
-		draw_log(which, 12, top + 5, KB_X - 16, rows - 1);
-		typed_line(12, top + 5 + (rows - 1) * LOG_ROW_H, KB_X - 16);
+		draw_log(which, 12, log_y, KB_X - 16, rows - 1);
+		typed_line(12, log_y + (rows - 1) * LOG_ROW_H, KB_X - 16);
 		kb_draw(KB_X, top + 4, UI_W - 8 - KB_X, TABS_Y - 6 - top - 4);
 	} else {
-		draw_log(which, 12, top + 5, UI_W - 24, rows);
+		draw_log(which, 12, log_y, UI_W - 24, rows);
 	}
 	if (g_tab == TAB_MAIN)
 		stick_buttons();
@@ -16853,6 +17004,14 @@ static void pad(u32 down)
 		down &= ~(u32)(KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT |
 			       KEY_A | KEY_B | KEY_X | KEY_Y);
 	}
+	/* the game's map shown: the D-pad (and A and B in its list) is its */
+	if (!paged && g_tab == TAB_MAP && g_map && g_gmap && g_hb_layer < 0) {
+		int list = g_gmap_list;
+
+		if (gmap_pad(down, hidKeysHeld()))
+			down &= ~(u32)(KEY_DUP | KEY_DDOWN | KEY_DLEFT |
+				       KEY_DRIGHT | (list ? KEY_A | KEY_B : 0));
+	}
 	/* the menus' sounds, as the game's */
 	if (paged && down & (KEY_DUP | KEY_DDOWN))
 		effect(EFFECT_MOVE);
@@ -16958,8 +17117,6 @@ static void pad(u32 down)
 			g_autorun = !g_autorun;
 		g_zoomed = 0;
 	}
-	if (down & KEY_R)
-		say_line();
 	/* SELECT: Main, Map and Chat in turn */
 	if (down & KEY_SELECT)
 		set_tab(g_tab == TAB_MAIN ? TAB_MAP :
@@ -17004,7 +17161,7 @@ static void ui_touch(int px, int py)
 			stick_press(stick_at(px, py));
 		else if (chat_mode_at(px, py))
 			chat_mode_next();
-		/* the log touched: the keyboard, as R opens it */
+		/* the log touched: the keyboard, to say a line */
 		else if (!party_touch(px, py) && py >= CARDS_H &&
 			 tab_page(g_tab) && !kb_is_open())
 			say_line();

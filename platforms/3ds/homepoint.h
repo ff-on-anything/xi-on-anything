@@ -28,6 +28,8 @@ int sg_known(int i, const int32_t words[4]);
 /* guide i's region (LandSandBoat's xi.region), or -1, and its name */
 int sg_region(int i);
 const char *sg_region_name(int region);
+/* the region zone is in (as sg_region numbers them), or -1 */
+int zone_region(int zone);
 /*
  * The guides marked as favourites, kept in the file at path: loaded once
  * for each path, saved at each change
