@@ -19,7 +19,7 @@ static const char *const kind_word[HB_KINDS] = {
 
 static void copy(char *to, size_t size, const char *s)
 {
-	snprintf(to, size, "%s", s);
+	snprintf(to, size, "%.*s", (int)size - 1, s);
 }
 
 static void preset_empty(struct hb_preset *p, const char *name)
@@ -60,6 +60,8 @@ static void read_line(struct hotbar *h, char *line, int *line_at)
 		memset(&h->macro[h->nmacros], 0, sizeof(*m));
 		copy(h->macro[h->nmacros++].name, HB_NAME, v);
 		*line_at = 0;
+	} else if (!strcmp(line, "icon") && m) {
+		m->icon = (uint8_t)atoi(v);
 	} else if (!strcmp(line, "line") && m && *line_at < HB_LINES) {
 		copy(m->line[(*line_at)++], HB_LINE, v);
 	}
@@ -104,6 +106,8 @@ int hb_save(const struct hotbar *h, const char *path)
 	}
 	for (int k = 0; k < h->nmacros; ++k) {
 		fprintf(f, "macro=%s\n", h->macro[k].name);
+		if (h->macro[k].icon)
+			fprintf(f, "icon=%u\n", h->macro[k].icon);
 		/* empty lines too: each line is read back to its own place */
 		for (int i = 0; i < HB_LINES; ++i)
 			fprintf(f, "line=%s\n", h->macro[k].line[i]);
@@ -171,6 +175,64 @@ void hb_macro_delete(struct hotbar *h, int k)
 				else
 					--t->id;
 			}
+}
+
+int hb_lib_load(const char *path, struct hb_lib *out, int most)
+{
+	FILE *f = fopen(path, "r");
+	char line[320], *v;
+	int n = 0, at = 0;
+
+	while (f && fgets(line, sizeof(line), f)) {
+		struct hb_lib *l = n ? &out[n - 1] : NULL;
+
+		line[strcspn(line, "\r\n")] = 0;
+		v = strchr(line, '=');
+		if (!v)
+			continue;
+		*v++ = 0;
+		if (!strcmp(line, "job") && n < most) {
+			memset(&out[n], 0, sizeof(out[0]));
+			out[n++].job = (uint8_t)atoi(v);
+			at = 0;
+		} else if (l && !strcmp(line, "title")) {
+			copy(l->title, sizeof(l->title), v);
+		} else if (l && !strcmp(line, "desc")) {
+			copy(l->desc, sizeof(l->desc), v);
+		} else if (l && !strcmp(line, "line") && at < HB_LINES) {
+			copy(l->line[at++], HB_LINE, v);
+		}
+	}
+	if (f)
+		fclose(f);
+	return n;
+}
+
+int hb_macro_has_lib(const struct hotbar *h, const struct hb_lib *l)
+{
+	char name[HB_NAME];
+
+	copy(name, sizeof(name), l->title);
+	for (int k = 0; k < h->nmacros; ++k)
+		if (!strcmp(h->macro[k].name, name) &&
+		    !strcmp(h->macro[k].line[0], l->line[0]))
+			return k;
+	return -1;
+}
+
+int hb_macro_from_lib(struct hotbar *h, const struct hb_lib *l)
+{
+	int k = hb_macro_has_lib(h, l);
+
+	if (k >= 0)
+		return k;
+	k = hb_macro_new(h, l->title);
+	if (k < 0)
+		return -1;
+	h->macro[k].icon = (uint8_t)(l->job + 1);
+	for (int i = 0; i < HB_LINES; ++i)
+		copy(h->macro[k].line[i], HB_LINE, l->line[i]);
+	return k;
 }
 
 static const uint32_t slot_key[HB_SLOTS] = {
@@ -315,7 +377,11 @@ static const struct {
 	{ "tell", HB_SAY, 3 },	      { "p", HB_SAY, 4 },
 	{ "party", HB_SAY, 4 },	      { "l", HB_SAY, 5 },
 	{ "linkshell", HB_SAY, 5 },   { "l2", HB_SAY, 27 },
-	{ "linkshell2", HB_SAY, 27 },
+	{ "linkshell2", HB_SAY, 27 }, { "equip", HB_EQUIP, 0 },
+	{ "recast", HB_RECAST, 0 },   { "check", HB_CHECK, 0 },
+	{ "c", HB_CHECK, 0 },	      { "follow", HB_FOLLOW, 0 },
+	{ "assist", HB_ASSIST, 0 },   { "as", HB_ASSIST, 0 },
+	{ "macro", HB_BOOK, 0 },
 };
 
 /*
@@ -373,8 +439,27 @@ void hb_parse(const char *line, struct hb_cmd *c)
 		return;
 	case HB_ATTACK:
 	case HB_TARGET:
+	case HB_CHECK:
+	case HB_FOLLOW:
+	case HB_ASSIST:
 		take_target(rest, c->target, sizeof(c->target));
 		c->what[0] = 0;
+		return;
+	case HB_EQUIP:
+	case HB_BOOK:
+		/* the first word: a slot, or "book" or "set" */
+		for (n = 0; *rest && !isspace((unsigned char)*rest); ++rest)
+			if (n + 1 < sizeof(c->slot))
+				c->slot[n++] =
+					(char)tolower((unsigned char)*rest);
+		c->slot[n] = 0;
+		if (c->verb == HB_BOOK) {
+			c->number = atoi(rest);
+			if (strcmp(c->slot, "book") && strcmp(c->slot, "set"))
+				c->verb = HB_BAD;
+			return;
+		}
+		take_name(rest, c->what, sizeof(c->what));
 		return;
 	default:
 		take_target(rest, c->target, sizeof(c->target));

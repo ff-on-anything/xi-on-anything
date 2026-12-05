@@ -18,7 +18,7 @@
 #define HB_MACROS 40
 #define HB_LINES 6
 #define HB_LINE 64
-#define HB_NAME 16
+#define HB_NAME 32
 
 enum hb_kind {
 	HB_EMPTY,
@@ -44,6 +44,16 @@ struct hb_preset {
 
 struct hb_macro {
 	char name[HB_NAME];
+	uint8_t icon; /* from the library: its job's icon, plus 1; 0 none */
+	char line[HB_LINES][HB_LINE];
+};
+
+/* A macro of the library (tools/macros3ds.py's macrolib.txt) */
+#define HB_LIB_MOST 128
+struct hb_lib {
+	uint8_t job; /* the game's job number; 0 for any job */
+	char title[40];
+	char desc[240];
 	char line[HB_LINES][HB_LINE];
 };
 
@@ -68,6 +78,15 @@ void hb_preset_delete(struct hotbar *h, int k);
 int hb_macro_new(struct hotbar *h, const char *name);
 /* The macro at k removed, and every slot that held it emptied or moved. */
 void hb_macro_delete(struct hotbar *h, int k);
+
+/* Reads up to most of the library's macros from path: how many. */
+int hb_lib_load(const char *path, struct hb_lib *out, int most);
+/*
+ * A library macro among ours: the one already copied (same name and
+ * first line), or a new copy. -1 when there is no room.
+ */
+int hb_macro_from_lib(struct hotbar *h, const struct hb_lib *l);
+int hb_macro_has_lib(const struct hotbar *h, const struct hb_lib *l);
 
 /*
  * The layer held (0 to HB_LAYERS - 1), or -1, from the buttons held and
@@ -95,6 +114,12 @@ enum hb_verb {
 	HB_WAIT, /* /wait seconds */
 	HB_ECHO, /* /echo text: to our log alone */
 	HB_SAY, /* chat: kind as xi_zone_say's, 3 a tell to tell_to */
+	HB_EQUIP, /* /equip slot "Item" */
+	HB_RECAST, /* /recast "Name": its time left, to our log */
+	HB_CHECK, /* /check <t> */
+	HB_FOLLOW, /* /follow <t> */
+	HB_ASSIST, /* /assist <p1>: what they fight */
+	HB_BOOK, /* /macro book N or /macro set N: preset N */
 	HB_BAD
 };
 
@@ -103,7 +128,9 @@ struct hb_cmd {
 	int chat;
 	char what[HB_LINE]; /* the action's name, the chat's text */
 	char target[16]; /* "t", "me", "bt", "p1"...; "" for none */
-	char tell_to[HB_NAME];
+	char tell_to[16]; /* a player name: 15 letters at most */
+	char slot[12]; /* /equip's slot word, lowercased */
+	int number; /* /macro's book or set */
 	uint32_t ms; /* to wait: /wait's, or a line's trailing <wait N> */
 };
 
