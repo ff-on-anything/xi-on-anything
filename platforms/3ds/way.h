@@ -1,8 +1,10 @@
 /*
  * The Wayfinder (way.c): where a quest or mission step leads, and the
- * way there from where we stand, on foot through zone lines or by the
- * home point crystals and survival guides we have been to and can pay
- * for. tools/wayfinder3ds.py writes its data, way.bin.
+ * way there from where we stand, on foot through zone lines, by the home
+ * point crystals, survival guides and Adoulin's waypoints we have been
+ * to, and by the airships and ferries our key items let us on, as far as
+ * our gil and kinetic units go.
+ * tools/wayfinder3ds.py writes its data, way.bin.
  */
 #pragma once
 
@@ -13,7 +15,7 @@ enum { WAY_OFF, WAY_FASTEST, WAY_CHEAPEST, WAY_MODES };
 /* what a step leads to: an NPC, a map square, or only a zone */
 enum { WAY_NPC = 1, WAY_SQUARE, WAY_ZONE };
 /* how a leg goes */
-enum { WAY_WALK, WAY_LINE, WAY_HOME_POINT, WAY_GUIDE };
+enum { WAY_WALK, WAY_LINE, WAY_HOME_POINT, WAY_GUIDE, WAY_RIDE, WAY_WAYPOINT };
 
 struct way_target {
 	u16 zone;
@@ -27,7 +29,10 @@ struct way_leg {
 	/* where it starts and ends, each in its zone */
 	u16 zone, to_zone;
 	float x, z, to_x, to_z;
-	/* the home point or guide it goes to (homepoint.h's), else -1 */
+	/*
+	 * the home point or guide it goes to (homepoint.h's); a ride's key
+	 * item, 0xFFFF for none (a ferry); else -1
+	 */
 	int to;
 	u32 gil;
 };
@@ -48,6 +53,17 @@ int way_load_setting(const char *name, int value);
 void way_known_load(u32 character);
 void way_known_home_points(const s32 words[4]);
 void way_known_guides(const s32 words[4]);
+/* a zone's waypoints' events: 5000 for its first (waypoint.lua) */
+#define WAYPOINT_EVENT 5000
+#define WAYPOINTS 9
+/*
+ * The waypoints (five words of bits: the waypoint event's numbers 1 and
+ * 3 to 6) and the kinetic units we have (its number 0's high half)
+ */
+void way_known_waypoints(const s32 words[5], u32 kinetic);
+
+/* Says which key items we hold, for the airships' passes */
+void way_key_items(int (*has_key_item)(u16 id));
 
 /* the place step text of entry (kind, area, id) leads to: 1 if known */
 int way_target(int kind, int area, int entry, const char *text,

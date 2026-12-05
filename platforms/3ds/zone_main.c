@@ -7659,6 +7659,15 @@ static void events(void)
 		show_hp();
 		return;
 	}
+	/* a waypoint's menu: which are unlocked, and our kinetic units */
+	if (ev->id >= WAYPOINT_EVENT && ev->id < WAYPOINT_EVENT + WAYPOINTS &&
+	    !strncmp(npc_name(ev->npc), "Waypoint", 8)) {
+		s32 words[5] = { ev->num[1], ev->num[3], ev->num[4], ev->num[5],
+				 ev->num[6] };
+
+		way_known_load(g_login.character);
+		way_known_waypoints(words, (u32)ev->num[0] >> 16);
+	}
 	if (ev->id == SG_EVENT) {
 		way_known_load(g_login.character);
 		way_known_guides(ev->num + 3);
@@ -12727,6 +12736,13 @@ static void way_line(char *out, size_t size)
 			 hp_name(next->to));
 	else if (next && next->how == WAY_GUIDE)
 		snprintf(where, sizeof(where), "guide, to %s",
+			 map_zone_name(next->to_zone));
+	else if (next && next->how == WAY_WAYPOINT)
+		snprintf(where, sizeof(where), "waypoint, to %s",
+			 map_zone_name(next->to_zone));
+	else if (next && next->how == WAY_RIDE)
+		snprintf(where, sizeof(where), "%s to %s",
+			 next->to == 0xFFFF ? "ferry" : "airship",
 			 map_zone_name(next->to_zone));
 	else if (g_way_to.found == WAY_ZONE)
 		snprintf(where, sizeof(where), "%s",
@@ -19001,6 +19017,7 @@ int main(void)
 	anim_load();
 	geared = gear_open("sdmc:/3ds/xinet");
 	gear_room_hook(rfx_make_room);
+	way_key_items(have_key_item);
 	log_line("gear %s, %lu models, %lu KB linear free\n",
 		 geared ? "open" : "not open", gear_models(),
 		 (unsigned long)(linearSpaceFree() / 1024));

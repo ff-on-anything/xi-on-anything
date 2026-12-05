@@ -1,11 +1,13 @@
 /*
- * The Wayfinder's routes. Each zone line, home point and guide is a
- * place in a graph, with us and the target. Within a zone we walk from
+ * The Wayfinder's routes. Each zone line, home point, guide and dock is
+ * a place in a graph, with us and the target. Within a zone we walk from
  * any place to any other; a zone line takes us to where it leads; a
- * home point or guide we know takes us to any other we know, if we can
- * pay. The cheapest way by Dijkstra is the route, its cost in seconds:
- * walking is a straight line made longer by WALK_DETOUR, and the
- * cheapest mode weighs gil far above time.
+ * home point, guide or waypoint we know takes us to any other of its
+ * kind we know, and an airship or ferry to its other dock, if we can pay
+ * (gil, or a waypoint's kinetic units) and hold its key item. The
+ * cheapest way by Dijkstra is the route, its cost in seconds: walking is
+ * a straight line made longer by WALK_DETOUR, and the cheapest mode
+ * weighs gil far above time.
  */
 #include "way.h"
 #include "homepoint.h"
@@ -14,9 +16,17 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * way.bin's head: its version's digit last in its magic. Version 1 had
+ * no transports, version 2 no waypoints, each head a word shorter.
+ */
+#define HEAD_BYTES(version) (24 + 4 * (version))
 #define LINE_BYTES 20
 #define SPOT_BYTES 12
+#define RIDE_BYTES 28
+#define STOP_BYTES 16
 #define STEP_BYTES 24
+#define NO_KEY_ITEM 0xFFFF
 /* units a second we run, and how much longer than straight a way is */
 #define RUN_SPEED 5.0f
 #define WALK_DETOUR 1.4f
@@ -28,24 +38,48 @@
 #define GIL_CHEAPEST 10.0f
 #define GUIDE_GIL 1000u
 #define WORDS 4
+#define WAYPOINT_WORDS 5
+/* the kinetic units a waypoint costs, as waypoint.lua charges them */
+#define KU_CITY_HERE 1
+#define KU_CITY 15
+#define KU_FIELD_HERE 2
+#define KU_FIELD 50
+/* waypoint groups: the two Adoulins, then the fields */
+#define WP_CITY_LAST 2
+#define WP_FIELD_FIRST 3
+#define WP_FIELD_LAST 9
 /* the most places a route goes through */
 #define PATH_MOST 64
 
-enum { NODE_START, NODE_TARGET, NODE_FROM, NODE_TO, NODE_HP, NODE_SG };
+enum {
+	NODE_START,
+	NODE_TARGET,
+	NODE_FROM,
+	NODE_TO,
+	NODE_HP,
+	NODE_SG,
+	NODE_BOARD,
+	NODE_LAND,
+	NODE_WAYPOINT
+};
 
 struct node {
 	u8 kind;
 	u16 zone;
-	int ref; /* the line, home point or guide */
+	int ref; /* the line, home point, guide, transport or waypoint */
 	float x, z;
 };
 
 static u8 *g_file;
 static size_t g_size;
-static u32 g_nlines, g_nhps, g_nsgs, g_nsteps, g_at_strings;
+static u32 g_nlines, g_nhps, g_nsgs, g_nrides, g_nstops, g_nsteps;
+static u32 g_at_strings, g_head;
+static int (*g_has_key_item)(u16 id);
 static int g_mode = WAY_FASTEST;
 static u32 g_character;
 static s32 g_hp_known[WORDS], g_sg_known[WORDS];
+static s32 g_wp_known[WAYPOINT_WORDS];
+static u32 g_kinetic;
 
 static struct node *g_node;
 static int g_nnodes;
@@ -74,7 +108,7 @@ static float rdf(const u8 *p)
 
 static const u8 *lines(void)
 {
-	return g_file + 28;
+	return g_file + g_head;
 }
 
 static const u8 *spots(void)
@@ -82,9 +116,19 @@ static const u8 *spots(void)
 	return lines() + (size_t)g_nlines * LINE_BYTES;
 }
 
-static const u8 *steps(void)
+static const u8 *rides(void)
 {
 	return spots() + (size_t)(g_nhps + g_nsgs) * SPOT_BYTES;
+}
+
+static const u8 *stops(void)
+{
+	return rides() + (size_t)g_nrides * RIDE_BYTES;
+}
+
+static const u8 *steps(void)
+{
+	return stops() + (size_t)g_nstops * STOP_BYTES;
 }
 
 int way_load(const char *path)
@@ -105,9 +149,10 @@ int way_load(const char *path)
 	fseek(f, 0, SEEK_END);
 	size = ftell(f);
 	fseek(f, 0, SEEK_SET);
-	g_file = size > 28 ? malloc(size) : NULL;
+	g_file = size > HEAD_BYTES(3) ? malloc(size) : NULL;
 	if (!g_file || fread(g_file, 1, size, f) != (size_t)size ||
-	    memcmp(g_file, "XW3W0001", 8)) {
+	    memcmp(g_file, "XW3W000", 7) || g_file[7] < '1' ||
+	    g_file[7] > '3') {
 		fclose(f);
 		free(g_file);
 		g_file = NULL;
@@ -118,8 +163,11 @@ int way_load(const char *path)
 	g_nlines = rd32(g_file + 8);
 	g_nhps = rd32(g_file + 12);
 	g_nsgs = rd32(g_file + 16);
-	g_nsteps = rd32(g_file + 20);
-	g_at_strings = rd32(g_file + 24);
+	g_head = HEAD_BYTES(g_file[7] - '0');
+	g_nrides = g_file[7] >= '2' ? rd32(g_file + 20) : 0;
+	g_nstops = g_file[7] >= '3' ? rd32(g_file + 24) : 0;
+	g_nsteps = rd32(g_file + g_head - 8);
+	g_at_strings = rd32(g_file + g_head - 4);
 	if ((size_t)(steps() - g_file) + (size_t)g_nsteps * STEP_BYTES >
 		    g_size ||
 	    g_at_strings > g_size) {
@@ -127,7 +175,8 @@ int way_load(const char *path)
 		g_file = NULL;
 		return 0;
 	}
-	n = 2 + 2 * (int)g_nlines + (int)g_nhps + (int)g_nsgs;
+	n = 2 + 2 * (int)g_nlines + (int)g_nhps + (int)g_nsgs +
+	    2 * (int)g_nrides + (int)g_nstops;
 	g_node = malloc(n * sizeof(*g_node));
 	g_cost = malloc(n * sizeof(*g_cost));
 	g_prev = malloc(n * sizeof(*g_prev));
@@ -154,6 +203,22 @@ int way_load(const char *path)
 			(struct node){ i < g_nhps ? NODE_HP : NODE_SG,
 				       rd16(s + 2), rd16(s), rdf(s + 4),
 				       rdf(s + 8) };
+	}
+	for (u32 i = 0; i < g_nrides; ++i) {
+		const u8 *r = rides() + i * RIDE_BYTES;
+
+		g_node[g_nnodes++] = (struct node){ NODE_BOARD, rd16(r), (int)i,
+						    rdf(r + 4), rdf(r + 8) };
+		g_node[g_nnodes++] = (struct node){ NODE_LAND, rd16(r + 2),
+						    (int)i, rdf(r + 12),
+						    rdf(r + 16) };
+	}
+	for (u32 i = 0; i < g_nstops; ++i) {
+		const u8 *w = stops() + i * STOP_BYTES;
+
+		g_node[g_nnodes++] = (struct node){ NODE_WAYPOINT, rd16(w + 2),
+						    (int)i, rdf(w + 8),
+						    rdf(w + 12) };
 	}
 	return 1;
 }
@@ -206,14 +271,21 @@ void way_known_load(u32 character)
 	g_character = character;
 	memset(g_hp_known, 0, sizeof(g_hp_known));
 	memset(g_sg_known, 0, sizeof(g_sg_known));
+	memset(g_wp_known, 0, sizeof(g_wp_known));
+	g_kinetic = 0;
 	known_path(path, sizeof(path));
 	f = fopen(path, "rb");
 	if (!f)
 		return;
+	/* a file from before waypoints ends after the guides */
 	if (fread(g_hp_known, sizeof(g_hp_known), 1, f) != 1 ||
 	    fread(g_sg_known, sizeof(g_sg_known), 1, f) != 1) {
 		memset(g_hp_known, 0, sizeof(g_hp_known));
 		memset(g_sg_known, 0, sizeof(g_sg_known));
+	} else if (fread(g_wp_known, sizeof(g_wp_known), 1, f) != 1 ||
+		   fread(&g_kinetic, sizeof(g_kinetic), 1, f) != 1) {
+		memset(g_wp_known, 0, sizeof(g_wp_known));
+		g_kinetic = 0;
 	}
 	fclose(f);
 }
@@ -229,6 +301,8 @@ static void known_save(void)
 		return;
 	fwrite(g_hp_known, sizeof(g_hp_known), 1, f);
 	fwrite(g_sg_known, sizeof(g_sg_known), 1, f);
+	fwrite(g_wp_known, sizeof(g_wp_known), 1, f);
+	fwrite(&g_kinetic, sizeof(g_kinetic), 1, f);
 	fclose(f);
 }
 
@@ -241,6 +315,13 @@ void way_known_home_points(const s32 words[4])
 void way_known_guides(const s32 words[4])
 {
 	memcpy(g_sg_known, words, sizeof(g_sg_known));
+	known_save();
+}
+
+void way_known_waypoints(const s32 words[5], u32 kinetic)
+{
+	memcpy(g_wp_known, words, sizeof(g_wp_known));
+	g_kinetic = kinetic;
 	known_save();
 }
 
@@ -287,6 +368,31 @@ static int hp_known(int i)
 	       ((u32)g_hp_known[i / 32] >> (i % 32) & 1);
 }
 
+static int wp_known(int stop)
+{
+	int bit = rd16(stops() + stop * STOP_BYTES);
+
+	return bit < 32 * WAYPOINT_WORDS &&
+	       ((u32)g_wp_known[bit / 32] >> (bit % 32) & 1);
+}
+
+static int wp_city(int group)
+{
+	return group >= 1 && group <= WP_CITY_LAST;
+}
+
+/* the kinetic units going from waypoint a to b costs */
+static u32 wp_cost(int a, int b)
+{
+	const u8 *s = stops() + a * STOP_BYTES, *d = stops() + b * STOP_BYTES;
+	int from = rd16(s + 4), to = rd16(d + 4);
+	int here = rd16(s + 2) == rd16(d + 2) || (wp_city(from) && wp_city(to));
+
+	if (to >= WP_FIELD_FIRST && to <= WP_FIELD_LAST)
+		return here ? KU_FIELD_HERE : KU_FIELD;
+	return here ? KU_CITY_HERE : KU_CITY;
+}
+
 static float walk_s(const struct node *a, const struct node *b)
 {
 	float dx = a->x - b->x, dz = a->z - b->z;
@@ -303,6 +409,16 @@ static float step_cost(int u, int v, u32 gil, u32 *paid)
 	*paid = 0;
 	if (a->kind == NODE_FROM && b->kind == NODE_TO && a->ref == b->ref)
 		return ZONE_S;
+	if (a->kind == NODE_BOARD && b->kind == NODE_LAND && a->ref == b->ref) {
+		const u8 *r = rides() + a->ref * RIDE_BYTES;
+		u16 key = rd16(r + 24);
+
+		*paid = rd32(r + 20);
+		if (*paid > gil || (key != NO_KEY_ITEM &&
+				    (!g_has_key_item || !g_has_key_item(key))))
+			return -1.0f;
+		return rd16(r + 26) + per_gil * *paid;
+	}
 	if (a->kind == NODE_HP && b->kind == NODE_HP && hp_known(a->ref) &&
 	    hp_known(b->ref) && a->ref != b->ref) {
 		*paid = hp_cost(a->ref, b->ref, 0);
@@ -314,7 +430,14 @@ static float step_cost(int u, int v, u32 gil, u32 *paid)
 		*paid = GUIDE_GIL;
 		return gil >= GUIDE_GIL ? WARP_S + per_gil * GUIDE_GIL : -1.0f;
 	}
-	if (a->zone != b->zone || b->kind == NODE_TO || b->kind == NODE_START)
+	if (a->kind == NODE_WAYPOINT && b->kind == NODE_WAYPOINT &&
+	    a->ref != b->ref && wp_known(a->ref) && wp_known(b->ref)) {
+		u32 units = wp_cost(a->ref, b->ref);
+
+		return units <= g_kinetic ? WARP_S + per_gil * units : -1.0f;
+	}
+	if (a->zone != b->zone || b->kind == NODE_TO || b->kind == NODE_LAND ||
+	    b->kind == NODE_START)
 		return -1.0f;
 	/* a target that is a zone alone is reached by coming into it */
 	if (b->kind == NODE_TARGET && g_node[NODE_TARGET].ref == WAY_ZONE)
@@ -330,7 +453,16 @@ static u8 leg_how(const struct node *a, const struct node *b)
 		return WAY_HOME_POINT;
 	if (a->kind == NODE_SG && b->kind == NODE_SG)
 		return WAY_GUIDE;
+	if (a->kind == NODE_BOARD && b->kind == NODE_LAND)
+		return WAY_RIDE;
+	if (a->kind == NODE_WAYPOINT && b->kind == NODE_WAYPOINT)
+		return WAY_WAYPOINT;
 	return WAY_WALK;
+}
+
+void way_key_items(int (*has_key_item)(u16 id))
+{
+	g_has_key_item = has_key_item;
 }
 
 int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
@@ -395,6 +527,8 @@ int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
 		l->to_z = b->z;
 		l->to = l->how == WAY_HOME_POINT || l->how == WAY_GUIDE ?
 				b->ref :
+			l->how == WAY_RIDE ?
+				rd16(rides() + a->ref * RIDE_BYTES + 24) :
 				-1;
 		step_cost(path[k], path[k - 1], 0xFFFFFFFFu, &paid);
 		l->gil = paid;

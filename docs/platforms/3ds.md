@@ -1608,9 +1608,35 @@ mode counts each gil as 10 s, the fastest as a thousandth of one. The
 route is the cheapest by Dijkstra's algorithm. It is made again when the
 step, our zone or the mode changes, and every 2 s.
 
-Not yet: boats, airships (and their passes), Adoulin's Waypoints, and
-paths that follow the ground rather than straight lines. On the PC the
-route from Port Jeuno to Monberaux in Upper Jeuno went through Lower
-Jeuno's zone lines; with every crystal known and 10,000 gil, Upper
-Jeuno to Southern San d'Oria warped for 500 gil, and in the cheapest
-mode it walked.
+**Airships and ferries.** Port Jeuno's airships to the three nations'
+ports need the airship pass, Kazham's the airship pass for Kazham;
+each ride is 200 gil. The Selbina–Mhaura ferry is 100 gil, a ticket
+bought at the dock. The tool's `TRANSPORTS` table holds them, from
+LandSandBoat's zone scripts: the docks are the departure doors' and
+ticket NPCs' places. A trip counts 4 minutes by airship and 10 by ferry
+with the wait. The pin's line says "airship to" or "ferry to". Mhaura's
+ferry to Aht Urhgan Whitegate also needs the boarding permit;
+Whitegate's to Nashmau is 100 gil. The Manaclipper stays within Bibiki
+Bay, so it links no zones and is left out.
+
+**Waypoints.** Adoulin's waypoints with a menu come from
+`scripts/globals/waypoint.lua`. Their event (5000 to 5008, from an NPC
+named Waypoint) says which are unlocked (numbers 1 and 3 to 6, a bit
+each by the waypoint's offset) and our kinetic units (number 0's high
+half). Both are kept with the crystals and guides in
+`way_<character>.bin`. A trip costs what the script charges: 1 or 15
+units between the cities' waypoints, 2 or 50 to a field's, the less
+within one zone. Each hop is checked against the units we have, not
+what is left after the hops before it.
+
+A way.bin of an older version (`XW3W0001`, `XW3W0002`) still reads,
+without what it lacks.
+
+Not yet: Warp runes and Lower Jeuno's waypoint, and paths that follow
+the ground rather than straight lines. On the PC
+the route from Port Jeuno to Monberaux in Upper Jeuno went through
+Lower Jeuno's zone lines; with every crystal known and 10,000 gil,
+Upper Jeuno to Southern San d'Oria warped for 500 gil, and in the
+cheapest mode it walked. Port Jeuno to Port Bastok took the airship
+with the pass and 200 gil, and walked without the pass or with 100 gil;
+Selbina to Mhaura took the ferry with 500 gil and walked with none.
