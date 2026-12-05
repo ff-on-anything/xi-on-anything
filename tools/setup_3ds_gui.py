@@ -168,6 +168,13 @@ class App:  # pylint: disable=too-many-instance-attributes
                                                  columnspan=2, sticky='w',
                                                  padx=10)
         row += 1
+        self.guides = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frm, text='Quest and mission guides with walkthroughs '
+                        '(from ffxi-chronicle, text from BG-wiki)',
+                        variable=self.guides).grid(
+                            row=row, column=1, columnspan=2, sticky='w',
+                            padx=10)
+        row += 1
         self.macros = tk.BooleanVar(value=False)
         ttk.Checkbutton(frm, text='Fetch the macro library from '
                         'slashmacros.com', variable=self.macros).grid(
@@ -371,6 +378,8 @@ class App:  # pylint: disable=too-many-instance-attributes
             cmd.append('--no-cia')
         if self.redo.get():
             cmd.append('--redo-data')
+        if self.guides.get():
+            cmd.append('--guides')
         if self.macros.get():
             cmd.append('--macros')
         self.busy = True

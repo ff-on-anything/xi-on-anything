@@ -41,10 +41,26 @@ Tested on a New 3DS and in Azahar, against a LandSandBoat server.
   trading, shops, the auction house, the Mog House, home point crystals,
   party management, emotes, fishing and synthesis.
 - **Menus** in the game's own art, laid out for the touch screen: gear and
-  bags, items, magic, abilities, the map, status, quests and missions, a
-  cross hotbar on ZL and ZR, macros and chat with an on-screen keyboard.
+  bags, items, magic, abilities, the map with pins and drawing, status,
+  party, linkshell, synthesis, emotes, and chat with an on-screen
+  keyboard.
+- **Cross hotbar.** Hold ZL or ZR and press a D-pad or face button to use
+  a slot, as console MMOs do. Tap a trigger twice for a second layer, so
+  there are four layers of eight slots. Slots hold spells, abilities,
+  weapon skills, items and macros, and darken while on recast or short of
+  MP or TP. Macros run several lines with waits and targets such as
+  `<t>`, `<me>` and `<stpc>`, and a library of ready-made macros by job
+  can be added.
+- **Quest tracker with walkthroughs.** Quests, missions and Records of
+  Eminence, with each story's and area's progress. Each entry opens a
+  walkthrough page with its steps. The client follows what happens in
+  the game (events, zone changes, key items, items, messages) and marks
+  each step done, next or to do. SELECT pins an entry, with its next
+  step, to the top screen.
+- **Stereoscopic 3D.** The 3D slider draws a picture for each eye, with
+  your character at the screen and the world behind it. The draw distance
+  shortens to pay for the second eye, and at 0 nothing changes.
 - **Sound.** The game's music and sound effects.
-- **Stereoscopic 3D** with the slider.
 
 Not done yet: the Old 3DS (too slow) and sleep mode.
 
@@ -147,6 +163,40 @@ battles, menus and sound, drawn with deko3d. Busy towns run at about
   in the PC. It installs what is missing, builds, and copies it all to
   the card.
 - **Guide:** [docs/platforms/switch.md](../docs/platforms/switch.md).
+
+## Credits
+
+This builds on other people's work, and took ideas from more.
+
+- [rubymatrix/xi-on-anything](https://github.com/rubymatrix/xi-on-anything):
+  the project this forks. Its PC client makes the zone packs, and its
+  test servers are where the 3DS client was tried out.
+- [LandSandBoat](https://github.com/LandSandBoat/server): the server the
+  client plays on. Its source was the guide to the packets, messages,
+  gear tables and zone data, and its `compress.dat` is downloaded for the
+  card.
+- [Chronicle](https://github.com/jintawk/ffxi-chronicle) by jintawk (BSD
+  3-Clause): the quest and mission tracker, whose data, step rules and
+  page layout the quest pages follow. Its walkthrough text is from
+  [BG-wiki](https://www.bg-wiki.com).
+- [atom0s/XiEvents](https://github.com/atom0s/XiEvents): notes on the
+  game's event scripts, used for events, cutscenes and actors' marks.
+- [Windower](https://github.com/Windower/Lua): its packet field
+  definitions, checked against LandSandBoat's.
+- [WoW3DS](https://github.com/ponuno/WoW3DS): the idea of a client
+  written for the 3DS instead of a port, once the game's own code proved
+  too slow.
+- [slashmacros.com](https://slashmacros.com): the macro library.
+- [devkitPro](https://devkitpro.org) (devkitARM, libctru, citro3d,
+  citro2d): the compiler and libraries.
+- [makerom](https://github.com/3DSGuy/Project_CTR),
+  [bannertool](https://github.com/diasurgical/bannertool) and
+  [Steveice10's buildtools](https://github.com/Steveice10/buildtools)
+  (MIT, the `.cia` spec's template): the `.cia`.
+- [Azahar](https://github.com/azahar-emu/azahar): the emulator most of
+  the testing ran in.
+
+Developed with AI assistance (Claude).
 
 ## This fork
 

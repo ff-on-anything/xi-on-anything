@@ -7,7 +7,7 @@ the window's answers.
                               [--sd <SD card's root>] [--server <name>]
                               [--version <client version>]
                               [--loader <x.y.z>] [--zones <which>]
-                              [--no-cia] [--redo-data] [--macros]
+                              [--no-cia] [--redo-data] [--guides] [--macros]
                               [--check]
 
 The steps:
@@ -19,6 +19,8 @@ The steps:
   4. Builds xizone.3dsx and xizone.cia (tools/build_3ds.py).
   5. Converts the game's data with the tools/*3ds.py converters. A
      converter runs again only when the game or the converter changed.
+     --guides adds the quest and mission guides, from a download of
+     github.com/jintawk/ffxi-chronicle (its text is BG-wiki's).
   6. Makes the zone packs: builds the PC client, then
      tools/zonedump3ds.py. --zones is "missing" (default), "all",
      "towns", "none", or numbers and ranges ("230-246,118").
@@ -59,7 +61,11 @@ TOOLS = OUT / 'tools'
 LOG = OUT / 'setup.log'
 SAVED = OUT / 'setup.json'
 MADE = DATA / 'made.json'
-PACKAGES = ['capstone', 'pefile']
+# Python modules, by the name pip installs them under. Pillow is for the
+# quest guides' crests and the macro library's icons.
+PACKAGES = {'capstone': 'capstone', 'pefile': 'pefile', 'PIL': 'pillow'}
+CHRONICLE_URL = ('https://codeload.github.com/jintawk/ffxi-chronicle/zip/'
+                 'refs/heads/master')
 DKP_PACKAGES = ['3ds-dev']
 STEPS = ['Checking this PC', 'Finding the game', "Preparing the game's code",
          'Building the app', "Converting the game's data", 'Zone packs',
@@ -206,8 +212,9 @@ def pacman(dkp):
 
 
 def missing_python():
-    return [p for p in PACKAGES if subprocess.run(
-        [sys.executable, '-c', 'import ' + p], capture_output=True,
+    """pip's names for the packages Python cannot import."""
+    return [pip for mod, pip in PACKAGES.items() if subprocess.run(
+        [sys.executable, '-c', 'import ' + mod], capture_output=True,
         check=False).returncode]
 
 
@@ -431,6 +438,9 @@ def convert_data(game, label, a):
     except (OSError, ValueError):
         made = {}
     jobs = list(CONVERTERS)
+    if a.guides:
+        jobs.append(('chronicle3ds', 'chronicle.bin',
+                     'quest and mission guides (from ffxi-chronicle)'))
     if a.macros:
         jobs.append(('macros3ds', 'macrolib.txt',
                      'the macro library (from slashmacros.com)'))
@@ -443,11 +453,26 @@ def convert_data(game, label, a):
         progress(n, len(todo), what)
         out = DATA / 'zones' if name == 'lines3ds' else DATA
         out.mkdir(parents=True, exist_ok=True)
-        args = ([] if name == 'macros3ds' else [game]) + ['--out', out]
+        source = {'macros3ds': [],
+                  'chronicle3ds': [chronicle(a.redo_data)]}.get(name, [game])
+        args = source + ['--out', out]
         run([sys.executable, HERE / f'{name}.py'] + args)
         made[name] = converter_stamp(name, label)
         MADE.write_text(json.dumps(made, indent=1), encoding='utf-8')
     progress(len(todo), len(todo), 'done')
+
+
+def chronicle(fresh):
+    """A copy of ffxi-chronicle, downloaded once (again when fresh)."""
+    zip_path = OUT / 'chronicle.zip'
+    folder = OUT / 'chronicle'
+    if fresh or not zip_path.exists():
+        download(CHRONICLE_URL, zip_path)
+        shutil.rmtree(folder, ignore_errors=True)
+    if not folder.exists():
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(folder)
+    return next(folder.iterdir())
 
 
 def build_pc_client():
@@ -508,6 +533,8 @@ def main():
     ap.add_argument('--no-cia', action='store_true', help='only the .3dsx')
     ap.add_argument('--redo-data', action='store_true',
                     help='run every converter again')
+    ap.add_argument('--guides', action='store_true',
+                    help='quest and mission guides from ffxi-chronicle')
     ap.add_argument('--macros', action='store_true',
                     help='fetch the macro library from slashmacros.com')
     ap.add_argument('--install', action='store_true',
