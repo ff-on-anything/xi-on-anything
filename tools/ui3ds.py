@@ -8,7 +8,9 @@ pointing hand and the icons. The art is images (chunk type 0x20) and
 sprite sheets (0x31) that cut them into parts (host/ui/datui.h). The
 English menus' are ROM/119/51.DAT; the window themes are ROM/0/14.DAT
 to 21.DAT (theme 1 to 8). The game's own layouts (0x30), made for its
-512 x 448 screen, are left out.
+512 x 448 screen, are left out. The title screen's logo is the menu
+image xilogo of ROM/0/2.DAT, its lower half (the logo without the
+copyright lines over it).
 
 The console reads the sheets with host/ui/datui.c, so they stay as the
 game has them, in a DAT of their own. The images become the PICA200's
@@ -38,6 +40,7 @@ import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 MENUS = 'ROM/119/51.DAT'
 THEMES = 'ROM/0/{}.DAT'  # 14 + theme - 1
+LOGO, LOGO_NAME, LOGO_TOP = 'ROM/0/2.DAT', 'xilogo', 128
 SHEET, IMAGE = 0x31, 0x20
 FONT_ROWS = 64  # font/moji's rows kept: its first four lines
 FONT_CELL, FONT_ROW, FONT_CHARS = 16, 64, 95  # datui.c's
@@ -150,6 +153,13 @@ def build(game, theme):
                 images[name] = tex
     if widths is None:
         raise SystemExit('ui.pak: no font/moji in the menus')
+    with open(os.path.join(game, LOGO), 'rb') as f:
+        d = f.read()
+    for at, _, typ, _ in xidat.chunks(d):
+        if typ == IMAGE:
+            name, rows = image_pixels(d, at)
+            if name == LOGO_NAME and rows:
+                images[name] = texture(rows[LOGO_TOP:])
     return dat, images, widths
 
 

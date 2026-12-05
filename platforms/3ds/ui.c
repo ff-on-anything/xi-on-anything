@@ -208,6 +208,32 @@ void ui_screen(int screen)
 	g_cur = &g_pic[screen];
 }
 
+static struct image *find_image(const char *name)
+{
+	for (u32 i = 0; i < g_nimages; ++i)
+		if (!strcmp(g_image[i].name, name))
+			return &g_image[i];
+	return NULL;
+}
+
+int ui_has_image(const char *name)
+{
+	const struct image *im = find_image(name);
+
+	return im && !im->failed;
+}
+
+void ui_image_free(const char *name)
+{
+	struct image *im = find_image(name);
+
+	if (!im || im->outside || !im->tex)
+		return;
+	C3D_TexDelete(im->tex);
+	free(im->tex);
+	im->tex = NULL;
+}
+
 void ui_texture(const char *name, C3D_Tex *tex, u32 width, u32 height)
 {
 	struct image *im = NULL;

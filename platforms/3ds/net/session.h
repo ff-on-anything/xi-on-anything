@@ -22,16 +22,19 @@ int net_server(struct xi_server *server, const struct net_settings *s);
 int net_huffman(struct xi_huffman *h);
 
 /*
- * A profile: its name, its server, and the character it enters with
- * (its place in the account's list). Kept in NET_DIR/profiles.txt as
- * label|server|character lines; profile k's sign-in is account.bin for
- * the first, account<k>.bin after.
+ * A profile: its name, its server, the character it enters with (its
+ * place in the account's list), and the game's and the loader's versions
+ * it signs in with (net.txt's when empty or 0). Kept in
+ * NET_DIR/profiles.txt as label|server|character|version|loader lines;
+ * profile k's sign-in is account.bin for the first, account<k>.bin after.
  */
 #define NET_PROFILES 8
 struct net_profile {
 	char label[32];
 	char server[128];
 	int character;
+	char version[16];
+	int loader[3];
 };
 
 /*
@@ -42,6 +45,8 @@ int net_profiles(struct net_profile *p, int most);
 void net_profiles_save(const struct net_profile *p, int n);
 /* A new profile's name and server, typed in; 0 when cancelled */
 int net_profile_new(struct net_profile *p);
+/* Profile p's versions, typed in over what it has; 0 when cancelled */
+int net_profile_versions(struct net_profile *p);
 /* Profile k's sign-in file */
 void net_account_path(int k, char *path, size_t n);
 /*

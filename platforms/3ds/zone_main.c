@@ -55,6 +55,8 @@
 #include "kb.h"
 #include "tags.h"
 #include "ui.h"
+#include "page.h"
+#include "menus.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
 #define DISPLAY_TRANSFER_FLAGS                                 \
@@ -751,7 +753,6 @@ static float g_flat;
  * ground ahead steeper than stairs. Going down is the MAX_STEP's alone.
  */
 static int shut_door(float x, float y, float z);
-static void log_line(const char *fmt, ...);
 
 /* where a step was stopped, once a place: to find what stops us */
 static void block_log(const char *why, float x, float z, int k, float rise)
@@ -5269,7 +5270,7 @@ static void log_close(void)
 	log_write();
 }
 
-static void log_line(const char *fmt, ...)
+void log_line(const char *fmt, ...)
 {
 	static u32 lines;
 	char line[256];
@@ -6091,7 +6092,7 @@ static const char *map_zone_name(u16 zone)
 	return name_in(&g_zone_names, zone);
 }
 
-static const char *item_name(u16 id)
+const char *item_name(u16 id)
 {
 	return name_in(&g_item_names, id);
 }
@@ -6421,7 +6422,7 @@ static void show_menu(void);
  * and back, or a page by L and R, with its top row kept so that the
  * cursor shows
  */
-static void list_move(u32 down, int n, int rows, int *at, int *top)
+void list_move(u32 down, int n, int rows, int *at, int *top)
 {
 	if (n <= 0) {
 		*at = *top = 0;
@@ -6450,7 +6451,6 @@ static void list_move(u32 down, int n, int rows, int *at, int *top)
  * cursor's lit and the hand on it, a bar where more rows are than show,
  * and a line of what the buttons do. Each row is a left and a right text.
  */
-#define PAGE_ROWS 8
 #define ROW_H 22
 #define LIST_X 8
 #define LIST_Y 30
@@ -6458,20 +6458,6 @@ static void list_move(u32 down, int n, int rows, int *at, int *top)
 #define TEXT_X (LIST_X + 30)
 #define LIT 0xFFD87038u
 static int g_ui;
-
-struct row {
-	char left[64], right[32];
-	u32 colour;
-	u16 icon; /* an item whose icon shows before it; 0 for none */
-	u8 bar; /* 1 and a percentage, a bar under the row; 0 none */
-	u8 crest; /* 1 and a cell of Chronicle's crests before it; 0 none */
-	/* ui.pak's 16-pixel picture before it (a spell's element), or NULL */
-	const char *image;
-	/* else two letters on a colour before it (an ability's kind) */
-	char tag[3];
-	u32 tag_colour;
-	u8 job; /* a job's icon (tools/macros3ds.py), plus 1; 0 none */
-};
 
 /*
  * Items' icons (tools/items3ds.py's item_icons.bin): its index of item
@@ -6641,8 +6627,6 @@ static void job_icon(int job, float x, float y, float size)
 		 v + g_job_cell);
 }
 
-typedef void (*row_of)(int k, struct row *r);
-
 /* the game's windows are mostly clear over the world: a backdrop here */
 static void backdrop(const char *title, const char *corner)
 {
@@ -6690,8 +6674,8 @@ static void fit(char *s, size_t size, float w)
 	}
 }
 
-static void page_list(const char *title, const char *corner, int n, int at,
-		      int top, row_of row, const char *empty, const char *keys)
+void page_list(const char *title, const char *corner, int n, int at, int top,
+	       row_of row, const char *empty, const char *keys)
 {
 	float bar_h = PAGE_ROWS * ROW_H - 4;
 
@@ -6786,10 +6770,14 @@ static int page_row_at(int px, int py, int n, int top)
  */
 #define HP_ROWS 6
 static int g_hp_page; /* 0 shut, 1 its first page, 2 where to go */
-/* a shop's page: 0 shut, SHOP_BUY or SHOP_SELL */
+/*
+ * a shop's page: 0 shut, SHOP_BUY or SHOP_SELL, or SHOP_MENUS for one of
+ * menus.c's
+ */
 static int g_shop;
 #define SHOP_BUY 1
 #define SHOP_SELL 2
+#define SHOP_MENUS 3
 /* our bags' page: 0 shut, else 1 and the bag shown in g_bag */
 static int g_bags;
 static int g_hp_at, g_hp_top, g_hp_n;
@@ -6806,6 +6794,9 @@ static const char *const g_hp_first[] = { "Set as home point", "Travel",
  * list only, by gil or by tabs
  */
 static int g_sg;
+/* its view, SELECT going on to the next: all, favourites, by region */
+enum { SG_ALL, SG_FAVORITES, SG_REGIONS, SG_VIEWS };
+static int g_sg_view;
 
 static u32 sg_gil(void)
 {
@@ -6829,9 +6820,15 @@ static void hp_row(int k, struct row *r)
 	if (g_sg) {
 		const char *name = map_zone_name((u16)sg_zone(g_hp_list[k]));
 
-		snprintf(r->left, sizeof(r->left), "%s", name ? name : "?");
-		snprintf(r->right, sizeof(r->right), "%lu gil",
-			 (unsigned long)sg_gil());
+		snprintf(r->left, sizeof(r->left), "%s%s",
+			 sg_favorite(g_hp_list[k]) ? "* " : "",
+			 name ? name : "?");
+		if (g_sg_view == SG_REGIONS)
+			snprintf(r->right, sizeof(r->right), "%s",
+				 sg_region_name(sg_region(g_hp_list[k])));
+		else
+			snprintf(r->right, sizeof(r->right), "%lu gil",
+				 (unsigned long)sg_gil());
 		return;
 	}
 	if (g_hp_page == 1) {
@@ -6859,16 +6856,22 @@ static void show_hp(void)
 	char gil[24];
 
 	if (g_ui && g_hp_page && g_sg) {
-		char help[48];
+		static const char *const view[] = { "Survival Guide",
+						    "Favorite Guides",
+						    "Guides by Region" };
+		char help[64];
 
 		snprintf(gil, sizeof(gil), "%ld gil, %lu tabs",
 			 (long)ev->num[2],
 			 (unsigned long)((u32)ev->num[1] >> 16));
 		snprintf(help, sizeof(help),
-			 "A: %lu gil  Y: %lu tabs  B: leave",
+			 "A: %lu gil  Y: %lu tabs  X: fav  SEL: view",
 			 (unsigned long)sg_gil(), (unsigned long)sg_tabs());
-		page_list("Survival Guide", gil, g_hp_n, g_hp_at, g_hp_top,
-			  hp_row, "No other guides yet.", help);
+		page_list(view[g_sg_view], gil, g_hp_n, g_hp_at, g_hp_top,
+			  hp_row,
+			  g_sg_view == SG_FAVORITES ? "X marks a favorite." :
+						      "No other guides yet.",
+			  help);
 		return;
 	}
 	if (g_ui && g_hp_page) {
@@ -6940,14 +6943,41 @@ static void sg_reply(u32 option)
 	show_hp();
 }
 
-static void sg_open(void)
+/* the guides we have been to, but this zone's, in the view's order */
+static void sg_list(void)
 {
 	const struct xi_event *ev = &g_zone.event;
 
 	g_hp_n = 0;
 	for (int i = 0; i < sg_count() && g_hp_n < 128; ++i)
-		if (sg_known(i, ev->num + 3) && sg_zone(i) != g_zone.zone)
+		if (sg_known(i, ev->num + 3) && sg_zone(i) != g_zone.zone &&
+		    (g_sg_view != SG_FAVORITES || sg_favorite(i)))
 			g_hp_list[g_hp_n++] = (u8)i;
+	for (int i = 1; g_sg_view == SG_REGIONS && i < g_hp_n; ++i)
+		for (int k = i; k > 0 && sg_region(g_hp_list[k - 1]) >
+						 sg_region(g_hp_list[k]);
+		     --k) {
+			u8 t = g_hp_list[k];
+
+			g_hp_list[k] = g_hp_list[k - 1];
+			g_hp_list[k - 1] = t;
+		}
+	if (g_hp_at >= g_hp_n)
+		g_hp_at = g_hp_n ? g_hp_n - 1 : 0;
+	if (g_hp_top > g_hp_at)
+		g_hp_top = g_hp_at;
+}
+
+static void sg_open(void)
+{
+	char path[64];
+
+	snprintf(path, sizeof(path), NOTES_DIR "/%lu.sg",
+		 (unsigned long)g_login.character);
+	mkdir(NOTES_DIR, 0777);
+	sg_favorites_load(path);
+	g_hp_at = g_hp_top = 0;
+	sg_list();
 	g_sg = 1;
 	g_hp_page = 2;
 	g_hp_at = g_hp_top = 0;
@@ -6971,6 +7001,16 @@ static void sg_pad(u32 down)
 	if (down & KEY_B) {
 		sg_reply(0x40000000u);
 		return;
+	}
+	if (down & KEY_X && g_hp_n) {
+		sg_set_favorite(g_hp_list[g_hp_at],
+				!sg_favorite(g_hp_list[g_hp_at]));
+		sg_list();
+	}
+	if (down & KEY_SELECT) {
+		g_sg_view = (g_sg_view + 1) % SG_VIEWS;
+		g_hp_at = g_hp_top = 0;
+		sg_list();
 	}
 	show_hp();
 }
@@ -7051,8 +7091,6 @@ const char *ev_name_in(int table, long number)
 		return name_in(&g_zone_names, (u16)number);
 	return "";
 }
-
-static void chat_line(u8 kind, const char *line);
 
 static u32 g_ev_nums, g_ev_answers;
 static int g_ev_shown = EV_OFF;
@@ -7322,7 +7360,7 @@ static u32 chat_colour(u8 kind)
 }
 
 /* a line said, on the Main tab's log and the chat tabs it belongs to */
-static void chat_line(u8 kind, const char *line)
+void chat_line(u8 kind, const char *line)
 {
 	u32 c = chat_colour(kind);
 
@@ -10695,6 +10733,7 @@ static int g_chr_nmaps;
 #define CHR_PINS 3
 #define CHR_HIDES 512
 static struct chr_to g_chr_pin[CHR_PINS], g_chr_hide[CHR_HIDES];
+static int g_chr_pins_off; /* the Main tab's Pin button hid them */
 static int g_chr_npins, g_chr_nhides;
 static u32 g_chr_kept_of = 0xFFFFFFFFu;
 
@@ -12085,7 +12124,7 @@ static void chr_pins_draw(void)
 	float y = 4.0f;
 
 	chr_kept_load();
-	if (!g_chr_npins || !chr_ready())
+	if (g_chr_pins_off || !g_chr_npins || !chr_ready())
 		return;
 	for (int p = 0; p < g_chr_npins; ++p) {
 		const struct chr_area *a =
@@ -15145,7 +15184,7 @@ static void hotbar_pad(u32 down)
 }
 
 /* a count's step: 1 to 9 by one, then 10 to 90 by ten, and so on */
-static u32 count_step(u32 count, int up)
+u32 count_step(u32 count, int up)
 {
 	u32 step = 1;
 
@@ -15305,6 +15344,10 @@ static void show_shop(void)
 		page_closed();
 		return;
 	}
+	if (g_shop == SHOP_MENUS) {
+		menus_draw();
+		return;
+	}
 	snprintf(gil, sizeof(gil), "%lu gil",
 		 (unsigned long)g_zone.bag[0][0].count);
 	if (g_priced)
@@ -15337,6 +15380,14 @@ static void shop_set(int page)
 /* the server's shop: opened, a price, a purchase, the inventory changed */
 static void shops(void)
 {
+	if (menus_poll(&g_zone, &g_login) && g_ui) {
+		forget_said();
+		g_menu = 0;
+		g_shop = SHOP_MENUS;
+		show_shop();
+	}
+	if (g_shop == SHOP_MENUS)
+		return;
 	if (g_zone.shop_opens != g_shop_opens) {
 		g_shop_opens = g_zone.shop_opens;
 		log_line("shop: %u items\n", g_zone.nshop);
@@ -15384,7 +15435,11 @@ static void shop_pad(u32 down)
 	int n = shop_rows();
 	u32 most;
 
-	if (!down)
+	if (g_shop == SHOP_MENUS && !menus_pad(down)) {
+		g_shop = 0;
+		page_closed();
+	}
+	if (!down || g_shop == SHOP_MENUS)
 		return;
 	if (g_priced || g_asked) {
 		if (g_priced && down & KEY_A) {
@@ -15634,6 +15689,7 @@ static void talk_to(int i)
 {
 	log_line("talk to %u: %s\n", i, name_of(g_zone.entity[i].id));
 	xi_zone_act(&g_zone, g_zone.entity[i].id, (u16)i, XI_TALK);
+	menus_talked();
 }
 
 /* a player asked to trade, as the game says it */
@@ -16143,14 +16199,25 @@ static void typed_line(float x, float y, float w)
 	ui_print(x, y, from, chat_colour((u8)say_kind()));
 }
 
-/* L3 at the log's top left and R3 at its top right (stick_buttons) */
+/*
+ * L3 at the log's top left and R3 at its top right (stick_buttons), and
+ * between them, while something is pinned, Pin (the pins on the top
+ * screen shown or hidden) and Guide (the first pin's walkthrough)
+ */
 #define STICK_W 52
 #define STICK_H 16
+#define PIN_BUTTON_X (UI_W / 2 - STICK_W - 3)
+#define GUIDE_BUTTON_X (UI_W / 2 + 3)
 
 static int stick_at(int px, int py)
 {
 	if (g_tab != TAB_MAIN || py < CARDS_H || py >= CARDS_H + STICK_H + 4)
 		return 0;
+	if (g_chr_npins && px >= PIN_BUTTON_X && px < PIN_BUTTON_X + STICK_W)
+		return 5;
+	if (g_chr_npins && px >= GUIDE_BUTTON_X &&
+	    px < GUIDE_BUTTON_X + STICK_W)
+		return 6;
 	return px < 6 + STICK_W ? 3 : px >= UI_W - 6 - STICK_W ? 4 : 0;
 }
 
@@ -16166,6 +16233,10 @@ static void stick_buttons(void)
 {
 	stick_button(6, g_target >= 0 ? "L3 Lock" : "L3 Heal", g_lock);
 	stick_button(UI_W - 6 - STICK_W, "R3 View", g_first);
+	if (g_chr_npins) {
+		stick_button(PIN_BUTTON_X, "Pin", !g_chr_pins_off);
+		stick_button(GUIDE_BUTTON_X, "Guide", 0);
+	}
 }
 
 /*
@@ -16216,6 +16287,27 @@ static void chat_mode_next(void)
 	g_tab_dirty = 1;
 }
 
+/* the first pin's walkthrough, its next step near the top */
+static void pin_guide(void)
+{
+	int most;
+
+	if (!chr_ready() || !chr_go(g_chr_pin[0]))
+		return;
+	g_chr_nhist = 0;
+	g_chr_back = MAIN_CHR_HOME;
+	most = g_chr_nlines > CHR_SEEN ? g_chr_nlines - CHR_SEEN : 0;
+	for (int k = 0; k < g_chr_nlines; ++k)
+		if (g_chr_line[k].mark == STEP_NEXT) {
+			g_chr_top = k > 2 ? k - 2 : 0;
+			break;
+		}
+	if (g_chr_top > most)
+		g_chr_top = most;
+	g_menu = 0;
+	show_main();
+}
+
 static void stick_press(int which)
 {
 	const struct xi_entity *self =
@@ -16223,7 +16315,13 @@ static void stick_press(int which)
 			&g_zone.entity[g_zone.self_index] :
 			NULL;
 
-	if (which == 4) {
+	if (which == 6) {
+		pin_guide();
+		return;
+	}
+	if (which == 5) {
+		g_chr_pins_off = !g_chr_pins_off;
+	} else if (which == 4) {
 		g_first = !g_first;
 	} else if (g_target >= 0) {
 		g_lock = !g_lock;
@@ -16389,6 +16487,8 @@ static void escape(void)
 		shut_main();
 	g_menu = g_menu_list = 0;
 	g_hp_page = g_ev_page = g_sg = 0;
+	if (g_shop == SHOP_MENUS)
+		menus_close();
 	g_shop = g_bags = 0;
 	g_noffer = 0;
 	g_asked = g_priced = 0;
@@ -17855,11 +17955,13 @@ static void hud(void)
 /*
  * The title screen: the profiles (session.h), each a server and a
  * sign-in, then the account's characters. A signs in with a profile and
- * enters with a character, Y makes the character the profile's own, X
- * twice forgets a profile. It ends signed in (1), offline (0), or with
- * START to quit (-1).
+ * enters with a character, Y types a profile's versions in or makes the
+ * character the profile's own, X twice forgets a profile. It ends signed
+ * in (1), offline (0), or with START to quit (-1).
  */
 static int g_title_page, g_title_at, g_title_top;
+/* ui.pak's image of the game's logo (tools/ui3ds.py) */
+#define TITLE_LOGO "xilogo"
 static int g_forget = -1; /* the profile X asked to forget, once more */
 static char g_title_said[300];
 
@@ -17888,17 +17990,43 @@ static void title_row(int k, struct row *r)
 static void title_draw(const char *doing)
 {
 	static const char *const keys[] = {
-		"A: sign in  X: forget  START: quit",
+		"A: sign in  Y: versions  X: forget  START: quit",
 		"A: enter  Y: default  B: back",
 	};
 	const char *head = "FINAL FANTASY XI";
+	char corner[40] = "";
 
 	ui_screen(UI_TOP);
 	ui_clear();
-	ui_fill(0, 0, UI_TOP_W, UI_H, BACKDROP);
-	ui_print((UI_TOP_W - ui_print_width(head)) / 2, 80, head, UI_GOLD);
-	ui_print_small((UI_TOP_W - ui_small_width("New Nintendo 3DS")) / 2, 100,
+	/* the game's own logo, on a night sky's gradient */
+	for (int y = 0; y < UI_H; y += 8) {
+		u32 shade = (u32)(0x10 + y / 8);
+
+		ui_fill(0, (float)y, UI_TOP_W, (float)y + 8,
+			shade << 24 | (shade + 6) << 16 |
+				(shade * 2 + 24) << 8 | 0xFFu);
+	}
+	ui_frame(8, 8, UI_TOP_W - 16, UI_H - 16, 1.0f, 0);
+	if (ui_has_image(TITLE_LOGO)) {
+		/* the logo's rows in the image: the words, then ONLINE */
+		ui_image((UI_TOP_W - 256) / 2.0f, 56, (UI_TOP_W + 256) / 2.0f,
+			 56 + 68, TITLE_LOGO, 0, 42, 256, 110);
+	} else {
+		ui_print((UI_TOP_W - ui_print_width(head)) / 2, 80, head,
+			 UI_GOLD);
+	}
+	ui_print_small((UI_TOP_W - ui_small_width("New Nintendo 3DS")) / 2, 128,
 		       "New Nintendo 3DS", UI_GREY);
+	if (!g_title_page && g_title_at < g_nprofiles) {
+		const struct net_profile *p = &g_profiles[g_title_at];
+
+		if (p->version[0])
+			snprintf(corner, sizeof(corner), "%s / %d.%d.%d",
+				 p->version, p->loader[0], p->loader[1],
+				 p->loader[2]);
+		else
+			snprintf(corner, sizeof(corner), "net.txt's versions");
+	}
 	if (doing[0] || g_title_said[0]) {
 		char s[300];
 
@@ -17908,7 +18036,7 @@ static void title_draw(const char *doing)
 			       doing[0] ? UI_WHITE : BAD_COLOUR);
 	}
 	page_list(g_title_page ? "Characters" : "Sign in",
-		  g_title_page ? g_profiles[g_profile].label : "",
+		  g_title_page ? g_profiles[g_profile].label : corner,
 		  g_title_page ? g_login.ncharacters : g_nprofiles + 2,
 		  g_title_at, g_title_top, title_row, "No characters.",
 		  keys[g_title_page]);
@@ -17968,6 +18096,16 @@ static int title_screen(void)
 					 "%s", g_lost ? g_lost_why : err);
 				g_lost = 0;
 			} else {
+				struct net_profile *p = &g_profiles[g_profile];
+
+				/* a loader the server named instead, kept */
+				if (memcmp(p->loader, g_login.server.loader,
+					   sizeof(p->loader))) {
+					memcpy(p->loader, g_login.server.loader,
+					       sizeof(p->loader));
+					net_profiles_save(g_profiles,
+							  g_nprofiles);
+				}
 				g_title_page = 1;
 				g_title_at = g_profiles[g_profile].character;
 				if (g_title_at >= g_login.ncharacters)
@@ -17993,6 +18131,10 @@ static int title_screen(void)
 			} else {
 				g_forget = g_title_at;
 			}
+		} else if (!g_title_page && down & KEY_Y &&
+			   g_title_at < g_nprofiles) {
+			if (net_profile_versions(&g_profiles[g_title_at]))
+				net_profiles_save(g_profiles, g_nprofiles);
 		} else if (g_title_page && down & KEY_Y && n) {
 			g_profiles[g_profile].character = g_title_at;
 			net_profiles_save(g_profiles, g_nprofiles);
@@ -18112,6 +18254,8 @@ int main(void)
 		load_names(&g_messages, "sdmc:/3ds/xinet/messages.bin");
 		load_names(&g_words, "sdmc:/3ds/xinet/words.bin");
 		load_names(&g_statuses, "sdmc:/3ds/xinet/statuses.bin");
+		/* after the reads, the GPU long done with the title's frames */
+		ui_image_free(TITLE_LOGO);
 		load_dust();
 		load_names(&g_spell_descs, "sdmc:/3ds/xinet/spelldescs.bin");
 		load_names(&g_ability_descs,

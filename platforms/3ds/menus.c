@@ -1,0 +1,671 @@
+/*
+ * The auction house and the server's custom menus, as list pages.
+ *
+ * The auction house is the zone's (0x04C, 0x04E: opening it, our sales,
+ * the fee, selling, bidding) and the search server's (what is on sale in
+ * a category, an item's last sales). Its categories are LandSandBoat's
+ * item_basic aH numbers, in the game's tree of them.
+ *
+ * A custom menu is a chat line the server sends, answered by a tell.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "menus.h"
+#include "page.h"
+
+#define TALK_LOG_MS 5000
+#define AH_ITEMS 400
+#define AH_SOLD 10
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+enum { M_SHUT, M_CUSTOM, M_AUCTION };
+
+/* the auction house's pages */
+enum {
+	AUC_TOP, /* buy, sell, our sales */
+	AUC_GROUPS, /* weapons, armor, ... */
+	AUC_CATS, /* a group's categories */
+	AUC_ITEMS, /* a category's items */
+	AUC_ITEM, /* an item's last sales: bid from here */
+	AUC_SELL, /* the inventory: an item to put up */
+	AUC_SALES, /* our goods on sale */
+};
+
+struct ah_cat {
+	const char *name;
+	u8 id;
+};
+
+struct ah_group {
+	const char *name;
+	const struct ah_cat *cat;
+	int n;
+};
+
+static const struct ah_cat ah_weapons[] = {
+	{ "Hand-to-Hand", 1 },	{ "Daggers", 2 },      { "Swords", 3 },
+	{ "Great Swords", 4 },	{ "Axes", 5 },	       { "Great Axes", 6 },
+	{ "Scythes", 7 },	{ "Polearms", 8 },     { "Katana", 9 },
+	{ "Great Katana", 10 }, { "Clubs", 11 },       { "Staves", 12 },
+	{ "Ranged", 13 },	{ "Instruments", 14 }, { "Ammunition", 15 },
+	{ "Fishing Gear", 47 }, { "Pet Items", 48 },   { "Grips", 62 },
+};
+
+static const struct ah_cat ah_armor[] = {
+	{ "Shields", 16 },  { "Head", 17 },  { "Body", 18 }, { "Hands", 19 },
+	{ "Legs", 20 },	    { "Feet", 21 },  { "Neck", 22 }, { "Waist", 23 },
+	{ "Earrings", 24 }, { "Rings", 25 }, { "Back", 26 },
+};
+
+static const struct ah_cat ah_scrolls[] = {
+	{ "White Magic", 28 }, { "Black Magic", 29 }, { "Summoning", 30 },
+	{ "Ninjutsu", 31 },    { "Songs", 32 },	      { "Geomancy", 45 },
+	{ "Dice", 60 },
+};
+
+static const struct ah_cat ah_medicines[] = { { "Medicines", 33 } };
+static const struct ah_cat ah_furnishings[] = { { "Furnishings", 34 } };
+static const struct ah_cat ah_crystals[] = { { "Crystals", 35 } };
+
+static const struct ah_cat ah_materials[] = {
+	{ "Smithing", 38 },	{ "Goldsmithing", 39 }, { "Clothcraft", 40 },
+	{ "Leathercraft", 41 }, { "Bonecraft", 42 },	{ "Woodworking", 43 },
+	{ "Alchemy", 44 },	{ "Alchemy 2", 63 },
+};
+
+static const struct ah_cat ah_food[] = {
+	{ "Fish", 51 },	      { "Meat & Eggs", 52 }, { "Seafood", 53 },
+	{ "Vegetables", 54 }, { "Soups", 55 },	     { "Breads & Rice", 56 },
+	{ "Sweets", 57 },     { "Drinks", 58 },	     { "Ingredients", 59 },
+};
+
+static const struct ah_cat ah_others[] = {
+	{ "Cards", 36 },       { "Cursed Items", 37 }, { "Misc.", 46 },
+	{ "Ninja Tools", 49 }, { "Beast-made", 50 },   { "Automaton", 61 },
+	{ "Misc. 2", 64 },     { "Misc. 3", 65 },
+};
+
+static const struct ah_group ah_groups[] = {
+	{ "Weapons", ah_weapons, (int)ARRAY_SIZE(ah_weapons) },
+	{ "Armor", ah_armor, (int)ARRAY_SIZE(ah_armor) },
+	{ "Scrolls", ah_scrolls, (int)ARRAY_SIZE(ah_scrolls) },
+	{ "Medicines", ah_medicines, (int)ARRAY_SIZE(ah_medicines) },
+	{ "Furnishings", ah_furnishings, (int)ARRAY_SIZE(ah_furnishings) },
+	{ "Materials", ah_materials, (int)ARRAY_SIZE(ah_materials) },
+	{ "Food", ah_food, (int)ARRAY_SIZE(ah_food) },
+	{ "Crystals", ah_crystals, (int)ARRAY_SIZE(ah_crystals) },
+	{ "Others", ah_others, (int)ARRAY_SIZE(ah_others) },
+};
+#define NGROUPS ((int)ARRAY_SIZE(ah_groups))
+
+static const char *const top_rows[] = { "Buy", "Sell", "Sales status" };
+
+static struct xi_zone *g_z;
+static const struct xi_login *g_l;
+static int g_open;
+static int g_page;
+/* each page's cursor and top row, kept for going back */
+static int g_at[AUC_SALES + 1], g_top[AUC_SALES + 1];
+static int g_group, g_cat;
+static struct xi_ah_item g_items[AH_ITEMS];
+static int g_nitems;
+static struct xi_ah_sold g_sold[AH_SOLD];
+static int g_nsold;
+static int g_stack; /* a stack's sales and bids, not one item's */
+static u8 g_sell_slot[XI_BAG_SLOTS];
+static int g_nsell;
+/* waiting on the server: the command asked, and what it was about */
+static int g_waiting;
+static u32 g_ask_price;
+static u16 g_ask_item;
+static u8 g_ask_slot;
+static int g_confirm; /* the fee known: A sells */
+static char g_note[64]; /* the last answer, on the keys line */
+
+static u32 g_menus, g_opens, g_results, g_sales;
+static u32 g_unread;
+static u64 g_talk_ms;
+static u16 g_logged_zone;
+static u8 g_logged[512 / 8];
+
+void menus_talked(void)
+{
+	g_talk_ms = osGetTime();
+}
+
+/* the messages no reader took: each type once a zone, all after a talk */
+static void log_unread(const struct xi_zone *z)
+{
+	int talking = osGetTime() - g_talk_ms < TALK_LOG_MS;
+
+	if (z->zone != g_logged_zone) {
+		g_logged_zone = z->zone;
+		memset(g_logged, 0, sizeof(g_logged));
+	}
+	if (z->nunhandled - g_unread > XI_UNHANDLED)
+		g_unread = z->nunhandled - XI_UNHANDLED;
+	for (; g_unread != z->nunhandled; ++g_unread) {
+		u16 type = z->unhandled[g_unread % XI_UNHANDLED].type & 0x1FF;
+		u16 size = z->unhandled[g_unread % XI_UNHANDLED].size;
+		u8 bit = (u8)(1 << (type & 7));
+
+		if (!talking && g_logged[type >> 3] & bit)
+			continue;
+		g_logged[type >> 3] |= bit;
+		log_line("not read: %03X, %u bytes%s\n", type, size,
+			 talking ? ", after a talk" : "");
+	}
+}
+
+static const struct ah_cat *cat(void)
+{
+	return &ah_groups[g_group].cat[g_cat];
+}
+
+static void sell_list(void)
+{
+	g_nsell = 0;
+	for (int i = 1; i < XI_BAG_SLOTS; ++i)
+		if (g_z->bag[0][i].id && g_z->bag[0][i].count)
+			g_sell_slot[g_nsell++] = (u8)i;
+}
+
+static int rows(void)
+{
+	switch (g_page) {
+	case AUC_TOP:
+		return 3;
+	case AUC_GROUPS:
+		return NGROUPS;
+	case AUC_CATS:
+		return ah_groups[g_group].n;
+	case AUC_ITEMS:
+		return g_nitems;
+	case AUC_ITEM:
+		return g_nsold;
+	case AUC_SELL:
+		return g_nsell;
+	default:
+		return XI_SALE_SLOTS;
+	}
+}
+
+static void custom_row(int k, struct row *r)
+{
+	snprintf(r->left, sizeof(r->left), "%s", g_z->menu_option[k]);
+}
+
+static void auction_row(int k, struct row *r)
+{
+	const struct xi_sale *s;
+	struct tm *t;
+	time_t when;
+
+	switch (g_page) {
+	case AUC_TOP:
+		snprintf(r->left, sizeof(r->left), "%s", top_rows[k]);
+		return;
+	case AUC_GROUPS:
+		snprintf(r->left, sizeof(r->left), "%s", ah_groups[k].name);
+		return;
+	case AUC_CATS:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 ah_groups[g_group].cat[k].name);
+		return;
+	case AUC_ITEMS:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 item_name(g_items[k].item));
+		r->icon = g_items[k].item;
+		snprintf(r->right, sizeof(r->right), "%lu / %lu",
+			 (unsigned long)g_items[k].singles,
+			 (unsigned long)g_items[k].stacks);
+		if (!g_items[k].singles && !g_items[k].stacks)
+			r->colour = 0x9090A0FFu;
+		return;
+	case AUC_ITEM:
+		when = (time_t)g_sold[k].date;
+		t = gmtime(&when);
+		snprintf(r->left, sizeof(r->left), "%02d/%02d %s",
+			 t ? t->tm_mon + 1 : 0, t ? t->tm_mday : 0,
+			 g_sold[k].buyer);
+		snprintf(r->right, sizeof(r->right), "%lu gil",
+			 (unsigned long)g_sold[k].price);
+		return;
+	case AUC_SELL:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 item_name(g_z->bag[0][g_sell_slot[k]].id));
+		r->icon = g_z->bag[0][g_sell_slot[k]].id;
+		if (g_z->bag[0][g_sell_slot[k]].count > 1)
+			snprintf(r->right, sizeof(r->right), "%lu",
+				 (unsigned long)g_z->bag[0][g_sell_slot[k]]
+					 .count);
+		return;
+	default:
+		s = &g_z->auc.sale[k];
+		if (!s->stat) {
+			snprintf(r->left, sizeof(r->left), "(empty)");
+			r->colour = 0x9090A0FFu;
+			return;
+		}
+		snprintf(r->left, sizeof(r->left), "%s%s", item_name(s->item),
+			 s->count != 1 ? " (stack)" : "");
+		r->icon = s->item;
+		snprintf(r->right, sizeof(r->right), "%lu gil",
+			 (unsigned long)s->price);
+	}
+}
+
+static const char *title(char *buf, size_t n)
+{
+	switch (g_page) {
+	case AUC_GROUPS:
+		return "Buy";
+	case AUC_CATS:
+		return ah_groups[g_group].name;
+	case AUC_ITEMS:
+		return cat()->name;
+	case AUC_ITEM:
+		snprintf(buf, n, "%s",
+			 item_name(g_items[g_at[AUC_ITEMS]].item));
+		return buf;
+	case AUC_SELL:
+		return "Sell";
+	case AUC_SALES:
+		return "Sales status";
+	default:
+		return "Auction House";
+	}
+}
+
+static const char *keys(char *buf, size_t n)
+{
+	if (g_confirm)
+		snprintf(buf, n, "Fee %lu gil. Sell for %lu?  A: yes  B: no",
+			 (unsigned long)g_z->auc.fee,
+			 (unsigned long)g_ask_price);
+	else if (g_waiting)
+		snprintf(buf, n, "Waiting for the auction house...");
+	else if (g_note[0])
+		snprintf(buf, n, "%s", g_note);
+	else if (g_page == AUC_ITEM)
+		snprintf(buf, n, "A: bid on %s  Y: %s  B: back",
+			 g_stack ? "a stack" : "one",
+			 g_stack ? "one" : "stack");
+	else if (g_page == AUC_SELL)
+		snprintf(buf, n, "A: sell %s  Y: %s  B: back",
+			 g_stack ? "the stack" : "one",
+			 g_stack ? "one" : "stack");
+	else if (g_page == AUC_SALES)
+		snprintf(buf, n, "A: take back  B: back");
+	else if (g_page == AUC_ITEMS)
+		snprintf(buf, n, "One / stacks on sale.  A: sales  B: back");
+	else
+		snprintf(buf, n, "A: choose  B: %s",
+			 g_page == AUC_TOP ? "leave" : "back");
+	return buf;
+}
+
+void menus_draw(void)
+{
+	char t[64], k[80], gil[24];
+
+	if (g_open == M_CUSTOM) {
+		page_list(g_z->menu_title[0] ? g_z->menu_title : "Menu", "",
+			  g_z->nmenu_options, g_at[0], g_top[0], custom_row,
+			  "Nothing to choose.", "A: choose  B: cancel");
+		return;
+	}
+	if (g_open != M_AUCTION)
+		return;
+	snprintf(gil, sizeof(gil), "%lu gil",
+		 (unsigned long)g_z->bag[0][0].count);
+	page_list(title(t, sizeof(t)), gil, rows(), g_at[g_page], g_top[g_page],
+		  auction_row,
+		  g_page == AUC_ITEMS ? "Nothing in this category." :
+		  g_page == AUC_ITEM  ? "No sales yet." :
+					"Nothing to sell.",
+		  keys(k, sizeof(k)));
+}
+
+static void go(int page)
+{
+	g_page = page;
+	g_at[page] = g_top[page] = 0;
+	g_note[0] = 0;
+}
+
+static void ask_items(void)
+{
+	char err[96];
+
+	g_nitems = xi_search_ah_items(g_l, cat()->id, g_items, AH_ITEMS, err,
+				      sizeof(err));
+	log_line("auction: category %u, %d items%s%s\n", cat()->id, g_nitems,
+		 g_nitems < 0 ? ": " : "", g_nitems < 0 ? err : "");
+	go(AUC_ITEMS);
+	if (g_nitems < 0) {
+		g_nitems = 0;
+		snprintf(g_note, sizeof(g_note), "%.60s", err);
+	}
+}
+
+static void ask_sold(void)
+{
+	char err[96];
+	u16 item = g_items[g_at[AUC_ITEMS]].item;
+
+	g_nsold = xi_search_ah_sold(g_l, item, g_stack, g_sold, AH_SOLD, err,
+				    sizeof(err));
+	log_line("auction: item %u %s, %d sales%s%s\n", item,
+		 g_stack ? "stack" : "single", g_nsold, g_nsold < 0 ? ": " : "",
+		 g_nsold < 0 ? err : "");
+	if (g_nsold < 0) {
+		g_nsold = 0;
+		snprintf(g_note, sizeof(g_note), "%.60s", err);
+	}
+}
+
+/* a price from the system's number pad, 0 when none was given */
+static u32 ask_price(const char *hint)
+{
+	SwkbdState kb;
+	char text[16] = "";
+
+	swkbdInit(&kb, SWKBD_TYPE_NUMPAD, 2, 9);
+	swkbdSetHintText(&kb, hint);
+	if (swkbdInputText(&kb, text, sizeof(text)) != SWKBD_BUTTON_CONFIRM)
+		return 0;
+	return (u32)strtoul(text, NULL, 10);
+}
+
+static int free_sale_slot(void)
+{
+	for (int i = 0; i < XI_SALE_SLOTS; ++i)
+		if (!g_z->auc.sale[i].stat)
+			return i;
+	return -1;
+}
+
+/* what an answer of the auction house's means, for the keys line */
+static void answered(void)
+{
+	char line[96];
+	u8 result = g_z->auc.result;
+
+	log_line("auction: command %02X slot %d result %u, item %u, %lu gil\n",
+		 g_z->auc.command, g_z->auc.slot, result, g_z->auc.item,
+		 (unsigned long)(g_z->auc.command == XI_AUC_ASK_FEE ?
+					 g_z->auc.fee :
+					 g_z->auc.price));
+	if (g_z->auc.command != g_waiting && g_z->auc.command != 0x0C)
+		return;
+	g_waiting = 0;
+	switch (g_z->auc.command) {
+	case XI_AUC_ASK_FEE:
+		if (result == 1) {
+			g_confirm = 1;
+			return;
+		}
+		snprintf(g_note, sizeof(g_note), "That cannot be sold here.");
+		return;
+	case XI_AUC_SELL:
+		snprintf(g_note, sizeof(g_note), "%s",
+			 result == 1 ? "Put up for sale." :
+				       "It could not be put up.");
+		if (result == 1)
+			sell_list();
+		return;
+	case XI_AUC_BID:
+		if (result == 1) {
+			snprintf(line, sizeof(line),
+				 "You bought %s for %lu gil.",
+				 item_name(g_ask_item),
+				 (unsigned long)g_ask_price);
+			chat_line(0, line);
+			snprintf(g_note, sizeof(g_note), "Bought.");
+		} else {
+			snprintf(g_note, sizeof(g_note), "%s",
+				 result == 0xC5 ? "Your bid was not taken." :
+						  "You cannot bid now.");
+		}
+		return;
+	case 0x0C:
+		snprintf(g_note, sizeof(g_note), "%s",
+			 result ? "It could not be taken back." :
+				  "Taken back.");
+		return;
+	case XI_AUC_SALES:
+		if (result == 246)
+			snprintf(g_note, sizeof(g_note),
+				 "Try again in a little while.");
+		return;
+	}
+}
+
+int menus_poll(struct xi_zone *z, const struct xi_login *l)
+{
+	int opened = 0;
+
+	g_z = z;
+	g_l = l;
+	log_unread(z);
+	if (z->menus != g_menus) {
+		g_menus = z->menus;
+		log_line("custom menu: %s, %d options\n", z->menu_title,
+			 z->nmenu_options);
+		g_open = M_CUSTOM;
+		g_at[0] = g_top[0] = 0;
+		opened = 1;
+	}
+	if (z->auc.opens != g_opens) {
+		g_opens = z->auc.opens;
+		log_line("auction: open\n");
+		memset(z->auc.sale, 0, sizeof(z->auc.sale));
+		xi_zone_auction(z, XI_AUC_OPEN, -1, 0, 0, 0, 0);
+		g_open = M_AUCTION;
+		g_waiting = g_confirm = 0;
+		go(AUC_TOP);
+		opened = 1;
+	}
+	if (z->auc.results != g_results) {
+		g_results = z->auc.results;
+		answered();
+		if (g_open == M_AUCTION && !opened)
+			menus_draw();
+	}
+	if (z->auc.sales != g_sales) {
+		g_sales = z->auc.sales;
+		if (g_open == M_AUCTION && g_page == AUC_SALES && !opened)
+			menus_draw();
+	}
+	return opened;
+}
+
+void menus_close(void)
+{
+	if (g_open == M_CUSTOM) {
+		xi_zone_menu_answer(g_z, NULL);
+		log_line("custom menu: cancelled\n");
+	}
+	g_open = M_SHUT;
+	g_waiting = g_confirm = 0;
+}
+
+static int custom_pad(u32 down)
+{
+	int n = g_z->nmenu_options;
+
+	if (down & (KEY_DUP | KEY_DDOWN | KEY_L | KEY_R))
+		list_move(down, n, PAGE_ROWS, &g_at[0], &g_top[0]);
+	if (down & KEY_A && n) {
+		xi_zone_menu_answer(g_z, g_z->menu_option[g_at[0]]);
+		log_line("custom menu: chose %s\n", g_z->menu_option[g_at[0]]);
+		g_open = M_SHUT;
+		return 0;
+	}
+	if (down & KEY_B) {
+		menus_close();
+		return 0;
+	}
+	menus_draw();
+	return 1;
+}
+
+static void auction_pick(void)
+{
+	int at = g_at[g_page];
+	u32 price;
+	int slot;
+
+	switch (g_page) {
+	case AUC_TOP:
+		if (at == 0) {
+			go(AUC_GROUPS);
+		} else if (at == 1) {
+			g_stack = 0;
+			sell_list();
+			go(AUC_SELL);
+		} else {
+			go(AUC_SALES);
+			xi_zone_auction(g_z, XI_AUC_SALES, -1, 0, 0, 0, 0);
+		}
+		return;
+	case AUC_GROUPS:
+		g_group = at;
+		if (ah_groups[at].n == 1) {
+			g_cat = 0;
+			ask_items();
+		} else {
+			go(AUC_CATS);
+		}
+		return;
+	case AUC_CATS:
+		g_cat = at;
+		ask_items();
+		return;
+	case AUC_ITEMS:
+		if (!g_nitems)
+			return;
+		g_stack = 0;
+		go(AUC_ITEM);
+		ask_sold();
+		return;
+	case AUC_ITEM:
+		g_ask_item = g_items[g_at[AUC_ITEMS]].item;
+		price = ask_price(g_stack ? "your bid for a stack" :
+					    "your bid for one");
+		if (!price)
+			return;
+		g_ask_price = price;
+		g_waiting = XI_AUC_BID;
+		log_line("auction: bid %lu on %u%s\n", (unsigned long)price,
+			 g_ask_item, g_stack ? " (stack)" : "");
+		xi_zone_auction(g_z, XI_AUC_BID, 0, price, g_ask_item, 0,
+				g_stack);
+		return;
+	case AUC_SELL:
+		if (!g_nsell)
+			return;
+		g_ask_slot = g_sell_slot[at];
+		g_ask_item = g_z->bag[0][g_ask_slot].id;
+		if (free_sale_slot() < 0) {
+			snprintf(g_note, sizeof(g_note),
+				 "All seven sale slots are in use.");
+			return;
+		}
+		price = ask_price("your asking price");
+		if (!price)
+			return;
+		g_ask_price = price;
+		g_waiting = XI_AUC_ASK_FEE;
+		xi_zone_auction(g_z, XI_AUC_ASK_FEE, -1, price, g_ask_item,
+				g_ask_slot, g_stack);
+		return;
+	default:
+		slot = at;
+		if (!g_z->auc.sale[slot].stat)
+			return;
+		g_waiting = 0x0C;
+		log_line("auction: take back slot %d\n", slot);
+		xi_zone_auction(g_z, XI_AUC_CANCEL, slot, 0, 0, 0, 0);
+	}
+}
+
+static void auction_back(void)
+{
+	switch (g_page) {
+	case AUC_TOP:
+		g_open = M_SHUT;
+		return;
+	case AUC_CATS:
+		g_page = AUC_GROUPS;
+		return;
+	case AUC_ITEMS:
+		g_page = ah_groups[g_group].n == 1 ? AUC_GROUPS : AUC_CATS;
+		return;
+	case AUC_ITEM:
+		g_page = AUC_ITEMS;
+		return;
+	default:
+		g_page = AUC_TOP;
+	}
+}
+
+static int auction_pad(u32 down)
+{
+	if (g_confirm) {
+		if (down & KEY_A) {
+			int slot = free_sale_slot();
+
+			log_line("auction: sell %u from slot %u for %lu%s\n",
+				 g_ask_item, g_ask_slot,
+				 (unsigned long)g_ask_price,
+				 g_stack ? " (stack)" : "");
+			g_waiting = XI_AUC_SELL;
+			xi_zone_auction(g_z, XI_AUC_SELL, slot < 0 ? 0 : slot,
+					g_ask_price, g_ask_item, g_ask_slot,
+					g_stack);
+		}
+		if (down & (KEY_A | KEY_B))
+			g_confirm = 0;
+		menus_draw();
+		return 1;
+	}
+	if (g_waiting && !(down & KEY_B))
+		return 1;
+	if (down)
+		g_note[0] = 0;
+	if (down & (KEY_DUP | KEY_DDOWN | KEY_L | KEY_R))
+		list_move(down, rows(), PAGE_ROWS, &g_at[g_page],
+			  &g_top[g_page]);
+	if (down & KEY_Y && (g_page == AUC_ITEM || g_page == AUC_SELL)) {
+		g_stack = !g_stack;
+		if (g_page == AUC_ITEM)
+			ask_sold();
+	}
+	/* an item's page bids with no sales shown too */
+	if (down & KEY_A && (rows() || g_page == AUC_ITEM))
+		auction_pick();
+	if (down & KEY_B) {
+		g_waiting = 0;
+		auction_back();
+		if (g_open == M_SHUT)
+			return 0;
+	}
+	menus_draw();
+	return 1;
+}
+
+int menus_pad(u32 down)
+{
+	if (!down)
+		return g_open != M_SHUT;
+	if (g_open == M_CUSTOM)
+		return custom_pad(down);
+	if (g_open == M_AUCTION)
+		return auction_pad(down);
+	return 0;
+}

@@ -169,6 +169,7 @@ def zone(pack, chars=None, char=None):
                             ('platforms/3ds/iolock.c', flags),
                             ('platforms/3ds/chronicle.c', flags),
                             ('platforms/3ds/progress.c', flags),
+                            ('platforms/3ds/menus.c', flags),
                             ('host/ui/datui.c', flags)] +
                        [(s, net_flags) for s in NET + NET_3DS],
                        os.path.join(OUT, 'obj-zone'))
@@ -199,7 +200,8 @@ def zone(pack, chars=None, char=None):
 
 
 NET = ['platforms/3ds/net/xinet_crypto.c', 'platforms/3ds/net/xinet_sock.c',
-       'platforms/3ds/net/xinet_lobby.c', 'platforms/3ds/net/xinet_zone.c']
+       'platforms/3ds/net/xinet_lobby.c', 'platforms/3ds/net/xinet_zone.c',
+       'platforms/3ds/net/xinet_search.c']
 
 
 def mbedtls(cc, ar, out_dir, cflags):

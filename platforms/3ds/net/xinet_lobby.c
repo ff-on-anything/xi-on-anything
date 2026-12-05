@@ -457,6 +457,10 @@ int xi_select(struct xi_login *l, int which, char *err, size_t errn)
 	/* the zone server's address as the bytes of an in_addr */
 	l->zone_ip = (uint32_t)p[56] << 24 | p[57] << 16 | p[58] << 8 | p[59];
 	l->zone_port = (uint16_t)rd32(p + 60);
+	/* the search server is at the address we gave the data port */
+	l->search_port = (uint16_t)rd32(p + 68);
+	if (!l->search_port)
+		l->search_port = 54002;
 	xi_md5(l->hash, 16, v);
 	memcpy(l->zone_key, v, 16);
 	wr32(l->zone_key + 16, l->counter + 2);
