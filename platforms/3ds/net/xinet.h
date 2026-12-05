@@ -583,6 +583,12 @@ void xi_zone_move(struct xi_zone *z, uint32_t count, uint8_t from_bag,
 void xi_zone_stand(struct xi_zone *z);
 /* Starts resting (/heal): 0x0E8 with mode 1. */
 void xi_zone_rest(struct xi_zone *z);
+/*
+ * An emote (0x05D): at the entity id and index (ours for none), the
+ * emote's number (LandSandBoat's xi.emote), its text and motion both
+ */
+void xi_zone_emote(struct xi_zone *z, uint32_t id, uint16_t index,
+		   uint8_t emote);
 /* Buys count of the shop's item at index in its list (0x083). */
 void xi_zone_shop_buy(struct xi_zone *z, uint16_t index, uint32_t count);
 /*

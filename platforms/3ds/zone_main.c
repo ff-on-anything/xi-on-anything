@@ -8621,6 +8621,7 @@ enum {
 	MAIN_MACRO, /* one macro's name and lines */
 	MAIN_LIB_JOB, /* the macro library: a job's macros */
 	MAIN_LIB_TEXT, /* one library macro, to read */
+	MAIN_LIB_TYPES, /* the library's Commands: their types */
 	MAIN_LINE, /* a macro's line made from lists */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
@@ -13400,6 +13401,40 @@ static void chat_tag(const char *s, char *tag, size_t size)
 		snprintf(tag, size, "%.*s", (int)(b - a - 1), a + 1);
 }
 
+/*
+ * The manual's Special Commands in chat, the n letters at s: <hp>, <mp>,
+ * <hpp>, <mpp>, <tp>, <job>, <mjob>, <sjob>. NULL for another.
+ */
+static const char *special_token(const char *s, int n)
+{
+	static char v[32];
+	const struct xi_stats *st = &g_zone.stats;
+	long mp_max = st->mp_max > 0 ? st->mp_max : 1;
+
+	if (n == 4 && !strncasecmp(s, "<hp>", 4))
+		snprintf(v, sizeof(v), "%ld/%ld", our_hp(), (long)st->hp_max);
+	else if (n == 4 && !strncasecmp(s, "<mp>", 4))
+		snprintf(v, sizeof(v), "%lu/%ld", (unsigned long)g_zone.mp,
+			 (long)st->mp_max);
+	else if (n == 5 && !strncasecmp(s, "<hpp>", 5))
+		snprintf(v, sizeof(v), "%u", g_zone.hpp);
+	else if (n == 5 && !strncasecmp(s, "<mpp>", 5))
+		snprintf(v, sizeof(v), "%ld", (long)g_zone.mp * 100 / mp_max);
+	else if (n == 4 && !strncasecmp(s, "<tp>", 4))
+		snprintf(v, sizeof(v), "%lu", (unsigned long)g_zone.tp);
+	else if (n == 6 && !strncasecmp(s, "<mjob>", 6))
+		snprintf(v, sizeof(v), "%s%u", job_name(st->job), st->level);
+	else if (n == 6 && !strncasecmp(s, "<sjob>", 6))
+		snprintf(v, sizeof(v), "%s%u", job_name(st->sub_job),
+			 st->sub_level);
+	else if (n == 5 && !strncasecmp(s, "<job>", 5))
+		snprintf(v, sizeof(v), "%s%u/%s%u", job_name(st->job),
+			 st->level, job_name(st->sub_job), st->sub_level);
+	else
+		return NULL;
+	return v;
+}
+
 /* chat's "<t>", "<me>" and "<st...>" as the names they stand for */
 static void chat_names(const char *s, char *out, size_t size)
 {
@@ -13418,6 +13453,9 @@ static void chat_names(const char *s, char *out, size_t size)
 		} else if (!strncasecmp(s, "<st", 3) && end && g_run_st >= -1) {
 			name = st_name(g_run_st);
 			skip = (int)(end - s) + 1;
+		} else if (*s == '<' && end) {
+			name = special_token(s, (int)(end - s) + 1);
+			skip = name ? (int)(end - s) + 1 : 0;
 		}
 		if (!name) {
 			out[n++] = *s++;
@@ -13591,6 +13629,43 @@ static void macro_assist(int t)
 	say_coloured("Nothing to assist.", BAD_COLOUR);
 }
 
+/* /heal: rest (mode 1), stand (2), or the other of what we do (0) */
+static void macro_heal(int mode)
+{
+	const struct xi_entity *self =
+		g_zone.self_index < XI_ENTITIES ?
+			&g_zone.entity[g_zone.self_index] :
+			NULL;
+	int resting = self && self->status == RESTING;
+
+	if (mode == 1 || (!mode && !resting))
+		xi_zone_rest(&g_zone);
+	else if (resting)
+		xi_zone_stand(&g_zone);
+}
+
+/* /targetnpc (players 0) or /targetpc (1): the nearest one as target */
+static void macro_nearest(int players)
+{
+	int best = -1;
+	float d = 1e30f;
+
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		if (!targetable(i) || !g_zone.entity[i].is_player != !players)
+			continue;
+		if (distance_to(i) < d) {
+			d = distance_to(i);
+			best = i;
+		}
+	}
+	if (best < 0) {
+		say_coloured("Nothing near to target.", BAD_COLOUR);
+		return;
+	}
+	g_target = best;
+	show_health();
+}
+
 /* /macro book N or set N: our preset N, the nearest thing we have */
 static void macro_book(int n)
 {
@@ -13675,6 +13750,33 @@ static u32 macro_line(const char *text)
 		break;
 	case HB_BOOK:
 		macro_book(c.number);
+		break;
+	case HB_EMOTE:
+		if (t >= 0)
+			xi_zone_emote(&g_zone, g_zone.entity[t].id, (u16)t,
+				      (u8)c.number);
+		else
+			xi_zone_emote(&g_zone, g_login.character,
+				      g_zone.self_index, (u8)c.number);
+		break;
+	case HB_HEAL:
+		macro_heal(c.number);
+		break;
+	case HB_LOCKON:
+		g_lock = c.number ? c.number == 1 : !g_lock;
+		if (g_target < 0)
+			g_lock = 0;
+		g_tab_dirty = 1;
+		break;
+	case HB_ATTACKOFF:
+		if (g_engaged)
+			fight(0);
+		break;
+	case HB_MAP:
+		set_tab(TAB_MAP);
+		break;
+	case HB_NEAREST:
+		macro_nearest(c.number);
 		break;
 	default:
 		if (t == -2)
@@ -13769,10 +13871,18 @@ static void leave_map_for_page(void)
  * job's macros, then one to read. A macro is used by being copied among
  * ours.
  */
-#define LIB_BASICS 23 /* the grid's last cell: our own simple macros */
+#define LIB_BASICS 23 /* the grid's last cell: Commands, by type */
+#define LIB_CMD 24 /* a command's job: LIB_CMD and its type */
+#define CMD_TYPES 6
+/* the manual's command types (Commands > Command Types) */
+enum { CMD_SYSTEM, CMD_MENU, CMD_CHAT, CMD_BATTLE, CMD_EMOTE, CMD_SPECIAL };
+static const char *const g_cmd_type[CMD_TYPES] = {
+	"System", "Main Menu", "Chat", "Battle", "Emote", "Special",
+};
+static int lib_count(int job);
 static struct hb_lib g_lib[HB_LIB_MOST];
 static int g_nlib, g_lib_job, g_lib_at;
-static u8 g_lib_rows[HB_LIB_MOST];
+static u16 g_lib_rows[HB_LIB_MOST];
 static int g_nlib_rows;
 
 /* the library macro the page shows or its cursor is on, or -1 */
@@ -13851,6 +13961,7 @@ static const char *const hb_tab_name[HB_TABS] = { "Bars", "Macros", "Presets",
 static int hotbar_rows(void)
 {
 	return g_main == MAIN_LINE	  ? lb_rows() :
+	       g_main == MAIN_LIB_TYPES	  ? CMD_TYPES :
 	       g_main == MAIN_LIB_JOB	  ? g_nlib_rows :
 	       g_main == MAIN_LIB_TEXT	  ? 0 :
 	       g_hb_tab == HB_TAB_LIBRARY ? 0 :
@@ -13868,6 +13979,12 @@ static void hotbar_row(int k, struct row *r)
 {
 	struct hb_preset *p = &g_hb.preset[k < g_hb.npresets ? k : 0];
 
+	if (g_main == MAIN_LIB_TYPES) {
+		snprintf(r->left, sizeof(r->left), "%s", g_cmd_type[k]);
+		snprintf(r->right, sizeof(r->right), "%d",
+			 lib_count(LIB_CMD + k));
+		return;
+	}
 	if (g_main == MAIN_LIB_JOB) {
 		const struct hb_lib *l = &g_lib[g_lib_rows[k]];
 		int lines = 0;
@@ -13879,7 +13996,7 @@ static void hotbar_row(int k, struct row *r)
 			 hb_macro_has_lib(&g_hb, l) >= 0 ? "added" : "");
 		if (!r->right[0])
 			snprintf(r->right, sizeof(r->right), "%d lines", lines);
-		r->job = (u8)(l->job == LIB_BASICS ? 1 : l->job + 1);
+		r->job = (u8)(l->job >= LIB_BASICS ? 1 : l->job + 1);
 		return;
 	}
 	if (g_main == MAIN_MACRO) {
@@ -13961,7 +14078,7 @@ static int lib_count(int job)
 
 static void page_lib_grid(void)
 {
-	char corner[24], name[8];
+	char corner[24], name[12];
 
 	snprintf(corner, sizeof(corner), "%d macros", g_nlib);
 	backdrop("Hotbar: Library", corner);
@@ -13970,6 +14087,9 @@ static void page_lib_grid(void)
 		float y = LIB_Y + j / LIB_COLS * LIB_H;
 		int lit = j == g_lib_job, n = lib_count(j);
 
+		for (int t = 0; j == LIB_BASICS && t < CMD_TYPES; ++t)
+			n += lib_count(LIB_CMD + t);
+
 		ui_frame(x, y, LIB_W - 2, LIB_H - 2, 1.0f, lit);
 		if (lit)
 			ui_fill(x + 3, y + 3, x + LIB_W - 5, y + LIB_H - 5,
@@ -13977,7 +14097,7 @@ static void page_lib_grid(void)
 		job_icon(j == LIB_BASICS ? 0 : j, x + (LIB_W - 2 - 32) / 2,
 			 y + 2, 32);
 		snprintf(name, sizeof(name), "%s",
-			 j == LIB_BASICS ? "Basics" :
+			 j == LIB_BASICS ? "Commands" :
 			 j		 ? job_name((u8)j) :
 					   "All");
 		ui_print_small(x + (LIB_W - 2 - ui_small_width(name)) / 2,
@@ -13990,15 +14110,13 @@ static void page_lib_grid(void)
 	ui_show(1);
 }
 
-/* the job's macros, then (for a job) those any job can use */
+/* the job's own macros: those any job can use are under All alone */
 static void lib_list(int job)
 {
 	g_nlib_rows = 0;
-	for (int pass = 0; pass < 2; ++pass)
-		for (int i = 0; i < g_nlib; ++i)
-			if (g_lib[i].job == (pass ? 0 : job) &&
-			    (pass == 0 || (job && job != LIB_BASICS)))
-				g_lib_rows[g_nlib_rows++] = (u8)i;
+	for (int i = 0; i < g_nlib; ++i)
+		if (g_lib[i].job == job)
+			g_lib_rows[g_nlib_rows++] = (u16)i;
 }
 
 static void page_lib_text(void)
@@ -14009,7 +14127,7 @@ static void page_lib_text(void)
 	char part[sizeof(l->desc)];
 
 	backdrop(l->title, "");
-	job_icon(l->job, UI_W - 12 - 20, 4, 20);
+	job_icon(l->job >= LIB_BASICS ? 0 : l->job, UI_W - 12 - 20, 4, 20);
 	ui_frame(LIST_X, LIST_Y, LIST_W, PAGE_ROWS * ROW_H + 8, 1.0f, 1);
 	for (int i = 0; i < rows; ++i, y += 13) {
 		snprintf(part, sizeof(part), "%.*s", len[i],
@@ -14027,37 +14145,137 @@ static void page_lib_text(void)
 }
 
 /*
- * The Basics: macros of one line each for the game's plain commands,
- * ready to put on the hotbar
+ * Commands: macros of one line for the game's text commands, by the
+ * manual's command types (Commands > Command Types), as the runner does
+ * them. Kept in the library under job LIB_CMD + their type.
  */
 static const struct {
+	u8 type;
 	const char *title, *desc, *line;
-} g_basics[] = {
-	{ "Attack", "Fights the target, or lets go while fighting.",
+} g_commands[] = {
+	{ CMD_SYSTEM, "Lock on",
+	  "Holds the camera on the target. Again to let go.", "/lockon" },
+	{ CMD_SYSTEM, "Follow",
+	  "Walks after the target. Push the stick to stop.", "/follow <t>" },
+	{ CMD_SYSTEM, "Echo", "A line in your own log, seen by you alone.",
+	  "/echo Ready." },
+	{ CMD_SYSTEM, "Take off weapon", "Takes off what is in the main hand.",
+	  "/equip main" },
+	{ CMD_SYSTEM, "Macro set 1", "Changes to your first hotbar preset.",
+	  "/macro set 1" },
+	{ CMD_MENU, "Map", "Opens the map.", "/map" },
+	{ CMD_MENU, "Use an item", "Uses an item on yourself. Change its name.",
+	  "/item \"Potion\" <me>" },
+	{ CMD_CHAT, "Say", "Said to those near.", "/say Hello!" },
+	{ CMD_CHAT, "Shout", "Said to the whole area.", "/shout Hello!" },
+	{ CMD_CHAT, "Yell", "Said to the town's yell channel.",
+	  "/yell Hello!" },
+	{ CMD_CHAT, "Tell", "Said to one player. Change the name.",
+	  "/tell Name Hello!" },
+	{ CMD_CHAT, "Party", "Said to the party.", "/party Hello!" },
+	{ CMD_CHAT, "Linkshell", "Said to the linkshell.",
+	  "/linkshell Hello!" },
+	{ CMD_CHAT, "Linkshell 2", "Said to the second linkshell.",
+	  "/linkshell2 Hello!" },
+	{ CMD_BATTLE, "Attack", "Fights the target, or lets go of the fight.",
 	  "/attack <t>" },
-	{ "Check", "How strong the target is, in the log.", "/check <t>" },
-	{ "Follow", "Walks after the target. Push the stick to stop.",
-	  "/follow <t>" },
-	{ "Assist", "Targets what the first of the party has claimed.",
+	{ CMD_BATTLE, "Stop attacking", "Lets go of the fight.", "/attackoff" },
+	{ CMD_BATTLE, "Check", "How strong the target is, in the log.",
+	  "/check <t>" },
+	{ CMD_BATTLE, "Assist", "Targets what party member 1 fights.",
 	  "/assist <p1>" },
-	{ "Target me", "Targets yourself.", "/target <me>" },
-	{ "Target my foe", "Targets the monster you fight.", "/target <bt>" },
-	{ "Pick a member", "Picks one of the party as the target.",
+	{ CMD_BATTLE, "Target me", "Targets yourself.", "/target <me>" },
+	{ CMD_BATTLE, "Target my foe", "Targets the monster you fight.",
+	  "/target <bt>" },
+	{ CMD_BATTLE, "Pick a member", "Picks a party member as the target.",
 	  "/target <stpt>" },
-	{ "Pick a player", "Picks any player near as the target.",
+	{ CMD_BATTLE, "Pick a player", "Picks any player near as the target.",
 	  "/target <stpc>" },
+	{ CMD_BATTLE, "Nearest monster", "Targets the nearest monster or NPC.",
+	  "/targetnpc" },
+	{ CMD_BATTLE, "Nearest player", "Targets the nearest player.",
+	  "/targetpc" },
+	{ CMD_BATTLE, "Magic", "Casts a spell. Change the name to yours.",
+	  "/ma \"Cure\" <stpt>" },
+	{ CMD_BATTLE, "Job ability", "Uses a job ability. Change the name.",
+	  "/ja \"Provoke\" <t>" },
+	{ CMD_BATTLE, "Weapon skill", "Uses a weapon skill. Change the name.",
+	  "/ws \"Fast Blade\" <t>" },
+	{ CMD_BATTLE, "Pet", "Gives your pet a command.",
+	  "/pet \"Fight\" <t>" },
+	{ CMD_BATTLE, "Recast", "How long till it can be used again.",
+	  "/recast \"Provoke\"" },
+	{ CMD_BATTLE, "Heal", "Kneels to rest. Again, or moving, to stand.",
+	  "/heal" },
+	{ CMD_EMOTE, "Point", "Points at the target.", "/point <t>" },
+	{ CMD_EMOTE, "Bow", "Bows.", "/bow <t>" },
+	{ CMD_EMOTE, "Salute", "Your nation's salute.", "/salute" },
+	{ CMD_EMOTE, "Kneel", "Kneels as a show of respect.", "/kneel" },
+	{ CMD_EMOTE, "Laugh", "A hearty laugh.", "/laugh" },
+	{ CMD_EMOTE, "Cry", "Breaks into tears.", "/cry" },
+	{ CMD_EMOTE, "No", "Shows disapproval.", "/no" },
+	{ CMD_EMOTE, "Yes", "Nods once.", "/yes" },
+	{ CMD_EMOTE, "Wave", "Waves.", "/wave <t>" },
+	{ CMD_EMOTE, "Goodbye", "Waves goodbye.", "/goodbye <t>" },
+	{ CMD_EMOTE, "Welcome", "Shows welcome.", "/welcome <t>" },
+	{ CMD_EMOTE, "Joy", "Shows happiness.", "/joy" },
+	{ CMD_EMOTE, "Cheer", "Cheers someone on.", "/cheer <t>" },
+	{ CMD_EMOTE, "Clap", "Applauds.", "/clap" },
+	{ CMD_EMOTE, "Praise", "Praises someone.", "/praise <t>" },
+	{ CMD_EMOTE, "Smile", "Smiles.", "/smile" },
+	{ CMD_EMOTE, "Poke", "Pokes the target twice.", "/poke <t>" },
+	{ CMD_EMOTE, "Slap", "Slaps the target.", "/slap <t>" },
+	{ CMD_EMOTE, "Stagger", "Staggers for a moment.", "/stagger" },
+	{ CMD_EMOTE, "Sigh", "Sighs.", "/sigh" },
+	{ CMD_EMOTE, "Comfort", "Comforts someone.", "/comfort <t>" },
+	{ CMD_EMOTE, "Surprised", "Acts surprised.", "/surprised" },
+	{ CMD_EMOTE, "Amazed", "Looks amazed.", "/amazed" },
+	{ CMD_EMOTE, "Stare", "Stares at the target.", "/stare <t>" },
+	{ CMD_EMOTE, "Blush", "Goes red in the face.", "/blush" },
+	{ CMD_EMOTE, "Angry", "Gets upset.", "/angry" },
+	{ CMD_EMOTE, "Disgusted", "Shows disgust.", "/disgusted" },
+	{ CMD_EMOTE, "Muted", "Keeps quiet.", "/muted" },
+	{ CMD_EMOTE, "Doze", "Dozes off.", "/doze" },
+	{ CMD_EMOTE, "Panic", "Panics.", "/panic" },
+	{ CMD_EMOTE, "Grin", "A little grin.", "/grin" },
+	{ CMD_EMOTE, "Dance", "Dances.", "/dance" },
+	{ CMD_EMOTE, "Think", "Stops to think.", "/think" },
+	{ CMD_EMOTE, "Fume", "Stomps with rage.", "/fume" },
+	{ CMD_EMOTE, "Doubt", "Doubts someone.", "/doubt <t>" },
+	{ CMD_EMOTE, "Sulk", "Sulks.", "/sulk" },
+	{ CMD_EMOTE, "Psych", "Gets psyched up.", "/psych" },
+	{ CMD_EMOTE, "Huh", "Looks confused.", "/huh" },
+	{ CMD_EMOTE, "Shocked", "Looks shocked.", "/shocked" },
+	{ CMD_EMOTE, "Hurray", "Raises the weapon with a cry.", "/hurray" },
+	{ CMD_EMOTE, "Toss", "Tosses something.", "/toss" },
+	{ CMD_EMOTE, "Samba", "A passionate samba.", "/dance1" },
+	{ CMD_EMOTE, "Waltz", "An elegant waltz.", "/dance2" },
+	{ CMD_EMOTE, "Spectral Jig", "The Spectral Jig.", "/dance3" },
+	{ CMD_EMOTE, "Chocobo Jig", "The Chocobo Jig.", "/dance4" },
+	{ CMD_SPECIAL, "HP to party",
+	  "<hp> and <hpp>: your HP, and in percent.", "/p HP <hp> (<hpp>%)" },
+	{ CMD_SPECIAL, "MP to party",
+	  "<mp> and <mpp>: your MP, and in percent.", "/p MP <mp> (<mpp>%)" },
+	{ CMD_SPECIAL, "TP to party", "<tp>: your TP.", "/p TP <tp>" },
+	{ CMD_SPECIAL, "Job to party",
+	  "<job>: both jobs and levels; <mjob>, <sjob> one.",
+	  "/p I am <job>." },
+	{ CMD_SPECIAL, "Wait",
+	  "<wait N> at a line's end: N seconds till the next.",
+	  "/echo Wait two seconds. <wait 2>" },
 };
 
-static void lib_basics(void)
+static void lib_commands(void)
 {
-	for (u32 k = 0; k < ARRAY_SIZE(g_basics) && g_nlib < HB_LIB_MOST; ++k) {
+	for (u32 k = 0; k < ARRAY_SIZE(g_commands) && g_nlib < HB_LIB_MOST;
+	     ++k) {
 		struct hb_lib *l = &g_lib[g_nlib++];
 
 		memset(l, 0, sizeof(*l));
-		l->job = LIB_BASICS;
-		snprintf(l->title, sizeof(l->title), "%s", g_basics[k].title);
-		snprintf(l->desc, sizeof(l->desc), "%s", g_basics[k].desc);
-		snprintf(l->line[0], HB_LINE, "%s", g_basics[k].line);
+		l->job = (u8)(LIB_CMD + g_commands[k].type);
+		snprintf(l->title, sizeof(l->title), "%s", g_commands[k].title);
+		snprintf(l->desc, sizeof(l->desc), "%s", g_commands[k].desc);
+		snprintf(l->line[0], HB_LINE, "%s", g_commands[k].line);
 	}
 }
 
@@ -14078,7 +14296,14 @@ static void lib_add(int i)
 
 static void lib_open(int job)
 {
-	if (!lib_count(job) && !(job && job != LIB_BASICS && lib_count(0)))
+	/* Commands: their types first */
+	if (job == LIB_BASICS) {
+		g_lib_job = job;
+		page_leave();
+		page_enter(MAIN_LIB_TYPES);
+		return;
+	}
+	if (!lib_count(job))
 		return;
 	g_lib_job = job;
 	lib_list(job);
@@ -14122,6 +14347,21 @@ static void lib_touch(int px, int py)
 	show_main();
 }
 
+/* the Commands' types: A opens one's commands, B the grid again */
+static void lib_types_pad(u32 down)
+{
+	if (down & KEY_B) {
+		page_leave();
+		page_enter(MAIN_HOTBAR);
+	} else if (down & KEY_A && g_main_at < CMD_TYPES) {
+		g_lib_job = LIB_CMD + g_main_at;
+		lib_list(g_lib_job);
+		page_leave();
+		page_enter(MAIN_LIB_JOB);
+		g_main_at = g_main_top = 0;
+	}
+}
+
 /* B, A and Y on a job's macros and on one macro */
 static void lib_pad(u32 down)
 {
@@ -14130,6 +14370,7 @@ static void lib_pad(u32 down)
 	if (down & KEY_B) {
 		page_leave();
 		page_enter(g_main == MAIN_LIB_TEXT ? MAIN_LIB_JOB :
+			   g_lib_job >= LIB_CMD	   ? MAIN_LIB_TYPES :
 						     MAIN_HOTBAR);
 	} else if (down & KEY_Y && i >= 0) {
 		lib_add(i);
@@ -14158,15 +14399,22 @@ static void page_hotbar(void)
 			  lb_row, "None known.", "A: choose  B: back");
 		return;
 	}
+	if (g_main == MAIN_LIB_TYPES) {
+		page_list("Library: Commands", "", CMD_TYPES, g_main_at,
+			  g_main_top, hotbar_row, "", "A: open  B: back");
+		return;
+	}
 	if (g_main == MAIN_LIB_JOB) {
 		snprintf(title, sizeof(title), "Library: %s",
-			 g_lib_job == LIB_BASICS ? "Basics" :
-			 g_lib_job		 ? job_name((u8)g_lib_job) :
-						   "All jobs");
+			 g_lib_job >= LIB_CMD ?
+				 g_cmd_type[(g_lib_job - LIB_CMD) % CMD_TYPES] :
+			 g_lib_job ? job_name((u8)g_lib_job) :
+				     "All jobs");
 		page_list(title, "", hotbar_rows(), g_main_at, g_main_top,
 			  hotbar_row, "None.",
 			  "A: read  Y: add  ZL/ZR+button: set  B: back");
-		job_icon(g_lib_job, UI_W - 12 - 20, 4, 20);
+		job_icon(g_lib_job >= LIB_BASICS ? 0 : g_lib_job,
+			 UI_W - 12 - 20, 4, 20);
 		return;
 	}
 	if (g_hb_tab == HB_TAB_LIBRARY) {
@@ -14655,6 +14903,10 @@ static void hotbar_pad(u32 down)
 	list_move(move, hotbar_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
 	if (g_main == MAIN_MACRO) {
 		macro_page_pad(down);
+		return;
+	}
+	if (g_main == MAIN_LIB_TYPES) {
+		lib_types_pad(down);
 		return;
 	}
 	if (g_main == MAIN_LIB_JOB || g_main == MAIN_LIB_TEXT) {
@@ -16253,6 +16505,7 @@ static void ui_touch(int px, int py)
 				g_main == MAIN_WORN	? 16 :
 				g_main == MAIN_PICK	? g_npick :
 				g_main == MAIN_PARTY	? party_rows() :
+				hotbar_page(g_main)	? hotbar_rows() :
 				g_main >= MAIN_CHR_HOME ? chr_page_rows() :
 							  log_page_rows(),
 				g_main_top);
@@ -17634,6 +17887,8 @@ int main(void)
 		g_ui = ui_open("sdmc:/3ds/xinet/ui.pak", g_u_proj, g_u_view,
 			       g_u_uv);
 		log_line("ui %s\n", g_ui ? "open" : "not open");
+		/* the title's pages are drawn with the vertices' layout */
+		set_attributes();
 		g_net = g_ui ? title_screen() : net_start();
 		if (g_net < 0) {
 			g_net = 0;
@@ -17664,7 +17919,7 @@ int main(void)
 		load_job_icons("sdmc:/3ds/xinet/jobicons.bin");
 		g_nlib = hb_lib_load("sdmc:/3ds/xinet/macrolib.txt", g_lib,
 				     HB_LIB_MOST);
-		lib_basics();
+		lib_commands();
 		if (!g_net)
 			gear_crowd();
 		else

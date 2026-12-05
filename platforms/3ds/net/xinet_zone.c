@@ -1381,6 +1381,22 @@ void xi_zone_stand(struct xi_zone *z)
 	queue(m, sizeof(m));
 }
 
+void xi_zone_emote(struct xi_zone *z, uint32_t id, uint16_t index,
+		   uint8_t emote)
+{
+	uint8_t m[16];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x05D, sizeof(m), 0);
+	wr32(m + 4, id);
+	wr16(m + 8, index);
+	m[10] = emote;
+	/* mode 0: the text and the motion */
+	m[11] = 0;
+	queue(m, sizeof(m));
+}
+
 void xi_zone_rest(struct xi_zone *z)
 {
 	uint8_t m[8];

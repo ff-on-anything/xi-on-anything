@@ -49,7 +49,7 @@ struct hb_macro {
 };
 
 /* A macro of the library (tools/macros3ds.py's macrolib.txt) */
-#define HB_LIB_MOST 128
+#define HB_LIB_MOST 320
 struct hb_lib {
 	uint8_t job; /* the game's job number; 0 for any job */
 	char title[40];
@@ -120,6 +120,12 @@ enum hb_verb {
 	HB_FOLLOW, /* /follow <t> */
 	HB_ASSIST, /* /assist <p1>: what they fight */
 	HB_BOOK, /* /macro book N or /macro set N: preset N */
+	HB_EMOTE, /* /bow <t> and the rest: number the emote's */
+	HB_HEAL, /* /heal [on|off]: number 1 on, 2 off, 0 either */
+	HB_LOCKON, /* /lockon: the camera held on the target, or let go */
+	HB_ATTACKOFF, /* /attackoff */
+	HB_MAP, /* /map */
+	HB_NEAREST, /* /targetnpc (number 0), /targetpc (1) */
 	HB_BAD
 };
 

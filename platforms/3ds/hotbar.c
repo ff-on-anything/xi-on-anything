@@ -362,26 +362,102 @@ static const struct {
 	const char *word;
 	int verb, chat;
 } g_command[] = {
-	{ "ma", HB_CAST, 0 },	      { "magic", HB_CAST, 0 },
-	{ "nin", HB_CAST, 0 },	      { "ninjutsu", HB_CAST, 0 },
-	{ "so", HB_CAST, 0 },	      { "song", HB_CAST, 0 },
-	{ "sing", HB_CAST, 0 },	      { "ja", HB_JA, 0 },
-	{ "jobability", HB_JA, 0 },   { "pet", HB_PETV, 0 },
-	{ "ws", HB_WS, 0 },	      { "weaponskill", HB_WS, 0 },
-	{ "item", HB_USE, 0 },	      { "a", HB_ATTACK, 0 },
-	{ "attack", HB_ATTACK, 0 },   { "ta", HB_TARGET, 0 },
-	{ "target", HB_TARGET, 0 },   { "wait", HB_WAIT, 0 },
-	{ "echo", HB_ECHO, 0 },	      { "s", HB_SAY, 0 },
-	{ "say", HB_SAY, 0 },	      { "sh", HB_SAY, 1 },
-	{ "shout", HB_SAY, 1 },	      { "t", HB_SAY, 3 },
-	{ "tell", HB_SAY, 3 },	      { "p", HB_SAY, 4 },
-	{ "party", HB_SAY, 4 },	      { "l", HB_SAY, 5 },
-	{ "linkshell", HB_SAY, 5 },   { "l2", HB_SAY, 27 },
-	{ "linkshell2", HB_SAY, 27 }, { "equip", HB_EQUIP, 0 },
-	{ "recast", HB_RECAST, 0 },   { "check", HB_CHECK, 0 },
-	{ "c", HB_CHECK, 0 },	      { "follow", HB_FOLLOW, 0 },
-	{ "assist", HB_ASSIST, 0 },   { "as", HB_ASSIST, 0 },
+	{ "ma", HB_CAST, 0 },
+	{ "magic", HB_CAST, 0 },
+	{ "nin", HB_CAST, 0 },
+	{ "ninjutsu", HB_CAST, 0 },
+	{ "so", HB_CAST, 0 },
+	{ "song", HB_CAST, 0 },
+	{ "sing", HB_CAST, 0 },
+	{ "ja", HB_JA, 0 },
+	{ "jobability", HB_JA, 0 },
+	{ "pet", HB_PETV, 0 },
+	{ "ws", HB_WS, 0 },
+	{ "weaponskill", HB_WS, 0 },
+	{ "item", HB_USE, 0 },
+	{ "a", HB_ATTACK, 0 },
+	{ "attack", HB_ATTACK, 0 },
+	{ "ta", HB_TARGET, 0 },
+	{ "target", HB_TARGET, 0 },
+	{ "wait", HB_WAIT, 0 },
+	{ "echo", HB_ECHO, 0 },
+	{ "s", HB_SAY, 0 },
+	{ "say", HB_SAY, 0 },
+	{ "sh", HB_SAY, 1 },
+	{ "shout", HB_SAY, 1 },
+	{ "t", HB_SAY, 3 },
+	{ "tell", HB_SAY, 3 },
+	{ "p", HB_SAY, 4 },
+	{ "party", HB_SAY, 4 },
+	{ "l", HB_SAY, 5 },
+	{ "linkshell", HB_SAY, 5 },
+	{ "l2", HB_SAY, 27 },
+	{ "linkshell2", HB_SAY, 27 },
+	{ "equip", HB_EQUIP, 0 },
+	{ "recast", HB_RECAST, 0 },
+	{ "check", HB_CHECK, 0 },
+	{ "c", HB_CHECK, 0 },
+	{ "follow", HB_FOLLOW, 0 },
+	{ "assist", HB_ASSIST, 0 },
+	{ "as", HB_ASSIST, 0 },
 	{ "macro", HB_BOOK, 0 },
+	{ "yell", HB_SAY, 26 },
+	{ "heal", HB_HEAL, 0 },
+	{ "lockon", HB_LOCKON, 0 },
+	{ "attackoff", HB_ATTACKOFF, 0 },
+	{ "map", HB_MAP, 0 },
+	{ "targetnpc", HB_NEAREST, 0 },
+	{ "targetbnpc", HB_NEAREST, 0 },
+	{ "targetpc", HB_NEAREST, 1 },
+	/* the emotes: in place of a chat kind, the emote's number */
+	{ "point", HB_EMOTE, 0 },
+	{ "bow", HB_EMOTE, 1 },
+	{ "salute", HB_EMOTE, 2 },
+	{ "kneel", HB_EMOTE, 3 },
+	{ "laugh", HB_EMOTE, 4 },
+	{ "cry", HB_EMOTE, 5 },
+	{ "no", HB_EMOTE, 6 },
+	{ "yes", HB_EMOTE, 7 },
+	{ "nod", HB_EMOTE, 7 },
+	{ "wave", HB_EMOTE, 8 },
+	{ "goodbye", HB_EMOTE, 9 },
+	{ "farewell", HB_EMOTE, 9 },
+	{ "welcome", HB_EMOTE, 10 },
+	{ "joy", HB_EMOTE, 11 },
+	{ "cheer", HB_EMOTE, 12 },
+	{ "clap", HB_EMOTE, 13 },
+	{ "praise", HB_EMOTE, 14 },
+	{ "smile", HB_EMOTE, 15 },
+	{ "poke", HB_EMOTE, 16 },
+	{ "slap", HB_EMOTE, 17 },
+	{ "stagger", HB_EMOTE, 18 },
+	{ "sigh", HB_EMOTE, 19 },
+	{ "comfort", HB_EMOTE, 20 },
+	{ "surprised", HB_EMOTE, 21 },
+	{ "amazed", HB_EMOTE, 22 },
+	{ "stare", HB_EMOTE, 23 },
+	{ "blush", HB_EMOTE, 24 },
+	{ "angry", HB_EMOTE, 25 },
+	{ "disgusted", HB_EMOTE, 26 },
+	{ "upset", HB_EMOTE, 26 },
+	{ "muted", HB_EMOTE, 27 },
+	{ "doze", HB_EMOTE, 28 },
+	{ "panic", HB_EMOTE, 29 },
+	{ "grin", HB_EMOTE, 30 },
+	{ "dance", HB_EMOTE, 31 },
+	{ "think", HB_EMOTE, 32 },
+	{ "fume", HB_EMOTE, 33 },
+	{ "doubt", HB_EMOTE, 34 },
+	{ "sulk", HB_EMOTE, 35 },
+	{ "psych", HB_EMOTE, 36 },
+	{ "huh", HB_EMOTE, 37 },
+	{ "shocked", HB_EMOTE, 38 },
+	{ "hurray", HB_EMOTE, 43 },
+	{ "toss", HB_EMOTE, 44 },
+	{ "dance1", HB_EMOTE, 65 },
+	{ "dance2", HB_EMOTE, 66 },
+	{ "dance3", HB_EMOTE, 67 },
+	{ "dance4", HB_EMOTE, 68 },
 };
 
 /*
@@ -436,6 +512,28 @@ void hb_parse(const char *line, struct hb_cmd *c)
 			rest = trim(rest + n);
 		}
 		copy(c->what, sizeof(c->what), rest);
+		return;
+	case HB_EMOTE:
+		c->number = c->chat;
+		c->chat = 0;
+		take_target(rest, c->target, sizeof(c->target));
+		c->what[0] = 0;
+		return;
+	case HB_HEAL:
+	case HB_LOCKON:
+		c->number = !strncmp(rest, "on", 2)  ? 1 :
+			    !strncmp(rest, "off", 3) ? 2 :
+						       0;
+		c->what[0] = 0;
+		return;
+	case HB_NEAREST:
+		c->number = c->chat;
+		c->chat = 0;
+		c->what[0] = 0;
+		return;
+	case HB_ATTACKOFF:
+	case HB_MAP:
+		c->what[0] = 0;
 		return;
 	case HB_ATTACK:
 	case HB_TARGET:
