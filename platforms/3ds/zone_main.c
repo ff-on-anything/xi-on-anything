@@ -6332,24 +6332,40 @@ static float distance_to(int i)
 	return sqrtf(dx * dx + dz * dz);
 }
 
+/* 1 when entity i is within about 60 degrees of where the camera looks */
+static int ahead(int i)
+{
+	const float *p = g_zone.entity[i].pos;
+	float dx = p[0] - g_me[0], dz = p[2] - g_me[2];
+	float d = sqrtf(dx * dx + dz * dz);
+
+	return d < 1.0f || (dx * sinf(g_yaw) + dz * cosf(g_yaw)) > 0.5f * d;
+}
+
 /*
  * The next monster to target, by distance: dir 1 the nearest farther
- * than the target, -1 the farthest nearer, going round at either end
+ * than the target, -1 the farthest nearer, going round at either end.
+ * The party is left out, as the D-pad's up and down reach it. With no
+ * target, the nearest ahead of the camera comes first.
  */
 static void step_target(int dir)
 {
 	float now = g_target >= 0 ? distance_to(g_target) : -1.0f;
-	float best = 0.0f, end = 0.0f;
-	int pick = -1, first = -1;
+	float best = 0.0f, end = 0.0f, front = 0.0f;
+	int pick = -1, first = -1, seen = -1;
 
 	for (int i = 0; i < XI_ENTITIES; ++i) {
 		float d;
 
-		if (i == g_target || !targetable(i))
+		if (i == g_target || !targetable(i) || in_party(i))
 			continue;
 		d = distance_to(i);
 		if (d > TARGET_REACH)
 			continue;
+		if (g_target < 0 && ahead(i) && (seen < 0 || d < front)) {
+			front = d;
+			seen = i;
+		}
 		/* the end it starts again from: the nearest, or the farthest */
 		if (first < 0 || (dir > 0 ? d < end : d > end)) {
 			end = d;
@@ -6362,7 +6378,7 @@ static void step_target(int dir)
 		}
 	}
 	if (g_target < 0 || pick < 0)
-		pick = first;
+		pick = seen >= 0 ? seen : first;
 	if (pick >= 0)
 		g_target = pick;
 }
