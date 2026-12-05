@@ -1,7 +1,8 @@
 /*
  * Step progress (progress.h), ported from Chronicle's core/progress.lua
  * and core/progress_engine.lua (BSD 3-Clause, Copyright (c) 2026,
- * jintawk).
+ * jintawk). The license's full text, which goes with this code, is in
+ * LICENSE-chronicle beside it.
  *
  * chronicle_steps.bin's mapping of an entry is its steps in page order,
  * each with the observations that prove it done or reached. What can

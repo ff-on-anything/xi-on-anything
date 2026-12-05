@@ -4,6 +4,9 @@
  * Copyright (c) 2026, jintawk): a quest is done or under way by its bits;
  * a story is told by bits of the missions done and the one we are on,
  * or by one number alone, the missions before it done.
+ *
+ * The license's full text, which goes with this code, is in
+ * LICENSE-chronicle beside it.
  */
 #include "chronicle.h"
 

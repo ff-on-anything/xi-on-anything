@@ -178,7 +178,10 @@ This builds on other people's work, and took ideas from more.
 - [Chronicle](https://github.com/jintawk/ffxi-chronicle) by jintawk (BSD
   3-Clause): the quest and mission tracker, whose data, step rules and
   page layout the quest pages follow. Its walkthrough text is from
-  [BG-wiki](https://www.bg-wiki.com).
+  [BG-wiki](https://www.bg-wiki.com). The code ported from it
+  (`platforms/3ds/progress.c`, `chronicle.c`) keeps its license, in
+  [platforms/3ds/LICENSE-chronicle](../platforms/3ds/LICENSE-chronicle),
+  and so does an app built from them.
 - [atom0s/XiEvents](https://github.com/atom0s/XiEvents): notes on the
   game's event scripts, used for events, cutscenes and actors' marks.
 - [Windower](https://github.com/Windower/Lua): its packet field
