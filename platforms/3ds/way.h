@@ -2,8 +2,8 @@
  * The Wayfinder (way.c): where a quest or mission step leads, and the
  * way there from where we stand, on foot through zone lines, by the home
  * point crystals, survival guides and Adoulin's waypoints we have been
- * to, and by the airships and ferries our key items let us on, as far as
- * our gil and kinetic units go.
+ * to, by the airships and ferries our key items let us on, as far as
+ * our gil and kinetic units go, and by the Teleports we can cast.
  * tools/wayfinder3ds.py writes its data, way.bin.
  */
 #pragma once
@@ -15,7 +15,15 @@ enum { WAY_OFF, WAY_FASTEST, WAY_CHEAPEST, WAY_MODES };
 /* what a step leads to: an NPC, a map square, or only a zone */
 enum { WAY_NPC = 1, WAY_SQUARE, WAY_ZONE };
 /* how a leg goes */
-enum { WAY_WALK, WAY_LINE, WAY_HOME_POINT, WAY_GUIDE, WAY_RIDE, WAY_WAYPOINT };
+enum {
+	WAY_WALK,
+	WAY_LINE,
+	WAY_HOME_POINT,
+	WAY_GUIDE,
+	WAY_RIDE,
+	WAY_WAYPOINT,
+	WAY_SPELL
+};
 
 struct way_target {
 	u16 zone;
@@ -31,7 +39,7 @@ struct way_leg {
 	float x, z, to_x, to_z;
 	/*
 	 * the home point or guide it goes to (homepoint.h's); a ride's key
-	 * item, 0xFFFF for none (a ferry); else -1
+	 * item, 0xFFFF for none (a ferry); a Teleport's spell; else -1
 	 */
 	int to;
 	u32 gil;
@@ -64,6 +72,8 @@ void way_known_waypoints(const s32 words[5], u32 kinetic);
 
 /* Says which key items we hold, for the airships' passes */
 void way_key_items(int (*has_key_item)(u16 id));
+/* Says which spells we can cast: learnt, our job's, and MP enough */
+void way_spells(int (*may_cast)(u16 spell));
 
 /* the place step text of entry (kind, area, id) leads to: 1 if known */
 int way_target(int kind, int area, int entry, const char *text,

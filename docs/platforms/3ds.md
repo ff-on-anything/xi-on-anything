@@ -1635,7 +1635,20 @@ Woodlands, Nashmau's Caedarva Mire), each when we hold its rune key
 item. Each hop is checked against the units we have, not what is left
 after the hops before it.
 
-A way.bin of an older version (`XW3W0001`, `XW3W0002`) still reads,
+**Teleports.** The White Mage's six Teleport spells (Holla, Dem, Mea,
+Yhoat, Altep, Vahzl) go from wherever we stand to their crag, at the
+place LandSandBoat's `scripts/globals/teleports.lua` gives. The tool's
+`TELEPORTS` table names each spell, as `spells.bin` has it, and its gate
+crystal key item. One is used when we know the spell, our job or
+support job learns it at our level or below (`spellinfo.bin`), our
+most MP covers it, and we hold the gate crystal. A cast counts 30 s with
+the zoning. The pin's line says "Way: cast Teleport-Holla, to La
+Theine Plateau". A Teleport someone else casts on us is not counted.
+
+LandSandBoat has no airship to Adoulin: Lower Jeuno's waypoint is the
+way there.
+
+A way.bin of an older version (`XW3W0001` to `XW3W0003`) still reads,
 without what it lacks.
 
 **Along the ground.** The first leg, the one walked now, follows the
@@ -1652,10 +1665,13 @@ line was 795' W, in Buburimu toward Tahrongi Canyon). Until the path is
 found, and in a zone with no grid, the leg is straight. The legs after
 it stay straight until we are in their zone.
 
-Not yet: the Adoulin airship, chocobos, and teleport spells. On the PC
+Not yet: chocobos, Warp, and the Recall spells. On the PC
 the route from Port Jeuno to Monberaux in Upper Jeuno went through
 Lower Jeuno's zone lines; with every crystal known and 10,000 gil,
 Upper Jeuno to Southern San d'Oria warped for 500 gil, and in the
 cheapest mode it walked. Port Jeuno to Port Bastok took the airship
 with the pass and 200 gil, and walked without the pass or with 100 gil;
 Selbina to Mhaura took the ferry with 500 gil and walked with none.
+Bastok Mines to La Theine Plateau and to Xarcabard took one Teleport
+with the spell and the gate crystal; with neither, or without the
+crystal, it went by zone lines and the airship.

@@ -12750,6 +12750,12 @@ static void way_line(char *out, size_t size)
 	out[0] = 0;
 	if (!g_nway)
 		return;
+	if (l->how == WAY_SPELL) {
+		snprintf(out, size, "Way: cast %s, to %s",
+			 name_in(&g_spell_names, (u16)l->to),
+			 map_zone_name(l->to_zone));
+		return;
+	}
 	/*
 	 * how far along the ground path when there is one for this leg, and
 	 * the way to its next turn; else straight to the leg's end
@@ -18163,6 +18169,21 @@ static const u8 *spell_row(u16 id)
 	return NULL;
 }
 
+/* 1 when we know spell id, our job or support job has it, and MP enough */
+static int may_cast(u16 id)
+{
+	const u8 *r = spell_row(id);
+	const struct xi_stats *s = &g_zone.stats;
+	u16 mp;
+
+	if (!r || !bit_of(g_zone.spells, 1024, id))
+		return 0;
+	memcpy(&mp, r + 2, 2);
+	return mp <= s->mp_max &&
+	       ((s->job < SPELL_JOBS && r[8 + s->job] <= s->level) ||
+		(s->sub_job < SPELL_JOBS && r[8 + s->sub_job] <= s->sub_level));
+}
+
 /* who spell id may target (TARGETS_ bits), 0 when it is not known */
 static u16 spell_targets(u16 id)
 {
@@ -19056,6 +19077,7 @@ int main(void)
 	geared = gear_open("sdmc:/3ds/xinet");
 	gear_room_hook(rfx_make_room);
 	way_key_items(have_key_item);
+	way_spells(may_cast);
 	waygrid_start();
 	log_line("gear %s, %lu models, %lu KB linear free\n",
 		 geared ? "open" : "not open", gear_models(),

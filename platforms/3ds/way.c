@@ -4,7 +4,8 @@
  * any place to any other; a zone line takes us to where it leads; a
  * home point, guide or waypoint we know takes us to any other of its
  * kind we know, and an airship or ferry to its other dock, if we can pay
- * (gil, or a waypoint's kinetic units) and hold its key item. The
+ * (gil, or a waypoint's kinetic units) and hold its key item. A
+ * Teleport we can cast takes us from anywhere to where it lands. The
  * cheapest way by Dijkstra is the route, its cost in seconds: walking is
  * a straight line made longer by WALK_DETOUR, and the cheapest mode
  * weighs gil far above time.
@@ -18,13 +19,15 @@
 
 /*
  * way.bin's head: its version's digit last in its magic. Version 1 had
- * no transports, version 2 no waypoints, each head a word shorter.
+ * no transports, version 2 no waypoints, version 3 no teleports, each
+ * head a word shorter.
  */
 #define HEAD_BYTES(version) (24 + 4 * (version))
 #define LINE_BYTES 20
 #define SPOT_BYTES 12
 #define RIDE_BYTES 28
 #define STOP_BYTES 16
+#define CAST_BYTES 16
 #define STEP_BYTES 24
 #define NO_KEY_ITEM 0xFFFF
 /* units a second we run, and how much longer than straight a way is */
@@ -33,6 +36,8 @@
 /* seconds a zone change and a warp take */
 #define ZONE_S 10.0f
 #define WARP_S 15.0f
+/* a Teleport's casting time and its zoning */
+#define CAST_S 30.0f
 /* the seconds a gil costs in each mode */
 #define GIL_FASTEST 0.001f
 #define GIL_CHEAPEST 10.0f
@@ -66,21 +71,24 @@ enum {
 	NODE_SG,
 	NODE_BOARD,
 	NODE_LAND,
-	NODE_WAYPOINT
+	NODE_WAYPOINT,
+	NODE_CAST
 };
 
 struct node {
 	u8 kind;
 	u16 zone;
-	int ref; /* the line, home point, guide, transport or waypoint */
+	int ref; /* its line, home point, guide, ride, waypoint or teleport */
 	float x, z;
 };
 
 static u8 *g_file;
 static size_t g_size;
-static u32 g_nlines, g_nhps, g_nsgs, g_nrides, g_nstops, g_nsteps;
+static u32 g_nlines, g_nhps, g_nsgs, g_nrides, g_nstops, g_ncasts;
+static u32 g_nsteps;
 static u32 g_at_strings, g_head;
 static int (*g_has_key_item)(u16 id);
+static int (*g_may_cast)(u16 spell);
 static int g_mode = WAY_FASTEST;
 static u32 g_character;
 static s32 g_hp_known[WORDS], g_sg_known[WORDS];
@@ -132,9 +140,14 @@ static const u8 *stops(void)
 	return rides() + (size_t)g_nrides * RIDE_BYTES;
 }
 
-static const u8 *steps(void)
+static const u8 *casts(void)
 {
 	return stops() + (size_t)g_nstops * STOP_BYTES;
+}
+
+static const u8 *steps(void)
+{
+	return casts() + (size_t)g_ncasts * CAST_BYTES;
 }
 
 int way_load(const char *path)
@@ -155,10 +168,10 @@ int way_load(const char *path)
 	fseek(f, 0, SEEK_END);
 	size = ftell(f);
 	fseek(f, 0, SEEK_SET);
-	g_file = size > HEAD_BYTES(3) ? malloc(size) : NULL;
+	g_file = size > HEAD_BYTES(4) ? malloc(size) : NULL;
 	if (!g_file || fread(g_file, 1, size, f) != (size_t)size ||
 	    memcmp(g_file, "XW3W000", 7) || g_file[7] < '1' ||
-	    g_file[7] > '3') {
+	    g_file[7] > '4') {
 		fclose(f);
 		free(g_file);
 		g_file = NULL;
@@ -172,6 +185,7 @@ int way_load(const char *path)
 	g_head = HEAD_BYTES(g_file[7] - '0');
 	g_nrides = g_file[7] >= '2' ? rd32(g_file + 20) : 0;
 	g_nstops = g_file[7] >= '3' ? rd32(g_file + 24) : 0;
+	g_ncasts = g_file[7] >= '4' ? rd32(g_file + 28) : 0;
 	g_nsteps = rd32(g_file + g_head - 8);
 	g_at_strings = rd32(g_file + g_head - 4);
 	if ((size_t)(steps() - g_file) + (size_t)g_nsteps * STEP_BYTES >
@@ -182,7 +196,7 @@ int way_load(const char *path)
 		return 0;
 	}
 	n = 2 + 2 * (int)g_nlines + (int)g_nhps + (int)g_nsgs +
-	    2 * (int)g_nrides + (int)g_nstops;
+	    2 * (int)g_nrides + (int)g_nstops + (int)g_ncasts;
 	g_node = malloc(n * sizeof(*g_node));
 	g_cost = malloc(n * sizeof(*g_cost));
 	g_prev = malloc(n * sizeof(*g_prev));
@@ -225,6 +239,13 @@ int way_load(const char *path)
 		g_node[g_nnodes++] = (struct node){ NODE_WAYPOINT, rd16(w + 2),
 						    (int)i, rdf(w + 8),
 						    rdf(w + 12) };
+	}
+	for (u32 i = 0; i < g_ncasts; ++i) {
+		const u8 *c = casts() + i * CAST_BYTES;
+
+		g_node[g_nnodes++] = (struct node){ NODE_CAST, rd16(c + 4),
+						    (int)i, rdf(c + 8),
+						    rdf(c + 12) };
 	}
 	return 1;
 }
@@ -420,6 +441,15 @@ static u32 wp_cost(int a, int b)
 	return here ? KU_CITY_HERE : KU_CITY;
 }
 
+/* 1 when we may cast teleport i: its spell ours, and its gate crystal */
+static int cast_known(int i)
+{
+	const u8 *c = casts() + i * CAST_BYTES;
+
+	return g_may_cast && g_may_cast(rd16(c)) && g_has_key_item &&
+	       g_has_key_item(rd16(c + 2));
+}
+
 static float walk_s(const struct node *a, const struct node *b)
 {
 	float dx = a->x - b->x, dz = a->z - b->z;
@@ -464,6 +494,9 @@ static float step_cost(int u, int v, u32 gil, u32 *paid)
 		return units && units <= g_kinetic ? WARP_S + per_gil * units :
 						     -1.0f;
 	}
+	/* a Teleport is cast wherever we stand */
+	if (b->kind == NODE_CAST)
+		return cast_known(b->ref) ? CAST_S : -1.0f;
 	if (a->zone != b->zone || b->kind == NODE_TO || b->kind == NODE_LAND ||
 	    b->kind == NODE_START)
 		return -1.0f;
@@ -485,12 +518,19 @@ static u8 leg_how(const struct node *a, const struct node *b)
 		return WAY_RIDE;
 	if (a->kind == NODE_WAYPOINT && b->kind == NODE_WAYPOINT)
 		return WAY_WAYPOINT;
+	if (b->kind == NODE_CAST)
+		return WAY_SPELL;
 	return WAY_WALK;
 }
 
 void way_key_items(int (*has_key_item)(u16 id))
 {
 	g_has_key_item = has_key_item;
+}
+
+void way_spells(int (*may_cast)(u16 spell))
+{
+	g_may_cast = may_cast;
 }
 
 int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
@@ -557,6 +597,8 @@ int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
 				b->ref :
 			l->how == WAY_RIDE ?
 				rd16(rides() + a->ref * RIDE_BYTES + 24) :
+			l->how == WAY_SPELL ?
+				rd16(casts() + b->ref * CAST_BYTES) :
 				-1;
 		step_cost(path[k], path[k - 1], 0xFFFFFFFFu, &paid);
 		l->gil = paid;

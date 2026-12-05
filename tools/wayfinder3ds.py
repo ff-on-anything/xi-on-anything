@@ -4,25 +4,27 @@ step leads, and the ways between zones.
   py -3.12 tools/wayfinder3ds.py <LandSandBoat checkout> --data <folder>
 
 <folder> is the card's xinet folder as built (chronicle.bin,
-chronicle_steps.bin, zones.bin, keyitems.bin, maps/maps.bin); way.bin is
-written there.
+chronicle_steps.bin, zones.bin, keyitems.bin, spells.bin, maps/maps.bin);
+way.bin is written there. --spells names another spells.bin.
 
 From the LandSandBoat checkout (https://github.com/LandSandBoat/server,
 GPL-3.0) it reads each zone's lines and NPCs (data/zones/<zone>/zone.yaml
 and npcs.yaml), the zones' numbers (sql/zone_settings.sql), and where
 the home point crystals, survival guides and Adoulin's waypoints are
 (scripts/globals/homepoint.lua, teleports/survival_guide_map.lua,
-waypoint.lua).
+waypoint.lua), and where each Teleport spell lands
+(scripts/globals/teleports.lua).
 
 A step's place is found from its text, in this order: an NPC it names in
 the zone it is in, a map square it gives ("(G-8)"), or the zone alone.
 The zone is the one the step names, else the last one an earlier step
 of the same entry named, else where the entry starts.
 
-  <folder>/way.bin  "XW3W0003", then how many zone lines, home points,
-    survival guides, transports, waypoints and steps (32 bits each) and
-    where the strings start; then each zone line: its zone and the zone it leads
-    to (16 bits each), where it is and where it puts us (x, z: 4 floats);
+  <folder>/way.bin  "XW3W0004", then how many zone lines, home points,
+    survival guides, transports, waypoints, teleports and steps (32 bits
+    each) and where the strings start; then each zone line: its zone and
+    the zone it leads to (16 bits each), where it is and where it puts us
+    (x, z: 4 floats);
     each home point and guide: its number and zone (16 bits each), x, z
     (floats); each transport (TRANSPORTS): its zone and the one it goes
     to (16 bits each), where it leaves and lands (4 floats), its fare in
@@ -30,7 +32,9 @@ of the same entry named, else where the entry starts.
     trip's seconds with the wait (16 bits); each waypoint: its offset
     (its bit among the unlocked ones, ALWAYS for one always there), zone,
     group and the key item it needs (16 bits each, 0 none: a warp rune's),
-    x, z (floats); each step, by key: its kind
+    x, z (floats); each teleport (TELEPORTS): its spell, the key item it
+    needs and the zone it lands in (16 bits each, 16 of nothing), x, z
+    (floats); each step, by key: its kind
     and area (a byte each), entry (16 bits), the FNV-1a hash of its text
     (32 bits), its zone (16 bits), how it was found (16 bits: 1 an NPC,
     2 a square, 3 the zone alone), x, z (floats) and the name of what is
@@ -49,7 +53,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chronicle3ds  # noqa: E402  pylint: disable=wrong-import-position
 
-MAGIC = b'XW3W0003'
+MAGIC = b'XW3W0004'
 FOUND_NPC, FOUND_SQUARE, FOUND_ZONE = 1, 2, 3
 SQUARE = re.compile(r'\(?\b([A-O])-?(\d{1,2})\b')
 
@@ -300,6 +304,38 @@ TRANSPORTS = (
 )
 
 
+# The White Mage's Teleport spells: the spell's name in spells.bin, the
+# gate crystal key item it needs by its name in keyitems.bin, and its
+# name in teleports.lua's table of where each lands.
+TELEPORTS = (
+    ('Teleport-Holla', 'holla gate crystal', 'HOLLA'),
+    ('Teleport-Dem', 'dem gate crystal', 'DEM'),
+    ('Teleport-Mea', 'mea gate crystal', 'MEA'),
+    ('Teleport-Yhoat', 'yhoator gate crystal', 'YHOAT'),
+    ('Teleport-Altep', 'altepa gate crystal', 'ALTEP'),
+    ('Teleport-Vahzl', 'vahzl gate crystal', 'VAHZL'),
+)
+
+
+def teleports(lsb, spells, key_items):
+    """(spell, key item, zone, 0, x, z) for each of TELEPORTS."""
+    text = open(os.path.join(lsb, 'scripts', 'globals', 'teleports.lua'),
+                encoding='utf-8').read()
+    spell_by_name = {n.lower(): k for k, n in spells.items()}
+    key_by_name = {n.lower(): k for k, n in key_items.items()}
+    out = []
+    for spell, key, name in TELEPORTS:
+        m = re.search(r'\[ids\.' + name + r'\]\s*=\s*\{([^}]*)\}', text)
+        pos = floats(m.group(1)) if m else []
+        if (len(pos) < 5 or spell.lower() not in spell_by_name or
+                key not in key_by_name):
+            print(f'{spell}: not placed')
+            continue
+        out.append((spell_by_name[spell.lower()], key_by_name[key],
+                    int(pos[4]), 0, pos[0], pos[2]))
+    return out
+
+
 def npc_place(lsb, zone, script):
     """x, z of the NPC with this script name in a zone's npcs.yaml."""
     text = open(os.path.join(lsb, 'data', 'zones', zone, 'npcs.yaml'),
@@ -362,7 +398,7 @@ class Places:
         return (zone, FOUND_ZONE, 0.0, 0.0, ''), zone
 
 
-def build(lsb, data):
+def build(lsb, data, spells_bin):
     ids = zone_ids(lsb)
     game_names = names_bin(os.path.join(data, 'zones.bin'))
     zone_by_name = {n: z for z, n in game_names.items() if n and n != '?'}
@@ -406,15 +442,20 @@ def build(lsb, data):
                       names_bin(os.path.join(data, 'keyitems.bin')))
     for stop in stops:
         out += struct.pack('<4H2f', *stop)
+    casts = teleports(lsb, names_bin(spells_bin),
+                      names_bin(os.path.join(data, 'keyitems.bin')))
+    for cast in casts:
+        out += struct.pack('<4H2f', *cast)
     for key in sorted(steps):
         zone, found, x, z, name = steps[key]
         out += struct.pack('<BBHIHH2fI', *key, zone, found, x, z,
                            strings(name))
-    head = MAGIC + struct.pack('<7I', len(lines), len(hps), len(sgs),
-                               len(rides), len(stops), len(steps),
-                               8 + 28 + len(out))
+    head = MAGIC + struct.pack('<8I', len(lines), len(hps), len(sgs),
+                               len(rides), len(stops), len(casts),
+                               len(steps), 8 + 32 + len(out))
     return (bytes(head + out + strings.blob), how,
-            (len(lines), len(hps), len(sgs), len(rides), len(stops)))
+            (len(lines), len(hps), len(sgs), len(rides), len(stops),
+             len(casts)))
 
 
 def main():
@@ -422,15 +463,18 @@ def main():
         description=__doc__.split('\n', maxsplit=1)[0])
     ap.add_argument('lsb')
     ap.add_argument('--data', required=True)
+    ap.add_argument('--spells')
     args = ap.parse_args()
-    blob, how, counts = build(args.lsb, args.data)
-    nlines, nhps, nsgs, nrides, nstops = counts
+    blob, how, counts = build(args.lsb, args.data, args.spells or
+                              os.path.join(args.data, 'spells.bin'))
+    nlines, nhps, nsgs, nrides, nstops, ncasts = counts
     path = os.path.join(args.data, 'way.bin')
     with open(path, 'wb') as f:
         f.write(blob)
     total = sum(how.values())
     print(f'{nlines} zone lines, {nhps} home points, {nsgs} guides, '
-          f'{nrides} airship and ferry trips, {nstops} waypoints')
+          f'{nrides} airship and ferry trips, {nstops} waypoints, '
+          f'{ncasts} teleports')
     print(f'{total} steps: {how[FOUND_NPC]} at an NPC, {how[FOUND_SQUARE]} '
           f'at a map square, {how[FOUND_ZONE]} at a zone only, {how[0]} '
           f'with no place; {len(blob) // 1024} KB in {path}')
