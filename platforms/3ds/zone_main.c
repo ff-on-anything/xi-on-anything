@@ -59,6 +59,7 @@
 #include "menus.h"
 #include "walk.h"
 #include "emote.h"
+#include "build_id.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
 #define DISPLAY_TRANSFER_FLAGS                                 \
@@ -18249,6 +18250,7 @@ int main(void)
 	if (fast)
 		osSetSpeedupEnable(true);
 	romfsInit();
+	log_line("build %s\n", xi_build_id);
 	log_line("audio: %s\n", audio_open("sdmc:/3ds/xinet") ?
 					"on" :
 					"off (no sdmc:/3ds/dspfirm.cdc?)");

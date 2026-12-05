@@ -143,6 +143,29 @@ def bench_pc():
     print(f'built {out}')
 
 
+def build_id():
+    """The commit the build is made from, for its log and launcher entry,
+    and a C file naming it. The file is written only when the commit
+    changes, so compile_all() remakes it alone."""
+    try:
+        commit = subprocess.run(['git', 'describe', '--always', '--dirty',
+                                 '--exclude=*'],
+                                cwd=ROOT, capture_output=True, text=True,
+                                check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = 'unknown'
+    src = os.path.join(OUT, 'build_id.c')
+    text = f'const char xi_build_id[] = "{commit}";\n'
+    os.makedirs(OUT, exist_ok=True)
+    if os.path.exists(src):
+        with open(src, encoding='ascii') as f:
+            if f.read() == text:
+                return commit, src
+    with open(src, 'w', encoding='ascii') as f:
+        f.write(text)
+    return commit, src
+
+
 def zone(pack, chars=None, char=None):
     """The zone viewer .3dsx, with its packs in the RomFS.
 
@@ -153,7 +176,9 @@ def zone(pack, chars=None, char=None):
     lib, inc = net_tls()
     flags = ARCH + ['-O2', '-g', '-Wall'] + OWN
     net_flags = flags + inc + [f.replace('"', '') for f in TLS_3DS]
-    objs = compile_all(cc, [('platforms/3ds/zone_main.c', net_flags),
+    commit, id_src = build_id()
+    objs = compile_all(cc, [(id_src, flags),
+                            ('platforms/3ds/zone_main.c', net_flags),
                             ('platforms/3ds/chars.c', flags),
                             ('platforms/3ds/anim.c', flags),
                             ('platforms/3ds/gear.c', flags),
@@ -193,7 +218,7 @@ def zone(pack, chars=None, char=None):
         shutil.copy(char, os.path.join(romfs, 'char.xc3'))
     smdh = os.path.join(OUT, 'xizone.smdh')
     run([os.path.join(TOOLS, 'smdhtool'), '--create', 'XI zone viewer',
-         'One FFXI zone, drawn natively', 'xi-on-anything',
+         'Build ' + commit, 'xi-on-anything',
          os.path.join(CTRU, 'default_icon.png'), smdh])
     out = os.path.join(OUT, 'xizone.3dsx')
     run([os.path.join(TOOLS, '3dsxtool'), elf, out, '--smdh=' + smdh,
