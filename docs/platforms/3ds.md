@@ -1626,8 +1626,14 @@ each by the waypoint's offset) and our kinetic units (number 0's high
 half). Both are kept with the crystals and guides in
 `way_<character>.bin`. A trip costs what the script charges: 1 or 15
 units between the cities' waypoints, 2 or 50 to a field's, the less
-within one zone. Each hop is checked against the units we have, not
-what is left after the hops before it.
+within one zone. A field's waypoint is reached only from the two
+Adoulins'. Lower Jeuno's waypoint is always there and goes to the
+Adoulins only (15 units). The warp runes take us one way, for 100
+units, from any waypoint to their town (San d'Oria, Bastok, Windurst,
+Selbina, Mhaura, Kazham, Rabao, Norg, Tavnazia, Whitegate's Wajaom
+Woodlands, Nashmau's Caedarva Mire), each when we hold its rune key
+item. Each hop is checked against the units we have, not what is left
+after the hops before it.
 
 A way.bin of an older version (`XW3W0001`, `XW3W0002`) still reads,
 without what it lacks.
@@ -1646,7 +1652,7 @@ line was 795' W, in Buburimu toward Tahrongi Canyon). Until the path is
 found, and in a zone with no grid, the leg is straight. The legs after
 it stay straight until we are in their zone.
 
-Not yet: Warp runes and Lower Jeuno's waypoint. On the PC
+Not yet: the Adoulin airship, chocobos, and teleport spells. On the PC
 the route from Port Jeuno to Monberaux in Upper Jeuno went through
 Lower Jeuno's zone lines; with every crystal known and 10,000 gil,
 Upper Jeuno to Southern San d'Oria warped for 500 gil, and in the

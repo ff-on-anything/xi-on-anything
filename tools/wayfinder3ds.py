@@ -28,8 +28,9 @@ of the same entry named, else where the entry starts.
     to (16 bits each), where it leaves and lands (4 floats), its fare in
     gil (32 bits), the key item it needs (16 bits, 0xFFFF none) and the
     trip's seconds with the wait (16 bits); each waypoint: its offset
-    (its bit among the unlocked ones), zone and group (16 bits each), 2
-    bytes not used, x, z (floats); each step, by key: its kind
+    (its bit among the unlocked ones, ALWAYS for one always there), zone,
+    group and the key item it needs (16 bits each, 0 none: a warp rune's),
+    x, z (floats); each step, by key: its kind
     and area (a byte each), entry (16 bits), the FNV-1a hash of its text
     (32 bits), its zone (16 bits), how it was found (16 bits: 1 an NPC,
     2 a square, 3 the zone alone), x, z (floats) and the name of what is
@@ -145,19 +146,42 @@ def guides(lsb, zone_names):
     return out
 
 
-def waypoints(lsb, zone_names):
-    """(offset, zone, group, x, z) for each of Adoulin's waypoints with a
-    menu (scripts/globals/waypoint.lua): its offset is its bit among
-    those the waypoint's event says are unlocked"""
+# A waypoint always there (Lower Jeuno's, and the warp runes' places):
+# no bit says it is unlocked
+ALWAYS = 0xFFFF
+JEUNO_WAYPOINT, JEUNO_GROUP = 100, 10
+# the warp runes' places, one way from any waypoint, each with its rune
+RUNES, RUNE_GROUP = range(200, 211), 20
+RUNE_NAMES = ("san d'oria", 'bastok', 'windurst', 'selbina', 'mhaura',
+              'kazham', 'rabao', 'norg', 'tavnazia', 'whitegate', 'nashmau')
+ENIGMATIC = 300
+
+
+def waypoints(lsb, zone_names, key_items):
+    """(offset, zone, group, key item, x, z) for each of Adoulin's
+    waypoints with a menu, Lower Jeuno's and the warp runes' places
+    (scripts/globals/waypoint.lua). A waypoint's offset is its bit among
+    those the waypoint's event says are unlocked; its key item, 0 for
+    none, is a rune's."""
     text = open(os.path.join(lsb, 'scripts', 'globals', 'waypoint.lua'),
                 encoding='utf-8').read()
+    by_name = {n.lower(): k for k, n in key_items.items()}
     out = []
-    for m in re.finditer(r'\[\s*\d+\]\s*=\s*\{\s*(\d+),\s*(\d+),\s*\d+,'
-                         r'\s*\{([^}]*)xi\.zone\.(\w+)', text):
-        pos = floats(m.group(3))
-        zone = zone_names.get(m.group(4).lower())
-        if zone is not None and len(pos) >= 3:
-            out.append((int(m.group(1)), zone, int(m.group(2)), pos[0],
+    for m in re.finditer(r'\[\s*(\d+)\]\s*=\s*\{\s*(\d+|nil),\s*(\d+|nil),'
+                         r'\s*(?:\d+|nil),\s*\{([^}]*)xi\.zone\.(\w+)', text):
+        index, pos = int(m.group(1)), floats(m.group(4))
+        zone = zone_names.get(m.group(5).lower())
+        if zone is None or len(pos) < 3:
+            continue
+        if index == JEUNO_WAYPOINT:
+            out.append((ALWAYS, zone, JEUNO_GROUP, 0, pos[0], pos[2]))
+        elif index in RUNES:
+            name = RUNE_NAMES[index - RUNES[0]] + ' warp rune'
+            if name in by_name:
+                out.append((ALWAYS, zone, RUNE_GROUP, by_name[name],
+                            pos[0], pos[2]))
+        elif m.group(2) != 'nil' and index < ENIGMATIC:
+            out.append((int(m.group(2)), zone, int(m.group(3)), 0, pos[0],
                         pos[2]))
     return out
 
@@ -378,9 +402,10 @@ def build(lsb, data):
         out += struct.pack('<HH2f', number, zone, x, z)
     for ride in rides:
         out += struct.pack('<HH4fIHH', *ride)
-    stops = waypoints(lsb, lua_zone)
-    for offset, zone, group, x, z in stops:
-        out += struct.pack('<HHHxx2f', offset, zone, group, x, z)
+    stops = waypoints(lsb, lua_zone,
+                      names_bin(os.path.join(data, 'keyitems.bin')))
+    for stop in stops:
+        out += struct.pack('<4H2f', *stop)
     for key in sorted(steps):
         zone, found, x, z, name = steps[key]
         out += struct.pack('<BBHIHH2fI', *key, zone, found, x, z,

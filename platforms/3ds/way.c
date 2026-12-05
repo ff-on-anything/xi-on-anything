@@ -44,10 +44,16 @@
 #define KU_CITY 15
 #define KU_FIELD_HERE 2
 #define KU_FIELD 50
+#define KU_RUNE 100
 /* waypoint groups: the two Adoulins, then the fields */
 #define WP_CITY_LAST 2
 #define WP_FIELD_FIRST 3
 #define WP_FIELD_LAST 9
+/* Lower Jeuno's, to the Adoulins only; a warp rune's place, one way */
+#define WP_JEUNO 10
+#define WP_RUNE 20
+/* the offset of a waypoint always there: no bit says it is unlocked */
+#define WP_ALWAYS 0xFFFF
 /* the most places a route goes through */
 #define PATH_MOST 64
 
@@ -368,10 +374,16 @@ static int hp_known(int i)
 	       ((u32)g_hp_known[i / 32] >> (i % 32) & 1);
 }
 
+/* 1 when a waypoint is ours to use: unlocked, or its rune held */
 static int wp_known(int stop)
 {
-	int bit = rd16(stops() + stop * STOP_BYTES);
+	const u8 *w = stops() + stop * STOP_BYTES;
+	int bit = rd16(w), key = rd16(w + 6);
 
+	if (key && (!g_has_key_item || !g_has_key_item((u16)key)))
+		return 0;
+	if (bit == WP_ALWAYS)
+		return 1;
 	return bit < 32 * WAYPOINT_WORDS &&
 	       ((u32)g_wp_known[bit / 32] >> (bit % 32) & 1);
 }
@@ -381,14 +393,29 @@ static int wp_city(int group)
 	return group >= 1 && group <= WP_CITY_LAST;
 }
 
-/* the kinetic units going from waypoint a to b costs */
+static int wp_field(int group)
+{
+	return group >= WP_FIELD_FIRST && group <= WP_FIELD_LAST;
+}
+
+/*
+ * The kinetic units going from waypoint a to b costs, as waypoint.lua
+ * charges them; 0 when there is no such trip: a field is reached from
+ * the Adoulins only, Lower Jeuno goes to them only, and a rune's place
+ * is left on foot
+ */
 static u32 wp_cost(int a, int b)
 {
 	const u8 *s = stops() + a * STOP_BYTES, *d = stops() + b * STOP_BYTES;
 	int from = rd16(s + 4), to = rd16(d + 4);
 	int here = rd16(s + 2) == rd16(d + 2) || (wp_city(from) && wp_city(to));
 
-	if (to >= WP_FIELD_FIRST && to <= WP_FIELD_LAST)
+	if (from == WP_RUNE || (wp_field(to) && !wp_city(from)) ||
+	    (from == WP_JEUNO && !wp_city(to)))
+		return 0;
+	if (to == WP_RUNE)
+		return KU_RUNE;
+	if (wp_field(to))
 		return here ? KU_FIELD_HERE : KU_FIELD;
 	return here ? KU_CITY_HERE : KU_CITY;
 }
@@ -434,7 +461,8 @@ static float step_cost(int u, int v, u32 gil, u32 *paid)
 	    a->ref != b->ref && wp_known(a->ref) && wp_known(b->ref)) {
 		u32 units = wp_cost(a->ref, b->ref);
 
-		return units <= g_kinetic ? WARP_S + per_gil * units : -1.0f;
+		return units && units <= g_kinetic ? WARP_S + per_gil * units :
+						     -1.0f;
 	}
 	if (a->zone != b->zone || b->kind == NODE_TO || b->kind == NODE_LAND ||
 	    b->kind == NODE_START)
