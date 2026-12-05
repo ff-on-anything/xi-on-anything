@@ -82,7 +82,7 @@ Studio when you have it, else it downloads llvm-mingw).
 ## Install
 
 1. Download this branch (**Code > Download ZIP**, or the
-   [latest 3DS release](https://github.com/hasanzainul10/xi-on-anything/releases?q=3ds))
+   [latest 3DS release](https://github.com/hasanzainul10/xi-on-3dswitch/releases?q=3ds))
    and unzip it somewhere with 20 GB free.
 2. Put the 3DS's SD card in the PC.
 3. Double-click `platforms\3ds\setup-3ds.bat`.
@@ -133,9 +133,9 @@ for a console running Atmosphère. It is playable: sign-in, the world,
 battles, menus and sound, drawn with deko3d. Busy towns run at about
 50 to 60 fps with the CPU at 1785 MHz.
 
-- **Branch:** [`switch/parallel`](https://github.com/hasanzainul10/xi-on-anything/tree/switch/parallel), the
+- **Branch:** [`switch/parallel`](https://github.com/hasanzainul10/xi-on-3dswitch/tree/switch/parallel), the
   latest speed work. Released work is in upstream's `main`.
-- **Download:** [Switch v0.2](https://github.com/hasanzainul10/xi-on-anything/releases/tag/switch-v0.2). It
+- **Download:** [Switch v0.2](https://github.com/hasanzainul10/xi-on-3dswitch/releases/tag/switch-v0.2). It
   holds no game: it builds the `.nro` on your PC from your own files.
 - **Set up:** run `platforms\switch\setup-switch.bat` on Windows, or
   `platforms/switch/setup-switch.sh` on Linux and macOS, with the SD card
