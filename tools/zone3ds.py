@@ -472,7 +472,11 @@ def leaf_batches(instance, vbs):
 # Each zone's lifts, as LandSandBoat's data/zones/<zone>/npcs.yaml has
 # them: the platform's x and z, its lower and upper doors' heights (the
 # floors; up is -y), and whether it is "reversed", its up motion taking it
-# down.
+# down. A sixth number is the trip itself, where the doors' heights do
+# not give it. Palborough Mines' lift rests at 0.85 (its node, and the
+# collision mesh's floor in the shaft), and the landing at its other end
+# is the collision mesh's floor at -32.0 beside the shaft. The doors'
+# heights would stop it 10.6 units short of that.
 LIFTS = {
     237: [(-56.0, 12.0, 0.0, -12.098, False),
           (-56.0, -12.0, 0.0, -12.098, False)],
@@ -488,7 +492,7 @@ LIFTS = {
         (-340.0, 340.0, 46.0, -2.2, True),
         (-300.0, 340.0, 46.0, -2.2, True)],
     141: [(3.938, 98.0, -43.051, -55.284, True)],
-    143: [(179.03, 62.612, -14.194, -36.407, True)],
+    143: [(179.03, 62.612, -14.194, -36.407, True, -32.85)],
     149: [(24.305, -146.155, -4.457, -11.387, True)],
 }
 # a lift's doors stand this far up from its platform, which is its origin
@@ -501,15 +505,17 @@ def lift_entry(zone, x, y, z):
 
     The floor kept is its platform's, its origin, where it rests in the
     dump; the trip is how far its other door is from the one it rests by
-    (the door nearest LIFT_FLOOR above it); the tag "@up" or "@dn" says
+    (the door nearest LIFT_FLOOR above it), unless LIFTS gives it; the
+    tag "@up" or "@dn" says
     which way its up motion (status 10) takes it.
     """
-    for lx, lz, lower, upper, reversed_ in LIFTS.get(zone, ()):
+    for lx, lz, lower, upper, reversed_, *trip in LIFTS.get(zone, ()):
         if abs(lx - x) > LIFT_NEAR or abs(lz - z) > LIFT_NEAR:
             continue
         rest = min((lower, upper), key=lambda f: abs(f - (y + LIFT_FLOOR)))
         other = upper if rest == lower else lower
-        return (b'@dn' if reversed_ else b'@up') + bytes(1), y, other - rest
+        tag = (b'@dn' if reversed_ else b'@up') + bytes(1)
+        return tag, y, trip[0] if trip else other - rest
     return None
 
 

@@ -46,6 +46,8 @@ void ui_fill(float x0, float y0, float x1, float y1, u32 rgba);
  * it is drawn.
  */
 void ui_texture(const char *name, C3D_Tex *tex, u32 width, u32 height);
+/* Image name's texture, read from ui.pak the first time; or NULL. */
+C3D_Tex *ui_image_texture(const char *name);
 /* Image name's texels u0, v0 to u1, v1 at x0, y0 to x1, y1. */
 void ui_image(float x0, float y0, float x1, float y1, const char *name,
 	      float u0, float v0, float u1, float v1);

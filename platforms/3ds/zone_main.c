@@ -53,6 +53,7 @@
 #include "iolock.h"
 #include "hotbar.h"
 #include "kb.h"
+#include "tags.h"
 #include "ui.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
@@ -875,46 +876,155 @@ static const float *place_of(u32 id)
  */
 #define CUT_TICKS 60.0f
 #define CUT_KEY 28 /* bytes: eye, look (3 floats each) and when */
+#define CUT_FADE 8 /* bytes: start, ticks (16 bits each), colour */
 static u8 *g_cut;
 static const u8 *g_cut_paths; /* the schedule's, in g_cut */
 static u32 g_cut_npaths;
 static float g_cut_time;
+
+/*
+ * The screen's fades (cut<n>.bin's, since "XC3T0002"): each takes the
+ * picture's colour from where it is to its own over its ticks, 0x80 a
+ * channel the picture as it is, 0 black, 0xFF white. FADES_KEPT wait
+ * for their start, counted in ticks from their schedule's.
+ */
+#define FADES_KEPT 8
+static struct {
+	float start, ticks;
+	u8 to[3];
+} g_fades[FADES_KEPT];
+static int g_nfades;
+static float g_fade_time; /* ticks since the fades' schedule began */
+/* the fade under way: from, to, its ticks and how far it has gone */
+static float g_fade_from[3], g_fade_to[3], g_fade_len, g_fade_gone;
+static float g_fade_now[3] = { 128.0f, 128.0f, 128.0f };
+
+static void cut_fades(const u8 *f, u32 n)
+{
+	g_nfades = 0;
+	g_fade_time = 0.0f;
+	for (u32 k = 0; k < n && k < FADES_KEPT; ++k, f += CUT_FADE) {
+		u16 start, ticks;
+
+		memcpy(&start, f, 2);
+		memcpy(&ticks, f + 2, 2);
+		g_fades[k].start = start;
+		g_fades[k].ticks = ticks;
+		memcpy(g_fades[k].to, f + 4, 3);
+		g_nfades = (int)k + 1;
+	}
+}
+
+/* starts a fade from the picture as it is now to the colour to, over ticks */
+static void fade_to(const float to[3], float ticks, float gone)
+{
+	memcpy(g_fade_from, g_fade_now, sizeof(g_fade_from));
+	memcpy(g_fade_to, to, sizeof(g_fade_to));
+	g_fade_len = fmaxf(1.0f, ticks);
+	g_fade_gone = gone;
+}
+
+/*
+ * The fades due started, and the one under way stepped. Once the event
+ * is over, a picture left faded comes back over FADE_BACK ticks.
+ */
+#define FADE_BACK 30.0f
+static void fade_step(float dt, int running)
+{
+	static const float as_is[3] = { 128.0f, 128.0f, 128.0f };
+
+	g_fade_time += dt * CUT_TICKS;
+	for (int k = 0; k < g_nfades;) {
+		float to[3];
+
+		if (g_fades[k].start > g_fade_time) {
+			++k;
+			continue;
+		}
+		for (int c = 0; c < 3; ++c)
+			to[c] = g_fades[k].to[c];
+		fade_to(to, g_fades[k].ticks, g_fade_time - g_fades[k].start);
+		g_fades[k] = g_fades[--g_nfades];
+	}
+	if (!running && g_nfades == 0 &&
+	    memcmp(g_fade_to, as_is, sizeof(as_is)) && g_fade_len > 0.0f)
+		fade_to(as_is, FADE_BACK, 0.0f);
+	if (g_fade_len <= 0.0f)
+		return;
+	g_fade_gone += dt * CUT_TICKS;
+	for (int c = 0; c < 3; ++c)
+		g_fade_now[c] = g_fade_from[c] +
+				(g_fade_to[c] - g_fade_from[c]) *
+					fminf(1.0f, g_fade_gone / g_fade_len);
+}
+
+/*
+ * The fade over the world, under the HUD's windows: darker than 0x80 a
+ * black veil, lighter a white one, by the channels' mean
+ */
+static void fade_draw(void)
+{
+	float m = (g_fade_now[0] + g_fade_now[1] + g_fade_now[2]) / 3.0f;
+	float a = m < 128.0f ? 1.0f - m / 128.0f : (m - 128.0f) / 127.0f;
+	u32 rgb = m < 128.0f ? 0x00000000u : 0xFFFFFF00u;
+
+	a = fminf(1.0f, fmaxf(0.0f, a));
+	if (a > 0.004f)
+		ui_fill(0.0f, 0.0f, (float)UI_TOP_W, (float)UI_H,
+			rgb | (u32)(a * 255.0f));
+}
 
 static void cut_start(int file, const char name[4])
 {
 	char path[64];
 	size_t size = 0;
 	u32 n, at = 12;
+	int v2;
 
-	free(g_cut);
-	g_cut_paths = NULL;
-	g_cut_time = 0.0f;
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/cut%d.bin", file);
-	g_cut = read_all(path, &size, 0);
-	if (!g_cut || size < 12 || memcmp(g_cut, "XC3T0001", 8))
-		return;
-	memcpy(&n, g_cut + 8, 4);
-	for (u32 i = 0; i < n && at + 8 <= size; ++i) {
-		u32 paths, end = at + 8;
+	u8 *cut = read_all(path, &size, 0);
 
-		memcpy(&paths, g_cut + at + 4, 4);
+	v2 = cut && size >= 12 && !memcmp(cut, "XC3T0002", 8);
+	if (!cut || size < 12 || (!v2 && memcmp(cut, "XC3T0001", 8))) {
+		free(cut);
+		return;
+	}
+	memcpy(&n, cut + 8, 4);
+	for (u32 i = 0; i < n && at + 8 <= size; ++i) {
+		u32 paths, fades = 0, end = at + (v2 ? 12 : 8), first;
+
+		memcpy(&paths, cut + at + 4, 4);
+		if (v2)
+			memcpy(&fades, cut + at + 8, 4);
+		first = end;
 		for (u32 k = 0; k < paths && end + 4 <= size; ++k) {
 			u16 keys;
 
-			memcpy(&keys, g_cut + end + 2, 2);
+			memcpy(&keys, cut + end + 2, 2);
 			end += 4 + CUT_KEY * keys;
 		}
-		if (end > size)
+		if (end + CUT_FADE * fades > size)
 			break;
-		if (!memcmp(g_cut + at, name, 4)) {
-			g_cut_paths = g_cut + at + 8;
-			g_cut_npaths = paths;
-			log_line("cutscene %d %.4s: %lu paths\n", file, name,
-				 (unsigned long)paths);
+		if (memcmp(cut + at, name, 4)) {
+			at = end + CUT_FADE * fades;
+			continue;
+		}
+		log_line("cutscene %d %.4s: %lu paths, %lu fades\n", file, name,
+			 (unsigned long)paths, (unsigned long)fades);
+		cut_fades(cut + end, fades);
+		/* a schedule of fades alone leaves the camera's playing */
+		if (!paths) {
+			free(cut);
 			return;
 		}
-		at = end;
+		free(g_cut);
+		g_cut = cut;
+		g_cut_paths = cut + first;
+		g_cut_npaths = paths;
+		g_cut_time = 0.0f;
+		return;
 	}
+	free(cut);
 	log_line("cutscene %d %.4s: not found\n", file, name);
 }
 
@@ -1030,6 +1140,8 @@ static int fishing(int status)
 	       (status >= 50 && status <= 53) || (status >= 56 && status <= 62);
 }
 
+static void keep_marks(int running);
+
 static int event_camera(float dt)
 {
 	static int held;
@@ -1041,6 +1153,8 @@ static int event_camera(float dt)
 
 	while (ev_cutscene(&file, name))
 		cut_start(file, name);
+	keep_marks(ev_state() != EV_OFF);
+	fade_step(dt, ev_state() != EV_OFF);
 	if (ev_state() == EV_OFF && g_cut_paths) {
 		g_cut_paths = NULL;
 		held = 1;
@@ -3223,6 +3337,44 @@ static void camera(C3D_Mtx *proj, C3D_Mtx *view)
 }
 
 /*
+ * The 3D slider. Past 0, the top screen shows each eye its own picture,
+ * so the world is drawn twice. The eyes meet at our character, which
+ * stays at the screen while the world goes in behind. Both eyes'
+ * triangles count against fit_budget(), so the draw distance shrinks to
+ * pay for the second. docs/platforms/3ds.md, "Stereoscopic 3D", has the
+ * costs.
+ */
+#define EYES_APART 0.3f /* units between the eyes with the slider full up */
+#define FOCUS_LEAST 1.5f
+static C3D_RenderTarget *g_right;
+
+static int eyes(C3D_Mtx *left, C3D_Mtx *right)
+{
+	static int on;
+	float slider = osGet3DSliderState(), d = 0.0f, focus;
+
+	for (int i = 0; i < 3; ++i)
+		d += (g_me[i] - g_pos[i]) * (g_me[i] - g_pos[i]);
+	if (slider <= 0.0f || !g_right) {
+		if (on)
+			gfxSet3D(false);
+		on = 0;
+		return 0;
+	}
+	if (!on)
+		gfxSet3D(true);
+	on = 1;
+	focus = fmaxf(FOCUS_LEAST, sqrtf(d));
+	Mtx_PerspStereoTilt(left, C3D_AngleFromDegrees(55.0f),
+			    C3D_AspectRatioTop, 0.5f, g_far,
+			    -slider * EYES_APART, focus, true);
+	Mtx_PerspStereoTilt(right, C3D_AngleFromDegrees(55.0f),
+			    C3D_AspectRatioTop, 0.5f, g_far,
+			    slider * EYES_APART, focus, true);
+	return 1;
+}
+
+/*
  * The GPU draws about 6000 of the zone's triangles a millisecond. Past
  * TRI_BUDGET a frame, the far models' distance and the draw distance
  * shrink by g_scale, and grow back when there is room. The cells are
@@ -4023,11 +4175,17 @@ static void standins(const C3D_Mtx *view)
  * party claim them, or magenta when someone else has. A name shrinks
  * with its distance, though not as fast as the body under it, and the
  * target has the cursor over it. Doors, signs and the like have none.
- * Positions go through the projection the top screen's is
- * (Mtx_PerspTilt) before its turn for the screen; the HUD draws them
- * (tags_draw()), under its windows.
+ *
+ * A name is drawn in the world (tags.c), so the depth buffer hides it
+ * behind walls and bodies. Its quad is sized from the pixels it should
+ * have on screen. Names fade out over the last NAME_FADE of the draw
+ * distance. The target's cursor is the HUD's (tag_cursors()), and shows
+ * through walls.
  */
 #define NAME_HEIGHT 2.2f /* above the feet, when its model is not posed */
+#define NAME_FADE 0.25f
+/* pixels a unit at a distance of one unit: 120 over tan(55 / 2 degrees) */
+#define FOCAL 230.5f
 #define TAG_PLAYER 0xECE8ECFFu
 #define TAG_NPC 0xB0E8B0FFu
 #define TAG_MONSTER 0xE8E8B0FFu
@@ -4041,7 +4199,8 @@ static void standins(const C3D_Mtx *view)
 #define TAG_LETTER 11.0f /* the letters' height in their texture */
 #define TAGS 96
 struct tag {
-	float x, y, px, depth;
+	float x, y, px, depth; /* on the screen, for the cursor */
+	float head[3]; /* in view space */
 	u32 rgba;
 	u8 cursor;
 	char name[24];
@@ -4050,53 +4209,6 @@ static struct tag g_tags[TAGS];
 static int g_ntags;
 static const char *npc_name(u32 id);
 static int in_party(int i);
-
-/*
- * Whether a character other than skip stands between the camera and
- * head: the line passes through its body, BODY_WIDE across, from its
- * feet to the top of its model. Only characters with a model count.
- */
-#define BODY_WIDE 0.35f
-static int behind_someone(const float *head, int skip)
-{
-	float d[3], across;
-
-	for (int i = 0; i < 3; ++i)
-		d[i] = head[i] - g_pos[i];
-	across = d[0] * d[0] + d[2] * d[2];
-	if (across < 1e-4f)
-		return 0;
-	for (int j = 0; j < XI_ENTITIES; ++j) {
-		const struct xi_entity *e = &g_zone.entity[j];
-		const float *b = j == g_zone.self_index ? g_me : e->pos;
-		float top, t, px, py, pz;
-
-		if (j == skip || !e->seen || e->hidden)
-			continue;
-		top = gear_top(e->id);
-		if (!top)
-			continue;
-		t = ((b[0] - g_pos[0]) * d[0] + (b[2] - g_pos[2]) * d[2]) /
-		    across;
-		if (t <= 0.02f || t >= 0.95f)
-			continue;
-		px = g_pos[0] + t * d[0] - b[0];
-		pz = g_pos[2] + t * d[2] - b[2];
-		py = (g_pos[1] + t * d[1] - b[1]) / top;
-		if (px * px + pz * pz < BODY_WIDE * BODY_WIDE && py >= 0.0f &&
-		    py <= 1.0f)
-			return 1;
-	}
-	return 0;
-}
-
-/*
- * Whether each entity's name is hidden behind the zone or someone: the
- * tests are made every NAME_TESTS_EVERY frames, a different few
- * entities each frame, as a crowd's took milliseconds each frame
- */
-#define NAME_TESTS_EVERY 6
-static u8 g_name_hidden[XI_ENTITIES];
 
 /* whether we or our party have claimed monster e */
 static int claimed_by_us(const struct xi_entity *e)
@@ -4142,34 +4254,25 @@ static void names(const C3D_Mtx *view)
 		 * list, else the server's (a trust's, a pet's); doors and such
 		 * have none, and show only the target's cursor
 		 */
-		const char *listed = e->is_player ? NULL : npc_name(e->id);
-		const char *name = listed && listed[0] ? listed : e->name;
+		const char *listed;
+		const char *name;
+		float far, fade;
+		C3D_FVec h;
 
+		if (!e->seen || e->hidden)
+			continue;
+		far = dx * dx + dz * dz;
+		if (far > g_far * g_far)
+			continue;
+		listed = e->is_player ? NULL : npc_name(e->id);
+		name = listed && listed[0] ? listed : e->name;
 		if (!name || e->kind == XI_OTHER)
 			name = "";
-		if (!e->seen || e->hidden || (!name[0] && i != g_target) ||
-		    dx * dx + dz * dz > g_far * g_far)
+		if (!name[0] && i != g_target)
 			continue;
 		top = gear_top(e->id);
 		top = top ? top + 0.3f * (top > 0 ? 1.0f : -1.0f) :
 			    NAME_HEIGHT * g_up;
-		/*
-		 * behind a wall or a floor of the zone's, as the camera sees
-		 * it, or behind someone: no name, and only the target's cursor
-		 */
-		if ((g_frame + (u32)i) % NAME_TESTS_EVERY == 0) {
-			float head[3] = { at[0], at[1] + top, at[2] };
-
-			g_name_hidden[i] =
-				(col_ready() && !g_zone.in_mog_house &&
-				 col_ray(g_pos, head, 1) < 0.98f) ||
-				behind_someone(head, i);
-		}
-		if (g_name_hidden[i]) {
-			if (i != g_target)
-				continue;
-			name = "";
-		}
 		p = Mtx_MultiplyFVec4(&vp, FVec4_New(at[0], at[1] + top, at[2],
 						     1.0f));
 		if (p.w <= 0.1f)
@@ -4178,17 +4281,62 @@ static void names(const C3D_Mtx *view)
 		y = (1.0f - p.y / p.w) * 120.0f;
 		if (x < -50.0f || x > 450.0f || y < -20.0f || y > 260.0f)
 			continue;
+		h = Mtx_MultiplyFVec4(view, FVec4_New(at[0], at[1] + top, at[2],
+						      1.0f));
 		t = &g_tags[g_ntags++];
 		t->x = x;
 		t->y = y;
 		t->depth = p.w;
+		t->head[0] = h.x;
+		t->head[1] = h.y;
+		t->head[2] = h.z;
 		t->px = fminf(TAG_PX_MOST,
 			      fmaxf(TAG_PX_LEAST,
 				    TAG_PX * powf(TAG_NEAR / p.w, 0.7f)));
-		t->rgba = tag_colour(e);
+		fade = (g_far - sqrtf(far)) / (g_far * NAME_FADE);
+		t->rgba = (tag_colour(e) & ~0xFFu) |
+			  (u32)(fminf(1.0f, fmaxf(0.0f, fade)) * 255.0f);
 		t->cursor = i == g_target;
 		snprintf(t->name, sizeof(t->name), "%s", name);
 	}
+}
+
+/*
+ * names() in the world, the farthest first. The foot of a name's letters
+ * is where the HUD put it: px + 2 pixels over the head, less the font's
+ * line of 16 texels at px / TAG_LETTER pixels a texel. The second eye
+ * (eye 1) draws the same names through its own projection.
+ */
+static void draw_names(const C3D_Mtx *proj, int eye)
+{
+	for (int i = 1; i < g_ntags; ++i)
+		for (int j = i; j > 0 && g_tags[j].depth > g_tags[j - 1].depth;
+		     --j) {
+			struct tag t = g_tags[j];
+
+			g_tags[j] = g_tags[j - 1];
+			g_tags[j - 1] = t;
+		}
+	if (!eye)
+		tags_begin();
+	for (int i = 0; i < g_ntags; ++i) {
+		const struct tag *t = &g_tags[i];
+		float pixel = t->depth / FOCAL,
+		      unit = pixel * t->px / TAG_LETTER;
+		float foot[3] = { t->head[0],
+				  t->head[1] + (t->px + 2.0f) * pixel -
+					  16.0f * unit,
+				  t->head[2] };
+
+		if (t->name[0] && t->rgba & 0xFF)
+			tags_add(t->name, foot, unit, t->rgba);
+	}
+	C3D_BindProgram(&g_prog);
+	set_attributes();
+	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, proj);
+	fog(0);
+	tags_draw();
+	g_comb = -1;
 }
 
 /* the target's cursor, its point at x, y: px tall */
@@ -4207,26 +4355,13 @@ static void tag_cursor(float x, float y, float px)
 	}
 }
 
-/* names(), the farthest first, so the nearer are over them */
-static void tags_draw(void)
+/* the target's cursor over its name, or over its head when it has none */
+static void tag_cursors(void)
 {
-	for (int i = 1; i < g_ntags; ++i)
-		for (int j = i; j > 0 && g_tags[j].depth > g_tags[j - 1].depth;
-		     --j) {
-			struct tag t = g_tags[j];
-
-			g_tags[j] = g_tags[j - 1];
-			g_tags[j - 1] = t;
-		}
 	for (int i = 0; i < g_ntags; ++i) {
 		const struct tag *t = &g_tags[i];
-		float scale = t->px / TAG_LETTER, track = t->px * 0.25f;
-		float w = ui_spaced_width(t->name, scale, track) - track;
 		float y = t->y - t->px - 2.0f;
 
-		if (t->name[0])
-			ui_print_spaced(t->x - w / 2.0f, y, t->name, scale,
-					track, t->rgba);
 		if (t->cursor)
 			tag_cursor(t->x, t->name[0] ? y - 2.0f : t->y, t->px);
 	}
@@ -5218,6 +5353,70 @@ static void turn(int i, float to, int fresh, float dt)
 		g_shown_yaw[i] = to;
 	else
 		g_shown_yaw[i] += d * fminf(1.0f, TURN * dt);
+}
+
+/*
+ * Actors on their marks for a scene (ev_mark()): each stays there while
+ * the event runs, as the server's updates would move it back, and goes
+ * back to where it was when the event ends. Our own character is left
+ * where it is: its place goes to the server every frame.
+ */
+#define MARKED 16
+static struct {
+	int i;
+	float pos[3], yaw, was[3], was_yaw;
+	int turns;
+} g_marked[MARKED];
+static int g_nmarked;
+
+static void keep_marks(int running)
+{
+	struct ev_mark m;
+
+	while (ev_mark(&m)) {
+		int i = -1, k;
+
+		for (int j = 0; j < XI_ENTITIES && i < 0; ++j)
+			if (g_zone.entity[j].seen &&
+			    g_zone.entity[j].id == m.who)
+				i = j;
+		if (i < 0 || i == g_zone.self_index)
+			continue;
+		for (k = 0; k < g_nmarked && g_marked[k].i != i; ++k)
+			;
+		if (k == g_nmarked) {
+			if (k == MARKED)
+				continue;
+			++g_nmarked;
+			g_marked[k].i = i;
+			memcpy(g_marked[k].was, g_zone.entity[i].pos, 12);
+			g_marked[k].was_yaw = g_zone.entity[i].yaw;
+		}
+		memcpy(g_marked[k].pos, m.pos, 12);
+		g_marked[k].yaw = m.yaw;
+		g_marked[k].turns = m.turns;
+		/* put there at once, not walked: the next glide() snaps */
+		if (!m.walks)
+			g_shown_ok[i] = 0;
+		log_line("mark %lu at %.1f %.1f %.1f%s\n", (unsigned long)m.who,
+			 m.pos[0], m.pos[1], m.pos[2],
+			 m.walks ? ", walking" : "");
+	}
+	for (int k = 0; k < g_nmarked; ++k) {
+		struct xi_entity *e = &g_zone.entity[g_marked[k].i];
+
+		if (running) {
+			memcpy(e->pos, g_marked[k].pos, 12);
+			if (g_marked[k].turns)
+				e->yaw = g_marked[k].yaw;
+		} else {
+			memcpy(e->pos, g_marked[k].was, 12);
+			e->yaw = g_marked[k].was_yaw;
+			g_shown_ok[g_marked[k].i] = 0;
+		}
+	}
+	if (!running)
+		g_nmarked = 0;
 }
 
 /* 1 while the player moves toward its place */
@@ -17601,7 +17800,8 @@ static void hud(void)
 
 	ui_screen(UI_TOP);
 	ui_clear();
-	tags_draw();
+	fade_draw();
+	tag_cursors();
 	chr_pins_draw();
 	/* an event's item (0x93) shows over its talk */
 	if (talk_window()) {
@@ -17862,6 +18062,11 @@ int main(void)
 					GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
 				  DISPLAY_TRANSFER_FLAGS);
+	g_right = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8,
+					 GPU_RB_DEPTH24_STENCIL8);
+	if (g_right)
+		C3D_RenderTargetSetOutput(g_right, GFX_TOP, GFX_RIGHT,
+					  DISPLAY_TRANSFER_FLAGS);
 	g_top = target;
 	start_reader();
 	start_rfx_reader();
@@ -17887,6 +18092,8 @@ int main(void)
 		g_ui = ui_open("sdmc:/3ds/xinet/ui.pak", g_u_proj, g_u_view,
 			       g_u_uv);
 		log_line("ui %s\n", g_ui ? "open" : "not open");
+		if (g_ui && !tags_open(g_u_view, g_u_uv))
+			log_line("names: no room for their texture\n");
 		/* the title's pages are drawn with the vertices' layout */
 		set_attributes();
 		g_net = g_ui ? title_screen() : net_start();
@@ -17999,17 +18206,40 @@ int main(void)
 		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 		u64 t2 = svcGetSystemTick();
 
-		render(target, &proj, &view, &cells, &batches, &tris);
+		C3D_Mtx left, right;
+		int stereo = eyes(&left, &right);
+
+		render(target, stereo ? &left : &proj, &view, &cells, &batches,
+		       &tris);
 		u64 d0 = svcGetSystemTick();
 
 		dpart[0] += d0 - t2;
-		if (g_net && g_chars_on && !ev_camera_held())
+		if (g_net && g_chars_on && !ev_camera_held()) {
 			names(&view);
-		else
+			draw_names(stereo ? &left : &proj, 0);
+		} else {
 			g_ntags = 0;
+		}
 		u64 d1 = svcGetSystemTick();
 
 		dpart[1] += d1 - d0;
+
+		/* the second eye moves nothing on: its effects step by 0 */
+		if (stereo) {
+			u32 eye_cells, eye_batches, eye_tris, ctris = g_ctris;
+			float dt = g_dt;
+
+			g_dt = 0.0f;
+			render(g_right, &right, &view, &eye_cells, &eye_batches,
+			       &eye_tris);
+			g_dt = dt;
+			if (g_ntags)
+				draw_names(&right, 1);
+			tris += eye_tris;
+			g_ctris += ctris;
+			dpart[0] += svcGetSystemTick() - d1;
+			d1 = svcGetSystemTick();
+		}
 		if (g_ui && g_net && tab_page(g_tab)) {
 			static u32 cards_were;
 			u32 now = cards_seen();
@@ -18075,6 +18305,8 @@ int main(void)
 		if (g_ui && g_net && g_placed) {
 			hud();
 			ui_render_top(target);
+			if (stereo)
+				ui_render_top(g_right);
 			g_comb = -1;
 		} else if (g_ui && g_lost) {
 			ui_screen(UI_TOP);
@@ -18082,6 +18314,8 @@ int main(void)
 			lost_window();
 			ui_screen(UI_BOTTOM);
 			ui_render_top(target);
+			if (stereo)
+				ui_render_top(g_right);
 			g_comb = -1;
 		}
 		if (g_tab == TAB_MAP && page_is_open())

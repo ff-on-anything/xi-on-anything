@@ -55,6 +55,20 @@ int ev_camera_held(void);
  */
 int ev_look(uint32_t *who, uint32_t *at);
 
+/*
+ * A place the script puts an actor for its scene (0x36, 0x37, 0xBA), or
+ * walks it to (0x1F, 0x31, 0x5A). The place is x, height, z as entities'
+ * are, and yaw counts only when turns is set.
+ */
+struct ev_mark {
+	uint32_t who;
+	float pos[3], yaw;
+	int turns, walks;
+};
+
+/* The next place given: 1 with it, 0 when there are no more */
+int ev_mark(struct ev_mark *m);
+
 /* The item whose details the script shows (0x93), or 0 */
 int ev_item(void);
 

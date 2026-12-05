@@ -39,6 +39,9 @@
 #define TEXT 1024
 #define ROWS 32 /* rows of a list of 0xD4's */
 #define LOOKS 8 /* turns towards another, waiting for the viewer */
+#define MARKS 8 /* places given actors, waiting for the viewer */
+#define MILLI 0.001f /* a place's numbers are thousandths of a unit */
+#define TURN (6.283f / 4096.0f) /* a heading's, 4096 a turn */
 #define CHOICES 32
 #define REPLIES 4
 #define CANCELLED 0x40000000u
@@ -85,6 +88,13 @@ static struct {
 	/* the camera held (0x46), and who turns to whom, waiting */
 	int camera_held, nlooks;
 	uint32_t look[LOOKS][2];
+	/*
+	 * the actor the script places (its own, or another's after 0x7A
+	 * mode 2), and the places it gave, waiting
+	 */
+	uint32_t actor;
+	int nmarks;
+	struct ev_mark mark[MARKS];
 	char text[TEXT];
 	uint32_t speaker;
 	/* the choices shown, and the script's number for each */
@@ -488,6 +498,24 @@ static void turn_to(uint32_t who, uint32_t at)
 		g_ev.look[g_ev.nlooks][0] = who;
 		g_ev.look[g_ev.nlooks++][1] = at;
 	}
+}
+
+/* x, z and y as the script gives them, in thousandths of a unit */
+static void mark(uint32_t who, int32_t x, int32_t z, int32_t y, int turns,
+		 int32_t heading, int walks)
+{
+	struct ev_mark *m;
+
+	if (g_ev.nmarks == MARKS)
+		return;
+	m = &g_ev.mark[g_ev.nmarks++];
+	m->who = who;
+	m->pos[0] = x * MILLI;
+	m->pos[1] = y * MILLI;
+	m->pos[2] = z * MILLI;
+	m->turns = turns;
+	m->yaw = heading * TURN;
+	m->walks = walks;
 }
 
 static void show_line(int message, uint32_t speaker)
@@ -1084,6 +1112,28 @@ static int step(void)
 	case 0xBE:
 		set_word(1, (int32_t)g_ev.npc);
 		break;
+	case 0x7A:
+		if (code8(1) == 2)
+			g_ev.actor = actor(code32(2));
+		else if (code8(1) == 3)
+			g_ev.actor = g_ev.npc;
+		break;
+	case 0x36:
+	case 0x37:
+		mark(g_ev.actor, word(1), word(3), word(5), op == 0x37,
+		     op == 0x37 ? word(7) : 0, 0);
+		break;
+	case 0xBA:
+		mark(actor(code32(1)), word(5), word(7), word(9), 1, word(11),
+		     0);
+		break;
+	case 0x1F:
+	case 0x31:
+	case 0x5A:
+		/* mode 0 gives the place; mode 1 walks there, done here */
+		if (code8(1) == 0)
+			mark(g_ev.actor, word(2), word(4), word(6), 0, 0, 1);
+		break;
 	default:
 		break;
 	}
@@ -1154,6 +1204,7 @@ int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8])
 	if (!g_evt)
 		return 0;
 	g_ev.npc = npc;
+	g_ev.actor = npc;
 	g_ev.index = index;
 	g_ev.id = id;
 	if (!find_event(npc == g_me.id ? ZONE_ACTOR : npc, id) &&
@@ -1184,6 +1235,15 @@ void ev_abort(void)
 		return;
 	g_zone_w[0] = 254;
 	finish_as(CANCELLED);
+}
+
+int ev_mark(struct ev_mark *m)
+{
+	if (!g_ev.nmarks)
+		return 0;
+	*m = g_ev.mark[0];
+	memmove(g_ev.mark, g_ev.mark + 1, --g_ev.nmarks * sizeof(*m));
+	return 1;
 }
 
 int ev_cutscene(int *file, char name[4])

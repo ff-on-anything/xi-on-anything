@@ -181,6 +181,13 @@ static C3D_Tex *texture(const char *name, const struct image **out)
 	return im->tex;
 }
 
+C3D_Tex *ui_image_texture(const char *name)
+{
+	const struct image *im;
+
+	return texture(name, &im);
+}
+
 static const DatSheet *sheet(const char *name)
 {
 	struct sheet *s;
