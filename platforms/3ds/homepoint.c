@@ -4,6 +4,9 @@
  * zone. Going between two of one group (a nation's) is free, else it
  * costs 500 gil times the fee, a fifth with Rhapsody in White.
  */
+#include <stdio.h>
+#include <string.h>
+
 #include "homepoint.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -286,4 +289,120 @@ int sg_known(int i, const int32_t words[4])
 	if (sg_zone(i) < 0)
 		return 0;
 	return (uint32_t)words[g_sg[i].word - 1] >> g_sg[i].bit & 1;
+}
+
+/*
+ * Each guide's region, by the guide's number, as LandSandBoat's
+ * zoneutils GetCurrentRegion has its zone (xi.region's numbers)
+ */
+static const unsigned char g_sg_region[] = {
+	19, 20, 21, 22, 24, 28, 0,  0,	0,  0,	1,  1,	1,  1,	1,  2,	2,
+	2,  2,	2,  3,	3,  3,	3,  4,	4,  4,	4,  5,	5,  5,	6,  6,	6,
+	6,  6,	7,  7,	7,  7,	8,  8,	9,  9,	10, 10, 10, 11, 11, 11, 12,
+	12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 16, 17, 18, 18,
+	18, 18, 29, 29, 29, 30, 31, 31, 31, 33, 33, 34, 34, 34, 35, 35, 35,
+	36, 36, 36, 36, 37, 37, 37, 38, 38, 38, 39, 40, 44,
+};
+
+static const char *const g_region_name[] = {
+	"Ronfaure",
+	"Zulkheim",
+	"Norvallen",
+	"Gustaberg",
+	"Derfland",
+	"Sarutabaruta",
+	"Kolshushu",
+	"Aragoneu",
+	"Fauregandi",
+	"Valdeaunia",
+	"Qufim Island",
+	"Li'Telor",
+	"Kuzotz",
+	"Vollbow",
+	"Elshimo Lowlands",
+	"Elshimo Uplands",
+	"Tu'Lia",
+	"Movalpolos",
+	"Tavnazian Archipelago",
+	"San d'Oria",
+	"Bastok",
+	"Windurst",
+	"Jeuno",
+	"Dynamis",
+	"Tavnazian Marquisate",
+	"Promyvion",
+	"Lumoria",
+	"Limbus",
+	"West Aht Urhgan",
+	"Mamool Ja Savagelands",
+	"Halvung",
+	"Arrapago Islands",
+	"Alzadaal",
+	"Ronfaure (S)",
+	"Norvallen (S)",
+	"Gustaberg (S)",
+	"Derfland (S)",
+	"Sarutabaruta (S)",
+	"Aragoneu (S)",
+	"Fauregandi (S)",
+	"Valdeaunia (S)",
+	"Abyssea",
+	"The Threshold",
+	"Abdhaljs",
+	"Adoulin Islands",
+	"East Ulbuka",
+};
+
+int sg_region(int i)
+{
+	return i >= 0 && i < (int)ARRAY_SIZE(g_sg_region) ? g_sg_region[i] : -1;
+}
+
+const char *sg_region_name(int region)
+{
+	return region >= 0 && region < (int)ARRAY_SIZE(g_region_name) ?
+		       g_region_name[region] :
+		       "";
+}
+
+/* the favourites: a bit a guide, kept in one file for each character */
+static unsigned char g_sg_fav[(ARRAY_SIZE(g_sg) + 7) / 8];
+static char g_sg_fav_path[96];
+
+void sg_favorites_load(const char *path)
+{
+	FILE *f;
+
+	if (!strcmp(path, g_sg_fav_path))
+		return;
+	snprintf(g_sg_fav_path, sizeof(g_sg_fav_path), "%s", path);
+	memset(g_sg_fav, 0, sizeof(g_sg_fav));
+	f = fopen(path, "rb");
+	if (!f)
+		return;
+	if (fread(g_sg_fav, 1, sizeof(g_sg_fav), f) != sizeof(g_sg_fav))
+		memset(g_sg_fav, 0, sizeof(g_sg_fav));
+	fclose(f);
+}
+
+int sg_favorite(int i)
+{
+	return sg_zone(i) >= 0 && g_sg_fav[i / 8] >> (i % 8) & 1;
+}
+
+void sg_set_favorite(int i, int on)
+{
+	FILE *f;
+
+	if (sg_zone(i) < 0)
+		return;
+	if (on)
+		g_sg_fav[i / 8] |= (unsigned char)(1 << (i % 8));
+	else
+		g_sg_fav[i / 8] &= (unsigned char)~(1 << (i % 8));
+	f = g_sg_fav_path[0] ? fopen(g_sg_fav_path, "wb") : NULL;
+	if (!f)
+		return;
+	fwrite(g_sg_fav, 1, sizeof(g_sg_fav), f);
+	fclose(f);
 }

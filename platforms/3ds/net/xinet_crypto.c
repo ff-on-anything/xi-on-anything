@@ -184,6 +184,11 @@ void xi_zone_cipher(struct xi_blowfish *bf, const uint8_t key[20])
 	bf_init(bf, h, 16);
 }
 
+void xi_blowfish_key(struct xi_blowfish *bf, const uint8_t *key, size_t n)
+{
+	bf_init(bf, key, n);
+}
+
 static uint32_t rd32(const uint8_t *p)
 {
 	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;

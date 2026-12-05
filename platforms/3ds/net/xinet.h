@@ -24,6 +24,8 @@ struct xi_blowfish {
 
 /* The cipher of a zone key: MD5 of its 20 bytes, cut at the first zero */
 void xi_zone_cipher(struct xi_blowfish *bf, const uint8_t key[20]);
+/* The cipher of a key of n bytes as it is (the search server's) */
+void xi_blowfish_key(struct xi_blowfish *bf, const uint8_t *key, size_t n);
 /* ECB over the words (an even count) at p, in place */
 void xi_blowfish_run(const struct xi_blowfish *bf, uint8_t *p, size_t words,
 		     int encipher);
@@ -81,6 +83,8 @@ struct xi_login {
 	uint32_t zone_ip;
 	uint16_t zone_port;
 	uint8_t zone_key[20];
+	/* the search server's port: the auction house's lists come from it */
+	uint16_t search_port;
 	uint32_t character;
 	/* the lobby's key counter (xinet_lobby.c), and its connections */
 	uint32_t counter;
@@ -230,6 +234,9 @@ struct xi_chat {
 };
 
 #define XI_CHATS 16
+
+/* the auction house's slots for one player's goods on sale */
+#define XI_SALE_SLOTS 7
 
 /*
  * An event the server began (0x032, or 0x034 with numbers): an NPC's
@@ -476,6 +483,45 @@ struct xi_zone {
 	int nmembers;
 	/* the times the server put us somewhere in the zone (0x065) */
 	uint32_t moved;
+	/*
+	 * Messages no reader here takes, kept so the log can show what a
+	 * server sends that the viewer ignores: the last XI_UNHANDLED of
+	 * nunhandled, each its type and size
+	 */
+#define XI_UNHANDLED 64
+	struct {
+		uint16_t type, size;
+	} unhandled[XI_UNHANDLED];
+	uint32_t nunhandled;
+	/*
+	 * A server script's own menu (LandSandBoat's customMenu): chat kind
+	 * 12 from "_CUSTOM_MENU" with the title and each option in quotes.
+	 * menus counts those that came. xi_zone_menu_answer() answers it.
+	 */
+#define XI_MENU_OPTIONS 32
+	char menu_title[64];
+	char menu_option[XI_MENU_OPTIONS][64];
+	int nmenu_options;
+	uint32_t menus;
+	/*
+	 * The auction house (0x04C): opens counts its counter's openings,
+	 * results each other answer, with its command, result (1 done)
+	 * and what it was about. sale[] is our goods on sale by slot, as
+	 * the server last named them (stat 0 an empty slot); sales counts
+	 * those names.
+	 */
+	struct {
+		uint32_t opens, results, sales;
+		uint8_t command, result, status;
+		int8_t slot;
+		uint16_t item;
+		uint32_t price, fee, stacks;
+		struct xi_sale {
+			uint8_t stat, count;
+			uint16_t item;
+			uint32_t price;
+		} sale[XI_SALE_SLOTS];
+	} auc;
 	struct xi_entity entity[XI_ENTITIES];
 	/* packets the server sent, and those our key could not open */
 	uint32_t received, unreadable;
@@ -502,6 +548,29 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms);
 void xi_zone_say(struct xi_zone *z, int kind, const char *text);
 /* Tells a player by name a line of chat (0x0B6) */
 void xi_zone_tell(struct xi_zone *z, const char *to, const char *text);
+/*
+ * Answers the server's custom menu with the option chosen, or cancels it
+ * with NULL. The answer is a tell to "_CUSTOM_MENU" worded as the PC
+ * client words its answer to a GM's question.
+ */
+void xi_zone_menu_answer(struct xi_zone *z, const char *option);
+/* the auction house's commands (0x04E), as the server numbers them */
+enum {
+	XI_AUC_ASK_FEE = 0x04, /* the fee for selling an item at a price */
+	XI_AUC_SALES = 0x05, /* our goods on sale, as their window opens */
+	XI_AUC_OPEN = 0x0A, /* the counter opens: our goods on sale */
+	XI_AUC_SELL = 0x0B, /* puts an item up, after the fee is known */
+	XI_AUC_CANCEL = 0x0C, /* takes a sale back */
+	XI_AUC_CHECK = 0x0D, /* asks how one of our sales stands */
+	XI_AUC_BID = 0x0E, /* bids on an item */
+};
+/*
+ * An auction house command: slot is our sale's (-1 none); price, item,
+ * the inventory slot it is in, and stack 1 for a whole stack or 0 for
+ * one, as the command needs them
+ */
+void xi_zone_auction(struct xi_zone *z, int command, int slot, uint32_t price,
+		     uint16_t item, uint8_t inventory, int stack);
 /* Invites the player id at index to our party (0x06E) */
 void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index);
 /* Joins the party we were invited to, or declines it (0x074) */
@@ -637,6 +706,31 @@ void xi_zone_equip(struct xi_zone *z, int bag, int slot, int equip_slot);
  */
 void xi_zone_logout(struct xi_zone *z);
 void xi_zone_stop(struct xi_zone *z);
+
+/* --- the search server (xinet_search.c) --- */
+
+/* an item of an auction house category, and how many are on sale */
+struct xi_ah_item {
+	uint16_t item;
+	uint32_t singles, stacks;
+};
+
+/* one of an item's last sales */
+struct xi_ah_sold {
+	uint32_t price, date; /* date in Unix seconds */
+	char seller[16], buyer[16];
+};
+
+/*
+ * The items of an auction house category (LandSandBoat's item_basic aH
+ * numbers), at most max into out: how many, or -1 with err. These wait
+ * for the server, a few seconds at the most.
+ */
+int xi_search_ah_items(const struct xi_login *l, int category,
+		       struct xi_ah_item *out, int max, char *err, size_t errn);
+/* An item's last sales, of one or of a stack: as xi_search_ah_items */
+int xi_search_ah_sold(const struct xi_login *l, uint16_t item, int stack,
+		      struct xi_ah_sold *out, int max, char *err, size_t errn);
 
 /* --- the platform (xinet_sock.c) --- */
 

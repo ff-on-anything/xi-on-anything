@@ -61,6 +61,97 @@ static int read_file(const char *path, void *p, size_t n)
 	return (int)got;
 }
 
+/*
+ * XI_MENUS=1: asks the static server for each kind of menu
+ * (tools/replay/menutest.py) and works each one as a player would,
+ * printing what came
+ */
+static void try_menus(struct xi_zone *z, const struct xi_login *l)
+{
+	static uint32_t menus, opens, results, sales, chats, unread, shops;
+	static int asked, sold;
+	struct xi_ah_item items[32];
+	struct xi_ah_sold last[10];
+	char err[96];
+	int n;
+
+	if (!asked && z->logged_in) {
+		xi_zone_say(z, 0, "!menu all");
+		asked = 1;
+	}
+	for (; unread != z->nunhandled; ++unread)
+		printf("not read: %03X, %u bytes\n",
+		       z->unhandled[unread % XI_UNHANDLED].type,
+		       z->unhandled[unread % XI_UNHANDLED].size);
+	for (; chats != z->nchats; ++chats)
+		printf("chat %u %s: %s\n", z->chat[chats % XI_CHATS].kind,
+		       z->chat[chats % XI_CHATS].name,
+		       z->chat[chats % XI_CHATS].text);
+	if (z->shop_opens != shops) {
+		shops = z->shop_opens;
+		printf("shop: %u items\n", z->nshop);
+	}
+	if (z->menus != menus) {
+		menus = z->menus;
+		printf("custom menu \"%s\":", z->menu_title);
+		for (int i = 0; i < z->nmenu_options; ++i)
+			printf(" \"%s\"", z->menu_option[i]);
+		printf("\n");
+		xi_zone_menu_answer(z, z->nmenu_options ? z->menu_option[1] :
+							  NULL);
+	}
+	if (z->auc.opens != opens) {
+		opens = z->auc.opens;
+		printf("auction: open\n");
+		xi_zone_auction(z, XI_AUC_OPEN, -1, 0, 0, 0, 0);
+		n = xi_search_ah_items(l, 3, items, 32, err, sizeof(err));
+		printf("auction: category 3, %d items%s%s\n", n,
+		       n < 0 ? ": " : "", n < 0 ? err : "");
+		for (int i = 0; i < n; ++i)
+			printf("  item %u: %lu single, %lu stacks\n",
+			       items[i].item, (unsigned long)items[i].singles,
+			       (unsigned long)items[i].stacks);
+		if (n > 0) {
+			int k = xi_search_ah_sold(l, items[0].item, 1, last, 10,
+						  err, sizeof(err));
+
+			printf("auction: %d sales of %u%s%s\n", k,
+			       items[0].item, k < 0 ? ": " : "",
+			       k < 0 ? err : "");
+			for (int i = 0; i < k; ++i)
+				printf("  %lu gil, %s to %s\n",
+				       (unsigned long)last[i].price,
+				       last[i].seller, last[i].buyer);
+		}
+		/* each step waits for the answer to the one before */
+		xi_zone_auction(z, XI_AUC_BID, 0, 150, 4509, 0, 0);
+	}
+	if (z->auc.results != results) {
+		results = z->auc.results;
+		printf("auction: command %02X slot %d result %u item %u price %lu fee %lu\n",
+		       z->auc.command, z->auc.slot, z->auc.result, z->auc.item,
+		       (unsigned long)z->auc.price, (unsigned long)z->auc.fee);
+		if (z->auc.command == XI_AUC_BID)
+			xi_zone_auction(z, XI_AUC_ASK_FEE, -1, 500, 4509, 1, 0);
+		if (z->auc.command == XI_AUC_ASK_FEE && z->auc.result == 1 &&
+		    !sold) {
+			sold = 1;
+			xi_zone_auction(z, XI_AUC_SELL, 1, 500, 4509, 1, 0);
+		}
+		if (z->auc.command == XI_AUC_SELL)
+			xi_zone_auction(z, XI_AUC_CANCEL, 0, 0, 0, 0, 0);
+	}
+	if (z->auc.sales != sales) {
+		sales = z->auc.sales;
+		for (int i = 0; i < XI_SALE_SLOTS; ++i)
+			if (z->auc.sale[i].stat)
+				printf("  on sale in %d: %u for %lu (%u)\n", i,
+				       z->auc.sale[i].item,
+				       (unsigned long)z->auc.sale[i].price,
+				       z->auc.sale[i].count);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	static struct xi_login l;
@@ -148,6 +239,8 @@ int main(int argc, char **argv)
 				z.received, z.unreadable);
 			return 1;
 		}
+		if (getenv("XI_MENUS"))
+			try_menus(&z, &l);
 		if (z.logged_in && !logged)
 			printf("in zone %u at %.2f %.2f %.2f\n", z.zone,
 			       z.pos[0], z.pos[1], z.pos[2]);

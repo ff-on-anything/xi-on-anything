@@ -25,3 +25,13 @@ int sg_count(void);
 int sg_zone(int i);
 /* 1 when the event's four words of bits hold guide i */
 int sg_known(int i, const int32_t words[4]);
+/* guide i's region (LandSandBoat's xi.region), or -1, and its name */
+int sg_region(int i);
+const char *sg_region_name(int region);
+/*
+ * The guides marked as favourites, kept in the file at path: loaded once
+ * for each path, saved at each change
+ */
+void sg_favorites_load(const char *path);
+int sg_favorite(int i);
+void sg_set_favorite(int i, int on);

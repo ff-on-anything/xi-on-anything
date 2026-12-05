@@ -746,6 +746,95 @@ static void read_chat(struct xi_zone *z, const uint8_t *m, size_t n)
 }
 
 /*
+ * A custom menu (0x017 kind 12 from "_CUSTOM_MENU"): "title""one""two"
+ * from +23, each string in quotes with nothing between them. The title
+ * comes first, then the options.
+ */
+static int read_menu(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	const char *p = (const char *)m + 23, *end = (const char *)m + n;
+	int k = -1;
+
+	if (n < 24 || m[4] != 12 ||
+	    strncmp((const char *)m + 8, "_CUSTOM_MENU", 15))
+		return 0;
+	z->nmenu_options = 0;
+	z->menu_title[0] = 0;
+	while (p < end && *p && k < XI_MENU_OPTIONS) {
+		const char *q;
+		char *to;
+		size_t len, most;
+
+		if (*p++ != '"')
+			continue;
+		for (q = p; q < end && *q && *q != '"'; ++q)
+			;
+		to = k < 0 ? z->menu_title : z->menu_option[k];
+		most = k < 0 ? sizeof(z->menu_title) :
+			       sizeof(z->menu_option[0]);
+		len = (size_t)(q - p) < most ? (size_t)(q - p) : most - 1;
+		memcpy(to, p, len);
+		to[len] = 0;
+		if (k >= 0)
+			z->nmenu_options = k + 1;
+		++k;
+		p = q < end && *q ? q + 1 : q;
+	}
+	++z->menus;
+	return 1;
+}
+
+/*
+ * The auction house (0x04C, XiPackets world/server/0x004C): the command
+ * at +4, our sale's slot at +5, the result at +6 and its status at +7;
+ * the command's numbers from +8 (a price, an item and a stack flag, or
+ * the fee, the inventory slot and the item); then a sale from +0x14: its
+ * state, the item at +0x28, how many at +0x2A, the price at +0x2C
+ */
+static void read_auction(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	int8_t slot;
+
+	if (n < 0x3C)
+		return;
+	slot = (int8_t)m[5];
+	if (m[4] == 0x02 && m[6] == 1) {
+		++z->auc.opens;
+		return;
+	}
+	/* a sale's slot named, on opening or after a change */
+	if ((m[4] == 0x0C || m[4] == XI_AUC_CHECK) && slot >= 0 &&
+	    slot < XI_SALE_SLOTS) {
+		struct xi_sale *s = &z->auc.sale[slot];
+
+		s->stat = m[0x14];
+		s->item = rd16(m + 0x28);
+		s->count = m[0x2A];
+		s->price = rd32(m + 0x2C);
+		if (!s->item)
+			s->stat = 0;
+		++z->auc.sales;
+		/* a cancel's answer (0 done, else refused) is a result too */
+		if (m[4] == XI_AUC_CHECK || m[6] == 1)
+			return;
+	}
+	z->auc.command = m[4];
+	z->auc.slot = slot;
+	z->auc.result = m[6];
+	z->auc.status = m[7];
+	if (m[4] == XI_AUC_ASK_FEE) {
+		z->auc.fee = rd32(m + 8);
+		z->auc.item = rd16(m + 0x0E);
+		z->auc.stacks = rd32(m + 0x10);
+	} else {
+		z->auc.price = rd32(m + 8);
+		z->auc.item = rd16(m + 0x0C);
+		z->auc.stacks = rd32(m + 0x10);
+	}
+	++z->auc.results;
+}
+
+/*
  * What we know, a bit a number: the spells (0x0AA, from +4), the weapon
  * skills and the job abilities (0x0AC, 64 bytes each from +4)
  */
@@ -1028,8 +1117,11 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_worn(z, body + o, size);
 		else if (type == 0x061)
 			read_stats(z, body + o, size);
-		else if (type == 0x017)
-			read_chat(z, body + o, size);
+		else if (type == 0x017) {
+			if (!read_menu(z, body + o, size))
+				read_chat(z, body + o, size);
+		} else if (type == 0x04C)
+			read_auction(z, body + o, size);
 		else if (type == 0x05F && size >= 8 && body[o + 4] < 8)
 			z->music[body[o + 4]] = rd16(body + o + 6);
 		else if (type == 0x03C)
@@ -1082,8 +1174,15 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 				       size - 4 :
 				       sizeof(z->conquest));
 			++z->conquests;
-		} else if (type == 0x00B && !read_logout(z, body + o))
-			return 0;
+		} else if (type == 0x00B) {
+			if (!read_logout(z, body + o))
+				return 0;
+		} else {
+			int at = z->nunhandled++ % XI_UNHANDLED;
+
+			z->unhandled[at].type = type;
+			z->unhandled[at].size = (uint16_t)size;
+		}
 		o += size;
 	}
 	return 1;
@@ -1194,13 +1293,55 @@ void xi_zone_tell(struct xi_zone *z, const char *to, const char *text)
 	(void)z;
 	if (n > sizeof(m) - 24)
 		n = sizeof(m) - 24;
-	/* the name (15 bytes) at +5, the text and its zero at +20 */
-	size = (20 + n + 1 + 3) & ~(size_t)3;
+	/*
+	 * 3 at +4 (the server refuses others), the name (15 bytes) at +6,
+	 * the text and its zero at +21
+	 */
+	size = (21 + n + 1 + 3) & ~(size_t)3;
 	memset(m, 0, sizeof(m));
 	message(m, 0x0B6, size, 0);
-	memcpy(m + 5, to, strnlen(to, 15));
-	memcpy(m + 20, text, n);
+	m[4] = 3;
+	memcpy(m + 6, to, strnlen(to, 15));
+	memcpy(m + 21, text, n);
 	queue(m, size);
+}
+
+/*
+ * The server looks for ": Result (" and takes what follows, less the
+ * last character, as the option's name. "Canceled." there cancels.
+ */
+void xi_zone_menu_answer(struct xi_zone *z, const char *option)
+{
+	char line[112];
+
+	snprintf(line, sizeof(line), "GMTELL(%.15s): Result (%.64s)",
+		 z->menu_title, option ? option : "Canceled.");
+	xi_zone_tell(z, "_CUSTOM_MENU", line);
+}
+
+/* XiPackets world/client/0x004E: laid out as the server's 0x04C */
+void xi_zone_auction(struct xi_zone *z, int command, int slot, uint32_t price,
+		     uint16_t item, uint8_t inventory, int stack)
+{
+	uint8_t m[0x3C];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x04E, sizeof(m), 0);
+	m[4] = (uint8_t)command;
+	m[5] = (uint8_t)(int8_t)slot;
+	wr32(m + 8, price);
+	/* the server counts a stack as 0 and one item as 1 */
+	if (command == XI_AUC_ASK_FEE) {
+		wr16(m + 0x0C, inventory);
+		wr16(m + 0x0E, item);
+	} else if (command == XI_AUC_SELL) {
+		wr16(m + 0x0C, inventory);
+	} else {
+		wr16(m + 0x0C, item);
+	}
+	wr32(m + 0x10, !stack);
+	queue(m, sizeof(m));
 }
 
 /*

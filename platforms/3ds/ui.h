@@ -46,6 +46,13 @@ void ui_fill(float x0, float y0, float x1, float y1, u32 rgba);
  * it is drawn.
  */
 void ui_texture(const char *name, C3D_Tex *tex, u32 width, u32 height);
+/* 1 when ui.pak or ui_texture() has image name */
+int ui_has_image(const char *name);
+/*
+ * Lets ui.pak's image name go from memory until it is drawn again: for
+ * art drawn once, as the title screen's
+ */
+void ui_image_free(const char *name);
 /* Image name's texels u0, v0 to u1, v1 at x0, y0 to x1, y1. */
 void ui_image(float x0, float y0, float x1, float y1, const char *name,
 	      float u0, float v0, float u1, float v1);

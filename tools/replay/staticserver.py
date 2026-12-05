@@ -21,6 +21,7 @@ In the zone, chat commands (say them, e.g. "!zone 245"):
   !pos <x> <y> <z> [rot]     move within the zone (re-enters the zone at that position)
   !where                     print the zone and position
   !buffs [id ...]            show these status effects' icons (none: clear them)
+  !menu <kind>|all           open a menu of each kind (tools/replay/menutest.py)
 FFXI_STATIC_DEBUG=1 logs every zone packet the client sends.
 Zone lines work when --sql points at a LandSandBoat sql/ folder (zonelines.sql); its
 zone_settings.sql adds each zone's music.
@@ -45,6 +46,8 @@ import subprocess
 import sys
 import threading
 import time
+
+import menutest
 
 LOG_LOCK = threading.Lock()
 DEBUG = bool(os.environ.get('FFXI_STATIC_DEBUG'))
@@ -670,6 +673,7 @@ class ZoneSession:
         self.status = 0  # 33 while resting
         self.casting_until = 0.0
         self.logout_timer = None
+        self.menus = menutest.MenuTest(self, sub, log)
 
     def set_key(self, key):
         self.key = bytearray(key)
@@ -836,6 +840,11 @@ class ZoneSession:
                 170 + self.checks % 9, 10, 64 + self.checks % 8))
         elif t in (0x10C, 0x10D):  # a record set, or taken off
             self.roe_set(struct.unpack_from('<H', p, 4)[0], t == 0x10C)
+        elif t == 0x04E:  # the auction house
+            self.menus.incoming_auction(p)
+        # a custom menu's answer
+        elif t == 0x0B6 and self.menus.incoming_tell(p):
+            pass
         elif t == 0x03C:  # the blacklist
             self.queue.append(self.blacklist())
         elif t == 0x0E7:  # /logout, /shutdown: again, stopped
@@ -875,6 +884,9 @@ class ZoneSession:
                 self.trade_with = (0x00100001, TARGID + 1)
                 self.queue.append(sub(0x021, struct.pack(
                     '<IH2x', *self.trade_with)))
+            elif words and words[0] == 'menu' and len(words) >= 2:
+                if not self.menus.send(words[1]):
+                    self.say('menus: ' + ', '.join(menutest.KINDS + ('all',)))
             elif words and words[0] == 'where':
                 self.say(f'{self.srv.zones.name(self.zone)} ({self.zone}): {self.pos[0]:.2f} {self.pos[1]:.2f} '
                          f'{self.pos[2]:.2f} rot {self.pos[3]}')
@@ -893,7 +905,7 @@ class ZoneSession:
                 self.say('commands: !zone <id> [x y z [rot]], '
                          '!pos <x> <y> <z> [rot], !where, !time <hour>, '
                          '!buffs [id ...], !cast <spell> [animation], '
-                         '!roe <record> <count>')
+                         '!roe <record> <count>, !menu <kind>|all')
         except ValueError:
             self.say('numbers, please')
 
@@ -1661,6 +1673,7 @@ def main():
     ap.add_argument('--data-port', type=int, default=54230)
     ap.add_argument('--view-port', type=int, default=54001)
     ap.add_argument('--zone-port', type=int, default=54230)
+    ap.add_argument('--search-port', type=int, default=54002)
     args = ap.parse_args()
 
     if not args.huffman:
@@ -1687,6 +1700,7 @@ def main():
         tcp_listener(args.bind, args.auth_port, srv.serve_auth, ctx)
     tcp_listener(args.bind, args.data_port, srv.serve_data)
     tcp_listener(args.bind, args.view_port, srv.serve_view)
+    menutest.search_server(args.bind, args.search_port, Blowfish, md5, log)
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.bind((args.bind, args.zone_port))
     log('server', f'{char["name"]} ({char["char_id"]:#x}) in {srv.zones.name(char["zone"])}; '

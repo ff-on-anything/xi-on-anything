@@ -18,6 +18,7 @@ static int type_in(const char *hint, int secret, char *out, size_t n)
 
 	swkbdInit(&k, SWKBD_TYPE_NORMAL, 2, (int)n - 1);
 	swkbdSetHintText(&k, hint);
+	swkbdSetInitialText(&k, out);
 	if (secret)
 		swkbdSetPasswordMode(&k, SWKBD_PASSWORD_HIDE_DELAY);
 	swkbdSetValidation(&k, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
@@ -115,7 +116,7 @@ int net_profiles(struct net_profile *p, int most)
 	int n = 0;
 
 	while (f && n < most && fgets(line, sizeof(line), f)) {
-		char *server, *character;
+		char *server, *character, *version, *loader;
 
 		line[strcspn(line, "\r\n")] = 0;
 		server = strchr(line, '|');
@@ -124,9 +125,21 @@ int net_profiles(struct net_profile *p, int most)
 			continue;
 		*server++ = 0;
 		*character++ = 0;
+		memset(&p[n], 0, sizeof(p[n]));
 		snprintf(p[n].label, sizeof(p[n].label), "%.31s", line);
 		snprintf(p[n].server, sizeof(p[n].server), "%.127s", server);
 		p[n].character = atoi(character);
+		/* the versions came later: older lines have none */
+		version = strchr(character, '|');
+		loader = version ? strchr(version + 1, '|') : NULL;
+		if (version && loader) {
+			*loader++ = 0;
+			snprintf(p[n].version, sizeof(p[n].version), "%.15s",
+				 version + 1);
+			if (sscanf(loader, "%d.%d.%d", &p[n].loader[0],
+				   &p[n].loader[1], &p[n].loader[2]) != 3)
+				memset(p[n].loader, 0, sizeof(p[n].loader));
+		}
 		++n;
 	}
 	if (f)
@@ -136,9 +149,9 @@ int net_profiles(struct net_profile *p, int most)
 		struct net_settings st;
 
 		net_settings(&st);
+		memset(&p[0], 0, sizeof(p[0]));
 		snprintf(p[0].label, sizeof(p[0].label), "%.31s", st.server);
 		snprintf(p[0].server, sizeof(p[0].server), "%s", st.server);
-		p[0].character = 0;
 		n = 1;
 		net_profiles_save(p, n);
 	}
@@ -154,8 +167,9 @@ void net_profiles_save(const struct net_profile *p, int n)
 	if (!f)
 		return;
 	for (int i = 0; i < n; ++i)
-		fprintf(f, "%s|%s|%d\n", p[i].label, p[i].server,
-			p[i].character);
+		fprintf(f, "%s|%s|%d|%s|%d.%d.%d\n", p[i].label, p[i].server,
+			p[i].character, p[i].version, p[i].loader[0],
+			p[i].loader[1], p[i].loader[2]);
 	fclose(f);
 }
 
@@ -168,7 +182,36 @@ int net_profile_new(struct net_profile *p)
 	if (!type_in("Profile name", 0, p->label, sizeof(p->label)))
 		return 0;
 	snprintf(p->server, sizeof(p->server), "%s", st.server);
-	return type_in("Server", 0, p->server, sizeof(p->server));
+	if (!type_in("Server", 0, p->server, sizeof(p->server)))
+		return 0;
+	snprintf(p->version, sizeof(p->version), "%s", st.version);
+	memcpy(p->loader, st.loader, sizeof(p->loader));
+	net_profile_versions(p);
+	return 1;
+}
+
+int net_profile_versions(struct net_profile *p)
+{
+	struct net_settings st;
+	char version[16], loader[16];
+	int v[3];
+
+	net_settings(&st);
+	snprintf(version, sizeof(version), "%s",
+		 p->version[0] ? p->version : st.version);
+	if (!p->loader[0])
+		memcpy(p->loader, st.loader, sizeof(p->loader));
+	snprintf(loader, sizeof(loader), "%d.%d.%d", p->loader[0], p->loader[1],
+		 p->loader[2]);
+	if (!type_in("Game version, as 30251227_0", 0, version,
+		     sizeof(version)) ||
+	    !type_in("Loader version, as 2.0.0", 0, loader, sizeof(loader)))
+		return 0;
+	if (sscanf(loader, "%d.%d.%d", &v[0], &v[1], &v[2]) != 3)
+		return 0;
+	snprintf(p->version, sizeof(p->version), "%s", version);
+	memcpy(p->loader, v, sizeof(v));
+	return 1;
 }
 
 int net_signin(struct xi_login *l, const struct net_profile *p, int k,
@@ -181,6 +224,10 @@ int net_signin(struct xi_login *l, const struct net_profile *p, int k,
 	net_settings(&s);
 	if (p->server[0])
 		snprintf(s.server, sizeof(s.server), "%s", p->server);
+	if (p->version[0])
+		snprintf(s.version, sizeof(s.version), "%s", p->version);
+	if (p->loader[0])
+		memcpy(s.loader, p->loader, sizeof(s.loader));
 	net_account_path(k, path, sizeof(path));
 	/* none here, or sealed to another console (an emulator's): ask */
 	typed = !account_load(path, user, sizeof(user), password,
