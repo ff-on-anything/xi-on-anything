@@ -1,8 +1,9 @@
-# XI on Anything: New 3DS
+# XI on Anything: New 3DS and Switch
 
-**A FINAL FANTASY XI client written for the New 3DS.** This fork's
-default branch, `port/3ds`, holds it. The main project, which runs the
-game's own code on Mac, Linux, Steam Deck, iPhone, Switch and more, is
+**A FINAL FANTASY XI client written for the New 3DS**, plus the Switch
+work. This fork's default branch, `port/3ds`, holds the 3DS client. The
+Switch is [below](#nintendo-switch). The main project, which runs the
+game's own code on Mac, Linux, Steam Deck, iPhone and more, is
 [rubymatrix/xi-on-anything](https://github.com/rubymatrix/xi-on-anything).
 Its README is [README.md](../README.md).
 
@@ -102,6 +103,23 @@ with `tools/zone3ds.py`. The details are in
 
 `sdmc:/3ds/xinet/net.txt` says which server to sign in to. The viewer
 writes its log to `sdmc:/3ds/xinet/zone_log.txt`.
+
+## Nintendo Switch
+
+Unlike the 3DS, the Switch runs the game's own code, as a homebrew `.nro`
+for a console running Atmosphère. It is playable: sign-in, the world,
+battles, menus and sound, drawn with deko3d. Busy towns run at about
+50 to 60 fps with the CPU at 1785 MHz.
+
+- **Branch:** [`switch/parallel`](https://github.com/hasanzainul10/xi-on-anything/tree/switch/parallel), the
+  latest speed work. Released work is in upstream's `main`.
+- **Download:** [Switch v0.2](https://github.com/hasanzainul10/xi-on-anything/releases/tag/switch-v0.2). It
+  holds no game: it builds the `.nro` on your PC from your own files.
+- **Set up:** run `platforms\switch\setup-switch.bat` on Windows, or
+  `platforms/switch/setup-switch.sh` on Linux and macOS, with the SD card
+  in the PC. It installs what is missing, builds, and copies it all to
+  the card.
+- **Guide:** [docs/platforms/switch.md](../docs/platforms/switch.md).
 
 ## This fork
 
