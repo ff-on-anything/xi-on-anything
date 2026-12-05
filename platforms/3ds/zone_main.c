@@ -7648,6 +7648,21 @@ static int start_event(const struct xi_event *ev)
 }
 
 /*
+ * A gathering point's scene plays our digging or cutting. The server
+ * sends that emote to the others only, so it is played here.
+ */
+static void gather_motion(u32 npc)
+{
+	struct xi_emote m = { g_login.character, npc, 0, 0, 0 };
+	int motion;
+
+	m.emote = (u16)notice_gathering_emote(name_of(npc));
+	motion = m.emote ? emote_motion(&m, g_zone.status) : -1;
+	if (motion >= 0)
+		gear_play(m.actor, motion);
+}
+
+/*
  * An event begun: a crystal's opens its menu, any other runs its
  * script (event.c). One with no script found is ended at once.
  */
@@ -7676,7 +7691,7 @@ static void events(void)
 	}
 	/* a waypoint's menu: which are unlocked, and our kinetic units */
 	if (ev->id >= WAYPOINT_EVENT && ev->id < WAYPOINT_EVENT + WAYPOINTS &&
-	    !strncmp(npc_name(ev->npc), "Waypoint", 8)) {
+	    !strncmp(name_of(ev->npc), "Waypoint", 8)) {
 		s32 words[5] = { ev->num[1], ev->num[3], ev->num[4], ev->num[5],
 				 ev->num[6] };
 
@@ -7689,10 +7704,13 @@ static void events(void)
 		sg_open();
 		return;
 	}
+	gather_motion(ev->npc);
 	if (start_event(ev))
 		return;
 	log_line("event %u: no script\n", ev->id);
 	xi_zone_event_reply(&g_zone, 0, 0);
+	if (notice_gathering(name_of(ev->npc), ev->num))
+		return;
 	snprintf(line, sizeof(line), "event %u: not done here", ev->id);
 	say_long(line);
 }
