@@ -7,14 +7,20 @@ go to your own console only, never anywhere else.
   py -3.12 tools/build_3ds.py translate      generated/3ds-all
   py -3.12 tools/build_3ds.py bench <caps>   build/3ds/xibench.3dsx
   py -3.12 tools/build_3ds.py bench-pc       build/3ds/replay_pc.exe
-  py -3.12 tools/build_3ds.py zone <pack> [chars] [char]
+  py -3.12 tools/build_3ds.py zone [pack] [chars] [char]
                                              build/3ds/xizone.3dsx
+  py -3.12 tools/build_3ds.py cia            build/3ds/xizone.cia
   py -3.12 tools/build_3ds.py net            build/3ds/xinet.3dsx
   py -3.12 tools/build_3ds.py net-test       build/3ds/xinet_test.exe
   py -3.12 tools/build_3ds.py deploy <ip>    send it over 3dslink
 
 devkitPro is found at DEVKITPRO or D:/msys64/opt/devkitpro, and the PC
 benchmark is built with mingw64's gcc beside it.
+
+The zone viewer reads its first zone from sdmc:/3ds/xizone/zone.xz3 when
+it is built without a pack. The .cia needs makerom and bannertool, taken
+from XI_MAKEROM and XI_BANNERTOOL, or downloaded once into
+build/3ds/tools.
 """
 import concurrent.futures
 import glob
@@ -166,11 +172,12 @@ def build_id():
     return commit, src
 
 
-def zone(pack, chars=None, char=None):
+def zone(pack=None, chars=None, char=None):
     """The zone viewer .3dsx, with its packs in the RomFS.
 
-    pack is from tools/zone3ds.py, chars (if given) from tools/chars3ds.py,
-    char (if given, an animated character) from tools/char3ds.py.
+    pack (if given) is from tools/zone3ds.py, chars (if given) from
+    tools/chars3ds.py, char (if given, an animated character) from
+    tools/char3ds.py. Returns the ELF and the RomFS folder, for cia().
     """
     cc = ARM + 'gcc'
     lib, inc = net_tls()
@@ -211,18 +218,84 @@ def zone(pack, chars=None, char=None):
          os.path.join(romfs, 'zone.shbin'), 'platforms/3ds/zone.v.pica'])
     run([os.path.join(TOOLS, 'picasso'), '-o',
          os.path.join(romfs, 'chars.shbin'), 'platforms/3ds/chars.v.pica'])
-    shutil.copy(pack, os.path.join(romfs, 'zone.xz3'))
+    if pack:
+        shutil.copy(pack, os.path.join(romfs, 'zone.xz3'))
     if chars:
         shutil.copy(chars, os.path.join(romfs, 'chars.xc3'))
     if char:
         shutil.copy(char, os.path.join(romfs, 'char.xc3'))
     smdh = os.path.join(OUT, 'xizone.smdh')
-    run([os.path.join(TOOLS, 'smdhtool'), '--create', 'XI zone viewer',
-         'Build ' + commit, 'xi-on-anything',
-         os.path.join(CTRU, 'default_icon.png'), smdh])
+    run([os.path.join(TOOLS, 'smdhtool'), '--create', 'XI on Anything',
+         'Build ' + commit, 'xi-on-anything', ICON, smdh])
     out = os.path.join(OUT, 'xizone.3dsx')
     run([os.path.join(TOOLS, '3dsxtool'), elf, out, '--smdh=' + smdh,
          '--romfs=' + romfs])
+    print(f'built {out}')
+    return elf, romfs, commit
+
+
+ICON = os.path.join(ROOT, 'platforms', '3ds', 'icon.png')
+BANNER = os.path.join(ROOT, 'platforms', '3ds', 'banner.png')
+TOOL_DIR = os.path.join(OUT, 'tools')
+MAKEROM = ('https://github.com/3DSGuy/Project_CTR/releases/download/'
+           'makerom-v0.19.0/makerom-v0.19.0-win_x86_64.zip', 'makerom.exe')
+BANNERTOOL = ('https://github.com/diasurgical/bannertool/releases/download/'
+              '1.2.0/bannertool.zip', 'windows-x86_64/bannertool.exe')
+
+
+def fetch_tool(env, source):
+    """A tool's path: env's, or the one from its release zip, downloaded
+    once into build/3ds/tools."""
+    if os.environ.get(env):
+        return os.environ[env]
+    url, member = source
+    exe = os.path.join(TOOL_DIR, os.path.basename(member))
+    if os.path.exists(exe):
+        return exe
+    import io  # pylint: disable=import-outside-toplevel
+    import urllib.request  # pylint: disable=import-outside-toplevel
+    import zipfile  # pylint: disable=import-outside-toplevel
+    if sys.platform != 'win32':
+        raise SystemExit(f'set {env} to the tool on this system')
+    print(f'downloading {url}', flush=True)
+    req = urllib.request.Request(url, headers={'User-Agent': 'xi-on-anything'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = r.read()
+    os.makedirs(TOOL_DIR, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(data)) as z, open(exe, 'wb') as f:
+        f.write(z.read(member))
+    return exe
+
+
+def silence(path, seconds=1.0, rate=22050):
+    """A silent WAV for the banner, which must have a sound."""
+    import wave  # pylint: disable=import-outside-toplevel
+    with wave.open(path, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(int(seconds * rate) * 2))
+
+
+def cia():
+    """The zone viewer as an installable title: build/3ds/xizone.cia.
+    It is the .3dsx's ELF and RomFS, with more memory on a New 3DS
+    (platforms/3ds/xizone.rsf)."""
+    elf, romfs, commit = zone()
+    makerom = fetch_tool('XI_MAKEROM', MAKEROM)
+    bannertool = fetch_tool('XI_BANNERTOOL', BANNERTOOL)
+    wav = os.path.join(OUT, 'banner.wav')
+    silence(wav)
+    bnr = os.path.join(OUT, 'xizone.bnr')
+    icn = os.path.join(OUT, 'xizone.icn')
+    run([bannertool, 'makebanner', '-i', BANNER, '-a', wav, '-o', bnr])
+    run([bannertool, 'makesmdh', '-s', 'XI on Anything',
+         '-l', 'FINAL FANTASY XI for the New 3DS. Build ' + commit,
+         '-p', 'xi-on-anything', '-i', ICON, '-o', icn])
+    out = os.path.join(OUT, 'xizone.cia')
+    run([makerom, '-f', 'cia', '-o', out, '-target', 't', '-elf', elf,
+         '-rsf', os.path.join(ROOT, 'platforms', '3ds', 'xizone.rsf'),
+         '-icon', icn, '-banner', bnr, '-DAPP_ROMFS=' + romfs])
     print(f'built {out}')
 
 
@@ -315,8 +388,10 @@ def main():
         bench(sys.argv[2])
     elif what == 'bench-pc':
         bench_pc()
-    elif what == 'zone' and len(sys.argv) > 2:
+    elif what == 'zone':
         zone(*sys.argv[2:5])
+    elif what == 'cia':
+        cia()
     elif what == 'net':
         net()
     elif what == 'net-test':

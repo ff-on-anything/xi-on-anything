@@ -1,0 +1,596 @@
+"""Build the 3DS client and its data, and put them on an SD card.
+
+platforms/3ds/setup-3ds.bat runs it, or tools/setup_3ds_gui.py with
+the window's answers.
+
+  py -3.12 tools/setup_3ds.py [--game <FINAL FANTASY XI folder>]
+                              [--sd <SD card's root>] [--server <name>]
+                              [--version <client version>]
+                              [--loader <x.y.z>] [--zones <which>]
+                              [--no-cia] [--redo-data] [--macros]
+                              [--check]
+
+The steps:
+  1. Checks this PC: Python's packages, devkitPro's 3DS packages, and
+     for the zone packs a Windows compiler and SDL3.
+  2. Finds the game and its version.
+  3. Prepares the game's code (tools/prepare.py). The converters read
+     the unpacked FFXiMain.dll, and the PC client is built from it.
+  4. Builds xizone.3dsx and xizone.cia (tools/build_3ds.py).
+  5. Converts the game's data with the tools/*3ds.py converters. A
+     converter runs again only when the game or the converter changed.
+  6. Makes the zone packs: builds the PC client, then
+     tools/zonedump3ds.py. --zones is "missing" (default), "all",
+     "towns", "none", or numbers and ranges ("230-246,118").
+  7. Copies what changed to the card.
+
+Each step skips what is already done, so run it again after a game
+update or a pull. Everything goes under build/3ds, and the log to
+build/3ds/setup.log.
+
+What this makes comes from your own game files. Keep it on your own PC
+and console. Never share it.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import string
+import subprocess
+import sys
+import urllib.request
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+import setup_switch as ss  # noqa: E402  pylint: disable=wrong-import-position
+import switch_toolchain  # noqa: E402  pylint: disable=wrong-import-position
+
+# The msys2 folders devkitPro may be in, as build_switch.py looks for them.
+msys_roots = switch_toolchain._msys_roots  # pylint: disable=protected-access
+
+OUT = ROOT / 'build' / '3ds'
+DATA = OUT / 'xinet'
+TOOLS = OUT / 'tools'
+LOG = OUT / 'setup.log'
+SAVED = OUT / 'setup.json'
+MADE = DATA / 'made.json'
+PACKAGES = ['capstone', 'pefile']
+DKP_PACKAGES = ['3ds-dev']
+STEPS = ['Checking this PC', 'Finding the game', "Preparing the game's code",
+         'Building the app', "Converting the game's data", 'Zone packs',
+         'Putting it on the SD card']
+SDL3_VERSION = '3.4.16'
+SDL3_URL = ('https://github.com/libsdl-org/SDL/releases/download/'
+            f'release-{SDL3_VERSION}/SDL3-devel-{SDL3_VERSION}-VC.zip')
+LLVM_MINGW_API = ('https://api.github.com/repos/mstorsjo/llvm-mingw/'
+                  'releases/latest')
+COMPRESS_URL = ('https://raw.githubusercontent.com/LandSandBoat/server/base/'
+                'res/compress.dat')
+# The zone the viewer shows before sign-in: the first of these with a pack.
+START_ZONES = [235, 234, 230, 238, 241, 118]
+
+# Each converter, and a file or glob that says it has run.
+CONVERTERS = [
+    ('ui3ds', 'ui.pak', 'menu art and the font'),
+    ('items3ds', 'equip.bin', 'items and gear lists'),
+    ('skills3ds', 'spells.bin', 'spells, abilities and key items'),
+    ('spells3ds', 'spells/*.sfx', 'spell sounds'),
+    ('status3ds', 'status_icons.bin', 'status icons'),
+    ('messages3ds', 'messages.bin', 'messages'),
+    ('quests3ds', 'titles.bin', 'quest logs and titles'),
+    ('maps3ds', 'maps/maps.bin', 'maps'),
+    ('lines3ds', 'zones/lines.bin', 'zone lines'),
+    ('collision3ds', 'zones/*.col', 'collision'),
+    ('events3ds', 'zones/*.evt', 'events and dialogue'),
+    ('cutscenes3ds', 'zones/cut*.bin', 'cutscenes'),
+    ('effects3ds', 'dust.bin', 'zone effects'),
+    ('sky3ds', 'zones/*.sky', 'skies'),
+    ('sounds3ds', 'monster_sounds.bin', 'monster sounds'),
+    ('audio3ds', 'music/*', 'music and sound effects'),
+    ('gear3ds', 'gear.pak', 'gear and races (about 2 GB, a few minutes)'),
+    ('model3ds', 'model.pak',
+     'monsters, NPCs and trusts (about 1.2 GB, about 30 minutes)'),
+]
+
+
+class Failure(Exception):
+    pass
+
+
+# ---- output ---------------------------------------------------------------
+
+def step(n):
+    print(f'\n[{n + 1}/{len(STEPS)}] {STEPS[n]}', flush=True)
+
+
+def note(text):
+    print('  ' + text, flush=True)
+
+
+def progress(done, total, detail=''):
+    width = 30
+    fill = int(done / max(total, 1) * width)
+    pct = done * 100 // max(total, 1)
+    print(f"  [{'#' * fill}{'.' * (width - fill)}] {pct:3d}%  {detail}",
+          flush=True)
+
+
+def log(text):
+    OUT.mkdir(parents=True, exist_ok=True)
+    with open(LOG, 'a', encoding='utf-8') as f:
+        f.write(text if text.endswith('\n') else text + '\n')
+
+
+def run(cmd, env=None, show=False):
+    """Runs cmd with its output in the log. show: its lines printed too.
+
+    Raises Failure with its last lines.
+    """
+    cmd = [str(c) for c in cmd]
+    log('> ' + ' '.join(cmd))
+    p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True,
+                         errors='replace', env=env)
+    tail = []
+    for line in p.stdout:
+        log(line)
+        tail = (tail + [line.rstrip()])[-15:]
+        if show:
+            print(line.rstrip(), flush=True)
+    if p.wait():
+        raise Failure('%s failed. The last lines were:\n%s\n'
+                      '(everything is in %s)'
+                      % (' '.join(Path(c).name for c in cmd[1:3]),
+                         '\n'.join('    ' + t for t in tail), LOG))
+
+
+def load_saved():
+    try:
+        return json.loads(SAVED.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def save(answers):
+    OUT.mkdir(parents=True, exist_ok=True)
+    SAVED.write_text(json.dumps(answers, indent=2) + '\n', encoding='utf-8')
+
+
+def download(url, dest):
+    """url saved at dest, through a .part file."""
+    note(f'downloading {url}')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + '.part')
+    req = urllib.request.Request(url, headers={'User-Agent': 'xi-on-anything'})
+    with urllib.request.urlopen(req, timeout=60) as r, open(part, 'wb') as f:
+        shutil.copyfileobj(r, f)
+    part.replace(dest)
+
+
+# ---- 1. this PC -----------------------------------------------------------
+
+def devkitpro():
+    """devkitPro's root with devkitARM in it, or None."""
+    roots = []
+    if os.environ.get('DEVKITPRO', '').startswith('/'):
+        roots += [r / os.environ['DEVKITPRO'].lstrip('/')
+                  for r in msys_roots()]
+    elif os.environ.get('DEVKITPRO'):
+        roots.append(Path(os.environ['DEVKITPRO']))
+    roots += [Path('C:/devkitPro')] + [
+        r / 'opt/devkitpro' for r in msys_roots()]
+    for r in roots:
+        if (r / 'devkitARM/bin/arm-none-eabi-gcc.exe').exists():
+            return r.resolve()
+    return None
+
+
+def absent_packages(dkp):
+    if not dkp:
+        return DKP_PACKAGES
+    need = [dkp / 'libctru/lib/libctru.a', dkp / 'libctru/lib/libcitro3d.a',
+            dkp / 'libctru/lib/libcitro2d.a', dkp / 'tools/bin/picasso.exe',
+            dkp / 'tools/bin/3dsxtool.exe', dkp / 'tools/bin/smdhtool.exe']
+    return [] if all(p.exists() for p in need) else DKP_PACKAGES
+
+
+def pacman(dkp):
+    """The command that runs devkitPro's pacman, or None."""
+    return ss.find_pacman(SimpleNamespace(
+        DKP=dkp, _msys_roots=msys_roots))
+
+
+def missing_python():
+    return [p for p in PACKAGES if subprocess.run(
+        [sys.executable, '-c', 'import ' + p], capture_output=True,
+        check=False).returncode]
+
+
+def visual_studio():
+    """Visual Studio's folder when it has the C++ tools, or None."""
+    pf = os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')
+    vswhere = Path(pf) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if not vswhere.exists():
+        return None
+    r = subprocess.run([str(vswhere), '-latest', '-products', '*',
+                        '-requires',
+                        'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+                        '-property', 'installationPath'],
+                       capture_output=True, text=True, check=False)
+    return r.stdout.strip() or None
+
+
+def llvm_mingw():
+    """llvm-mingw's folder: LLVM_MINGW, or one unpacked in build/3ds/tools."""
+    if os.environ.get('LLVM_MINGW'):
+        return Path(os.environ['LLVM_MINGW'])
+    found = sorted(TOOLS.glob('llvm-mingw-*-ucrt-x86_64'))
+    return found[-1] if found else None
+
+
+def sdl3():
+    """The SDL3 VC development package's folder, or None."""
+    for d in [os.environ.get('SDL3_DIR'),
+              rf'C:\Dev\SDL3\SDL3-{SDL3_VERSION}',
+              rf'D:\Dev\SDL3\SDL3-{SDL3_VERSION}',
+              str(TOOLS / f'SDL3-{SDL3_VERSION}')]:
+        if d and (Path(d) / 'include/SDL3/SDL.h').exists():
+            return Path(d)
+    return None
+
+
+def check_pc(zones):
+    """[problems], each a line saying what is missing."""
+    problems = []
+    if sys.version_info < (3, 12):
+        problems.append('Python 3.12 or newer (this is '
+                        f'{sys.version_info[0]}.{sys.version_info[1]})')
+    py = missing_python()
+    if py:
+        problems.append("Python's " + ', '.join(py) +
+                        f': {Path(sys.executable).name} -m pip install ' +
+                        ' '.join(py))
+    dkp = devkitpro()
+    if absent_packages(dkp):
+        problems.append("devkitPro's 3DS packages (3ds-dev)" if dkp else
+                        'devkitPro (the free 3DS compiler)')
+    elif zones != 'none' and sys.platform != 'win32':
+        problems.append('the zone packs need Windows: use --zones none')
+    return problems
+
+
+def install_missing():
+    """Installs what check_pc() found missing, as far as it can."""
+    py = missing_python()
+    if py:
+        run([sys.executable, '-m', 'pip', 'install',
+             '--disable-pip-version-check', '-q'] + py, show=True)
+    dkp = devkitpro()
+    if not absent_packages(dkp):
+        return
+    cmd = pacman(dkp)
+    if not cmd and sys.platform == 'win32':
+        exe = ss.get_installer()
+        note('In the installer: keep the default folder (C:\\devkitPro) and '
+             'tick "3DS Development".')
+        subprocess.run([str(exe)], check=False)
+        dkp = devkitpro()
+        cmd = pacman(dkp)
+    if cmd and absent_packages(dkp):
+        if cmd[-1] == '-lc':
+            full = cmd + ['pacman -S --needed --noconfirm ' +
+                          ' '.join(DKP_PACKAGES)]
+        else:
+            full = cmd + ['-S', '--needed', '--noconfirm'] + DKP_PACKAGES
+        run(full, show=True)
+
+
+def pc_compiler():
+    """How to build the PC client: ('vs', None) or ('mingw', folder).
+
+    Downloads llvm-mingw when there is no Visual Studio, and SDL3 when
+    it is missing.
+    """
+    if not sdl3():
+        zip_path = TOOLS / f'SDL3-devel-{SDL3_VERSION}-VC.zip'
+        if not zip_path.exists():
+            download(SDL3_URL, zip_path)
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(TOOLS)
+    if visual_studio():
+        return 'vs', None
+    if not llvm_mingw():
+        req = urllib.request.Request(
+            LLVM_MINGW_API, headers={'User-Agent': 'xi-on-anything'})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            release = json.load(r)
+        asset = next(a for a in release['assets']
+                     if a['name'].endswith('-ucrt-x86_64.zip'))
+        zip_path = TOOLS / asset['name']
+        if not zip_path.exists():
+            download(asset['browser_download_url'], zip_path)
+        note('unpacking llvm-mingw')
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(TOOLS)
+    return 'mingw', llvm_mingw()
+
+
+# ---- 2. the game, 7. the card ---------------------------------------------
+
+def card_candidates():
+    """Mounted drives that look like a 3DS's SD card."""
+    if sys.platform != 'win32':
+        roots = [d for b in ('/Volumes', '/media', '/run/media', '/mnt')
+                 if Path(b).is_dir() for d in Path(b).iterdir()]
+    else:
+        roots = [Path(f'{d}:/') for d in string.ascii_uppercase
+                 if d not in 'AC' and os.path.exists(f'{d}:/')]
+    found = []
+    for r in roots:
+        try:
+            if ((r / 'Nintendo 3DS').is_dir() or (r / 'luma').is_dir() or
+                    (r / '3ds').is_dir()):
+                found.append(str(r))
+        except OSError:
+            continue
+    return found
+
+
+def copy_tree(pairs):
+    """Copies each (source, destination) whose destination is missing,
+    of another size, or older."""
+    todo = []
+    for src, dst in pairs:
+        if (not dst.exists() or dst.stat().st_size != src.stat().st_size or
+                dst.stat().st_mtime + 2 < src.stat().st_mtime):
+            todo.append((src, dst))
+    total = sum(s.stat().st_size for s, _ in todo)
+    done = 0
+    for n, (src, dst) in enumerate(todo, 1):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        done += src.stat().st_size
+        if n % 25 == 0 or n == len(todo):
+            print(f'  {n}/{len(todo)} files copied '
+                  f'({done >> 20} of {total >> 20} MB)', flush=True)
+    return len(todo)
+
+
+def net_txt(server, version, loader):
+    return f'server={server}\nversion={version}\nloader={loader}\n'
+
+
+def put_on_card(card, a):
+    root = Path(card)
+    pairs = []
+    for src in sorted(DATA.rglob('*')):
+        if src.is_file() and src.name != MADE.name:
+            pairs.append((src, root / '3ds/xinet' / src.relative_to(DATA)))
+    pairs.append((OUT / 'xizone.3dsx', root / '3ds/xizone.3dsx'))
+    pairs.append((compress_dat(), root / '3ds/xinet/compress.dat'))
+    if (OUT / 'xizone.cia').exists() and not a.no_cia:
+        pairs.append((OUT / 'xizone.cia', root / 'cias/xizone.cia'))
+    for z in START_ZONES + sorted(int(p.stem[1:]) for p in
+                                  (DATA / 'zones').glob('z*.xz3')):
+        pack = DATA / 'zones' / f'z{z}.xz3'
+        if pack.exists():
+            pairs.append((pack, root / '3ds/xizone/zone.xz3'))
+            break
+    else:
+        note('no zone pack yet: the viewer needs at least one to start')
+    n = copy_tree(pairs)
+    note(f'{n} files copied' if n else 'the card was up to date')
+    if a.server:
+        (root / '3ds/xinet').mkdir(parents=True, exist_ok=True)
+        (root / '3ds/xinet/net.txt').write_text(
+            net_txt(a.server, a.version, a.loader), encoding='ascii')
+        note(f'net.txt: signs in to {a.server}')
+
+
+# ---- 4. the app, 5. the data, 6. the zones -------------------------------
+
+def dkp_env():
+    env = dict(os.environ, PYTHONUNBUFFERED='1')
+    dkp = devkitpro()
+    if dkp:
+        env['DEVKITPRO'] = dkp.as_posix()
+    return env
+
+
+def build_app(a):
+    run([sys.executable, HERE / 'build_3ds.py', 'zone'], dkp_env())
+    note('built build/3ds/xizone.3dsx')
+    if a.no_cia:
+        return
+    try:
+        run([sys.executable, HERE / 'build_3ds.py', 'cia'], dkp_env())
+        note('built build/3ds/xizone.cia')
+    except Failure as e:
+        log(str(e))
+        note('could not make the .cia (details in the log); the .3dsx works')
+
+
+def converter_stamp(name, label):
+    src = HERE / f'{name}.py'
+    return {'game': label, 'tool': int(src.stat().st_mtime)}
+
+
+def converted(name, marker, label, made):
+    return (made.get(name) == converter_stamp(name, label) and
+            any(DATA.glob(marker)))
+
+
+def convert_data(game, label, a):
+    try:
+        made = json.loads(MADE.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        made = {}
+    jobs = list(CONVERTERS)
+    if a.macros:
+        jobs.append(('macros3ds', 'macrolib.txt',
+                     'the macro library (from slashmacros.com)'))
+    todo = [j for j in jobs if a.redo_data or
+            not converted(j[0], j[1], label, made)]
+    if not todo:
+        note('all made already')
+        return
+    for n, (name, _, what) in enumerate(todo):
+        progress(n, len(todo), what)
+        out = DATA / 'zones' if name == 'lines3ds' else DATA
+        out.mkdir(parents=True, exist_ok=True)
+        args = ([] if name == 'macros3ds' else [game]) + ['--out', out]
+        run([sys.executable, HERE / f'{name}.py'] + args)
+        made[name] = converter_stamp(name, label)
+        MADE.write_text(json.dumps(made, indent=1), encoding='utf-8')
+    progress(len(todo), len(todo), 'done')
+
+
+def build_pc_client():
+    """Builds host64 with the zone dumper. Returns the .exe's path."""
+    kind, folder = pc_compiler()
+    env = dict(os.environ, SDL3_DIR=str(sdl3()), PYTHONUNBUFFERED='1')
+    if kind == 'vs':
+        note('building with Visual Studio')
+        run([sys.executable, HERE / 'build.py', 'host64'], env)
+        return ROOT / 'build' / 'host64.exe'
+    note(f'building with llvm-mingw ({folder})')
+    env['LLVM_MINGW'] = str(folder)
+    dkp = devkitpro()
+    if dkp and not shutil.which('make') and not shutil.which('mingw32-make'):
+        # LuaJIT is built with make: devkitPro's msys2 has one
+        msys = dkp.parent.parent if dkp.parent.name == 'opt' else dkp / 'msys2'
+        env['PATH'] = env['PATH'] + os.pathsep + str(msys / 'usr/bin')
+    out = OUT / 'pc'
+    run([sys.executable, HERE / 'build_mingw.py', 'host64', '--out', out],
+        env)
+    return out / 'host64.exe'
+
+
+def compress_dat():
+    path = OUT / 'lsb' / 'compress.dat'
+    if not path.exists():
+        download(COMPRESS_URL, path)
+    return path
+
+
+def zone_packs(game, a):
+    if a.zones == 'none':
+        note('left out (--zones none)')
+        return
+    note('The PC client is built first. The first build takes a long time '
+         '(an hour or more on some PCs).')
+    client = build_pc_client()
+    note('A game window opens and moves through the zones by itself. '
+         'Leave it be until this step ends.')
+    run([sys.executable, '-u', HERE / 'zonedump3ds.py', '--game', game,
+         '--client', client, '--huffman', compress_dat().parent,
+         '--zones', a.zones, '--out', DATA / 'zones'], show=True)
+
+
+# ---- the whole ------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
+    ap.add_argument('--game', help='the FINAL FANTASY XI folder')
+    ap.add_argument('--sd', help="the SD card's root folder")
+    ap.add_argument('--server', help='the server the 3DS signs in to')
+    ap.add_argument('--version', help='the client version the server wants '
+                    '(default 30251227_0)')
+    ap.add_argument('--loader', help='the loader version the server wants '
+                    '(default 2.0.0)')
+    ap.add_argument('--zones', help='missing (default), all, towns, none, '
+                    'or numbers and ranges')
+    ap.add_argument('--no-cia', action='store_true', help='only the .3dsx')
+    ap.add_argument('--redo-data', action='store_true',
+                    help='run every converter again')
+    ap.add_argument('--macros', action='store_true',
+                    help='fetch the macro library from slashmacros.com')
+    ap.add_argument('--install', action='store_true',
+                    help='install what this PC is missing, then go on')
+    ap.add_argument('--check', action='store_true',
+                    help='check this PC and stop')
+    a = ap.parse_args()
+    saved = load_saved()
+    a.zones = (a.zones or saved.get('zones') or 'missing').strip()
+    a.version = a.version or saved.get('version') or '30251227_0'
+    a.loader = a.loader or saved.get('loader') or '2.0.0'
+    log('=== setup_3ds.py ' + ' '.join(sys.argv[1:]))
+
+    step(0)
+    if a.install:
+        install_missing()
+    problems = check_pc(a.zones)
+    for p in problems:
+        note('missing: ' + p)
+    if problems:
+        raise Failure('Install what is missing above, then run this again '
+                      '(--install installs it).')
+    note(f'devkitPro: {devkitpro()}')
+    if a.check:
+        return
+
+    step(1)
+    game = a.game or saved.get('game') or ss.registry_game()
+    if not game or not ss.is_game(game):
+        raise Failure('Give the FINAL FANTASY XI folder with --game (the one '
+                      'with FFXiMain.dll and ROM in it).')
+    game = os.path.normpath(game)
+    try:
+        label = ss.identify(game)
+    except ss.Failure as e:
+        raise Failure(str(e)) from None
+    note(f'{game}: game version {label}')
+    card = a.sd or saved.get('sd')
+    if not card:
+        found = card_candidates()
+        card = found[0] if len(found) == 1 else None
+    if not card or not Path(card).is_dir():
+        raise Failure("Give the SD card's folder with --sd (put the card in "
+                      'the PC).')
+    a.server = a.server if a.server is not None else saved.get('server', '')
+    save({'game': game, 'sd': card, 'server': a.server, 'zones': a.zones,
+          'version': a.version, 'loader': a.loader})
+
+    step(2)
+    if ss.prepared(label, game):
+        note('already prepared')
+    else:
+        run([sys.executable, HERE / 'prepare.py', '--game', game])
+        note('done')
+
+    step(3)
+    build_app(a)
+
+    step(4)
+    note('The first time takes about an hour, most of it the models. After '
+         'that only what changed is made again.')
+    convert_data(game, label, a)
+
+    step(5)
+    zone_packs(game, a)
+
+    step(6)
+    put_on_card(card, a)
+
+    print('\nDone. On the 3DS: install cias/xizone.cia with FBI, or start '
+          'xizone from the Homebrew Launcher.\nIts log is '
+          'sdmc:/3ds/xinet/zone_log.txt. After a game update or a new '
+          'version of this repository, run this again: it does only what '
+          'changed.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Failure as e:
+        print('\n' + str(e), file=sys.stderr)
+        raise SystemExit(1) from None
+    except KeyboardInterrupt:
+        print('\nStopped. Run it again to carry on from where it was.',
+              file=sys.stderr)
+        raise SystemExit(130) from None

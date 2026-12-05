@@ -38,7 +38,7 @@ Tested on a New 3DS and in Azahar, against a LandSandBoat server.
 - **Sound.** The game's music and sound effects.
 - **Stereoscopic 3D** with the slider.
 
-Not done yet: the Old 3DS (too slow), a `.cia` build, and sleep mode.
+Not done yet: the Old 3DS (too slow) and sleep mode.
 
 ## Controls
 
@@ -59,50 +59,64 @@ Not done yet: the Old 3DS (too slow), a `.cia` build, and sleep mode.
 
 ## What you need
 
-- A New 3DS or New 2DS XL with custom firmware, or the Azahar emulator.
-- Your own FINAL FANTASY XI install on a Windows PC.
+- A New 3DS or New 2DS XL with custom firmware (Luma3DS), or the Azahar
+  emulator.
+- A Windows PC with Python 3.12 and about 20 GB free.
+- Your own FINAL FANTASY XI install, of a
+  [supported version](../docs/new-client-version.md#supported-builds).
 - A LandSandBoat server to play on.
-- [devkitPro](https://devkitpro.org/wiki/Getting_Started) with devkitARM
-  and libctru, and Python 3.12.
 - About 5 GB free on the SD card.
 
-## Build it
+The setup installs the rest when it is missing: devkitPro's 3DS
+compiler, and for the zone packs SDL3 and a C compiler (it uses Visual
+Studio when you have it, else it downloads llvm-mingw).
 
-From the repository root, on Windows:
+## Install
 
-```
-py -3.12 tools/build_3ds.py zone <zone pack>
-```
+1. Download this branch (**Code > Download ZIP**, or the
+   [latest 3DS release](https://github.com/hasanzainul10/xi-on-anything/releases?q=3ds))
+   and unzip it somewhere with 20 GB free.
+2. Put the 3DS's SD card in the PC.
+3. Double-click `platforms\3ds\setup-3ds.bat`.
+4. In the window, pick the game folder and the SD card. The server is
+   filled in from your launcher when it can be found.
+5. Click **Build and install**.
 
-That makes `build/3ds/xizone.3dsx`. devkitPro is found through
-`DEVKITPRO`. Put the `.3dsx` in `sdmc:/3ds/`.
+<img src="../docs/images/3ds_setup.png" alt="The 3DS setup window" width="560">
 
-## Make the data
+It builds the app, converts the game's data, and makes the zone packs.
+The zone packs need the PC client: the setup builds it, then a game
+window opens and walks through the zones by itself, about 15 seconds
+each. Then it copies what changed to the card.
 
-Each converter reads your install and writes into `build/3ds/xinet/`,
-which you copy to `sdmc:/3ds/xinet/` on the card:
+**The first run takes a few hours**, most of it building the PC client
+and dumping all the zones. Pick **Towns only** to try it sooner. After
+a game update or a pull, run it again: it does only what changed.
 
-```
-py -3.12 tools/<converter>.py "<game folder>" --out build/3ds/xinet
-```
+On the 3DS, install `cias/xizone.cia` with FBI, or start `xizone` from
+the Homebrew Launcher.
 
-| Converter | Writes |
+What the setup makes comes from your own game files. Keep it on your
+own PC and console, and never share it.
+
+### What goes where
+
+| On the card | What |
 | --- | --- |
-| `model3ds.py` | Monsters, NPCs and trusts (about 1.2 GB, 30 minutes) |
-| `gear3ds.py` | Gear, race and battle motions (about 1.9 GB) |
-| `ui3ds.py` | Menu art and the font |
-| `items3ds.py`, `skills3ds.py`, `status3ds.py`, `messages3ds.py` | Items, spells, abilities, icons, messages |
-| `quests3ds.py`, `maps3ds.py` | Quest log, titles, maps |
-| `collision3ds.py`, `events3ds.py`, `cutscenes3ds.py`, `lines3ds.py` | Zone collision, events, dialogue, zone lines |
-| `effects3ds.py`, `sky3ds.py`, `audio3ds.py`, `sounds3ds.py` | Effects, sky, music and sound |
+| `cias/xizone.cia` | The app, to install with FBI |
+| `3ds/xizone.3dsx` | The same app, for the Homebrew Launcher |
+| `3ds/xizone/zone.xz3` | The zone shown before sign-in |
+| `3ds/xinet/` | Models, gear, menus, sounds, zone packs and the rest |
+| `3ds/xinet/net.txt` | The server, client version and loader version |
+| `3ds/xinet/zone_log.txt` | The log, to send with a problem report |
 
-Zone packs come from the PC client itself: run `host64` with
-`FFXI_ZONE_DUMP=<folder>` in each zone, then turn each dump into a pack
-with `tools/zone3ds.py`. The details are in
+### By hand
+
+`tools/setup_3ds.py --help` lists the setup's options for a terminal.
+Its steps are `tools/build_3ds.py zone` and `cia` for the app, the
+`tools/*3ds.py` converters for the data, and `tools/zonedump3ds.py` for
+the zone packs. The details are in
 [docs/platforms/3ds.md](../docs/platforms/3ds.md).
-
-`sdmc:/3ds/xinet/net.txt` says which server to sign in to. The viewer
-writes its log to `sdmc:/3ds/xinet/zone_log.txt`.
 
 ## Nintendo Switch
 
