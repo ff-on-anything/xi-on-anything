@@ -189,6 +189,20 @@ struct xi_basic {
 
 #define XI_BASICS 16
 
+/*
+ * An emote (0x05A): who, at whom (0 or the actor for no one), which
+ * (LandSandBoat's xi.emote), its parameter (a salute's nation, a job
+ * emote's job) and mode (0 the text and the motion, 1 the text only,
+ * 2 the motion only)
+ */
+struct xi_emote {
+	uint32_t actor, target;
+	uint16_t emote, param;
+	uint8_t mode;
+};
+
+#define XI_EMOTES 8
+
 /* our bags (0 the inventory, 1 the Mog Safe...), each item a slot */
 #define XI_BAGS 13
 #define XI_BAG_SLOTS 81
@@ -444,6 +458,8 @@ struct xi_zone {
 	uint16_t synth_effect;
 	uint8_t synth_param, synth_result, synth_count;
 	uint16_t synth_item, synth_lost[8];
+	struct xi_emote emotes[XI_EMOTES];
+	uint32_t nemotes; /* counts those that came */
 	struct xi_item bag[XI_BAGS][XI_BAG_SLOTS];
 	/*
 	 * A shop: its list (0x03C, in parts), one more each time it opens
@@ -654,10 +670,12 @@ void xi_zone_stand(struct xi_zone *z);
 void xi_zone_rest(struct xi_zone *z);
 /*
  * An emote (0x05D): at the entity id and index (ours for none), the
- * emote's number (LandSandBoat's xi.emote), its text and motion both
+ * emote's number (LandSandBoat's xi.emote) and parameter (a job emote's
+ * job), its text and motion both. The server sends it back to us and to
+ * those near (0x05A).
  */
 void xi_zone_emote(struct xi_zone *z, uint32_t id, uint16_t index,
-		   uint8_t emote);
+		   uint8_t emote, uint16_t param);
 /* Buys count of the shop's item at index in its list (0x083). */
 void xi_zone_shop_buy(struct xi_zone *z, uint16_t index, uint32_t count);
 /*

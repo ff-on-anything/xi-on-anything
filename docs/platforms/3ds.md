@@ -1312,3 +1312,75 @@ A version for it would need its own limits: a much shorter draw
 distance, far characters as markers rather than models, fewer motions,
 and smaller zone packs. That is a separate project, after the New 3DS
 runs well in towns.
+
+## Emotes, fishing, synthesis and smoother motion
+
+**The race's other motions.** Each race keeps more motions in the files
+after its emote file (its first file plus 2984): the emotes
+(`bow`, `kne`, `che`...), seated fishing (`xe0` to `xe6`), the dances,
+`/toss`, `/bell`, job emotes (`jb*`) and synthesis's endings (`ce2` to
+`ce6`). Packed they come to 2 to 3 MB a race, too much for the heap, so
+`tools/gear3ds.py` writes them to `race/<race>.xe` with an index. The
+console reads one motion when it first plays (35 to 110 KB), keeps up
+to 1 MB of them, and poses them from their tracks without expanding
+them. Without `.xe` files the viewer works as before, with no emotes.
+
+Which motion is which was judged from stick figures of the motions,
+not from the game's code (it builds the names at run time):
+- `ye0` to `ye6` are a standing overhead throw: `ye0` is the cast.
+- `xe*` are all seated, with the rod across the lap: `xe1` waits,
+  `xe0` is short (the bite), `xe2` the fight, `xe5` holds the catch up.
+  `xe3` and `xe4` are taken as the rod and the line breaking.
+- `ce5` raises one arm (taken as high quality), `ce4` throws both arms
+  out (the crystal breaking), `ce2` barely moves (made).
+
+**Emotes.** The server sends emotes as 0x05A (who, at whom, LSB's
+`xi.emote` number, a parameter, the mode), to us as well when we send
+one (0x05D). The viewer plays the motion, says a line in the log and
+logs `emote /<name> from ... played`. Smile, stare, grin and a few
+others move only the face, which is not drawn, so they have only a
+line. The main menu's Emotes page lists them; A sends one at the
+target. Job emotes need the job's motion, known for eight jobs.
+
+**Fishing and synthesis.** Fishing follows LSB's statuses: the cast,
+then seated waiting; a bite and the fight; then the catch, a broken
+rod or line, or giving up. A synthesis's 0x030 says at its start how
+it ends (0 made, 1 broken, 2 high quality); the ending plays when the
+status leaves 44.
+
+**Easing and cancels.** A character used to snap from one motion to
+the next. It now eases out of the last over 0.2 s (0.08 s into a blow,
+a hit or dying), weighed by a smoothstep. Walking or running off cuts
+short anything played once but an attack or dying, and a hit ends an
+emote even for a player, who has no hit motion.
+
+**Walking between updates.** Other characters moved at their speed to
+each place the server gave and stopped there until the next one came,
+which looked choppy. `walk.c` draws each a little in the past, between
+the last places given. The delay follows how far apart its updates
+come: it takes a longer gap at once and comes down slowly, and it moves
+at most 0.3 s a second, so a character slows a little and never steps
+back. On the PC, with updates every 0.15 to 0.7 s at 4 units a second,
+2 of 254 frames stood still and none jumped. Below 60% of its normal
+speed a character walks, and the walk or run plays at the rate its
+feet match: a run covers its speed base a second, a walk 37.5% of that
+(measured from the feet of the race motions).
+
+**Characters made off the frame.** The log showed `net: entities` up to
+1.7 s, which is making a character as it comes into view: reading its
+pieces from `gear.pak` or its model from `model.pak` on the main thread
+while the sound and effect readers kept the card busy. The battle
+motions' reader thread now does those reads too. The main thread asks
+and goes on; a character shows once all its pieces are read, and one
+whose Look changes keeps its old look until then.
+
+**The test loop.** `!motions` on the static server plays every status,
+action, synthesis ending, fishing stage and emote in turn on a player
+called Actor beside us, 4 s apart, each named in the chat, then walks
+it round a circle with uneven updates. `!motions me` plays them on our
+own character, `from <step>` starts later, `race <n>` picks Actor's
+race, and `!emote <n> [me]` sends one.
+
+Checked on the PC: the net code against the static server (every step
+of the loop arrived, and our own emote came back). Not yet checked on
+the console or in Azahar.

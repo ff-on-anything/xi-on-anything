@@ -57,6 +57,8 @@
 #include "ui.h"
 #include "page.h"
 #include "menus.h"
+#include "walk.h"
+#include "emote.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
 #define DISPLAY_TRANSFER_FLAGS                                 \
@@ -5318,14 +5320,9 @@ static int g_pack_zone = -1; /* the zone the pack is for */
 
 /* where each entity was told to stand, and the height it is drawn at */
 /*
- * Where each other entity is drawn: it walks to where the server last
- * said, on the ground under it (ground()). The server's word comes in
- * steps, one each time we send (SEND_EVERY_MS in net/xinet_zone.c), so
- * it goes at its own speed to keep moving between them, faster when it
- * is more than BEHIND seconds away. A step longer than SNAP goes at once.
+ * Where each other entity is drawn: between the places the server last
+ * gave (walk.c), on the ground under it (ground()).
  */
-#define BEHIND 0.6f
-#define SNAP 15.0f
 
 /*
  * How long each entity has stood where it was told: it runs until STILL
@@ -5420,37 +5417,29 @@ static void keep_marks(int running)
 		g_nmarked = 0;
 }
 
-/* 1 while the player moves toward its place */
-static int glide(int i, const struct xi_entity *e, float dt)
+/* how fast each entity goes where it is drawn, units a second */
+static float g_pace[XI_ENTITIES];
+
+/* 1 while the entity moves toward its place (walk.c) */
+static int glide(int i, const struct xi_entity *e)
 {
-	float *s = g_shown[i], dx, dz, d, step, rate;
+	float *s = g_shown[i], at[2];
+	int moving;
 
 	if (!g_shown_ok[i]) {
 		s[0] = e->pos[0];
 		s[2] = e->pos[2];
 		s[1] = ground(s[0], e->pos[1], s[2]);
 		g_shown_ok[i] = 1;
+		walk_reset(i, s[0], s[2]);
 		return 0;
 	}
-	dx = e->pos[0] - s[0];
-	dz = e->pos[2] - s[2];
-	d = sqrtf(dx * dx + dz * dz);
-	if (d < 0.05f)
-		return 0;
-	if (d > SNAP) {
-		s[0] = e->pos[0];
-		s[2] = e->pos[2];
-		s[1] = ground(s[0], e->pos[1], s[2]);
-		return 0;
-	}
-	rate = units_a_second(e->speed);
-	if (d > rate * BEHIND)
-		rate = d / BEHIND;
-	step = fminf(d, rate * dt);
-	s[0] += dx / d * step;
-	s[2] += dz / d * step;
+	moving =
+		walk_step(i, e->pos[0], e->pos[2], osGetTime(), at, &g_pace[i]);
+	s[0] = at[0];
+	s[2] = at[1];
 	s[1] = ground(s[0], s[1], s[2]);
-	return 1;
+	return moving;
 }
 
 /*
@@ -7870,6 +7859,43 @@ static void say_lines(char *text)
 	}
 }
 
+/*
+ * The emotes that came (0x05A), each played on whoever sent it and its
+ * line said; and who began a synthesis (0x030), for how it will end
+ */
+static void emotes(void)
+{
+	static u32 seen, synths;
+	char line[128];
+
+	if (g_zone.synth_starts != synths) {
+		synths = g_zone.synth_starts;
+		synth_began(g_zone.synth_actor, g_zone.synth_param);
+	}
+	if (g_zone.nemotes - seen > XI_EMOTES)
+		seen = g_zone.nemotes - XI_EMOTES;
+	for (; seen != g_zone.nemotes; ++seen) {
+		const struct xi_emote *m = &g_zone.emotes[seen % XI_EMOTES];
+		int motion = emote_motion(m);
+		int played = motion >= 0 && gear_play(m->actor, motion);
+
+		emote_text(m, name_of(m->actor),
+			   m->target && m->target != m->actor ?
+				   name_of(m->target) :
+				   NULL,
+			   line, sizeof(line));
+		if (line[0])
+			chat_line(0, line);
+		log_line(
+			"emote /%s from %08lx at %08lx, mode %u, param %u: %s\n",
+			emote_name(m->emote), m->actor, m->target, m->mode,
+			m->param,
+			motion < 0 ? "no motion" :
+			played	   ? "played" :
+				     "not played");
+	}
+}
+
 /* the basic messages that came, each line of each in the chat */
 static void basic_messages(void)
 {
@@ -8538,7 +8564,7 @@ static void net_frame(float dt)
 		else if (status == SYNTHESIZING)
 			motion = GEAR_SYNTH;
 		else if (fishing(status))
-			motion = GEAR_FISH;
+			motion = fish_held(status);
 		else if (status == RESTING && ours &&
 			 osGetTime() - g_stood_ms < STAND_WAIT_MS)
 			motion = GEAR_IDLE;
@@ -8564,17 +8590,16 @@ static void net_frame(float dt)
 							  g_me_speed_base) :
 					      1.0f);
 		} else {
+			float rate = 1.0f;
+
 			turn(i, e->yaw, !g_shown_ok[i], dt);
-			if (glide(i, e, dt))
+			if (glide(i, e))
 				g_still[i] = 0.0f;
 			else
 				g_still[i] += dt;
 			if (g_still[i] < STILL && !dead)
-				motion = run;
-			float rate =
-				motion == run ?
-					motion_rate(e->speed, e->speed_base) :
-					1.0f;
+				motion = walk_motion(g_pace[i], e->speed_base,
+						     run, &rate);
 
 			ok = dressed ?
 				     gear_set(e->id, e->race, e->look,
@@ -8616,6 +8641,10 @@ static void net_frame(float dt)
 				monster_heard(e->id, MONSTER_DIES);
 			} else if (status == SYNTHESIZING) {
 				gear_play(e->id, GEAR_SYNTH_START);
+			} else if (g_status[i] == SYNTHESIZING) {
+				gear_play(e->id, synth_ending(e->id));
+			} else if (fishing(status) && fish_once(status) >= 0) {
+				gear_play(e->id, fish_once(status));
 			} else if (status == RESTING) {
 				gear_play(e->id, GEAR_LOGOUT_START);
 			} else if (status == SITTING) {
@@ -8657,6 +8686,7 @@ static void net_frame(float dt)
 	tick = svcGetSystemTick();
 	g_net_part[2] = tick - was;
 	basic_messages();
+	emotes();
 	events();
 	run_event();
 	talks();
@@ -8852,6 +8882,7 @@ enum {
 	MAIN_STATUS_MENU, /* Status's pages */
 	MAIN_STAT_ROWS, /* one of them: levels, skills, currencies... */
 	MAIN_SYNTH, /* Synthesis: a crystal and what goes in */
+	MAIN_EMOTE, /* Emotes, each sent at the target */
 	MAIN_CONFIG, /* our own settings */
 	MAIN_PARTY, /* Party: the party flag, leaving */
 	MAIN_HOTBAR, /* the cross hotbar's bars, macros and presets */
@@ -8894,6 +8925,7 @@ enum {
 	CMD_REGION_INFO,
 	CMD_TIME,
 	CMD_SYNTHESIS,
+	CMD_EMOTES,
 	CMD_TRADE,
 	CMD_CONFIG,
 	CMDS
@@ -8902,7 +8934,7 @@ static const char *const g_cmd_name[CMDS] = {
 	"Status",   "Equipment", "Items",	"Magic",	"Abilities",
 	"Hotbar",   "Party",	 "Linkshell",	"Map",		"Quests",
 	"Missions", "Key Items", "Region Info", "Current Time", "Synthesis",
-	"Trade",    "Config",
+	"Emotes",   "Trade",	 "Config",
 };
 #define CMD_COLS 2
 #define CMD_ROWS ((CMDS + CMD_COLS - 1) / CMD_COLS)
@@ -9780,6 +9812,29 @@ static void synth_next_crystal(void)
 	g_synth_crystal = pick >= 0 ? pick : first;
 }
 
+static void emote_row(int k, struct row *r)
+{
+	snprintf(r->left, sizeof(r->left), "/%s", emote_command(k));
+}
+
+static void page_emote(void)
+{
+	page_list("Emotes", "", emote_count(), g_main_at, g_main_top, emote_row,
+		  "", "A: at the target  B: back  X: close");
+}
+
+/* A sends the emote at the target, or at ourselves for none */
+static void emote_pad(u32 down)
+{
+	int t = g_target >= 0 ? g_target : g_zone.self_index;
+	u32 id = g_target >= 0 ? g_zone.entity[t].id : g_login.character;
+
+	if (!(down & KEY_A))
+		return;
+	emote_send(&g_zone, g_main_at, id, (u16)t, g_zone.stats.job);
+	log_line("emote /%s sent at %08lx\n", emote_command(g_main_at), id);
+}
+
 static void synth_pad(u32 down)
 {
 	u8 slots[XI_BAG_SLOTS];
@@ -10601,6 +10656,7 @@ static int log_page_rows(void)
 	       g_main == MAIN_STATUS_MENU ? STAT_PAGES :
 	       g_main == MAIN_STAT_ROWS	  ? stat_rows() :
 	       g_main == MAIN_SYNTH	  ? synth_rows() :
+	       g_main == MAIN_EMOTE	  ? emote_count() :
 	       g_main == MAIN_CONFIG	  ? CONFIGS :
 	       hotbar_page(g_main)	  ? hotbar_rows() :
 					    0;
@@ -12416,6 +12472,8 @@ static void show_main(void)
 			page_worn();
 		else if (g_main == MAIN_SYNTH)
 			page_synth();
+		else if (g_main == MAIN_EMOTE)
+			page_emote();
 		else if (g_main == MAIN_CONFIG)
 			page_config();
 		else if (g_main == MAIN_PARTY)
@@ -12517,6 +12575,9 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_SYNTHESIS) {
 		page_leave();
 		page_enter(MAIN_SYNTH);
+	} else if (g_cmd == CMD_EMOTES) {
+		page_leave();
+		page_enter(MAIN_EMOTE);
 	} else if (g_cmd == CMD_TIME) {
 		page_leave();
 		time_text();
@@ -12637,6 +12698,8 @@ static void main_pad(u32 down)
 		party_pad(down);
 	} else if (g_main == MAIN_SYNTH) {
 		synth_pad(down);
+	} else if (g_main == MAIN_EMOTE) {
+		emote_pad(down);
 	} else if (g_main >= MAIN_CHR_HOME) {
 		chr_pad(down);
 	} else if (g_main >= MAIN_STATUS_MENU) {
@@ -13992,10 +14055,10 @@ static u32 macro_line(const char *text)
 	case HB_EMOTE:
 		if (t >= 0)
 			xi_zone_emote(&g_zone, g_zone.entity[t].id, (u16)t,
-				      (u8)c.number);
+				      (u8)c.number, 0);
 		else
 			xi_zone_emote(&g_zone, g_login.character,
-				      g_zone.self_index, (u8)c.number);
+				      g_zone.self_index, (u8)c.number, 0);
 		break;
 	case HB_HEAL:
 		macro_heal(c.number);

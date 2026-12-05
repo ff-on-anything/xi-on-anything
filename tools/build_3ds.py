@@ -170,6 +170,8 @@ def zone(pack, chars=None, char=None):
                             ('platforms/3ds/chronicle.c', flags),
                             ('platforms/3ds/progress.c', flags),
                             ('platforms/3ds/menus.c', flags),
+                            ('platforms/3ds/walk.c', flags),
+                            ('platforms/3ds/emote.c', net_flags),
                             ('host/ui/datui.c', flags)] +
                        [(s, net_flags) for s in NET + NET_3DS],
                        os.path.join(OUT, 'obj-zone'))

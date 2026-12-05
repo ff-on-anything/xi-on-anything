@@ -1157,6 +1157,15 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			z->synth_effect = rd16(body + o + 0x0A);
 			z->synth_param = body[o + 0x0C];
 			++z->synth_starts;
+		} else if (type == 0x05A && size >= 0x18) {
+			struct xi_emote *m =
+				&z->emotes[z->nemotes++ % XI_EMOTES];
+
+			m->actor = rd32(body + o + 4);
+			m->target = rd32(body + o + 8);
+			m->emote = rd16(body + o + 0x10);
+			m->param = rd16(body + o + 0x12);
+			m->mode = body[o + 0x16];
 		} else if (type == 0x06F && size >= 0x1A) {
 			z->synth_result = body[o + 4];
 			z->synth_count = body[o + 6];
@@ -1523,7 +1532,7 @@ void xi_zone_stand(struct xi_zone *z)
 }
 
 void xi_zone_emote(struct xi_zone *z, uint32_t id, uint16_t index,
-		   uint8_t emote)
+		   uint8_t emote, uint16_t param)
 {
 	uint8_t m[16];
 
@@ -1535,6 +1544,7 @@ void xi_zone_emote(struct xi_zone *z, uint32_t id, uint16_t index,
 	m[10] = emote;
 	/* mode 0: the text and the motion */
 	m[11] = 0;
+	wr16(m + 12, param);
 	queue(m, sizeof(m));
 }
 

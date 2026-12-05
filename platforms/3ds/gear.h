@@ -43,7 +43,7 @@ enum {
 	GEAR_LOGOUT_START,
 	GEAR_LOGOUT,
 	GEAR_LOGOUT_END,
-	/* synthesis: kneeling to it, while it lasts; fishing, the rod held */
+	/* synthesis: kneeling to it, while it lasts; fishing's cast */
 	GEAR_SYNTH_START,
 	GEAR_SYNTH,
 	GEAR_FISH,
@@ -51,10 +51,41 @@ enum {
 };
 
 /*
+ * A player race's extra motions (tools/gear3ds.py's race/<race>.xe),
+ * read the first time each plays: seated fishing (xe0 to xe6) and
+ * synthesis's endings (ce2, ce4, ce5), and by their names the emotes
+ * (gear_named). Which is which was judged from how the motions move,
+ * not from the game's code.
+ */
+enum {
+	GEAR_FISH_WAIT = GEAR_MOTIONS, /* seated, held while no fish bites */
+	GEAR_FISH_BITE,
+	GEAR_FISH_FIGHT, /* held while the fish is fought */
+	GEAR_FISH_ROD_BREAK,
+	GEAR_FISH_LINE_BREAK,
+	GEAR_FISH_CATCH, /* the catch held up */
+	GEAR_FISH_STOP,
+	GEAR_SYNTH_MADE,
+	GEAR_SYNTH_BROKE, /* the crystal breaks */
+	GEAR_SYNTH_HIGH, /* high quality */
+	GEAR_NAMED
+};
+
+/*
+ * The number of a player race's extra motion by its name (3 letters,
+ * as "bow" or "kne"), to give gear_play: -1 when there is no room for
+ * another name. Whether a race has it shows when it plays.
+ */
+int gear_named(const char *name);
+
+/*
  * Puts a character where it stands, playing a motion at rate times its
  * own speed, made for its race and Look the first time and when its Look
  * changes: id keeps it apart from the others (the server's entity
- * number). 1, or 0 when it could not be made.
+ * number). 1, or 0 when it could not be made. While its pieces are read
+ * it shows as it was, or not at all, and 1 is returned. Setting off
+ * (walking or running) cuts short a motion played once, but for an
+ * attack or dying.
  */
 int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 	     int motion, float rate);
@@ -65,14 +96,16 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 		   float rate);
 /*
- * Plays a motion once over the one gear_set gives (an attack, a hit,
- * dying), then goes back to it; 0 when the character has no such motion
- */
-/*
  * How far its highest bone is above (or, upside down, below) its feet,
  * as last posed: 0 when it is not posed
  */
 float gear_top(u32 id);
+/*
+ * Plays a motion once over the one gear_set gives (an attack, a hit,
+ * dying, an emote), then goes back to it; 0 when the character has no
+ * such motion. An extra motion not read yet plays when it is, if that
+ * is within about a second. A hit with no motion still ends an emote.
+ */
 int gear_play(u32 id, int motion);
 /* 1 while a motion gear_play started is still playing */
 int gear_busy(u32 id);
