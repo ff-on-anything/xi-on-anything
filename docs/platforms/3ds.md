@@ -1632,8 +1632,21 @@ what is left after the hops before it.
 A way.bin of an older version (`XW3W0001`, `XW3W0002`) still reads,
 without what it lacks.
 
-Not yet: Warp runes and Lower Jeuno's waypoint, and paths that follow
-the ground rather than straight lines. On the PC
+**Along the ground.** The first leg, the one walked now, follows the
+ground. `tools/walkgrid3ds.py` reads LandSandBoat's navmeshes
+(xiNavmeshes, Detour's polygons of where a character can walk) and fills
+each zone's walkable polygons into a grid of 2-unit squares seen from
+above, `walk/<zone>.wg` (296 zones, 3.2 MB; levels over each other fall
+into one). `waygrid.c` reads the zone's grid at 4 units a square and
+finds the path by A* on a thread of its own, on the New 3DS's third
+core, so that no frame waits; the path is pulled straight between
+squares that see each other. The map draws it, and the pin's line gives
+its length and the way to its first turn ("875' NW" where the straight
+line was 795' W, in Buburimu toward Tahrongi Canyon). Until the path is
+found, and in a zone with no grid, the leg is straight. The legs after
+it stay straight until we are in their zone.
+
+Not yet: Warp runes and Lower Jeuno's waypoint. On the PC
 the route from Port Jeuno to Monberaux in Upper Jeuno went through
 Lower Jeuno's zone lines; with every crystal known and 10,000 gil,
 Upper Jeuno to Southern San d'Oria warped for 500 gil, and in the

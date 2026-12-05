@@ -209,6 +209,7 @@ def zone(pack=None, chars=None, char=None):
                             ('platforms/3ds/strip.c', flags),
                             ('platforms/3ds/notice.c', net_flags),
                             ('platforms/3ds/way.c', flags),
+                            ('platforms/3ds/waygrid.c', flags),
                             ('host/ui/datui.c', flags)] +
                        [(s, net_flags) for s in NET + NET_3DS],
                        os.path.join(OUT, 'obj-zone'))

@@ -64,6 +64,7 @@
 #include "strip.h"
 #include "notice.h"
 #include "way.h"
+#include "waygrid.h"
 #include "build_id.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
@@ -4845,7 +4846,9 @@ static void way_dots(float ax, float ay, float bx, float by)
  */
 static void way_on_map(const struct game_map *m, float x0, float y0, float k)
 {
-	float from[2], to[2];
+	static float ground[WAYGRID_POINTS][2];
+	float from[2], to[2], asked[2];
+	int nground = waygrid_path(ground, asked);
 
 	game_map_texel(m, g_me, &from[0], &from[1]);
 	for (int i = 0; i < g_nway; ++i) {
@@ -4854,6 +4857,18 @@ static void way_on_map(const struct game_map *m, float x0, float y0, float k)
 
 		if (l->how != WAY_WALK || l->zone != g_zone.zone)
 			break;
+		/* the first leg along the ground once its path is found */
+		for (int g = 1; !i && g + 1 < nground && asked[0] == l->to_x &&
+				asked[1] == l->to_z;
+		     ++g) {
+			float p[3] = { ground[g][0], 0.0f, ground[g][1] };
+
+			game_map_texel(m, p, &to[0], &to[1]);
+			way_dots(x0 + from[0] * k, y0 + from[1] * k,
+				 x0 + to[0] * k, y0 + to[1] * k);
+			from[0] = to[0];
+			from[1] = to[1];
+		}
 		game_map_texel(m, end, &to[0], &to[1]);
 		way_dots(x0 + from[0] * k, y0 + from[1] * k, x0 + to[0] * k,
 			 y0 + to[1] * k);
@@ -12705,6 +12720,10 @@ static void way_update(const struct chr_area *a, const struct chr_entry *e,
 	if (way_target(a->kind, a->which, e->id, step, &g_way_to))
 		g_nway = way_route(g_zone.zone, g_me[0], g_me[2], &g_way_to,
 				   g_zone.bag[0][0].count, g_way, WAY_LEGS);
+	/* the first leg on foot, along the ground (waygrid.h) */
+	if (g_nway && g_way[0].how == WAY_WALK)
+		waygrid_ask(g_zone.zone, g_me[0], g_me[2], g_way[0].to_x,
+			    g_way[0].to_z);
 }
 
 /* the compass point from us to x, z: north is +z */
@@ -12720,14 +12739,33 @@ static const char *way_point(float x, float z)
 /* the first leg to take, as the pin says it: "" with no route */
 static void way_line(char *out, size_t size)
 {
+	static float ground[WAYGRID_POINTS][2];
 	const struct way_leg *l = &g_way[0],
 			     *next = g_nway > 1 ? &g_way[1] : NULL;
-	float dx = l->to_x - g_me[0], dz = l->to_z - g_me[2];
+	float asked[2], at[2] = { g_me[0], g_me[2] }, far = 0.0f;
+	float head[2] = { l->to_x, l->to_z };
+	int n = waygrid_path(ground, asked);
 	char where[64];
 
 	out[0] = 0;
 	if (!g_nway)
 		return;
+	/*
+	 * how far along the ground path when there is one for this leg, and
+	 * the way to its next turn; else straight to the leg's end
+	 */
+	if (n < 2 || asked[0] != l->to_x || asked[1] != l->to_z)
+		n = 0;
+	for (int i = 1; i < n - 1; ++i) {
+		far += hypotf(ground[i][0] - at[0], ground[i][1] - at[1]);
+		at[0] = ground[i][0];
+		at[1] = ground[i][1];
+	}
+	far += hypotf(l->to_x - at[0], l->to_z - at[1]);
+	if (n > 2) {
+		head[0] = ground[1][0];
+		head[1] = ground[1][1];
+	}
 	if (next && next->how == WAY_LINE)
 		snprintf(where, sizeof(where), "to %s",
 			 map_zone_name(next->to_zone));
@@ -12749,8 +12787,8 @@ static void way_line(char *out, size_t size)
 			 map_zone_name(g_way_to.zone));
 	else
 		snprintf(where, sizeof(where), "%s", g_way_to.name);
-	snprintf(out, size, "Way: %s, %.0f' %s", where,
-		 sqrtf(dx * dx + dz * dz), way_point(l->to_x, l->to_z));
+	snprintf(out, size, "Way: %s, %.0f' %s", where, far,
+		 way_point(head[0], head[1]));
 }
 
 static void chr_pins_draw(void)
@@ -19018,6 +19056,7 @@ int main(void)
 	geared = gear_open("sdmc:/3ds/xinet");
 	gear_room_hook(rfx_make_room);
 	way_key_items(have_key_item);
+	waygrid_start();
 	log_line("gear %s, %lu models, %lu KB linear free\n",
 		 geared ? "open" : "not open", gear_models(),
 		 (unsigned long)(linearSpaceFree() / 1024));
