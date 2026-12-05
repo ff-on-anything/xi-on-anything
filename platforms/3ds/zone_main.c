@@ -1122,6 +1122,34 @@ static int g_lock, g_first;
 static int g_battle_cam = 1;
 static float g_pull;
 
+/*
+ * /follow's one followed (an entity, -1 for none): walk() turns the
+ * stick toward it, and we stand within FOLLOW_NEAR of it
+ */
+#define FOLLOW_NEAR 2.5f
+static int g_follow_i = -1;
+static u32 g_follow_id;
+
+/* the stick that walks toward the one followed; 0 when it is gone */
+static int follow_stick(circlePosition *cp)
+{
+	const struct xi_entity *e = &g_zone.entity[g_follow_i];
+	float dx, dz, d;
+
+	if (!e->seen || e->id != g_follow_id)
+		return 0;
+	dx = e->pos[0] - g_me[0];
+	dz = e->pos[2] - g_me[2];
+	d = sqrtf(dx * dx + dz * dz);
+	cp->dx = cp->dy = 0;
+	if (d < FOLLOW_NEAR)
+		return 1;
+	/* walk() turns the stick by the camera's yaw: this turns it back */
+	cp->dx = (s16)(150.0f * (dx * cosf(g_yaw) - dz * sinf(g_yaw)) / d);
+	cp->dy = (s16)(150.0f * (dx * sinf(g_yaw) + dz * cosf(g_yaw)) / d);
+	return 1;
+}
+
 static void walk(float dt)
 {
 	if (event_camera(dt)) {
@@ -1163,6 +1191,10 @@ static void walk(float dt)
 		}
 	}
 	g_pitch = fmaxf(-1.2f, fminf(1.2f, g_pitch));
+	/* /follow, until the stick is pushed or the one followed goes */
+	if (g_follow_i >= 0 &&
+	    (abs(cp.dx) > 15 || abs(cp.dy) > 15 || !follow_stick(&cp)))
+		g_follow_i = -1;
 	/* autorun: straight ahead, until the stick is pushed */
 	if (g_autorun && (abs(cp.dx) > 15 || abs(cp.dy) > 15))
 		g_autorun = 0;
@@ -6239,6 +6271,7 @@ struct row {
 	/* else two letters on a colour before it (an ability's kind) */
 	char tag[3];
 	u32 tag_colour;
+	u8 job; /* a job's icon (tools/macros3ds.py), plus 1; 0 none */
 };
 
 /*
@@ -6350,6 +6383,8 @@ static int icon_cell(u16 item)
 	return cell;
 }
 
+static void job_icon(int job, float x, float y, float size);
+
 /* item's icon, ICON_PX square, its top left at x, y */
 static void item_icon(u16 item, float x, float y)
 {
@@ -6362,6 +6397,49 @@ static void item_icon(u16 item, float x, float y)
 	v = (float)(cell / (ICON_TEX / ICON_PX) * ICON_PX);
 	ui_image(x, y, x + ICON_PX, y + ICON_PX, "icons", u, v, u + ICON_PX,
 		 v + ICON_PX);
+}
+
+/*
+ * Jobs' icons (tools/macros3ds.py's jobicons.bin): one texture, a grid
+ * of cells, cell n job n's and cell 0 the game's own
+ */
+static C3D_Tex g_job_tex;
+static u32 g_job_cell, g_job_cols, g_job_cells;
+
+static void load_job_icons(const char *path)
+{
+	size_t size = 0;
+	u8 *f = read_all(path, &size, 0);
+	u32 h[3];
+
+	if (!f || size < 20 || memcmp(f, "XJ3I0001", 8))
+		goto done;
+	memcpy(h, f + 8, sizeof(h));
+	if (!h[2] || 20 + (size_t)h[0] * h[1] * 2 > size ||
+	    !C3D_TexInit(&g_job_tex, h[0], h[1], GPU_RGBA4))
+		goto done;
+	memcpy(g_job_tex.data, f + 20, (size_t)h[0] * h[1] * 2);
+	C3D_TexFlush(&g_job_tex);
+	/* pixel art: kept sharp */
+	C3D_TexSetFilter(&g_job_tex, GPU_NEAREST, GPU_NEAREST);
+	ui_texture("jobs", &g_job_tex, h[0], h[1]);
+	g_job_cell = h[2];
+	g_job_cols = h[0] / h[2];
+	g_job_cells = g_job_cols * (h[1] / h[2]);
+done:
+	free(f);
+}
+
+static void job_icon(int job, float x, float y, float size)
+{
+	float u, v;
+
+	if (!g_job_cell || job < 0 || (u32)job >= g_job_cells)
+		return;
+	u = (float)((u32)job % g_job_cols * g_job_cell);
+	v = (float)((u32)job / g_job_cols * g_job_cell);
+	ui_image(x, y, x + size, y + size, "jobs", u, v, u + g_job_cell,
+		 v + g_job_cell);
 }
 
 typedef void (*row_of)(int k, struct row *r);
@@ -6432,7 +6510,7 @@ static void page_list(const char *title, const char *corner, int n, int at,
 		c = k == at ? UI_GOLD : w.colour;
 		fit(w.right, sizeof(w.right), LIST_W / 2);
 		rw = ui_print_width(w.right);
-		text_x = w.icon || w.crest || w.image || w.tag[0] ?
+		text_x = w.icon || w.crest || w.image || w.tag[0] || w.job ?
 				 TEXT_X + ICON_PX + 4 :
 				 TEXT_X;
 		fit(w.left, sizeof(w.left), LIST_X + LIST_W - 24 - rw - text_x);
@@ -6441,6 +6519,9 @@ static void page_list(const char *title, const char *corner, int n, int at,
 				LIT);
 		if (w.icon)
 			item_icon(w.icon, TEXT_X, y + (ROW_H - ICON_PX) / 2);
+		if (w.job)
+			job_icon(w.job - 1, TEXT_X, y + (ROW_H - ICON_PX) / 2,
+				 ICON_PX);
 		if (w.image)
 			ui_image(TEXT_X, y + (ROW_H - ICON_PX) / 2,
 				 TEXT_X + ICON_PX, y + (ROW_H + ICON_PX) / 2,
@@ -8538,6 +8619,9 @@ enum {
 	MAIN_PARTY, /* Party: the party flag, leaving */
 	MAIN_HOTBAR, /* the cross hotbar's bars, macros and presets */
 	MAIN_MACRO, /* one macro's name and lines */
+	MAIN_LIB_JOB, /* the macro library: a job's macros */
+	MAIN_LIB_TEXT, /* one library macro, to read */
+	MAIN_LINE, /* a macro's line made from lists */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -8596,6 +8680,14 @@ static void main_trade(void);
 static void page_hotbar(void);
 static void hotbar_pad(u32 down);
 static int hotbar_rows(void);
+static void lib_touch(int px, int py);
+static int lb_rows(void);
+static void lb_row(int k, struct row *r);
+
+static int hotbar_page(int page)
+{
+	return page >= MAIN_HOTBAR && page <= MAIN_LINE;
+}
 static void page_party(void);
 static void party_pad(u32 down);
 static int party_rows(void);
@@ -10264,16 +10356,16 @@ static void time_text(void)
 /* the rows of the log pages, for the D-pad and a touch */
 static int log_page_rows(void)
 {
-	return g_main == MAIN_QUESTS			     ? QUEST_AREAS :
-	       g_main == MAIN_MISSIONS			     ? MISSION_KINDS :
-	       g_main == MAIN_LOG			     ? g_nlog_rows :
-	       g_main == MAIN_REGIONS			     ? XI_REGIONS :
-	       g_main == MAIN_STATUS_MENU		     ? STAT_PAGES :
-	       g_main == MAIN_STAT_ROWS			     ? stat_rows() :
-	       g_main == MAIN_SYNTH			     ? synth_rows() :
-	       g_main == MAIN_CONFIG			     ? CONFIGS :
-	       g_main == MAIN_HOTBAR || g_main == MAIN_MACRO ? hotbar_rows() :
-							       0;
+	return g_main == MAIN_QUESTS	  ? QUEST_AREAS :
+	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
+	       g_main == MAIN_LOG	  ? g_nlog_rows :
+	       g_main == MAIN_REGIONS	  ? XI_REGIONS :
+	       g_main == MAIN_STATUS_MENU ? STAT_PAGES :
+	       g_main == MAIN_STAT_ROWS	  ? stat_rows() :
+	       g_main == MAIN_SYNTH	  ? synth_rows() :
+	       g_main == MAIN_CONFIG	  ? CONFIGS :
+	       hotbar_page(g_main)	  ? hotbar_rows() :
+					    0;
 }
 
 static void page_logs(void)
@@ -12089,7 +12181,7 @@ static void show_main(void)
 			page_config();
 		else if (g_main == MAIN_PARTY)
 			page_party();
-		else if (g_main == MAIN_HOTBAR || g_main == MAIN_MACRO)
+		else if (hotbar_page(g_main))
 			page_hotbar();
 		else if (g_main >= MAIN_CHR_HOME)
 			page_chr();
@@ -12287,7 +12379,7 @@ static void main_pad(u32 down)
 			show_main();
 		return;
 	}
-	if (g_main == MAIN_HOTBAR || g_main == MAIN_MACRO) {
+	if (hotbar_page(g_main)) {
 		hotbar_pad(down);
 		show_main();
 		return;
@@ -12964,7 +13056,7 @@ static struct hb_slot menu_slot(void)
 static struct hotbar g_hb;
 static int g_hb_layer = -1; /* the layer held, or -1 */
 /* the Hotbar page's tab, and the macro its Edit page shows */
-enum { HB_TAB_BARS, HB_TAB_MACROS, HB_TAB_PRESETS, HB_TABS };
+enum { HB_TAB_BARS, HB_TAB_MACROS, HB_TAB_PRESETS, HB_TAB_LIBRARY, HB_TABS };
 static int g_hb_tab, g_hb_bar, g_hb_edit, g_hb_moving = -1;
 
 static void hotbar_save(void)
@@ -13100,6 +13192,22 @@ static int g_run = -1, g_run_line;
 static u64 g_run_at;
 static u16 g_run_zone;
 
+/*
+ * A sub-target (<stpc>, <stnpc>, <stpt>, <stal>, <st>), picked as the
+ * game's: the first a run of a macro meets pauses it, and the D-pad goes
+ * through who may be picked, shown as the target. A picks, and the
+ * run's later sub-targets are that one. B skips the run's sub-target
+ * lines, so a line after them can fall back (Cure <stpc>, Cure <me>).
+ * g_run_st is the pick: ST_UNSET, ST_SKIP, -1 us, or an entity.
+ */
+#define ST_ASK -3
+#define ST_UNSET -4
+#define ST_SKIP -5
+#define ST_MOST 32
+static int g_st_open, g_st_at, g_st_n, g_st_was, g_run_st = ST_UNSET;
+static int g_st_list[ST_MOST];
+static char g_st_what[HB_LINE];
+
 static void macro_start(int m)
 {
 	if (m < 0 || m >= g_hb.nmacros)
@@ -13108,18 +13216,134 @@ static void macro_start(int m)
 	g_run_line = 0;
 	g_run_at = 0;
 	g_run_zone = g_zone.zone;
+	g_run_st = ST_UNSET;
+}
+
+static void macro_stop(void)
+{
+	if (g_st_open)
+		g_target = g_st_was;
+	g_st_open = 0;
+	g_run = -1;
+}
+
+/* entity i may be picked for a sub-target of kind ("stpc"...) */
+static int st_fits(const char *kind, int i)
+{
+	const struct xi_entity *e = &g_zone.entity[i];
+	int party = in_party(i);
+
+	if (!e->seen ||
+	    (i != g_zone.self_index &&
+	     (distance_to(i) > TARGET_REACH || (!party && !targetable(i)))))
+		return 0;
+	if (!strcmp(kind, "stpc"))
+		return e->is_player || party;
+	if (!strcmp(kind, "stpt") || !strcmp(kind, "stal"))
+		return party;
+	if (!strcmp(kind, "stnpc"))
+		return !e->is_player && !party;
+	return 1;
+}
+
+static float st_distance(int i)
+{
+	return i == g_zone.self_index ? 0.0f : distance_to(i);
+}
+
+static void subtarget_open(const char *kind, const char *what)
+{
+	g_st_n = 0;
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		float d;
+		int k;
+
+		if (!st_fits(kind, i))
+			continue;
+		d = st_distance(i);
+		/* nearest first */
+		for (k = g_st_n; k > 0; --k) {
+			if (k >= ST_MOST || st_distance(g_st_list[k - 1]) <= d)
+				break;
+			g_st_list[k] = g_st_list[k - 1];
+		}
+		if (k < ST_MOST)
+			g_st_list[k] = i;
+		if (g_st_n < ST_MOST)
+			++g_st_n;
+	}
+	if (!g_st_n) {
+		say_coloured("Macro: no one to pick.", BAD_COLOUR);
+		g_run_st = ST_SKIP;
+		return;
+	}
+	snprintf(g_st_what, sizeof(g_st_what), "%s", what);
+	g_st_open = 1;
+	g_st_at = 0;
+	g_st_was = g_target;
+	g_target = g_st_list[0];
+	show_health();
+}
+
+static void subtarget_pad(u32 down)
+{
+	int pick = g_st_list[g_st_at];
+
+	if (down & (KEY_DRIGHT | KEY_DDOWN))
+		g_st_at = (g_st_at + 1) % g_st_n;
+	if (down & (KEY_DLEFT | KEY_DUP))
+		g_st_at = (g_st_at + g_st_n - 1) % g_st_n;
+	g_target = g_st_list[g_st_at];
+	if (down & (KEY_A | KEY_B)) {
+		g_run_st = down & KEY_B		     ? ST_SKIP :
+			   pick == g_zone.self_index ? -1 :
+						       pick;
+		g_target = g_st_was;
+		g_st_open = 0;
+	}
+	show_health();
+}
+
+static const char *st_name(int t)
+{
+	return t < 0 ? name_of(g_login.character) :
+		       shown_name(&g_zone.entity[t]);
+}
+
+static void hud_box(float x, float y, float w, float h, int lit);
+
+/* the picker's line over the top of the top screen */
+static void subtarget_draw(void)
+{
+	int t = g_st_list[g_st_at];
+	char text[96];
+	float w, x;
+
+	snprintf(text, sizeof(text), "%s  < %s >", g_st_what,
+		 st_name(t == g_zone.self_index ? -1 : t));
+	w = fmaxf(ui_print_width(text), ui_small_width("A: pick  B: skip")) +
+	    24;
+	x = (UI_TOP_W - w) / 2;
+	hud_box(x, 4, w, 38, 1);
+	ui_print(x + 12, 8, text, UI_WHITE);
+	ui_print_small(x + 12, 25, "A: pick  B: skip", UI_GREY);
 }
 
 /*
- * A macro's target as an entity: "t" (and "st"...) the target, "bt" the
- * monster we fight, "me" and "p0" us (-1), "p1" to "p5" the party in
- * the order the D-pad goes through it. -2 for none there.
+ * A macro's target as an entity: "t" the target, "bt" the monster we
+ * fight, "me" and "p0" us (-1), "p1" to "p5" the party in the order the
+ * D-pad goes through it, "st..." the run's sub-target (ST_ASK while not
+ * picked, ST_SKIP when not). -2 for none there.
  */
 static int macro_target(const char *t)
 {
 	int n = 0;
 
-	if (!t[0] || t[0] == 't' || !strncmp(t, "st", 2))
+	if (!strncmp(t, "st", 2))
+		return g_run < 0	    ? g_target :
+		       g_run_st == ST_UNSET ? ST_ASK :
+					      g_run_st;
+	if (!t[0] || t[0] == 't')
 		return g_target;
 	if (!strcmp(t, "me") || !strcmp(t, "p0"))
 		return -1;
@@ -13166,13 +13390,23 @@ static int item_named(const char *name)
 	return -1;
 }
 
-/* chat's "<t>" and "<me>" as the names they stand for */
+/* a sub-target's tag in chat ("stpc" of "Raising <stpc>"), or "" */
+static void chat_tag(const char *s, char *tag, size_t size)
+{
+	const char *a = strstr(s, "<st"), *b = a ? strchr(a, '>') : NULL;
+
+	tag[0] = 0;
+	if (a && b && (size_t)(b - a) < size)
+		snprintf(tag, size, "%.*s", (int)(b - a - 1), a + 1);
+}
+
+/* chat's "<t>", "<me>" and "<st...>" as the names they stand for */
 static void chat_names(const char *s, char *out, size_t size)
 {
 	size_t n = 0;
 
 	while (*s && n + 1 < size) {
-		const char *name = NULL;
+		const char *name = NULL, *end = strchr(s, '>');
 		int skip = 0;
 
 		if (!strncasecmp(s, "<t>", 3) && g_target >= 0) {
@@ -13181,6 +13415,9 @@ static void chat_names(const char *s, char *out, size_t size)
 		} else if (!strncasecmp(s, "<me>", 4)) {
 			name = name_of(g_login.character);
 			skip = 4;
+		} else if (!strncasecmp(s, "<st", 3) && end && g_run_st >= -1) {
+			name = st_name(g_run_st);
+			skip = (int)(end - s) + 1;
 		}
 		if (!name) {
 			out[n++] = *s++;
@@ -13215,8 +13452,16 @@ static void macro_say(const struct hb_cmd *c)
 	snprintf(g_tell_to, sizeof(g_tell_to), "%s", was);
 }
 
-/* one action line of a macro: its name found among what we know */
-static void macro_act(const struct hb_cmd *c)
+static void macro_bad(const char *fmt, const char *what)
+{
+	char line[96];
+
+	snprintf(line, sizeof(line), fmt, what);
+	say_coloured(line, BAD_COLOUR);
+}
+
+/* one action line of a macro on t: its name found among what we know */
+static void macro_act(const struct hb_cmd *c, int t)
 {
 	static const struct {
 		int verb, action;
@@ -13230,15 +13475,8 @@ static void macro_act(const struct hb_cmd *c)
 	const u8 *bits = c->verb == HB_JA   ? g_zone.job_abilities :
 			 c->verb == HB_PETV ? g_zone.pet_abilities :
 					      g_zone.weapon_skills;
-	int t = macro_target(c->target), id = -1, k = 0;
-	char line[96];
+	int id = -1, k = 0;
 
-	if (t == -2) {
-		snprintf(line, sizeof(line), "Macro: no <%s> to target.",
-			 c->target);
-		say_coloured(line, BAD_COLOUR);
-		return;
-	}
 	if (c->verb == HB_USE) {
 		id = item_named(c->what);
 		if (id >= 0)
@@ -13255,28 +13493,147 @@ static void macro_act(const struct hb_cmd *c)
 		if (id >= 0)
 			use_on(how[k].action, (u16)(id + how[k].add), t, t < 0);
 	}
-	if (id < 0) {
-		snprintf(line, sizeof(line), "Macro: you have no \"%s\".",
-			 c->what);
-		say_coloured(line, BAD_COLOUR);
-	}
+	if (id < 0)
+		macro_bad("Macro: you have no \"%s\".", c->what);
 }
 
-/* a macro's line done: how long to wait before the next */
+/*
+ * /equip's slot words, as the game's, to the equipment slots 0x050
+ * numbers (g_slot_name's order)
+ */
+static const struct {
+	const char *word;
+	u8 slot;
+} g_equip_word[] = {
+	{ "main", 0 },	 { "sub", 1 },	  { "range", 2 },
+	{ "ranged", 2 }, { "ammo", 3 },	  { "head", 4 },
+	{ "body", 5 },	 { "hands", 6 },  { "legs", 7 },
+	{ "feet", 8 },	 { "neck", 9 },	  { "waist", 10 },
+	{ "ear1", 11 },	 { "lear", 11 },  { "left_ear", 11 },
+	{ "ear2", 12 },	 { "rear", 12 },  { "right_ear", 12 },
+	{ "ring1", 13 }, { "lring", 13 }, { "left_ring", 13 },
+	{ "ring2", 14 }, { "rring", 14 }, { "right_ring", 14 },
+	{ "back", 15 },
+};
+
+/* /equip: the named gear from the inventory or a wardrobe */
+static void macro_equip(const struct hb_cmd *c)
+{
+	int to = -1;
+
+	for (u32 k = 0; k < ARRAY_SIZE(g_equip_word); ++k)
+		if (!strcmp(c->slot, g_equip_word[k].word))
+			to = g_equip_word[k].slot;
+	if (to < 0) {
+		macro_bad("Macro: no slot \"%s\".", c->slot);
+		return;
+	}
+	for (u32 b = 0; b < ARRAY_SIZE(g_gear_bags); ++b)
+		for (int i = 1; i < XI_BAG_SLOTS; ++i) {
+			u16 id = g_zone.bag[g_gear_bags[b]][i].id;
+
+			if (id && !strcasecmp(item_name(id), c->what)) {
+				xi_zone_equip(&g_zone, g_gear_bags[b], i, to);
+				log_line("macro: equip %d from %u/%d\n", to,
+					 g_gear_bags[b], i);
+				return;
+			}
+		}
+	macro_bad("You have no %s.", c->what);
+}
+
+/* /recast: how long till a spell or ability can be used, to the log */
+static void macro_recast(const char *name)
+{
+	int id = known_named(g_zone.spells, 1024, &g_spell_names, 0, name);
+	char line[96];
+	u32 wait = 0;
+
+	if (id >= 0) {
+		wait = spell_wait((u16)id);
+	} else {
+		id = known_named(g_zone.job_abilities, 512, &g_ability_names,
+				 512, name);
+		if (id >= 0)
+			wait = ability_wait((u16)id);
+	}
+	if (id < 0) {
+		id = known_named(g_zone.pet_abilities, 512, &g_ability_names,
+				 1024, name);
+		if (id >= 0)
+			wait = ability_wait((u16)(id + 512));
+	}
+	if (id < 0) {
+		macro_bad("Macro: you have no \"%s\".", name);
+		return;
+	}
+	if (wait)
+		snprintf(line, sizeof(line), "%s: %lu:%02lu", name,
+			 (unsigned long)(wait / 60000),
+			 (unsigned long)(wait / 1000 % 60));
+	else
+		snprintf(line, sizeof(line), "%s: ready", name);
+	say_long(line);
+}
+
+/* /assist: the monster that one (t, -1 us) has claimed, as our target */
+static void macro_assist(int t)
+{
+	u32 id = t < 0 ? g_login.character : g_zone.entity[t].id;
+
+	for (int i = 0; i < XI_ENTITIES; ++i)
+		if (monster(i) && g_zone.entity[i].seen &&
+		    g_zone.entity[i].claim == id) {
+			g_target = i;
+			show_health();
+			return;
+		}
+	say_coloured("Nothing to assist.", BAD_COLOUR);
+}
+
+/* /macro book N or set N: our preset N, the nearest thing we have */
+static void macro_book(int n)
+{
+	char line[64];
+
+	if (n < 1 || n > g_hb.npresets) {
+		macro_bad("Macro: no preset %s.", n < 1 ? "0" : "that far");
+		return;
+	}
+	g_hb.current = n - 1;
+	hotbar_save();
+	snprintf(line, sizeof(line), "Hotbar: %s.", g_hb.preset[n - 1].name);
+	say_long(line);
+}
+
+/*
+ * A macro's line done: how long to wait before the next. A line that
+ * meets a sub-target not yet picked opens the picker and is done again
+ * once it shuts.
+ */
 static u32 macro_line(const char *text)
 {
 	struct hb_cmd c;
-	char line[96];
+	char tag[16];
 	int t;
 
 	hb_parse(text, &c);
+	snprintf(tag, sizeof(tag), "%s", c.target);
+	if (c.verb == HB_SAY)
+		chat_tag(c.what, tag, sizeof(tag));
+	t = macro_target(tag);
+	if (t == ST_ASK) {
+		subtarget_open(tag, c.verb == HB_SAY ? "Say to" : c.what);
+		return 0;
+	}
+	if (t == ST_SKIP)
+		return c.ms;
 	switch (c.verb) {
 	case HB_NONE:
 	case HB_WAIT:
 		break;
 	case HB_BAD:
-		snprintf(line, sizeof(line), "Macro: no command /%s.", c.what);
-		say_coloured(line, BAD_COLOUR);
+		macro_bad("Macro: no command /%s.", c.what);
 		break;
 	case HB_ECHO:
 		say_long(c.what);
@@ -13286,7 +13643,6 @@ static u32 macro_line(const char *text)
 		break;
 	case HB_TARGET:
 	case HB_ATTACK:
-		t = macro_target(c.target);
 		if (t >= 0)
 			g_target = t;
 		else if (t == -1 && c.verb == HB_TARGET)
@@ -13295,8 +13651,36 @@ static u32 macro_line(const char *text)
 			fight(!g_engaged);
 		show_health();
 		break;
+	case HB_EQUIP:
+		macro_equip(&c);
+		break;
+	case HB_RECAST:
+		macro_recast(c.what);
+		break;
+	case HB_CHECK:
+		if (t >= 0 && t != g_zone.self_index)
+			xi_zone_check(&g_zone, g_zone.entity[t].id, (u16)t);
+		else
+			say_coloured("Macro: nothing to check.", BAD_COLOUR);
+		break;
+	case HB_FOLLOW:
+		if (t >= 0 && t != g_zone.self_index) {
+			g_follow_i = t;
+			g_follow_id = g_zone.entity[t].id;
+		}
+		break;
+	case HB_ASSIST:
+		if (t >= -1)
+			macro_assist(t);
+		break;
+	case HB_BOOK:
+		macro_book(c.number);
+		break;
 	default:
-		macro_act(&c);
+		if (t == -2)
+			macro_bad("Macro: no <%s> to target.", c.target);
+		else
+			macro_act(&c, t);
 		break;
 	}
 	return c.ms;
@@ -13306,15 +13690,19 @@ static u32 macro_line(const char *text)
 static void macro_tick(void)
 {
 	u64 now = osGetTime();
+	u32 ms;
 
-	while (g_run >= 0 && now >= g_run_at) {
+	while (g_run >= 0 && !g_st_open && now >= g_run_at) {
 		if (g_run >= g_hb.nmacros || g_run_line >= HB_LINES ||
 		    g_zone.zone != g_run_zone) {
-			g_run = -1;
+			macro_stop();
 			return;
 		}
-		g_run_at =
-			now + macro_line(g_hb.macro[g_run].line[g_run_line++]);
+		ms = macro_line(g_hb.macro[g_run].line[g_run_line]);
+		if (g_st_open)
+			return;
+		++g_run_line;
+		g_run_at = now + ms;
 	}
 }
 
@@ -13375,6 +13763,28 @@ static void leave_map_for_page(void)
 		g_tab_dirty = 1;
 }
 
+/*
+ * The macro library (tools/macros3ds.py's macrolib.txt), read at the
+ * start. Its pages: a grid of jobs (the Hotbar page's Library tab), a
+ * job's macros, then one to read. A macro is used by being copied among
+ * ours.
+ */
+#define LIB_BASICS 23 /* the grid's last cell: our own simple macros */
+static struct hb_lib g_lib[HB_LIB_MOST];
+static int g_nlib, g_lib_job, g_lib_at;
+static u8 g_lib_rows[HB_LIB_MOST];
+static int g_nlib_rows;
+
+/* the library macro the page shows or its cursor is on, or -1 */
+static int lib_shown(void)
+{
+	if (g_main == MAIN_LIB_TEXT)
+		return g_lib_at;
+	if (g_main == MAIN_LIB_JOB && g_main_at < g_nlib_rows)
+		return g_lib_rows[g_main_at];
+	return -1;
+}
+
 /* what the page open offers to set a slot to: HB_EMPTY for nothing */
 static struct hb_slot bind_source(void)
 {
@@ -13388,6 +13798,14 @@ static struct hb_slot bind_source(void)
 		   g_main_at < g_hb.nmacros) {
 		s.kind = HB_MACRO;
 		s.id = (u16)g_main_at;
+	} else if (lib_shown() >= 0) {
+		int k = hb_macro_from_lib(&g_hb, &g_lib[lib_shown()]);
+
+		if (k >= 0) {
+			hotbar_save();
+			s.kind = HB_MACRO;
+			s.id = (u16)k;
+		}
 	}
 	return s;
 }
@@ -13427,14 +13845,19 @@ static int hotbar_press(u32 down)
  * Presets, to load, copy, link to a job and delete. SELECT goes through
  * them.
  */
-static const char *const hb_tab_name[HB_TABS] = { "Bars", "Macros", "Presets" };
+static const char *const hb_tab_name[HB_TABS] = { "Bars", "Macros", "Presets",
+						  "Library" };
 
 static int hotbar_rows(void)
 {
-	return g_main == MAIN_MACRO	 ? HB_LINES + 2 :
-	       g_hb_tab == HB_TAB_BARS	 ? HB_SLOTS :
-	       g_hb_tab == HB_TAB_MACROS ? g_hb.nmacros + 1 :
-					   g_hb.npresets + 1;
+	return g_main == MAIN_LINE	  ? lb_rows() :
+	       g_main == MAIN_LIB_JOB	  ? g_nlib_rows :
+	       g_main == MAIN_LIB_TEXT	  ? 0 :
+	       g_hb_tab == HB_TAB_LIBRARY ? 0 :
+	       g_main == MAIN_MACRO	  ? HB_LINES + 2 :
+	       g_hb_tab == HB_TAB_BARS	  ? HB_SLOTS :
+	       g_hb_tab == HB_TAB_MACROS  ? g_hb.nmacros + 1 :
+					    g_hb.npresets + 1;
 }
 
 static const char *const hb_kind_name[HB_KINDS] = {
@@ -13445,6 +13868,20 @@ static void hotbar_row(int k, struct row *r)
 {
 	struct hb_preset *p = &g_hb.preset[k < g_hb.npresets ? k : 0];
 
+	if (g_main == MAIN_LIB_JOB) {
+		const struct hb_lib *l = &g_lib[g_lib_rows[k]];
+		int lines = 0;
+
+		for (int i = 0; i < HB_LINES; ++i)
+			lines += !!l->line[i][0];
+		snprintf(r->left, sizeof(r->left), "%s", l->title);
+		snprintf(r->right, sizeof(r->right), "%s",
+			 hb_macro_has_lib(&g_hb, l) >= 0 ? "added" : "");
+		if (!r->right[0])
+			snprintf(r->right, sizeof(r->right), "%d lines", lines);
+		r->job = (u8)(l->job == LIB_BASICS ? 1 : l->job + 1);
+		return;
+	}
 	if (g_main == MAIN_MACRO) {
 		struct hb_macro *m = &g_hb.macro[g_hb_edit];
 
@@ -13476,6 +13913,7 @@ static void hotbar_row(int k, struct row *r)
 				 g_hb.macro[k].name);
 			snprintf(r->right, sizeof(r->right), "%s",
 				 g_hb.macro[k].line[0]);
+			r->job = g_hb.macro[k].icon;
 		} else {
 			snprintf(r->left, sizeof(r->left), "New macro");
 			r->colour = UI_GREY;
@@ -13491,6 +13929,215 @@ static void hotbar_row(int k, struct row *r)
 		 k == g_hb.current ? "* " : "", p->name);
 	snprintf(r->right, sizeof(r->right), "< %s >",
 		 p->job ? job_name(p->job) : "any job");
+	if (p->job)
+		r->job = (u8)(p->job + 1);
+}
+
+/*
+ * The line builder (Y on a macro's line): what the line does, then
+ * which spell, ability, item or gear (from what we know and hold), then
+ * on whom. Lines typed this way always parse.
+ */
+static int g_lb_line, g_lb_step, g_lb_cmd;
+/* a name, or chat short enough to leave room for its command */
+static char g_lb_name[48];
+
+/* the library's jobs, a grid of their icons: cell n job n, 0 for all */
+#define LIB_COLS 6
+#define LIB_CELLS 24
+#define LIB_X 10
+#define LIB_Y 30
+#define LIB_W 50
+#define LIB_H 46
+
+static int lib_count(int job)
+{
+	int n = 0;
+
+	for (int i = 0; i < g_nlib; ++i)
+		n += g_lib[i].job == job;
+	return n;
+}
+
+static void page_lib_grid(void)
+{
+	char corner[24], name[8];
+
+	snprintf(corner, sizeof(corner), "%d macros", g_nlib);
+	backdrop("Hotbar: Library", corner);
+	for (int j = 0; j < LIB_CELLS; ++j) {
+		float x = LIB_X + j % LIB_COLS * LIB_W;
+		float y = LIB_Y + j / LIB_COLS * LIB_H;
+		int lit = j == g_lib_job, n = lib_count(j);
+
+		ui_frame(x, y, LIB_W - 2, LIB_H - 2, 1.0f, lit);
+		if (lit)
+			ui_fill(x + 3, y + 3, x + LIB_W - 5, y + LIB_H - 5,
+				LIT);
+		job_icon(j == LIB_BASICS ? 0 : j, x + (LIB_W - 2 - 32) / 2,
+			 y + 2, 32);
+		snprintf(name, sizeof(name), "%s",
+			 j == LIB_BASICS ? "Basics" :
+			 j		 ? job_name((u8)j) :
+					   "All");
+		ui_print_small(x + (LIB_W - 2 - ui_small_width(name)) / 2,
+			       y + 31, name,
+			       lit ? UI_GOLD :
+			       n   ? UI_WHITE :
+				     UI_GREY);
+	}
+	ui_print(12, 218, "A: open  SELECT: tab  B: back", UI_GREY);
+	ui_show(1);
+}
+
+/* the job's macros, then (for a job) those any job can use */
+static void lib_list(int job)
+{
+	g_nlib_rows = 0;
+	for (int pass = 0; pass < 2; ++pass)
+		for (int i = 0; i < g_nlib; ++i)
+			if (g_lib[i].job == (pass ? 0 : job) &&
+			    (pass == 0 || (job && job != LIB_BASICS)))
+				g_lib_rows[g_nlib_rows++] = (u8)i;
+}
+
+static void page_lib_text(void)
+{
+	const struct hb_lib *l = &g_lib[g_lib_at];
+	int start[6], len[6], rows = wrap(l->desc, LIST_W - 24, start, len, 6);
+	float y = LIST_Y + 6;
+	char part[sizeof(l->desc)];
+
+	backdrop(l->title, "");
+	job_icon(l->job, UI_W - 12 - 20, 4, 20);
+	ui_frame(LIST_X, LIST_Y, LIST_W, PAGE_ROWS * ROW_H + 8, 1.0f, 1);
+	for (int i = 0; i < rows; ++i, y += 13) {
+		snprintf(part, sizeof(part), "%.*s", len[i],
+			 l->desc + start[i]);
+		ui_print_small(LIST_X + 10, y, part, UI_WHITE);
+	}
+	y += 6;
+	for (int i = 0; i < HB_LINES; ++i)
+		if (l->line[i][0]) {
+			ui_print(LIST_X + 16, y, l->line[i], UI_GOLD);
+			y += 17;
+		}
+	ui_print(12, 218, "Y: add  ZL/ZR+button: set  B: back", UI_GREY);
+	ui_show(1);
+}
+
+/*
+ * The Basics: macros of one line each for the game's plain commands,
+ * ready to put on the hotbar
+ */
+static const struct {
+	const char *title, *desc, *line;
+} g_basics[] = {
+	{ "Attack", "Fights the target, or lets go while fighting.",
+	  "/attack <t>" },
+	{ "Check", "How strong the target is, in the log.", "/check <t>" },
+	{ "Follow", "Walks after the target. Push the stick to stop.",
+	  "/follow <t>" },
+	{ "Assist", "Targets what the first of the party has claimed.",
+	  "/assist <p1>" },
+	{ "Target me", "Targets yourself.", "/target <me>" },
+	{ "Target my foe", "Targets the monster you fight.", "/target <bt>" },
+	{ "Pick a member", "Picks one of the party as the target.",
+	  "/target <stpt>" },
+	{ "Pick a player", "Picks any player near as the target.",
+	  "/target <stpc>" },
+};
+
+static void lib_basics(void)
+{
+	for (u32 k = 0; k < ARRAY_SIZE(g_basics) && g_nlib < HB_LIB_MOST; ++k) {
+		struct hb_lib *l = &g_lib[g_nlib++];
+
+		memset(l, 0, sizeof(*l));
+		l->job = LIB_BASICS;
+		snprintf(l->title, sizeof(l->title), "%s", g_basics[k].title);
+		snprintf(l->desc, sizeof(l->desc), "%s", g_basics[k].desc);
+		snprintf(l->line[0], HB_LINE, "%s", g_basics[k].line);
+	}
+}
+
+static void lib_add(int i)
+{
+	char line[64];
+
+	if (hb_macro_from_lib(&g_hb, &g_lib[i]) < 0) {
+		say_coloured("No room for more macros.", BAD_COLOUR);
+		return;
+	}
+	hotbar_save();
+	snprintf(line, sizeof(line), "%s added to your macros.",
+		 g_lib[i].title);
+	say_long(line);
+	effect(EFFECT_CONFIRM);
+}
+
+static void lib_open(int job)
+{
+	if (!lib_count(job) && !(job && job != LIB_BASICS && lib_count(0)))
+		return;
+	g_lib_job = job;
+	lib_list(job);
+	page_leave();
+	page_enter(MAIN_LIB_JOB);
+	g_main_at = g_main_top = 0;
+}
+
+static void lib_grid_pad(u32 down)
+{
+	int col = g_lib_job % LIB_COLS, row = g_lib_job / LIB_COLS;
+	int rows = (LIB_CELLS + LIB_COLS - 1) / LIB_COLS;
+
+	if (down & KEY_DLEFT)
+		col = (col + LIB_COLS - 1) % LIB_COLS;
+	if (down & KEY_DRIGHT)
+		col = (col + 1) % LIB_COLS;
+	if (down & KEY_DUP)
+		row = (row + rows - 1) % rows;
+	if (down & KEY_DDOWN)
+		row = (row + 1) % rows;
+	g_lib_job = row * LIB_COLS + col;
+	if (g_lib_job >= LIB_CELLS)
+		g_lib_job = LIB_CELLS - 1;
+	if (down & KEY_A)
+		lib_open(g_lib_job);
+}
+
+/* the grid touched: the job under it, opened when touched again */
+static void lib_touch(int px, int py)
+{
+	int col = (px - LIB_X) / LIB_W, row = (py - LIB_Y) / LIB_H;
+	int j = row * LIB_COLS + col;
+
+	if (px < LIB_X || py < LIB_Y || col >= LIB_COLS || j >= LIB_CELLS)
+		return;
+	if (j == g_lib_job)
+		lib_open(j);
+	else
+		g_lib_job = j;
+	show_main();
+}
+
+/* B, A and Y on a job's macros and on one macro */
+static void lib_pad(u32 down)
+{
+	int i = lib_shown();
+
+	if (down & KEY_B) {
+		page_leave();
+		page_enter(g_main == MAIN_LIB_TEXT ? MAIN_LIB_JOB :
+						     MAIN_HOTBAR);
+	} else if (down & KEY_Y && i >= 0) {
+		lib_add(i);
+	} else if (down & KEY_A && g_main == MAIN_LIB_JOB && i >= 0) {
+		g_lib_at = i;
+		page_leave();
+		page_enter(MAIN_LIB_TEXT);
+	}
 }
 
 static void page_hotbar(void)
@@ -13498,11 +14145,41 @@ static void page_hotbar(void)
 	char title[40], corner[24];
 	const char *keys;
 
+	if (g_main == MAIN_LIB_TEXT) {
+		page_lib_text();
+		return;
+	}
+	if (g_main == MAIN_LINE) {
+		snprintf(title, sizeof(title), "Line %d: %s", g_lb_line + 1,
+			 g_lb_step == 0 ? "what it does" :
+			 g_lb_step == 1 ? "which" :
+					  "on whom");
+		page_list(title, "", hotbar_rows(), g_main_at, g_main_top,
+			  lb_row, "None known.", "A: choose  B: back");
+		return;
+	}
+	if (g_main == MAIN_LIB_JOB) {
+		snprintf(title, sizeof(title), "Library: %s",
+			 g_lib_job == LIB_BASICS ? "Basics" :
+			 g_lib_job		 ? job_name((u8)g_lib_job) :
+						   "All jobs");
+		page_list(title, "", hotbar_rows(), g_main_at, g_main_top,
+			  hotbar_row, "None.",
+			  "A: read  Y: add  ZL/ZR+button: set  B: back");
+		job_icon(g_lib_job, UI_W - 12 - 20, 4, 20);
+		return;
+	}
+	if (g_hb_tab == HB_TAB_LIBRARY) {
+		page_lib_grid();
+		return;
+	}
+
 	if (g_main == MAIN_MACRO) {
 		snprintf(title, sizeof(title), "Macro: %s",
 			 g_hb.macro[g_hb_edit].name);
 		page_list(title, "", hotbar_rows(), g_main_at, g_main_top,
-			  hotbar_row, "", "A: type, or run  B: back");
+			  hotbar_row, "",
+			  "A: type  Y: build from lists  B: back");
 		return;
 	}
 	snprintf(title, sizeof(title), "Hotbar: %s", hb_tab_name[g_hb_tab]);
@@ -13549,6 +14226,14 @@ static void macro_page_pad(u32 down)
 		page_enter(MAIN_HOTBAR);
 		return;
 	}
+	if (down & KEY_Y && g_main_at > 0 && g_main_at <= HB_LINES) {
+		g_lb_line = g_main_at - 1;
+		g_lb_step = 0;
+		page_leave();
+		page_enter(MAIN_LINE);
+		g_main_at = g_main_top = 0;
+		return;
+	}
 	if (!(down & KEY_A))
 		return;
 	if (g_main_at == 0 && type_text("macro name", m->name, sizeof(m->name)))
@@ -13588,7 +14273,7 @@ static void bars_pad(u32 down)
 
 static void macros_pad(u32 down)
 {
-	char name[24];
+	char name[HB_NAME];
 	int k;
 
 	if (down & KEY_Y && g_main_at < g_hb.nmacros) {
@@ -13616,7 +14301,7 @@ static void macros_pad(u32 down)
 static void presets_pad(u32 down)
 {
 	struct hb_preset *p = &g_hb.preset[g_main_at];
-	char name[24];
+	char name[HB_NAME];
 	int dir = down & KEY_DLEFT ? -1 : down & KEY_DRIGHT ? 1 : 0;
 
 	if (g_main_at >= g_hb.npresets) {
@@ -13642,6 +14327,324 @@ static void presets_pad(u32 down)
 	}
 }
 
+enum {
+	LBN_NONE,
+	LBN_SPELL,
+	LBN_JA,
+	LBN_WS,
+	LBN_PET,
+	LBN_ITEM,
+	LBN_GEAR,
+	LBN_SECONDS,
+	LBN_PRESET,
+	LBN_RECAST,
+	LBN_TEXT
+};
+enum { LBT_NONE, LBT_ALL, LBT_FOE, LBT_PARTY, LBT_SLOT };
+
+static const struct {
+	const char *label, *word;
+	u8 names, targets;
+} g_lb[] = {
+	{ "Cast a spell", "/ma", LBN_SPELL, LBT_ALL },
+	{ "Job ability", "/ja", LBN_JA, LBT_ALL },
+	{ "Weapon skill", "/ws", LBN_WS, LBT_FOE },
+	{ "Pet command", "/pet", LBN_PET, LBT_ALL },
+	{ "Use an item", "/item", LBN_ITEM, LBT_ALL },
+	{ "Equip gear", "/equip", LBN_GEAR, LBT_SLOT },
+	{ "Wait", "/wait", LBN_SECONDS, LBT_NONE },
+	{ "Say to the party", "/p", LBN_TEXT, LBT_NONE },
+	{ "Say", "/s", LBN_TEXT, LBT_NONE },
+	{ "Say to the linkshell", "/l", LBN_TEXT, LBT_NONE },
+	{ "A note to yourself", "/echo", LBN_TEXT, LBT_NONE },
+	{ "Target", "/target", LBN_NONE, LBT_ALL },
+	{ "Attack", "/attack", LBN_NONE, LBT_FOE },
+	{ "Check", "/check", LBN_NONE, LBT_FOE },
+	{ "Follow", "/follow", LBN_NONE, LBT_ALL },
+	{ "Assist", "/assist", LBN_NONE, LBT_PARTY },
+	{ "Show a recast", "/recast", LBN_RECAST, LBT_NONE },
+	{ "Change preset", "/macro book", LBN_PRESET, LBT_NONE },
+	{ "Erase the line", "", LBN_NONE, LBT_NONE },
+};
+
+static const struct {
+	const char *tag, *label;
+} g_lb_target[] = {
+	{ "t", "Your target" },
+	{ "me", "You" },
+	{ "stpc", "Pick a player" },
+	{ "stnpc", "Pick a monster or NPC" },
+	{ "stpt", "Pick a party member" },
+	{ "bt", "The monster you fight" },
+	{ "p1", "Party member 2" },
+	{ "p2", "Party member 3" },
+	{ "p3", "Party member 4" },
+	{ "p4", "Party member 5" },
+	{ "p5", "Party member 6" },
+};
+
+static const char *const g_lb_slot[] = {
+	"main", "sub",	"range", "ammo", "head", "body",  "hands", "legs",
+	"feet", "neck", "waist", "lear", "rear", "lring", "rring", "back",
+};
+
+/* the targets offered for a kind (LBT_...): where they start in the list */
+static int lb_targets(int kind, int *from)
+{
+	*from = kind == LBT_PARTY ? 6 : 0;
+	return kind == LBT_SLOT	 ? (int)ARRAY_SIZE(g_lb_slot) :
+	       kind == LBT_FOE	 ? 1 :
+	       kind == LBT_PARTY ? 5 :
+				   (int)ARRAY_SIZE(g_lb_target);
+}
+
+/* the target list's row k as a tag (LBT_FOE offers <t>, <bt>, <stnpc>) */
+static const char *lb_target_tag(int kind, int k)
+{
+	static const int foe[] = { 0, 5, 3 };
+	int from;
+
+	lb_targets(kind, &from);
+	if (kind == LBT_SLOT)
+		return g_lb_slot[k];
+	if (kind == LBT_FOE)
+		return g_lb_target[foe[k]].tag;
+	return g_lb_target[from + k].tag;
+}
+
+static const char *lb_target_label(int kind, int k)
+{
+	static const int foe[] = { 0, 5, 3 };
+	int from;
+
+	lb_targets(kind, &from);
+	if (kind == LBT_SLOT)
+		return g_lb_slot[k];
+	if (kind == LBT_FOE)
+		return g_lb_target[foe[k]].label;
+	return g_lb_target[from + k].label;
+}
+
+static int lb_target_rows(int kind)
+{
+	int from;
+
+	return kind == LBT_FOE ? 3 : lb_targets(kind, &from);
+}
+
+/* the ids a name list offers: what we know or hold of the kind */
+static u16 g_lb_ids[1536];
+static int g_lb_n;
+
+static void lb_bits(const u8 *bits, int nbits, u16 add)
+{
+	for (int i = 1; i < nbits && g_lb_n < (int)ARRAY_SIZE(g_lb_ids); ++i)
+		if (bit_of(bits, nbits, i))
+			g_lb_ids[g_lb_n++] = (u16)(i + add);
+}
+
+static void lb_items(int gear)
+{
+	u16 races, level;
+	u32 jobs;
+
+	for (u32 b = 0; b < (gear ? ARRAY_SIZE(g_gear_bags) : 1); ++b)
+		for (int i = 1; i < XI_BAG_SLOTS; ++i) {
+			u16 id = g_zone.bag[gear ? g_gear_bags[b] : 0][i].id;
+			int seen = 0;
+
+			if (!id ||
+			    (gear && !gear_slots(id, &races, &level, &jobs)))
+				continue;
+			for (int k = 0; k < g_lb_n; ++k)
+				seen |= g_lb_ids[k] == id;
+			if (!seen && g_lb_n < (int)ARRAY_SIZE(g_lb_ids))
+				g_lb_ids[g_lb_n++] = id;
+		}
+}
+
+/* a job ability in the recast list is marked by LB_JA_MARK */
+#define LB_JA_MARK 0x8000
+
+static void lb_list(int names)
+{
+	g_lb_n = 0;
+	switch (names) {
+	case LBN_SPELL:
+		lb_bits(g_zone.spells, 1024, 0);
+		break;
+	case LBN_JA:
+		lb_bits(g_zone.job_abilities, 512, 0);
+		break;
+	case LBN_WS:
+		lb_bits(g_zone.weapon_skills, 512, 0);
+		break;
+	case LBN_PET:
+		lb_bits(g_zone.pet_abilities, 512, 0);
+		break;
+	case LBN_RECAST:
+		lb_bits(g_zone.spells, 1024, 0);
+		lb_bits(g_zone.job_abilities, 512, LB_JA_MARK);
+		break;
+	case LBN_ITEM:
+	case LBN_GEAR:
+		lb_items(names == LBN_GEAR);
+		break;
+	case LBN_SECONDS:
+		for (int i = 1; i <= 10; ++i)
+			g_lb_ids[g_lb_n++] = (u16)i;
+		break;
+	case LBN_PRESET:
+		for (int i = 1; i <= g_hb.npresets; ++i)
+			g_lb_ids[g_lb_n++] = (u16)i;
+		break;
+	}
+}
+
+static const char *lb_name(int names, u16 id)
+{
+	static char text[40];
+
+	switch (names) {
+	case LBN_SPELL:
+		return name_in(&g_spell_names, id);
+	case LBN_JA:
+		return name_in(&g_ability_names, (u16)(512 + id));
+	case LBN_WS:
+		return name_in(&g_ability_names, id);
+	case LBN_PET:
+		return name_in(&g_ability_names, (u16)(1024 + id));
+	case LBN_RECAST:
+		return id & LB_JA_MARK ?
+			       name_in(&g_ability_names,
+				       (u16)(512 + (id & ~LB_JA_MARK))) :
+			       name_in(&g_spell_names, id);
+	case LBN_ITEM:
+	case LBN_GEAR:
+		return item_name(id);
+	case LBN_PRESET:
+		snprintf(text, sizeof(text), "%u: %s", id,
+			 g_hb.preset[id - 1].name);
+		return text;
+	default:
+		snprintf(text, sizeof(text), "%u second%s", id,
+			 id == 1 ? "" : "s");
+		return text;
+	}
+}
+
+static int lb_rows(void)
+{
+	return g_lb_step == 0 ? (int)ARRAY_SIZE(g_lb) :
+	       g_lb_step == 1 ? g_lb_n :
+				lb_target_rows(g_lb[g_lb_cmd].targets);
+}
+
+static void lb_row(int k, struct row *r)
+{
+	int names = g_lb[g_lb_cmd].names, targets = g_lb[g_lb_cmd].targets;
+
+	if (g_lb_step == 0) {
+		snprintf(r->left, sizeof(r->left), "%s", g_lb[k].label);
+		snprintf(r->right, sizeof(r->right), "%s", g_lb[k].word);
+	} else if (g_lb_step == 1) {
+		snprintf(r->left, sizeof(r->left), "%s",
+			 lb_name(names, g_lb_ids[k]));
+		if (names == LBN_ITEM || names == LBN_GEAR)
+			r->icon = g_lb_ids[k];
+	} else {
+		snprintf(r->left, sizeof(r->left), "%s",
+			 lb_target_label(targets, k));
+		if (targets != LBT_SLOT)
+			snprintf(r->right, sizeof(r->right), "<%s>",
+				 lb_target_tag(targets, k));
+	}
+}
+
+/* the line made, into the macro, and back to it */
+static void lb_finish(const char *tag)
+{
+	struct hb_macro *m = &g_hb.macro[g_hb_edit];
+	char *line = m->line[g_lb_line];
+	const char *word = g_lb[g_lb_cmd].word;
+	int names = g_lb[g_lb_cmd].names;
+
+	if (!word[0])
+		line[0] = 0;
+	else if (g_lb[g_lb_cmd].targets == LBT_SLOT)
+		snprintf(line, HB_LINE, "%s %s \"%s\"", word, tag, g_lb_name);
+	else if (names == LBN_SECONDS || names == LBN_PRESET ||
+		 names == LBN_TEXT)
+		snprintf(line, HB_LINE, "%s %s", word, g_lb_name);
+	else if (names && tag)
+		snprintf(line, HB_LINE, "%s \"%s\" <%s>", word, g_lb_name, tag);
+	else if (names)
+		snprintf(line, HB_LINE, "%s \"%s\"", word, g_lb_name);
+	else
+		snprintf(line, HB_LINE, "%s <%s>", word, tag);
+	hotbar_save();
+	page_leave();
+	page_enter(MAIN_MACRO);
+	g_main_at = g_lb_line + 1;
+}
+
+static void lb_step(int step)
+{
+	g_lb_step = step;
+	g_main_at = g_main_top = 0;
+}
+
+static void lb_pad(u32 down)
+{
+	int names = g_lb[g_lb_cmd].names, targets;
+
+	if (down & KEY_B) {
+		if (g_lb_step == 2 && names)
+			lb_step(1);
+		else if (g_lb_step)
+			lb_step(0);
+		else
+			page_enter(MAIN_MACRO);
+		return;
+	}
+	if (!(down & KEY_A) || g_main_at >= lb_rows())
+		return;
+	if (g_lb_step == 0) {
+		g_lb_cmd = g_main_at;
+		names = g_lb[g_lb_cmd].names;
+		g_lb_name[0] = 0;
+		if (names == LBN_TEXT) {
+			if (type_text(g_lb[g_lb_cmd].label, g_lb_name,
+				      sizeof(g_lb_name)))
+				lb_finish(NULL);
+		} else if (names) {
+			lb_list(names);
+			lb_step(1);
+		} else if (g_lb[g_lb_cmd].targets) {
+			lb_step(2);
+		} else {
+			lb_finish(NULL);
+		}
+		return;
+	}
+	targets = g_lb[g_lb_cmd].targets;
+	if (g_lb_step == 1) {
+		u16 id = g_lb_ids[g_main_at];
+
+		if (names == LBN_SECONDS || names == LBN_PRESET)
+			snprintf(g_lb_name, sizeof(g_lb_name), "%u", id);
+		else
+			snprintf(g_lb_name, sizeof(g_lb_name), "%s",
+				 lb_name(names, id));
+		if (targets)
+			lb_step(2);
+		else
+			lb_finish(NULL);
+		return;
+	}
+	lb_finish(lb_target_tag(targets, g_main_at));
+}
+
 static void hotbar_pad(u32 down)
 {
 	u32 move = down & (KEY_DUP | KEY_DDOWN);
@@ -13654,6 +14657,14 @@ static void hotbar_pad(u32 down)
 		macro_page_pad(down);
 		return;
 	}
+	if (g_main == MAIN_LIB_JOB || g_main == MAIN_LIB_TEXT) {
+		lib_pad(down);
+		return;
+	}
+	if (g_main == MAIN_LINE) {
+		lb_pad(down);
+		return;
+	}
 	if (down & KEY_B) {
 		g_hb_moving = -1;
 		page_leave();
@@ -13663,6 +14674,11 @@ static void hotbar_pad(u32 down)
 	if (down & KEY_SELECT) {
 		g_hb_tab = (g_hb_tab + 1) % HB_TABS;
 		g_hb_moving = -1;
+		/* the library opens at our job */
+		if (g_hb_tab == HB_TAB_LIBRARY)
+			g_lib_job = g_zone.stats.job < LIB_CELLS ?
+					    g_zone.stats.job :
+					    0;
 		g_main_at = g_main_top = 0;
 		return;
 	}
@@ -13670,6 +14686,8 @@ static void hotbar_pad(u32 down)
 		bars_pad(down);
 	else if (g_hb_tab == HB_TAB_MACROS)
 		macros_pad(down);
+	else if (g_hb_tab == HB_TAB_LIBRARY)
+		lib_grid_pad(down);
 	else
 		presets_pad(down);
 	list_move(0, hotbar_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
@@ -14923,7 +15941,8 @@ static void escape(void)
 	g_shop = g_bags = 0;
 	g_noffer = 0;
 	g_asked = g_priced = 0;
-	g_run = -1;
+	macro_stop();
+	g_follow_i = -1;
 	forget_said();
 	set_tab(g_tab);
 	show_menu();
@@ -15037,6 +16056,11 @@ static void pad(u32 down)
 			g_chr_searching = 0;
 			show_main();
 		}
+		return;
+	}
+	/* a macro's sub-target being picked takes the D-pad, A and B */
+	if (g_st_open) {
+		subtarget_pad(down);
 		return;
 	}
 	/* ZL or ZR held: the D-pad and face buttons are the hotbar's */
@@ -15209,6 +16233,8 @@ static void ui_touch(int px, int py)
 		}
 	} else if (g_main == MAIN_TOP) {
 		cmd_touch(px, py);
+	} else if (g_main == MAIN_HOTBAR && g_hb_tab == HB_TAB_LIBRARY) {
+		lib_touch(px, py);
 	} else if (g_main == MAIN_WORN && g_ui) {
 		k = worn_cell_at(px, py);
 		if (k >= 0 && g_cell_slot[k] == g_main_at) {
@@ -16341,6 +17367,8 @@ static void hud(void)
 	compass();
 	cast_bar(effect_icons());
 	crossbar();
+	if (g_st_open)
+		subtarget_draw();
 	hud_window(x, y, HUD_H, 0);
 	snprintf(v, sizeof(v), "%ld", our_hp());
 	ui_print_small(x + 35 - ui_small_width(v), y + 4, v, UI_WHITE);
@@ -16633,6 +17661,10 @@ int main(void)
 		load_gear("sdmc:/3ds/xinet/equip.bin");
 		load_effect_icons("sdmc:/3ds/xinet/status_icons.bin");
 		load_item_icons("sdmc:/3ds/xinet/item_icons.bin");
+		load_job_icons("sdmc:/3ds/xinet/jobicons.bin");
+		g_nlib = hb_lib_load("sdmc:/3ds/xinet/macrolib.txt", g_lib,
+				     HB_LIB_MOST);
+		lib_basics();
 		if (!g_net)
 			gear_crowd();
 		else

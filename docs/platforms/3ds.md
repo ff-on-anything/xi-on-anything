@@ -1122,15 +1122,26 @@ The Main Menu's Hotbar page has three tabs, changed with SELECT:
 
 - Bars: one layer's eight slots (L and R change the layer). A picks a
   slot up and A on another swaps them. Y empties one.
-- Macros: up to 40, of six lines each, typed on the system keyboard. A
-  macro runs its lines in turn. `/wait N` or a trailing `<wait N>`
-  waits N seconds. Commands: `/ma` (and `/nin`, `/song`), `/ja`, `/pet`,
-  `/ws`, `/item`, `/attack`, `/target`, `/echo`, and chat with `/s`,
-  `/sh`, `/p`, `/l`, `/l2` and `/t name`. A line with no command is
-  said where R's line would go. Targets are `<t>`, `<me>`, `<bt>` and
-  `<p0>` to `<p5>`, and `<t>` and `<me>` in chat become the names. A
-  name is matched, in any case, only against what we know now. A zone
-  change or holding B stops a macro.
+- Macros: up to 40, of six lines each. A on a line types it on the
+  system keyboard; Y builds it from lists instead: what it does, then
+  which spell, ability, item or gear (from what we know and hold),
+  then on whom. A macro runs its lines in turn. `/wait N` or a
+  trailing `<wait N>` waits N seconds. Commands: `/ma` (and `/nin`,
+  `/song`), `/ja`, `/pet`, `/ws`, `/item`, `/equip slot "Item"`,
+  `/recast "Name"`, `/attack`, `/target`, `/check`, `/follow`,
+  `/assist`, `/macro book N` and `/macro set N` (both load preset N),
+  `/echo`, and chat with `/s`, `/sh`, `/p`, `/l`, `/l2` and `/t name`.
+  A line with no command is said where R's line would go. Targets are
+  `<t>`, `<me>`, `<bt>`, `<p0>` to `<p5>`, and the sub-targets
+  `<stpc>`, `<stnpc>`, `<stpt>`, `<stal>` and `<st>`; in chat they
+  become the names. A name is matched, in any case, only against what
+  we know now. A zone change or holding B stops a macro.
+- Library: ready-made macros by job, from slashmacros.com, with each
+  job's icon. The grid opens at our job; A lists its macros (the job's,
+  then those for any job), A again reads one, Y copies it among ours,
+  and ZL or ZR held with a button copies it and sets it on the bar.
+  The grid's last cell, Basics, holds our own one-line macros for the
+  plain commands (attack, check, follow, assist, target).
 - Presets: up to 16 named sets of all four layers. A loads one, and A
   on the one loaded renames it. Left and right link it to a job, and it
   loads when that job comes in. The last row copies the loaded preset
@@ -1138,5 +1149,26 @@ The Main Menu's Hotbar page has three tabs, changed with SELECT:
 
 All of it is kept in `sdmc:/3ds/xinet/hotbar.cfg` as `name=value`
 lines, written on each change.
+
+A sub-target, as the game's, is picked when a run of a macro first
+meets one: the run pauses, a line over the top screen names the one
+picked, and the D-pad goes through who may be (players for `<stpc>`,
+monsters and NPCs for `<stnpc>`, the party for `<stpt>`), nearest
+first, shown as the target. A picks, and the run's later sub-targets
+are that one, so an Erase, Paralyna and Silena macro asks once. B
+skips the run's sub-target lines and the rest go on, so `Cure IV
+<stpc>` then `Cure IV <me>` falls back to us.
+
+The library is fetched to the card by `tools/macros3ds.py`:
+
+```bash
+py -3.12 tools/macros3ds.py --out E:/3ds/xinet
+```
+
+It reads the site's game page once (every macro is in its page data)
+and each job's icon, keeps them under `build/macros/cache`, and writes
+`macrolib.txt` and `jobicons.bin`. They are fetched content for the
+player's own card, as the game's data is: never committed or shared.
+Without them the Library shows only Basics.
 
 Not yet checked on the console.
