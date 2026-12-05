@@ -50,9 +50,22 @@
 /* frames to wait on the server before going on without it */
 #define SERVER_FRAMES 300
 
+/* the set of an event file and its dialogue in use */
 static FILE *g_evt, *g_msg;
 static uint32_t g_blocks, *g_block_at, *g_block_size;
 static uint32_t g_lines, *g_line_at, g_msg_size;
+
+/*
+ * A zone's sets: most have one; Aht Urhgan Whitegate's events are in two
+ * files, each with its own dialogue (<zone>_2.evt and .msg)
+ */
+#define SETS 2
+static struct ev_set {
+	FILE *evt, *msg;
+	uint32_t blocks, *block_at, *block_size;
+	uint32_t lines, *line_at, msg_size;
+} g_set[SETS];
+static int g_nsets, g_now;
 
 static struct {
 	uint32_t id, level, job, race;
@@ -113,18 +126,40 @@ static uint32_t rd32(const uint8_t *p)
 	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+/* set k in use: the one in use kept, k's taken up */
+static void use_set(int k)
+{
+	g_set[g_now] = (struct ev_set){ g_evt,	    g_msg,	  g_blocks,
+					g_block_at, g_block_size, g_lines,
+					g_line_at,  g_msg_size };
+	g_now = k;
+	g_evt = g_set[k].evt;
+	g_msg = g_set[k].msg;
+	g_blocks = g_set[k].blocks;
+	g_block_at = g_set[k].block_at;
+	g_block_size = g_set[k].block_size;
+	g_lines = g_set[k].lines;
+	g_line_at = g_set[k].line_at;
+	g_msg_size = g_set[k].msg_size;
+}
+
 static void close_zone(void)
 {
-	if (g_evt)
-		fclose(g_evt);
-	if (g_msg)
-		fclose(g_msg);
-	g_evt = g_msg = NULL;
-	free(g_block_at);
-	free(g_block_size);
-	free(g_line_at);
-	g_block_at = g_block_size = g_line_at = NULL;
-	g_blocks = g_lines = 0;
+	for (int k = 0; k < g_nsets; ++k) {
+		use_set(k);
+		if (g_evt)
+			fclose(g_evt);
+		if (g_msg)
+			fclose(g_msg);
+		g_evt = g_msg = NULL;
+		free(g_block_at);
+		free(g_block_size);
+		free(g_line_at);
+		g_block_at = g_block_size = g_line_at = NULL;
+		g_blocks = g_lines = 0;
+	}
+	use_set(0);
+	g_nsets = 0;
 }
 
 static int read_blocks(void)
@@ -174,28 +209,54 @@ static int read_lines(void)
 	return 1;
 }
 
-int ev_zone(const char *dir, int zone)
+/* set k from <zone><tail>.evt and .msg: 1 when both read */
+static int open_set(const char *dir, int zone, const char *tail, int k)
 {
 	char path[160];
 
-	close_zone();
-	memset(g_zone_w, 0, sizeof(g_zone_w));
-	memset(g_memo, 0, sizeof(g_memo));
-	memset(g_z1700, 0, sizeof(g_z1700));
-	g_ev.state = EV_OFF;
-	snprintf(path, sizeof(path), "%s/zones/%d.msg", dir, zone);
+	use_set(k);
+	g_nsets = k + 1;
+	snprintf(path, sizeof(path), "%s/zones/%d%s.msg", dir, zone, tail);
 	g_msg = fopen(path, "rb");
 	if (g_msg && !read_lines()) {
 		fclose(g_msg);
 		g_msg = NULL;
 	}
-	snprintf(path, sizeof(path), "%s/zones/%d.evt", dir, zone);
+	snprintf(path, sizeof(path), "%s/zones/%d%s.evt", dir, zone, tail);
 	g_evt = fopen(path, "rb");
 	if (g_evt && !read_blocks()) {
 		fclose(g_evt);
 		g_evt = NULL;
 	}
 	return g_evt && g_msg;
+}
+
+int ev_zone(const char *dir, int zone)
+{
+	int ok;
+
+	close_zone();
+	memset(g_zone_w, 0, sizeof(g_zone_w));
+	memset(g_memo, 0, sizeof(g_memo));
+	memset(g_z1700, 0, sizeof(g_z1700));
+	g_ev.state = EV_OFF;
+	ok = open_set(dir, zone, "", 0);
+	/* a zone with no second set: what was opened of it is let go */
+	if (ok && !open_set(dir, zone, "_2", 1)) {
+		if (g_evt)
+			fclose(g_evt);
+		if (g_msg)
+			fclose(g_msg);
+		free(g_block_at);
+		free(g_block_size);
+		free(g_line_at);
+		g_evt = g_msg = NULL;
+		g_block_at = g_block_size = g_line_at = NULL;
+		g_blocks = g_lines = 0;
+		g_nsets = 1;
+	}
+	use_set(0);
+	return ok;
 }
 
 void ev_player(uint32_t id, const char *name, int job, int level, int race)
@@ -1147,54 +1208,194 @@ static int step(void)
 	return 1;
 }
 
-/* the NPC's block, read from the file; 1 with its event found */
-static int find_event(uint32_t actor_id, uint16_t id)
+/* block i of the file, read; NULL when it cannot be */
+static uint8_t *read_block(uint32_t i)
 {
-	uint8_t head[8];
-	uint32_t events, at, any = 0xFFFFFFFF, found = 0xFFFFFFFF;
-	uint8_t *b = NULL;
+	uint8_t *b;
 
-	for (uint32_t i = 0; i < g_blocks && !b; ++i) {
-		if (g_block_size[i] < 16 ||
-		    fseek(g_evt, g_block_at[i], SEEK_SET) ||
+	if (g_block_size[i] < 16 || fseek(g_evt, g_block_at[i], SEEK_SET))
+		return NULL;
+	b = malloc(g_block_size[i]);
+	if (b && fread(b, g_block_size[i], 1, g_evt) != 1) {
+		free(b);
+		b = NULL;
+	}
+	return b;
+}
+
+/*
+ * Event id in a block of size bytes, or with any set the event that
+ * takes any number: 1 with where its code starts and how long it runs,
+ * to the next event's start or the code's end
+ */
+static int event_in(const uint8_t *b, uint32_t size, uint16_t id, int any,
+		    uint32_t *pc, uint32_t *len)
+{
+	uint32_t events = rd32(b + 4), found = 0xFFFFFFFF, nconst, code, end;
+
+	if (8 + 4 * events + 4 > size)
+		return 0;
+	for (uint32_t k = 0; k < events && found == 0xFFFFFFFF; ++k) {
+		uint16_t e = b[8 + 2 * events + 2 * k] |
+			     b[9 + 2 * events + 2 * k] << 8;
+
+		if (e == (any ? ANY_EVENT : id))
+			found = k;
+	}
+	nconst = rd32(b + 8 + 4 * events);
+	if (found == 0xFFFFFFFF || 12 + 4 * events + 4 * nconst + 4 > size)
+		return 0;
+	code = rd32(b + 12 + 4 * events + 4 * nconst);
+	if (16 + 4 * events + 4 * nconst + code > size)
+		return 0;
+	*pc = b[8 + 2 * found] | b[9 + 2 * found] << 8;
+	end = code;
+	for (uint32_t k = 0; k < events; ++k) {
+		uint32_t at = b[8 + 2 * k] | b[9 + 2 * k] << 8;
+
+		if (at > *pc && at < end)
+			end = at;
+	}
+	*len = end > *pc ? end - *pc : 0;
+	return 1;
+}
+
+/* runs the event from block b (block i), which it is in */
+static void use_block(uint8_t *b, uint32_t i, uint16_t id, int any)
+{
+	uint32_t events = rd32(b + 4), len;
+
+	event_in(b, g_block_size[i], id, any, &g_ev.pc, &len);
+	g_ev.nconst = rd32(b + 8 + 4 * events);
+	g_ev.consts = b + 12 + 4 * events;
+	g_ev.code_size = rd32(b + 12 + 4 * events + 4 * g_ev.nconst);
+	g_ev.code = b + 16 + 4 * events + 4 * g_ev.nconst;
+	g_ev.block = b;
+}
+
+/*
+ * The NPC's block with the event, read from the file: 1 with it found.
+ * An NPC may have more than one block (a zone of two event files).
+ */
+static int find_event(uint32_t actor_id, uint16_t id, int any)
+{
+	uint8_t head[4];
+	uint32_t pc, len;
+
+	for (uint32_t i = 0; i < g_blocks; ++i) {
+		uint8_t *b;
+
+		if (fseek(g_evt, g_block_at[i], SEEK_SET) ||
 		    fread(head, 4, 1, g_evt) != 1 || rd32(head) != actor_id)
 			continue;
-		b = malloc(g_block_size[i]);
-		if (!b || fseek(g_evt, g_block_at[i], SEEK_SET) ||
-		    fread(b, g_block_size[i], 1, g_evt) != 1) {
-			free(b);
-			return 0;
+		b = read_block(i);
+		if (b && event_in(b, g_block_size[i], id, any, &pc, &len)) {
+			use_block(b, i, id, any);
+			return 1;
 		}
-		at = g_block_size[i];
-		events = rd32(b + 4);
-		if (8 + 4 * events + 4 > at)
-			break;
-		for (uint32_t k = 0; k < events; ++k) {
-			uint16_t e = b[8 + 2 * events + 2 * k] |
-				     b[9 + 2 * events + 2 * k] << 8;
-
-			if (e == id && found == 0xFFFFFFFF)
-				found = k;
-			if (e == ANY_EVENT && any == 0xFFFFFFFF)
-				any = k;
-		}
-		if (found == 0xFFFFFFFF)
-			found = any;
-		g_ev.nconst = rd32(b + 8 + 4 * events);
-		g_ev.consts = b + 12 + 4 * events;
-		if (found == 0xFFFFFFFF ||
-		    12 + 4 * events + 4 * g_ev.nconst + 4 > at)
-			break;
-		g_ev.code_size = rd32(b + 12 + 4 * events + 4 * g_ev.nconst);
-		g_ev.code = b + 16 + 4 * events + 4 * g_ev.nconst;
-		if (16 + 4 * events + 4 * g_ev.nconst + g_ev.code_size > at)
-			break;
-		g_ev.pc = b[8 + 2 * found] | b[9 + 2 * found] << 8;
-		g_ev.block = b;
-		return 1;
+		free(b);
 	}
-	free(b);
 	return 0;
+}
+
+/* 1 when two names are the same, a space and an underscore alike */
+static int same_name(const char *a, const char *b)
+{
+	for (; *a && *b; ++a, ++b)
+		if (*a != *b && !(strchr(" _", *a) && strchr(" _", *b)))
+			return 0;
+	return !*a && !*b;
+}
+
+/*
+ * The event in the block of another NPC of the same name. The server
+ * moves gathering points round, and only one point of a kind has the
+ * script, so it plays for any of them.
+ */
+static int find_named(uint32_t npc, uint16_t id)
+{
+	char name[32];
+	uint8_t head[4];
+
+	snprintf(name, sizeof(name), "%s", ev_name_of(npc));
+	for (uint32_t i = 0; name[0] && i < g_blocks; ++i) {
+		uint32_t actor_id;
+
+		if (fseek(g_evt, g_block_at[i], SEEK_SET) ||
+		    fread(head, 4, 1, g_evt) != 1)
+			continue;
+		actor_id = rd32(head);
+		if (actor_id != npc && actor_id != ZONE_ACTOR &&
+		    same_name(ev_name_of(actor_id), name) &&
+		    (find_event(actor_id, id, 0) ||
+		     find_event(actor_id, id, 1)))
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * A scene the PC client plays in every block that has its number, side
+ * by side: its NPCs' parts, ours in the zone's block. Only one runs
+ * here, the longest, which is the one that has most to say. 1 when
+ * some block has it; the actor is that block's.
+ */
+static int find_longest(uint16_t id)
+{
+	uint32_t best = 0xFFFFFFFF, best_len = 0, pc, len;
+	uint8_t *b;
+
+	for (uint32_t i = 0; i < g_blocks; ++i) {
+		b = read_block(i);
+		if (b && event_in(b, g_block_size[i], id, 0, &pc, &len) &&
+		    (best == 0xFFFFFFFF || len > best_len)) {
+			best = i;
+			best_len = len;
+		}
+		free(b);
+	}
+	b = best == 0xFFFFFFFF ? NULL : read_block(best);
+	if (!b)
+		return 0;
+	use_block(b, best, id, 0);
+	g_ev.actor = rd32(b) == ZONE_ACTOR ? g_me.id : rd32(b);
+	return 1;
+}
+
+/*
+ * Each entity in the event, the NPC and us, runs it from its own block
+ * if that has its number, else by the number that takes any. The zone's
+ * own block is ours: a number only it has runs on us. The zone's "any"
+ * is a script of nothing much, so a scene's number in other blocks (and
+ * sets) comes before it. 1 with the event's block found.
+ */
+static int find_start(uint32_t npc, uint16_t id)
+{
+	uint32_t own = npc == g_me.id ? ZONE_ACTOR : npc;
+
+	if (find_event(own, id, 0) || find_event(npc, id, 0) ||
+	    find_named(npc, id) ||
+	    (own != ZONE_ACTOR && find_event(own, id, 1)))
+		return 1;
+	g_ev.actor = g_me.id;
+	return find_event(ZONE_ACTOR, id, 0) || find_longest(id);
+}
+
+/*
+ * The set whose blocks have the event's number, the first set's first;
+ * else the zone's "any" in the first set. 1 with the set in use.
+ */
+static int find_set(uint32_t npc, uint16_t id)
+{
+	for (int k = 0; k < g_nsets; ++k) {
+		use_set(k);
+		g_ev.actor = npc;
+		if (g_evt && find_start(npc, id))
+			return 1;
+	}
+	use_set(0);
+	g_ev.actor = g_me.id;
+	return g_evt && find_event(ZONE_ACTOR, id, 1);
 }
 
 int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8])
@@ -1207,8 +1408,7 @@ int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8])
 	g_ev.actor = npc;
 	g_ev.index = index;
 	g_ev.id = id;
-	if (!find_event(npc == g_me.id ? ZONE_ACTOR : npc, id) &&
-	    !find_event(npc, id))
+	if (!find_set(npc, id))
 		return 0;
 	g_zone_w[0] = g_zone_w[1] = 0;
 	for (int i = 0; i < 8; ++i)
@@ -1365,7 +1565,12 @@ static long line_number(int k)
 void ev_line(int message, const int32_t num[4], char *out, int size)
 {
 	uint8_t raw[TEXT];
-	int n = read_line(message, raw, sizeof(raw));
+	int now = g_now, n;
+
+	/* an NPC's line outside an event is the first set's */
+	use_set(0);
+	n = read_line(message, raw, sizeof(raw));
+	use_set(now);
 
 	out[0] = 0;
 	g_line_num = num;

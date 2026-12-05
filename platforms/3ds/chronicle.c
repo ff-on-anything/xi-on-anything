@@ -97,6 +97,74 @@ int chr_load(const char *path)
 	return 1;
 }
 
+/*
+ * chronicle_short.bin: "XC3S0001", how many, then each step's FNV-1a
+ * hash and where its short form starts, by hash, then the short forms
+ */
+static u8 *g_short;
+static u32 g_nshort;
+static size_t g_short_size;
+
+int chr_short_load(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	long size;
+
+	free(g_short);
+	g_short = NULL;
+	g_nshort = 0;
+	if (!f)
+		return 0;
+	fseek(f, 0, SEEK_END);
+	size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	g_short = size > 12 ? malloc(size) : NULL;
+	if (!g_short || fread(g_short, 1, size, f) != (size_t)size ||
+	    memcmp(g_short, "XC3S0001", 8)) {
+		free(g_short);
+		g_short = NULL;
+		fclose(f);
+		return 0;
+	}
+	fclose(f);
+	memcpy(&g_nshort, g_short + 8, 4);
+	g_short_size = (size_t)size;
+	if (12 + (size_t)g_nshort * 8 > g_short_size) {
+		free(g_short);
+		g_short = NULL;
+		g_nshort = 0;
+		return 0;
+	}
+	return 1;
+}
+
+const char *chr_short(const char *step)
+{
+	u32 h = 0x811C9DC5u, lo = 0, hi = g_nshort;
+	size_t blob = 12 + (size_t)g_nshort * 8;
+
+	if (!step || !g_short)
+		return step;
+	for (const u8 *c = (const u8 *)step; *c; ++c)
+		h = (h ^ *c) * 0x01000193u;
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2, key, at;
+
+		memcpy(&key, g_short + 12 + mid * 8, 4);
+		if (key < h) {
+			lo = mid + 1;
+		} else if (key > h) {
+			hi = mid;
+		} else {
+			memcpy(&at, g_short + 12 + mid * 8 + 4, 4);
+			return blob + at < g_short_size ?
+				       (const char *)g_short + blob + at :
+				       step;
+		}
+	}
+	return step;
+}
+
 int chr_loaded(void)
 {
 	return g_file != NULL;

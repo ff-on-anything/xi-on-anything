@@ -661,7 +661,8 @@ static int parse_piece(struct piece *p, const u8 *blob)
  */
 #define EXTRA_NAMES 128
 static char g_extra_name[EXTRA_NAMES][4] = {
-	"xe1", "xe0", "xe2", "xe3", "xe4", "xe5", "xe6", "ce2", "ce4", "ce5",
+	"fh1", "fhb", "fhc", "fhd", "fh3", "fh5",
+	"fh6", "fh7", "fh9", "fh4", "fha", "rx2",
 };
 static int g_extra_names = GEAR_NAMED - GEAR_MOTIONS;
 /* the most bytes of extra motions kept: the one posed longest ago goes */
@@ -1169,7 +1170,16 @@ static int instead_of(int m)
 
 	if (m < GEAR_MOTIONS)
 		return instead[m];
-	return m == GEAR_FISH_WAIT || m == GEAR_FISH_FIGHT ? GEAR_IDLE : -1;
+	switch (m) {
+	case GEAR_FISH_WAIT:
+	case GEAR_FISH_FIGHT:
+	case GEAR_FISH_FIGHT2:
+	case GEAR_FISH_FIGHT3:
+	case GEAR_FISH_DONE:
+	case GEAR_FISH_BROKEN:
+		return GEAR_IDLE;
+	}
+	return -1;
 }
 
 /*
@@ -1304,12 +1314,29 @@ static float far_from_focus(const float *at)
 	return dx * dx + dz * dz;
 }
 
-/* room for a new kind, for a character standing where at says, or 0 */
+/* set when make_kind or model_kind made none as the card is read yet */
+static int g_waiting;
+static int (*g_room_hook)(void);
+
+void gear_room_hook(int (*make_room)(void))
+{
+	g_room_hook = make_room;
+}
+
+/*
+ * Room for a new kind, for a character standing where at says, or 0.
+ * What gear_room_hook gives up goes first: while it frees some, the kind
+ * waits (g_waiting) rather than letting characters go.
+ */
 static int room_for_kind(const float *at)
 {
 	float d = far_from_focus(at);
 
 	sweep();
+	if (linearSpaceFree() < KIND_FLOOR && g_room_hook && g_room_hook()) {
+		g_waiting = 1;
+		return 0;
+	}
 	while (linearSpaceFree() < KIND_FLOOR) {
 		struct gchar *far = NULL;
 		float most = (sqrtf(d) + NEARER) * (sqrtf(d) + NEARER);
@@ -1338,9 +1365,6 @@ void gear_focus(const float at[3])
 {
 	memcpy(g_focus, at, sizeof(g_focus));
 }
-
-/* set when make_kind or model_kind made none as the card is read yet */
-static int g_waiting;
 
 /* 1 when every piece of a Look is read, else the reader asked for them */
 static int pieces_read(int race, const u16 look[SLOTS])

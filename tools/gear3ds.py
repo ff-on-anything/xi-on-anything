@@ -85,21 +85,33 @@ REST = ('si0', 'si1', 'si2')
 # hold is rs0 (in the file HOLD after), or the kneel's middle where a
 # race has none.
 EMOTES, HOLD = 2984, 2988
-# synthesis (ce0 kneeling to it, ce1 while it lasts) and fishing (ye0,
-# the cast, thrown standing), from the files CRAFT and FISH after the
-# race's first
-CRAFT, FISH = 3013, 2993
+# Synthesis is the client's res0 (rx0 kneeling to it, rx1 while it
+# lasts) and res2 (rx2, getting up, whatever the result), all in the
+# race's first file. Fishing is the rod file's schedulers fsh0 to fsh9,
+# which play fh0 to fhd; the race file keeps the cast, fh0. The rod files
+# are one a skeleton, ROD_STEP apart, in ROD_GROUP's order.
+CRAFT = ('rx0', 'rx1')
+ROD, ROD_STEP = 38604, 96
+ROD_GROUP = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 4, 7: 5, 8: 6}
 CLASSES = 16
 # The extra file's motions come from the race's files EXTRA after its
 # first, each one's layers named with a digit after its 3 letters:
-# emotes (2984 to 2991: bow, kne, che...), seated fishing (2992, xe0 to
-# xe6), /toss, the dances, /bell, the job emotes (3001 on) and
-# synthesis's endings (3013, ce2 to ce6). Those the race file has
-# already, the other casts (ye1 to ye6) and mq*, which the game plays in
-# cutscenes, are left out.
-EXTRA = range(2984, 3014)
-EXTRA_SKIP = ('ce0', 'ce1', 'ye', 'rs0', 'si', 'ma', 'ms', 'mq')
+# emotes (2984 to 2991: bow, kne, che...), emotes while seated on the
+# ground (2992, xe0 to xe6) and in a chair (3013, ce0 to ce6), /hurray by
+# weapon (2993, ye0 to ye6), /toss, the dances and /bell. The cutscenes'
+# mq* and the logout's rx* and rs0, which the race file has, are left
+# out. Then come synthesis's end (rx2), the rod's motions (fh0 to fhd)
+# and the job emotes (job_emote).
+EXTRA = list(range(2984, 3001)) + [3013]
+EXTRA_SKIP = ('rx', 'rs0', 'mq')
 EXTRA_MAGIC = b'XR3E0001'
+# A job emote is file JOB_EMOTES + (job - 1) // 2 after the race's
+# first, scheduler em00 for an odd job and em01 for an even one.
+JOB_EMOTES, JOBS = 3001, 22
+# where a scheduler chunk's commands start, and the two the job emotes
+# follow: play a motion, and run another scheduler of the file
+SCHED_FIRST = 0x10
+SCHED_PLAY, SCHED_CALL = 0x05, 0x03
 
 
 def read(path):
@@ -284,8 +296,8 @@ def race_file(files, client, race):
     walk and the run, none in the battle motions' places (a battle file's,
     BATTLE), dying and dead, none in three more of a battle file's, then
     casting (CAST), resting (REST), logging out (logout_motions),
-    synthesis and fishing (CRAFT, FISH), as platforms/3ds/gear.h numbers
-    them."""
+    synthesis (CRAFT) and the fishing cast (rod_number), as
+    platforms/3ds/gear.h numbers them."""
     base_number = client.race_files[race]
     base = read(files.path(base_number))
     skel = skeleton_of(base)
@@ -309,12 +321,101 @@ def race_file(files, client, race):
             for d, (layer, _) in zip(datas, LAYERS)])
     for layers in logout_motions(files, base_number):
         out += motion_blob(skel, layers)
-    for number, motion in ((CRAFT, 'ce0'), (CRAFT, 'ce1'), (FISH, 'ye0')):
-        data = read(files.path(base_number + number))
+    rod = read(files.path(rod_number(race)))
+    for data, motion in ((base, CRAFT[0]), (base, CRAFT[1]), (rod, 'fh0')):
         out += motion_blob(skel, [_motion(data, f'{motion}{layer}')
                                   for layer in (0, 1)] +
                            [None] * (len(LAYERS) - 2))
     return bytes(out)
+
+
+def rod_number(race):
+    """The file of a race's fishing motions."""
+    return ROD + ROD_STEP * ROD_GROUP[race]
+
+
+def scheduler_motions(data, name, seen=None):
+    """The motions (3 letters) a scheduler chunk of data plays, in order,
+    following the other schedulers of data it runs. A command is a byte
+    of its kind and a byte of its length in words; a name is 8 bytes in,
+    and a motion's 4th letter is its layer, '?' for each."""
+    seen = set() if seen is None else seen
+    if name in seen:
+        return []
+    seen.add(name)
+    out = []
+    for at, n, typ, size in xidat.chunks(data):
+        if typ != 0x07 or n != name:
+            continue
+        body = data[at + 16:at + size]
+        pos = struct.unpack_from('<I', body, SCHED_FIRST)[0]
+        while pos + 12 <= len(body) and body[pos + 1]:
+            kind, words = body[pos], body[pos + 1]
+            what = body[pos + 8:pos + 12].decode('latin-1')
+            if kind == SCHED_PLAY:
+                out.append(what[:3])
+            elif kind == SCHED_CALL:
+                out += scheduler_motions(data, what, seen)
+            pos += 4 * words
+    return out
+
+
+def _at_rest(frames):
+    """A bone's channels held at rest for frames."""
+    return ([[0.0] * frames] * 3 + [[1.0] * frames],
+            [[0.0] * frames] * 3, [[1.0] * frames] * 3)
+
+
+def _resample(m, speed):
+    """m played at speed, as many frames as keep its length."""
+    if m['speed'] == speed or not m['speed']:
+        return m
+    frames = max(1, round(m['frames'] * speed / m['speed']))
+    pick = [min(m['frames'] - 1, int(k * m['frames'] / frames))
+            for k in range(frames)]
+    return {'frames': frames, 'speed': speed,
+            'bones': {b: tuple([[c[k] for k in pick] for c in chs]
+                               for chs in v)
+                      for b, v in m['bones'].items()}}
+
+
+def join(parts, lengths, speed):
+    """Motions one after another as one, at speed: lengths are their
+    frames at that speed. A part that is None (a layer a motion lacks)
+    holds the rest pose; None if every part is."""
+    if not any(parts):
+        return None
+    parts = [_resample(m, speed) if m else None for m in parts]
+    bones = sorted({b for m in parts if m for b in m['bones']})
+    out = {b: ([[] for _ in range(4)], [[] for _ in range(3)],
+               [[] for _ in range(3)]) for b in bones}
+    for m, frames in zip(parts, lengths):
+        for b in bones:
+            chs = m['bones'].get(b) if m else None
+            for into, got in zip(out[b], chs or _at_rest(frames)):
+                for c, values in zip(into, got):
+                    c += values[:frames] + [values[-1]] * (frames -
+                                                           len(values))
+    return {'frames': sum(lengths), 'speed': speed, 'bones': out}
+
+
+def job_emote(files, base_number, job):
+    """A job emote's layers (0 to 2): its motions one after another, each
+    from its job file or else the race's first; None when it has no
+    motion (some jobs' are only effects)."""
+    first = read(files.path(base_number))
+    data = read(files.path(base_number + JOB_EMOTES + (job - 1) // 2))
+    found = [[_motion(data, f'{n}{layer}') or _motion(first, f'{n}{layer}')
+              for layer in (0, 1, 2)]
+             for n in scheduler_motions(data, f'em0{(job - 1) % 2}')]
+    found = [layers for layers in found if any(layers)]
+    if not found:
+        return None
+    speed = next(m['speed'] for layers in found for m in layers if m)
+    lengths = [max(_resample(m, speed)['frames'] for m in layers if m)
+               for layers in found]
+    return [join([layers[k] for layers in found], lengths, speed)
+            for k in range(3)]
 
 
 def extra_file(files, client, race):
@@ -339,6 +440,18 @@ def extra_file(files, client, race):
             layers = [_motion(data, f'{name}{layer}') for layer in (0, 1, 2)]
             if not any(layers):
                 continue
+            names.append(name)
+            blobs.append(motion_blob(skel, layers + [None]))
+    first = read(files.path(base_number))
+    rod = read(files.path(rod_number(race)))
+    more = [('rx2', [_motion(first, f'rx2{layer}') for layer in (0, 1, 2)])]
+    more += [(name, [_motion(rod, f'{name}{layer}') for layer in (0, 1, 2)])
+             for name in sorted({n[:3] for _, n, typ, _ in xidat.chunks(rod)
+                                 if typ == 0x2b and n.startswith('fh')})]
+    more += [(f'j{job:02d}', job_emote(files, base_number, job))
+             for job in range(1, JOBS + 1)]
+    for name, layers in more:
+        if layers and any(layers):
             names.append(name)
             blobs.append(motion_blob(skel, layers + [None]))
     at = len(EXTRA_MAGIC) + 4 + 12 * len(names)

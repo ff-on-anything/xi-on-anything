@@ -1316,37 +1316,56 @@ runs well in towns.
 ## Emotes, fishing, synthesis and smoother motion
 
 **The race's other motions.** Each race keeps more motions in the files
-after its emote file (its first file plus 2984): the emotes
-(`bow`, `kne`, `che`...), seated fishing (`xe0` to `xe6`), the dances,
-`/toss`, `/bell`, job emotes (`jb*`) and synthesis's endings (`ce2` to
-`ce6`). Packed they come to 2 to 3 MB a race, too much for the heap, so
-`tools/gear3ds.py` writes them to `race/<race>.xe` with an index. The
-console reads one motion when it first plays (35 to 110 KB), keeps up
-to 1 MB of them, and poses them from their tracks without expanding
-them. Without `.xe` files the viewer works as before, with no emotes.
+after its first one, from 2984 on. Packed they come to 2 to 3 MB a
+race, too much for the heap, so `tools/gear3ds.py` writes them to
+`race/<race>.xe` with an index. The console reads one motion when it
+first plays (35 to 110 KB), keeps up to 1 MB of them, and poses them
+from their tracks without expanding them. Without `.xe` files the
+viewer works as before, with no emotes.
 
-Which motion is which was judged from stick figures of the motions,
-not from the game's code (it builds the names at run time):
-- `ye0` to `ye6` are a standing overhead throw: `ye0` is the cast.
-- `xe*` are all seated, with the rod across the lap: `xe1` waits,
-  `xe0` is short (the bite), `xe2` the fight, `xe5` holds the catch up.
-  `xe3` and `xe4` are taken as the rod and the line breaking.
-- `ce5` raises one arm (taken as high quality), `ce4` throws both arms
-  out (the crystal breaking), `ce2` barely moves (made).
+**Which motion is which, from the PC client.** The client plays a
+motion through a scheduler, a chunk (type 7) of the same file that
+names the motions it plays. Its emote table (at 0x10359890 in
+`FFXiMain.dll`) gives each emote a number n: the scheduler `em0<n%8>`
+in file 2984 + n/8 after the race's first. So:
+- Files 2984 to 2988 are the standing emotes. Some share a motion:
+  /amazed and /huh play `why`, /doubt plays `pok`, /sulk `sig`, and
+  /psych `gut`. /smile, /slap, /stare, /muted, /doze, /grin and plain
+  /dance play nothing at all.
+- `xe0` to `xe6` (2992) are a few emotes played sitting on the ground
+  (/sit), and `ce0` to `ce6` (3013) the same in a chair: /laugh, /cry,
+  /no, /yes, /wave, /goodbye, /clap and /huh. Neither is fishing or
+  synthesis.
+- `ye0` to `ye6` (2993) are /hurray, chosen by the main weapon.
+- A job emote is file 3001 + (job - 1) / 2, scheduler `em00` for an
+  odd job and `em01` for an even one. Its schedulers call others, which
+  play one motion or a few in turn. `gear3ds.py` follows them and joins
+  each job's motions into one, `j01` to `j22`. RDM's (`mw1`, `mw2`)
+  are in the race's first file. PLD, SAM, DRG, PUP, DNC and SCH play
+  only effects, so they have no motion.
 
 **Emotes.** The server sends emotes as 0x05A (who, at whom, LSB's
 `xi.emote` number, a parameter, the mode), to us as well when we send
 one (0x05D). The viewer plays the motion, says a line in the log and
-logs `emote /<name> from ... played`. Smile, stare, grin and a few
-others move only the face, which is not drawn, so they have only a
-line. The main menu's Emotes page lists them; A sends one at the
-target. Job emotes need the job's motion, known for eight jobs.
+logs `emote /<name> from ... played`. Sitting (status 47) or in a chair
+(63 to 83), only the seated emotes play. For the seven that play
+nothing on the PC, a small motion stands in so others see something
+(`emote.c`'s `g_stand_in`). The main menu's Emotes page lists them; A
+sends one at the target.
 
-**Fishing and synthesis.** Fishing follows LSB's statuses: the cast,
-then seated waiting; a bite and the fight; then the catch, a broken
-rod or line, or giving up. A synthesis's 0x030 says at its start how
-it ends (0 made, 1 broken, 2 high quality); the ending plays when the
-status leaves 44.
+**Fishing.** The client plays the rod file's schedulers `fsh0` to
+`fsh9` by status (its table at 0x1032b498). The rod files are 38604 and
+every 96 after it, one for each skeleton; they hold the motions `fh0`
+to `fhd`. Casting (6, 50, 56) plays `fh0`, then `fh1` while waiting.
+The fight (38, 51, 57) holds `fhb`, and 52 and 53 hold `fhc` and `fhd`.
+The catch (39, 58) plays `fh3`, then `fh4`; the rod breaking (40, 59)
+`fh5`, then `fha`; the line (41, 60) `fh6`, a monster (42, 61) `fh7`
+and giving up (43, 62) `fh9`, each then `fh4`.
+
+**Synthesis.** The character plays the race's `res0` (`rx0`, then
+`rx1` held) at its start and `res2` (`rx2`) at its end, whatever the
+result. The result only picks the crystal's effect and sound (`ednn`,
+`edmm` or `edxx` in file 0x1330 plus the effect's number).
 
 **Easing and cancels.** A character used to snap from one motion to
 the next. It now eases out of the last over 0.2 s (0.08 s into a blow,
@@ -1384,3 +1403,275 @@ race, and `!emote <n> [me]` sends one.
 Checked on the PC: the net code against the static server (every step
 of the loop arrived, and our own emote came back). Not yet checked on
 the console or in Azahar.
+
+## Signing in: profiles
+
+The title screen lists the sign-in profiles, each a name, a server and
+the character it enters with. They are kept in
+`sdmc:/3ds/xinet/profiles.txt`, a line each:
+`label|server|character|version|loader`. The first profile's name and
+password are in `account.bin`, the others' in `account<k>.bin`.
+
+- A signs in with the lit profile, then enters with a character.
+- On the character list, Y makes the lit character the profile's own,
+  so A enters with it next time.
+- Y on a profile types its client version and loader in. Left empty, a
+  profile takes `net.txt`'s.
+- X twice forgets a profile.
+- New profile asks for a name and a server; Play offline shows the
+  zone pack without a server. START quits.
+
+## The auction house and the search server
+
+An auction house counter opens with the zone's 0x04C. Its lists come
+from the search server (LandSandBoat's xi_search, TCP port 54002).
+
+- **Lists.** The categories are LandSandBoat's item_basic `aH` numbers,
+  in the game's own tree. A category's items, with how many are on sale
+  singly and as stacks, and an item's last sales come from the search
+  server (`net/xinet_search.c`). Each request has a connection of its
+  own, as the server drops idle ones. Its packets are sealed with
+  Blowfish and MD5, as the PC client's are.
+- **Bidding.** A, on an item, asks for a bid; Y switches between one
+  and a stack. The client sends 0x04E command 0x0E. LandSandBoat sells
+  the cheapest listing at or under the bid, and charges the bid itself,
+  as retail does. A refusal says why: 0xC5 for no sale that cheap or
+  too little gil, 0xE5 for full bags or a rare item already held.
+- **Selling.** Pick an item from the bags and type a price. The client
+  asks the fee first (0x04), then puts it up (0x0B) once A confirms.
+  A stack must be a full one. The server refuses (197) for the fee,
+  a part stack or seven sales already up.
+- **Our sales.** The sales window (0x05) lists the seven slots; A takes
+  one back (0x0C).
+
+`tools/replay/menutest.py` serves all of this on the static server
+(`!menu auction`), search server included, with made-up items. Fed the
+client's messages as `xinet_zone.c` builds them, it answered opening,
+the fee, selling, a bid taken, a bid too low and taking a sale back,
+each read back at the offsets the client reads.
+
+## Custom menus
+
+A server script can open a menu of its own without an event
+(LandSandBoat's `customMenu`). It comes as a chat line, 0x017, whose
+sender is `_CUSTOM_MENU`; the line holds the title and the options. The
+viewer shows it as a list page. A choice, or B to cancel, is answered
+with a tell back to that sender, as the PC addon does. `!menu custom`
+on the static server opens a test one.
+
+## Pin and Guide
+
+A quest or mission's walkthrough can be pinned (Pin on its page). The
+pins show on the top screen: the name, how far along it is, and the
+next step on up to two lines.
+
+Over the Main tab's log is a row of buttons: L3 (heal, or lock the
+target) at the left, R3 (the view from our eyes) at the right, and,
+while something is pinned, Pin and Guide between them. Pin hides or
+shows the pins. Guide opens the first pin's walkthrough at its next
+step. R3 hides while the flick keys are open, as they cover it.
+
+**Short steps.** Many steps are too long for the pin's two lines. For
+each of those, `tools/chronicle3ds.py` writes a short form to
+`chronicle_short.bin`, found by a hash of the full step. It rewrites
+common wordings in turn ("Speak to" becomes "Talk to", "a cutscene"
+becomes "CS", "Northern" becomes "N."), drops remarks in brackets but
+keeps map squares such as (G-8), then keeps the first sentence. Only
+if that still does not fit is the step cut at a word, with "...". The
+fit is measured with the console's own font widths. The walkthrough
+page keeps the full text. `--short-only` makes the file again from
+already built `chronicle.bin` and `chronicle_steps.bin`.
+
+## Survival guides
+
+A survival guide's event (8500) shows its travel list on the bottom
+screen: every guide we have been to, by zone.
+
+- SELECT changes the view: all, favourites, or by region. X marks a
+  guide as a favourite.
+- A on a guide asks how to pay: 1,000 gil or 50 tabs (200 gil or 10
+  tabs with Rhapsody in White, nothing when travel is free). A fare we
+  cannot pay is greyed. Y pays in tabs at once.
+- A free trip goes at once, with no question.
+- B leaves the guide.
+
+## The map: the list and the D-pad
+
+The Map tab shows the game's map of the zone, our arrow pointing the
+way we face, and the others as dots.
+
+- **Maps** opens the list of maps we may look at. First come the maps
+  of this area, then each region (LandSandBoat's regions, from
+  `zone_region()` in `homepoint.c`). A region opens to its zones' maps,
+  with a row back to the groups.
+- **The D-pad** moves the map. With the list open, up and down choose a
+  row, A picks it and B goes back, then closes the list.
+- **Recenter** follows us again.
+- A menu opened over the Map tab takes its place, and the map comes
+  back when it closes.
+
+## The Emote tab
+
+The Emote tab opens the Emotes page with the tabs still under it. A
+sends the lit emote at the target, or alone with none. B, or another
+tab, closes it. The same page is in the Main Menu.
+
+## The Main tab's top rows
+
+With a party, the top of the Main tab shows its cards. Without one it
+shows our HP, MP and TP as bars with their numbers, in the cards'
+colours. Under them is the target's name, its HP bar and how far it is
+(gold when targeted, red when fought). With no target, it shows the
+zone and Vana'diel's day and time, the day in its element's colour.
+When we are dead it says how to go home.
+
+## Main log channels
+
+The Config page has a row for each kind of line: say, shout, yell,
+tell, party, linkshell, emotes, battle and system. A or left and right
+shows or hides it in the Main tab's log. Every line still goes to the
+Chat tab. Shouts, yells and linkshell lines start hidden, as before.
+The choice is saved in `xizone.cfg` (`log_<kind>=0` or `1`).
+
+Battle lines are the ones `battle()` and the battle messages (0x029,
+0x02D) say. Chat lines take the kind the server gives them. Lines said
+by events, menus and the viewer itself are system lines.
+
+## Tab slots
+
+The tab row along the foot has five slots. Main is always the first.
+Each other slot holds a Main Menu menu (Map, Emotes, Config, Items,
+Synthesis...) or the Chat tab. They start as Map, Chat, Emote and
+Config.
+
+To change one, hold a button in the Main Menu for half a second, or
+press Y on it. A chooser shows the four slots: touch one, or pick it
+with left, right and A. B or Cancel leaves it as it was. The slots are
+saved in `xizone.cfg` (`tab_slot1` to `tab_slot4`).
+
+A slot opens its menu the way the Main Menu does. Config and Emote
+keep the tabs under them; other menus go back to the Main Menu on B.
+
+## Messages the viewer reads now, and those it skips
+
+From the logs' "not read" lines, named from LandSandBoat's
+`src/map/packets`:
+
+| Message | What it is | Done |
+|---|---|---|
+| 0x02D | battle message 2: experience, level ups, skillchains | said as 0x029's are |
+| 0x04F | equipment cleared, before it is sent again | our worn list cleared |
+| 0x070 | another player's synthesis result | "X synthesized a Y." |
+| 0x0D2 | an item found, into the treasure pool | "You find a Y on Z." |
+| 0x0CA | a checked player's bazaar message | the message, and if they have a bazaar |
+| 0x008 | the zones we have been to | skipped: no menu uses it |
+| 0x041 | the blacklist | skipped: no blacklist menu |
+| 0x053 | a system message by number | skipped: needs the game's standard message table, not on the card yet |
+| 0x058 | the answer to /assist | skipped: the viewer finds the target itself |
+| 0x067 | a character's or a trust's extra data (level sync, mounts, trust master) | skipped: nothing shows it yet |
+| 0x076 | party members' status effects | skipped: the party cards show no effects |
+| 0x08C | merit points | skipped: no merits menu |
+| 0x0AE | mounts owned | skipped: no mount menu |
+| 0x0B4 | the client's settings | skipped: the viewer has its own |
+| 0x0C8 | the alliance's party list | skipped: no alliance yet |
+| 0x0E0 | the linkshell equipped | skipped: its name and colour are not shown |
+| 0x1A2 | 8 bytes, not in LandSandBoat | skipped: CatsEyeXI's own, unknown |
+
+The treasure pool itself (lotting and passing, 0x0D3) is not there yet.
+
+## The Wayfinder
+
+The Wayfinder shows the way to the first pin's next step. Under the pin
+on the top screen a line says the first leg to take, how far and which
+way ("Way: to Mhaura, 118' SE"). The Map tab draws the legs in our zone
+as a dotted line, with a square where each ends. Config's Wayfinder row
+turns it off, or picks the fastest way or the cheapest in gil.
+
+**Where a step leads.** `tools/wayfinder3ds.py` reads each step's text
+and finds, in order, an NPC it names in the zone (from LandSandBoat's
+`data/zones/<zone>/npcs.yaml`), a map square it gives, or the zone
+alone. The zone is the one the step names, else the last one an earlier
+step named, else where the entry starts. Of 6,514 steps, 2,682 lead to
+an NPC, 643 to a map square, 3,037 to a zone only and 152 to no place.
+A quest not begun yet shows the way to its first step.
+
+**The route.** The places are every zone line (from LandSandBoat's
+`zone.yaml`: where it is, the zone it leads to and where it puts us),
+every home point crystal and every survival guide, and us and the
+target. Within a zone we walk from any place to any other: a straight
+line made 1.4 times longer, at 5 units a second. A zone line adds 10 s,
+a warp 15 s. A crystal or guide is used only if we have been to it and
+can pay: the crystals' fees as `homepoint.c` reckons them, 1,000 gil a
+guide. Which we have been to is noted each time a crystal's or guide's
+menu opens, kept per character in `way_<character>.bin`. The cheapest
+mode counts each gil as 10 s, the fastest as a thousandth of one. The
+route is the cheapest by Dijkstra's algorithm. It is made again when the
+step, our zone or the mode changes, and every 2 s.
+
+**Airships and ferries.** Port Jeuno's airships to the three nations'
+ports need the airship pass, Kazham's the airship pass for Kazham;
+each ride is 200 gil. The Selbina–Mhaura ferry is 100 gil, a ticket
+bought at the dock. The tool's `TRANSPORTS` table holds them, from
+LandSandBoat's zone scripts: the docks are the departure doors' and
+ticket NPCs' places. A trip counts 4 minutes by airship and 10 by ferry
+with the wait. The pin's line says "airship to" or "ferry to". Mhaura's
+ferry to Aht Urhgan Whitegate also needs the boarding permit;
+Whitegate's to Nashmau is 100 gil. The Manaclipper stays within Bibiki
+Bay, so it links no zones and is left out.
+
+**Waypoints.** Adoulin's waypoints with a menu come from
+`scripts/globals/waypoint.lua`. Their event (5000 to 5008, from an NPC
+named Waypoint) says which are unlocked (numbers 1 and 3 to 6, a bit
+each by the waypoint's offset) and our kinetic units (number 0's high
+half). Both are kept with the crystals and guides in
+`way_<character>.bin`. A trip costs what the script charges: 1 or 15
+units between the cities' waypoints, 2 or 50 to a field's, the less
+within one zone. A field's waypoint is reached only from the two
+Adoulins'. Lower Jeuno's waypoint is always there and goes to the
+Adoulins only (15 units). The warp runes take us one way, for 100
+units, from any waypoint to their town (San d'Oria, Bastok, Windurst,
+Selbina, Mhaura, Kazham, Rabao, Norg, Tavnazia, Whitegate's Wajaom
+Woodlands, Nashmau's Caedarva Mire), each when we hold its rune key
+item. Each hop is checked against the units we have, not what is left
+after the hops before it.
+
+**Teleports.** The White Mage's six Teleport spells (Holla, Dem, Mea,
+Yhoat, Altep, Vahzl) go from wherever we stand to their crag, at the
+place LandSandBoat's `scripts/globals/teleports.lua` gives. The tool's
+`TELEPORTS` table names each spell, as `spells.bin` has it, and its gate
+crystal key item. One is used when we know the spell, our job or
+support job learns it at our level or below (`spellinfo.bin`), our
+most MP covers it, and we hold the gate crystal. A cast counts 30 s with
+the zoning. The pin's line says "Way: cast Teleport-Holla, to La
+Theine Plateau". A Teleport someone else casts on us is not counted.
+
+LandSandBoat has no airship to Adoulin: Lower Jeuno's waypoint is the
+way there.
+
+A way.bin of an older version (`XW3W0001` to `XW3W0003`) still reads,
+without what it lacks.
+
+**Along the ground.** The first leg, the one walked now, follows the
+ground. `tools/walkgrid3ds.py` reads LandSandBoat's navmeshes
+(xiNavmeshes, Detour's polygons of where a character can walk) and fills
+each zone's walkable polygons into a grid of 2-unit squares seen from
+above, `walk/<zone>.wg` (296 zones, 3.2 MB; levels over each other fall
+into one). `waygrid.c` reads the zone's grid at 4 units a square and
+finds the path by A* on a thread of its own, on the New 3DS's third
+core, so that no frame waits; the path is pulled straight between
+squares that see each other. The map draws it, and the pin's line gives
+its length and the way to its first turn ("875' NW" where the straight
+line was 795' W, in Buburimu toward Tahrongi Canyon). Until the path is
+found, and in a zone with no grid, the leg is straight. The legs after
+it stay straight until we are in their zone.
+
+Not yet: chocobos, Warp, and the Recall spells. On the PC
+the route from Port Jeuno to Monberaux in Upper Jeuno went through
+Lower Jeuno's zone lines; with every crystal known and 10,000 gil,
+Upper Jeuno to Southern San d'Oria warped for 500 gil, and in the
+cheapest mode it walked. Port Jeuno to Port Bastok took the airship
+with the pass and 200 gil, and walked without the pass or with 100 gil;
+Selbina to Mhaura took the ferry with 500 gil and walked with none.
+Bastok Mines to La Theine Plateau and to Xarcabard took one Teleport
+with the spell and the gate crystal; with neither, or without the
+crystal, it went by zone lines and the airship.

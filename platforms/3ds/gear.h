@@ -52,22 +52,23 @@ enum {
 
 /*
  * A player race's extra motions (tools/gear3ds.py's race/<race>.xe),
- * read the first time each plays: seated fishing (xe0 to xe6) and
- * synthesis's endings (ce2, ce4, ce5), and by their names the emotes
- * (gear_named). Which is which was judged from how the motions move,
- * not from the game's code.
+ * read the first time each plays: fishing's, which the client plays by
+ * the fishing status from the rod's file (fh*), synthesis's end (rx2),
+ * and by their names the emotes (gear_named).
  */
 enum {
-	GEAR_FISH_WAIT = GEAR_MOTIONS, /* seated, held while no fish bites */
-	GEAR_FISH_BITE,
+	GEAR_FISH_WAIT = GEAR_MOTIONS, /* held while no fish bites */
 	GEAR_FISH_FIGHT, /* held while the fish is fought */
+	GEAR_FISH_FIGHT2, /* the fight's other two holds */
+	GEAR_FISH_FIGHT3,
+	GEAR_FISH_CATCH,
 	GEAR_FISH_ROD_BREAK,
 	GEAR_FISH_LINE_BREAK,
-	GEAR_FISH_CATCH, /* the catch held up */
+	GEAR_FISH_MONSTER,
 	GEAR_FISH_STOP,
-	GEAR_SYNTH_MADE,
-	GEAR_SYNTH_BROKE, /* the crystal breaks */
-	GEAR_SYNTH_HIGH, /* high quality */
+	GEAR_FISH_DONE, /* held after the catch or giving up */
+	GEAR_FISH_BROKEN, /* held after the rod breaks */
+	GEAR_SYNTH_END, /* getting up, whatever the result */
 	GEAR_NAMED
 };
 
@@ -77,6 +78,13 @@ enum {
  * another name. Whether a race has it shows when it plays.
  */
 int gear_named(const char *name);
+
+/*
+ * make_room is called when there is too little linear memory for a new
+ * kind of character: it gives up what it keeps for itself and returns 1
+ * while that is on its way to being freed, 0 when it has nothing left
+ */
+void gear_room_hook(int (*make_room)(void));
 
 /*
  * Puts a character where it stands, playing a motion at rate times its

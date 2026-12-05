@@ -29,9 +29,10 @@ if not defined PY (
 
 rem A double-click opens the window through pythonw, so no console stays
 rem behind it. With options, or without tkinter, it runs in this console.
+rem "call" keeps for /f from stripping the quotes of a quoted PY.
 if "%~1"=="" (
     %PY% -c "import tkinter" >nul 2>&1 && (
-        for /f "delims=" %%w in ('%PY% -c "import sys, os; print(os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'))"') do (
+        for /f "delims=" %%w in ('call %PY% -c "import sys, os; print(os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'))"') do (
             if exist "%%w" (
                 start "" "%%w" tools\setup_3ds_gui.py
                 exit /b 0

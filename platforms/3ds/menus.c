@@ -526,7 +526,7 @@ static void answered(void)
 	case XI_AUC_SELL:
 		snprintf(g_note, sizeof(g_note), "%s",
 			 result == 1 ? "Put up for sale." :
-				       "It could not be put up.");
+				       "Not put up: fee, part stack or 7 up.");
 		if (result == 1)
 			sell_list();
 		return;
@@ -540,13 +540,16 @@ static void answered(void)
 			snprintf(g_note, sizeof(g_note), "Bought.");
 		} else {
 			snprintf(g_note, sizeof(g_note), "%s",
-				 result == 0xC5 ? "Your bid was not taken." :
-						  "You cannot bid now.");
+				 result == 0xC5 ?
+					 "None that cheap, or too little gil." :
+				 result == 0xE5 ?
+					 "Bags full, or a rare one held." :
+					 "You cannot bid now.");
 		}
 		return;
 	case 0x0C:
 		snprintf(g_note, sizeof(g_note), "%s",
-			 result ? "It could not be taken back." :
+			 result ? "Bags full: it stays on sale." :
 				  "Taken back.");
 		return;
 	case XI_AUC_SALES:
