@@ -99,6 +99,7 @@ MAGIC_PAGES = b'XC3P0001'
 MAGIC_STEPS = b'XC3T0001'
 MAGIC_ROE = b'XC3R0001'
 MAGIC_CRESTS = b'XC3K0001'
+MAGIC_SHORT = b'XC3S0001'
 ICON = re.compile('\x1bI[0-9a-f]{4}|\x1b.')
 # each page's top-level list items, by (tab, n): line, folded text, text
 BULLETS = {}
@@ -916,12 +917,196 @@ def build_crests(folder):
         bytes(7) + zone3ds.tile(rows, True)
 
 
+# ---------------------------------------------------------------- short
+# The top screen's pin shows "Next: " and a step in the small font, on
+# two lines PIN_W wide (a step's count, when it has one, goes after it on
+# the same lines). A step too long for that gets a
+# short form, made by SHORTER's rewrites in turn until it fits, then by
+# keeping its first sentence, and last by cutting it at a word with
+# "...". SHORT_FIXES holds the short forms written by hand, for those
+# the rules make wrong. The walkthrough page keeps the whole text.
+PIN_W = 236
+PIN_HEAD = 'Next: '
+FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..',
+                    'host', 'ui', 'datui.c')
+SHORTER = (
+    (r'^\(Optional\):? ', 'Opt: '),
+    (r'\b(?:Go back|Return|Head back) to (?:speak|talk) (?:to|with) ',
+     'Back to '),
+    (r'\b(?:Speak|Talk) (?:to|with) ', 'Talk to '),
+    (r'\bReturn to ', 'Back to '),
+    (r'\b(?:Travel|Head|Go|Make your way|Proceed) (?:over )?to ', 'To '),
+    (r'\bin order to\b', 'to'),
+    (r'\b(?:Then|Next|Finally|Afterwards|Now),? ', ''),
+    (r'\bExamine\b', 'Check'),
+    (r'\bthe (?:key[- ]item|KI) ', 'KI '),
+    (r'\b(?:a |an |the )?key[- ]items?\b', 'KI'),
+    (r'\bHome Point #', 'HP#'),
+    (r'\bSurvival Guide\b', 'SG'),
+    (r'\b(?:to view|to watch|for|to trigger|to see) (?:a |the )?'
+     r'(?:short |final |new |another )?cutscenes?\b', '(CS)'),
+    (r'\bcutscenes?\b', 'CS'),
+    (r',? (?:to receive|to obtain|and receive|and obtain|for) '
+     r'(?:your |a |the )?(?:final )?reward\b', ' for reward'),
+    (r'(?<!have) (?:to|and) (?:receive|obtain)\b', ' for'),
+    (r'\blocated (?:at|in|on)\b', 'at'),
+    (r'\bapproximately\b', '~'),
+    (r'\bAht Urhgan Whitegate\b', 'Whitegate'),
+    (r' and ', ' & '),
+    (r'\s*\((?![^()]*\b[A-Z](?:/[A-Z])?-?\d)[^()]*\)', ''),
+    (r'\b(North|South|East|West)ern (?=[A-Z])', lambda m:
+     m.group(1)[0] + '. '),
+    (r', (?:which|where|so that|because) [^,.]*', ''),
+    (r'\b(?:the|a|an) ', ''),
+)
+SHORT_FIXES = {}
+
+
+def font_widths():
+    """The small font's advance for each character, as the 3DS's
+    ui_small_width counts them (host/ui/datui.c's GLYPHS: w - 1)."""
+    text = open(FONT, encoding='utf-8').read()
+    out = {}
+    for m in re.finditer(r"\{ '(\\?.)', \d+, \d+, (\d+), \d+, \d+ \}",
+                         text):
+        c = m.group(1)[-1]
+        out[c] = int(m.group(2)) - 1
+    return out
+
+
+class Fit:
+    """Whether a step fits the pin, as platforms/3ds/zone_main.c lays it
+    out: its first line broken at a space, its second cut short."""
+
+    def __init__(self):
+        self.w = font_widths()
+
+    def width(self, s):
+        return sum(self.w.get(c, 4) for c in s)
+
+    def __call__(self, step):
+        s = PIN_HEAD + step
+        if self.width(s) <= PIN_W:
+            return True
+        fit = space = 0
+        for k in range(1, len(s) + 1):
+            if self.width(s[:k]) > PIN_W:
+                break
+            fit = k
+            if k < len(s) and s[k] == ' ':
+                space = k
+        rest = s[space or fit:].lstrip(' ')
+        return self.width(rest) <= PIN_W
+
+
+def shorten(text, fits):
+    """text's short form and how it was made: 'fits' (none needed),
+    'fixed', 'rules', 'sentence' or 'cut'."""
+    if fits(text):
+        return text, 'fits'
+    if text in SHORT_FIXES:
+        return SHORT_FIXES[text], 'fixed'
+    s = text
+    for pattern, by in SHORTER:
+        t = re.sub(r'\s+', ' ', re.sub(pattern, by, s)).strip()
+        # a step that was all a remark in brackets stays as it was
+        if len(t) < 12:
+            continue
+        s = t[:1].upper() + t[1:]
+        if fits(s):
+            return s, 'rules'
+    first = re.split(r'(?<=[a-z]{3}[.!]) ', s, maxsplit=1)[0]
+    if first != s and fits(first):
+        return first, 'sentence'
+    # its last clauses left out, if what stays says enough
+    parts = first.split(', ')
+    while len(parts) > 1:
+        parts.pop()
+        kept = ', '.join(parts)
+        if fits(kept) and good_end(kept) and len(kept.split()) >= 5 and \
+                kept.count('(') == kept.count(')'):
+            return kept, 'sentence'
+    words = first.split(' ')
+    while len(words) > 1 and (not fits(' '.join(words) + '...') or
+                              not good_end(' '.join(words))):
+        words.pop()
+    return ' '.join(words).rstrip(',;:') + '...', 'cut'
+
+
+def good_end(s):
+    """Whether s may end there: not on a word that leads to another."""
+    last = s.rstrip(',;:').rsplit(' ', 1)[-1].lower()
+    return last not in ('to', 'for', 'of', 'in', 'at', 'on', 'with', '&',
+                        'the', 'a', 'an', 'from', 'into', 'by', 'and',
+                        'or', 'near', 'then', 'is', 'are', 'you', 'your')
+
+
+def fnv1a(s):
+    """The hash the 3DS looks a step up by (platforms/3ds/chronicle.c)."""
+    h = 0x811C9DC5
+    for b in s.encode('latin-1'):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def step_texts(out):
+    """Every step's text in out's chronicle.bin and chronicle_steps.bin."""
+    found = []
+    with open(os.path.join(out, 'chronicle.bin'), 'rb') as f:
+        d = f.read()
+    at_steps, at_strings = struct.unpack_from('<2I', d, 8 + 4 + 4 + 12)
+    for k in range((at_strings - at_steps) // 4):
+        o = at_strings + struct.unpack_from('<I', d, at_steps + 4 * k)[0]
+        found.append(d[o:d.index(b'\0', o)].decode('latin-1'))
+    with open(os.path.join(out, 'chronicle_steps.bin'), 'rb') as f:
+        d = f.read()
+    # its watched key items, items, events and zone-ins, then the chat
+    # patterns, which are not steps
+    counts = struct.unpack_from('<5I', d, 12)
+    at = struct.unpack_from('<I', d, 32)[0]
+    first = 36 + 4 * sum(counts[:4])
+    patterns = set(struct.unpack_from(f'<{counts[4]}I', d, first))
+    o = at
+    for x in d[at:].split(b'\0'):
+        if x and o - at not in patterns:
+            found.append(x.decode('latin-1'))
+        o += len(x) + 1
+    return sorted(set(found))
+
+
+def build_short(out):
+    """chronicle_short.bin: MAGIC_SHORT, how many (32 bits), then each
+    step's FNV-1a hash and where its short form starts (32 bits each),
+    by hash, then the short forms, each ending in a zero. Also how many
+    steps each way of shortening took."""
+    fits = Fit()
+    made, how = {}, {}
+    for text in step_texts(out):
+        short, way = shorten(text, fits)
+        how[way] = how.get(way, 0) + 1
+        if way != 'fits':
+            made[fnv1a(text)] = short
+    table, blob = bytearray(), bytearray()
+    for h in sorted(made):
+        table += struct.pack('<2I', h, len(blob))
+        blob += made[h].encode('latin-1') + b'\0'
+    head = MAGIC_SHORT + struct.pack('<I', len(made))
+    return bytes(head + table + blob), how
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__.split('\n', maxsplit=1)[0])
-    ap.add_argument('chronicle')
+    ap.add_argument('chronicle', nargs='?')
     ap.add_argument('--out', required=True)
+    ap.add_argument('--short-only', action='store_true',
+                    help='only the short steps, from --out\'s built files')
     args = ap.parse_args()
+    if args.short_only:
+        write_short(args.out)
+        return
+    if not args.chronicle:
+        ap.error('the chronicle folder is needed')
     blob, n = build(args.chronicle)
     os.makedirs(args.out, exist_ok=True)
     path = os.path.join(args.out, 'chronicle.bin')
@@ -948,6 +1133,16 @@ def main():
     with open(path, 'wb') as f:
         f.write(blob)
     print(f'crests, {len(blob) // 1024} KB in {path}')
+    write_short(args.out)
+
+
+def write_short(out):
+    blob, how = build_short(out)
+    path = os.path.join(out, 'chronicle_short.bin')
+    with open(path, 'wb') as f:
+        f.write(blob)
+    print(f'short steps in {path}: ' +
+          ', '.join(f'{n} {way}' for way, n in sorted(how.items())))
 
 
 if __name__ == '__main__':

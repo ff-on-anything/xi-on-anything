@@ -54,6 +54,13 @@ const struct chr_entry *chr_entry(const struct chr_area *a, int i);
 const struct chr_req *chr_req(const struct chr_entry *e, int i);
 const char *chr_step(const struct chr_entry *e, int i);
 const char *chr_text(u32 at);
+/*
+ * tools/chronicle3ds.py's chronicle_short.bin: 1 when it reads. Then a
+ * step's short form, made to fit the top screen's pin, or the step
+ * itself when it has none (it fits as it is, or the file is missing).
+ */
+int chr_short_load(const char *path);
+const char *chr_short(const char *step);
 
 /*
  * e's walkthrough page (tools/chronicle3ds.py's chronicle_pages.bin at

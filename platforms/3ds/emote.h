@@ -1,6 +1,6 @@
 /*
  * The motions the server's messages ask for (emote.c): emotes, and the
- * stages of fishing and of synthesis.
+ * stages of fishing.
  */
 #pragma once
 
@@ -20,8 +20,11 @@ void emote_send(struct xi_zone *z, int k, uint32_t target, uint16_t index,
 		int job);
 /* an emote's command by its number, "?" when it is not known */
 const char *emote_name(int emote);
-/* the motion an emote plays (gear.h's), -1 for one with none */
-int emote_motion(const struct xi_emote *m);
+/*
+ * The motion an emote plays (gear.h's) on one whose status is status,
+ * -1 for one with none
+ */
+int emote_motion(const struct xi_emote *m, int status);
 /*
  * The line an emote shows in the log, empty for one without: actor and
  * target are their names, target NULL for no one
@@ -33,10 +36,3 @@ void emote_text(const struct xi_emote *m, const char *actor, const char *target,
 int fish_held(int status);
 /* the motion played once on coming to a fishing status, -1 for none */
 int fish_once(int status);
-/*
- * Notes who began a synthesis and how it will end (0x030), each time
- * one comes
- */
-void synth_began(uint32_t actor, int outcome);
-/* the motion that ends actor's synthesis, by how 0x030 said it ends */
-int synth_ending(uint32_t actor);

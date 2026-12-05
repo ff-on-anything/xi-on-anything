@@ -510,6 +510,22 @@ struct xi_zone {
 	} unhandled[XI_UNHANDLED];
 	uint32_t nunhandled;
 	/*
+	 * Things to tell the player that need no answer (notice.c says
+	 * them): the last XI_NOTICES of nnotices
+	 */
+#define XI_NOTICES 8
+	struct xi_notice {
+		uint16_t type; /* 0x070, 0x0D2 or 0x0CA */
+		/* 0x070: the result; 0x0D2: the pool's slot */
+		uint8_t result, count;
+		uint16_t item;
+		uint32_t who; /* 0x0D2: the one it was found on */
+		char name[16];
+		/* 0x0CA: the bazaar message; its flag in result */
+		char text[124];
+	} notices[XI_NOTICES];
+	uint32_t nnotices;
+	/*
 	 * A server script's own menu (LandSandBoat's customMenu): chat kind
 	 * 12 from "_CUSTOM_MENU" with the title and each option in quotes.
 	 * menus counts those that came. xi_zone_menu_answer() answers it.

@@ -661,7 +661,8 @@ static int parse_piece(struct piece *p, const u8 *blob)
  */
 #define EXTRA_NAMES 128
 static char g_extra_name[EXTRA_NAMES][4] = {
-	"xe1", "xe0", "xe2", "xe3", "xe4", "xe5", "xe6", "ce2", "ce4", "ce5",
+	"fh1", "fhb", "fhc", "fhd", "fh3", "fh5",
+	"fh6", "fh7", "fh9", "fh4", "fha", "rx2",
 };
 static int g_extra_names = GEAR_NAMED - GEAR_MOTIONS;
 /* the most bytes of extra motions kept: the one posed longest ago goes */
@@ -1169,7 +1170,16 @@ static int instead_of(int m)
 
 	if (m < GEAR_MOTIONS)
 		return instead[m];
-	return m == GEAR_FISH_WAIT || m == GEAR_FISH_FIGHT ? GEAR_IDLE : -1;
+	switch (m) {
+	case GEAR_FISH_WAIT:
+	case GEAR_FISH_FIGHT:
+	case GEAR_FISH_FIGHT2:
+	case GEAR_FISH_FIGHT3:
+	case GEAR_FISH_DONE:
+	case GEAR_FISH_BROKEN:
+		return GEAR_IDLE;
+	}
+	return -1;
 }
 
 /*

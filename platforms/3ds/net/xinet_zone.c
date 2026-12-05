@@ -994,6 +994,34 @@ static void read_trade(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 }
 
 /*
+ * A notice (LandSandBoat's s2c layouts): 0x070 another's synthesis, its
+ * result at +4, count +6, item +8 and name +0x1E; 0x0D2 an item found,
+ * on whom at +8, the item +0x10 and its pool slot +0x14; 0x0CA a check's
+ * bazaar message at +4, its flags +0x7F and the name +0x80
+ */
+static void read_notice(struct xi_zone *z, const uint8_t *m, int type)
+{
+	struct xi_notice *t = &z->notices[z->nnotices++ % XI_NOTICES];
+
+	memset(t, 0, sizeof(*t));
+	t->type = (uint16_t)type;
+	if (type == 0x070) {
+		t->result = m[4];
+		t->count = m[6];
+		t->item = rd16(m + 8);
+		memcpy(t->name, m + 0x1E, sizeof(t->name) - 1);
+	} else if (type == 0x0D2) {
+		t->who = rd32(m + 8);
+		t->item = rd16(m + 0x10);
+		t->result = m[0x14];
+	} else {
+		memcpy(t->text, m + 4, sizeof(t->text) - 1);
+		t->result = m[0x7F] & 1;
+		memcpy(t->name, m + 0x80, sizeof(t->name) - 1);
+	}
+}
+
+/*
  * A party invite (0x0DC, XiPackets world/server/0x00DC): who, their
  * index, two bytes, then their name (16)
  */
@@ -1152,6 +1180,24 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			b->number[1] = rd32(body + o + 0x10);
 			b->number[2] = 0;
 			b->message = rd16(body + o + 0x18) & 0x7FFF;
+		} else if (type == 0x02D && size >= 0x1A) {
+			/* 0x029's, its numbers after the indexes */
+			struct xi_basic *b =
+				&z->basics[z->nbasics++ % XI_BASICS];
+
+			b->actor = rd32(body + o + 4);
+			b->target = rd32(body + o + 8);
+			b->number[0] = rd32(body + o + 0x10);
+			b->number[1] = rd32(body + o + 0x14);
+			b->number[2] = 0;
+			b->message = rd16(body + o + 0x18) & 0x7FFF;
+		} else if (type == 0x04F) {
+			/* all taken off; what is worn comes again (0x050) */
+			memset(z->worn, 0, sizeof(z->worn));
+		} else if ((type == 0x070 && size >= 0x2E) ||
+			   (type == 0x0D2 && size >= 0x16) ||
+			   (type == 0x0CA && size >= 0x90)) {
+			read_notice(z, body + o, type);
 		} else if (type == 0x030 && size >= 0x0E) {
 			z->synth_actor = rd32(body + o + 4);
 			z->synth_effect = rd16(body + o + 0x0A);
