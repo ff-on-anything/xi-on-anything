@@ -7575,7 +7575,9 @@ static void run_event(void)
 		ev_answered();
 	}
 	ev_run();
-	if (ev_state() == EV_TEXT && strcmp(ev_text(), g_ev_logged)) {
+	/* a line the event ends on, without waiting, is said too */
+	if ((ev_state() == EV_TEXT || ev_state() == EV_OFF) && ev_text()[0] &&
+	    strcmp(ev_text(), g_ev_logged)) {
 		char line[600];
 
 		snprintf(g_ev_logged, sizeof(g_ev_logged), "%s", ev_text());
@@ -7641,6 +7643,7 @@ static int start_event(const struct xi_event *ev)
 	g_ev_nums = g_zone.event_nums;
 	g_ev_answers = g_zone.event_answers;
 	g_talk_page = 0;
+	g_ev_logged[0] = 0;
 	if (!ev_start(ev->npc, ev->index, ev->id, ev->num))
 		return 0;
 	run_event();

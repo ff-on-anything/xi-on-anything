@@ -1197,6 +1197,41 @@ static int find_event(uint32_t actor_id, uint16_t id)
 	return 0;
 }
 
+/* 1 when two names are the same, a space and an underscore alike */
+static int same_name(const char *a, const char *b)
+{
+	for (; *a && *b; ++a, ++b)
+		if (*a != *b && !(strchr(" _", *a) && strchr(" _", *b)))
+			return 0;
+	return !*a && !*b;
+}
+
+/*
+ * The event in the block of another NPC of the same name. The server
+ * moves gathering points round, and only one point of a kind has the
+ * script, so it plays for any of them.
+ */
+static int find_named(uint32_t npc, uint16_t id)
+{
+	char name[32];
+	uint8_t head[4];
+
+	snprintf(name, sizeof(name), "%s", ev_name_of(npc));
+	for (uint32_t i = 0; name[0] && i < g_blocks; ++i) {
+		uint32_t actor_id;
+
+		if (fseek(g_evt, g_block_at[i], SEEK_SET) ||
+		    fread(head, 4, 1, g_evt) != 1)
+			continue;
+		actor_id = rd32(head);
+		if (actor_id != npc && actor_id != ZONE_ACTOR &&
+		    same_name(ev_name_of(actor_id), name) &&
+		    find_event(actor_id, id))
+			return 1;
+	}
+	return 0;
+}
+
 int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8])
 {
 	free(g_ev.block);
@@ -1207,9 +1242,17 @@ int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8])
 	g_ev.actor = npc;
 	g_ev.index = index;
 	g_ev.id = id;
+	/*
+	 * Each entity in the event, the NPC and us, runs it from its own
+	 * block if that has it. The zone's own block is ours, so an event an
+	 * NPC's block lacks runs from it, on us.
+	 */
 	if (!find_event(npc == g_me.id ? ZONE_ACTOR : npc, id) &&
-	    !find_event(npc, id))
-		return 0;
+	    !find_event(npc, id) && !find_named(npc, id)) {
+		if (!find_event(ZONE_ACTOR, id))
+			return 0;
+		g_ev.actor = g_me.id;
+	}
 	g_zone_w[0] = g_zone_w[1] = 0;
 	for (int i = 0; i < 8; ++i)
 		g_zone_w[2 + i] = num[i];
