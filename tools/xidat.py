@@ -200,9 +200,11 @@ def read_os2(data, at):
     Rigid vertices (one bone) are a position and a normal, 24 bytes.
     Weighted ones (two bones) are 56 bytes: x, y, z, w, then the normal's
     x, y, z, each as the first bone's value then the second's; w is the
-    weight. A bone word holds the bone in bits 0-6, its mirror bone in
-    7-13 and the mirror's axis in 14-15. With the remap (flags bit 0x80),
-    each bone number is an index into it.
+    weight. With flags bit 0x01 the vertices have no normals: 12 bytes
+    and 32 bytes. Banners and other cloth are made so. Their normals are
+    read as zero. A bone word holds the bone in bits 0-6, its mirror bone
+    in 7-13 and the mirror's axis in 14-15. With the remap (flags bit
+    0x80), each bone number is an index into it.
     """
     base = at + 16
     flags = data[base + 2]
@@ -221,17 +223,23 @@ def read_os2(data, at):
             b, m = remap[b], remap[m]
         return b, m, word >> 14
 
+    plain = flags & 0x01
+    rigid, weighted = (12, 32) if plain else (24, 56)
     verts = []
     for i in range(nr):
-        x, y, z, nx, ny, nz = struct.unpack_from('<6f', data, src + 24 * i)
+        p = struct.unpack_from('<3f' if plain else '<6f', data,
+                               src + rigid * i)
         d = struct.unpack_from('<H', data, desc + 4 * i)[0]
-        verts.append(((x, y, z, 1.0), (0.0,) * 4, (nx, ny, nz),
-                      (0.0,) * 3, bone(d), bone(d)))
+        verts.append(((p[0], p[1], p[2], 1.0), (0.0,) * 4,
+                      (0.0,) * 3 if plain else p[3:6], (0.0,) * 3,
+                      bone(d), bone(d)))
     for i in range(nw):
-        v = struct.unpack_from('<14f', data, src + 24 * nr + 56 * i)
+        v = struct.unpack_from('<8f' if plain else '<14f', data,
+                               src + rigid * nr + weighted * i)
         da, db = struct.unpack_from('<HH', data, desc + 4 * (nr + i))
-        verts.append((v[0:8:2], v[1:8:2], v[8:14:2], v[9:14:2],
-                      bone(da), bone(db)))
+        normals = ((0.0,) * 3, (0.0,) * 3) if plain else (v[8:14:2],
+                                                          v[9:14:2])
+        verts.append((v[0:8:2], v[1:8:2]) + normals + (bone(da), bone(db)))
     return {'flags': flags, 'hide': data[base + 3],
             'mirror': data[base + 4] & 1, 'verts': verts,
             'nr': nr, 'nw': nw, 'cmd': data[cmd:cmd + cmd_len]}

@@ -19,6 +19,8 @@
 #define TALK_LOG_MS 5000
 #define AH_ITEMS 400
 #define AH_SOLD 10
+/* the search server's count of stacks for an item that does not stack */
+#define NO_STACKS 0xFFFFFFFFu
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
 enum { M_SHUT, M_CUSTOM, M_AUCTION };
@@ -173,6 +175,12 @@ static void sell_list(void)
 			g_sell_slot[g_nsell++] = (u8)i;
 }
 
+/* 1 when the item whose sales show is sold in stacks too */
+static int item_stacks(void)
+{
+	return g_nitems && g_items[g_at[AUC_ITEMS]].stacks != NO_STACKS;
+}
+
 static int rows(void)
 {
 	switch (g_page) {
@@ -219,10 +227,15 @@ static void auction_row(int k, struct row *r)
 		snprintf(r->left, sizeof(r->left), "%s",
 			 item_name(g_items[k].item));
 		r->icon = g_items[k].item;
-		snprintf(r->right, sizeof(r->right), "%lu / %lu",
-			 (unsigned long)g_items[k].singles,
-			 (unsigned long)g_items[k].stacks);
-		if (!g_items[k].singles && !g_items[k].stacks)
+		if (g_items[k].stacks == NO_STACKS)
+			snprintf(r->right, sizeof(r->right), "%lu",
+				 (unsigned long)g_items[k].singles);
+		else
+			snprintf(r->right, sizeof(r->right), "%lu / %lu",
+				 (unsigned long)g_items[k].singles,
+				 (unsigned long)g_items[k].stacks);
+		if (!g_items[k].singles &&
+		    (!g_items[k].stacks || g_items[k].stacks == NO_STACKS))
 			r->colour = 0x9090A0FFu;
 		return;
 	case AUC_ITEM:
@@ -290,6 +303,8 @@ static const char *keys(char *buf, size_t n)
 		snprintf(buf, n, "Waiting for the auction house...");
 	else if (g_note[0])
 		snprintf(buf, n, "%s", g_note);
+	else if (g_page == AUC_ITEM && !item_stacks())
+		snprintf(buf, n, "A: bid  B: back");
 	else if (g_page == AUC_ITEM)
 		snprintf(buf, n, "A: bid on %s  Y: %s  B: back",
 			 g_stack ? "a stack" : "one",
@@ -641,7 +656,8 @@ static int auction_pad(u32 down)
 	if (down & (KEY_DUP | KEY_DDOWN | KEY_L | KEY_R))
 		list_move(down, rows(), PAGE_ROWS, &g_at[g_page],
 			  &g_top[g_page]);
-	if (down & KEY_Y && (g_page == AUC_ITEM || g_page == AUC_SELL)) {
+	if (down & KEY_Y &&
+	    ((g_page == AUC_ITEM && item_stacks()) || g_page == AUC_SELL)) {
 		g_stack = !g_stack;
 		if (g_page == AUC_ITEM)
 			ask_sold();

@@ -28,8 +28,10 @@ MENU_OPTIONS = ('Option 1: Hearts', 'Option 2: Music Notes',
 
 # what the shop and guild sell: item, price
 SHOP = ((4509, 10), (4376, 100), (17318, 3), (12594, 1200), (13568, 95))
-# the auction house's items for any category: item, singles, stacks
-AH_ITEMS = ((4509, 3, 1), (4376, 0, 2), (17318, 5, 0), (640, 0, 0))
+# the auction house's items for any category: item, singles, stacks. An
+# item that does not stack has 0xFFFFFFFF stacks, as CatsEyeXI sends.
+AH_ITEMS = ((4509, 3, 1), (4376, 0, 2), (17318, 5, 0), (640, 0, 0),
+            (12594, 2, 0xFFFFFFFF))
 AH_SALE_SLOTS = 7
 
 SEARCH_KEY = bytes((0x30, 0x73, 0x3D, 0x6D, 0x3C, 0x31, 0x49, 0x5A,

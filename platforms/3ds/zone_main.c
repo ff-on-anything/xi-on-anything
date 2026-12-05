@@ -6787,6 +6787,8 @@ static int g_sg;
 /* its view, SELECT going on to the next: all, favourites, by region */
 enum { SG_ALL, SG_FAVORITES, SG_REGIONS, SG_VIEWS };
 static int g_sg_view;
+/* the list's row whose fare is being chosen, or -1; the fare lit */
+static int g_sg_pay = -1, g_sg_pay_at;
 
 static u32 sg_gil(void)
 {
@@ -6800,6 +6802,21 @@ static u32 sg_tabs(void)
 	u32 p = (u32)g_zone.event.num[1];
 
 	return p & 0x0400 ? 0 : p & 0x2000 ? 10 : 50;
+}
+
+/* the fares to choose between: in gil, or in tabs */
+static void sg_pay_row(int k, struct row *r)
+{
+	u32 tabs = (u32)g_zone.event.num[1] >> 16;
+	int short_of = k ? tabs < sg_tabs() :
+			   (u32)g_zone.event.num[2] < sg_gil();
+
+	snprintf(r->left, sizeof(r->left), "%s",
+		 k ? "Pay in tabs" : "Pay in gil");
+	snprintf(r->right, sizeof(r->right), "%lu %s",
+		 (unsigned long)(k ? sg_tabs() : sg_gil()), k ? "tabs" : "gil");
+	if (short_of)
+		r->colour = 0x9090A0FFu;
 }
 
 static void hp_row(int k, struct row *r)
@@ -6854,9 +6871,17 @@ static void show_hp(void)
 		snprintf(gil, sizeof(gil), "%ld gil, %lu tabs",
 			 (long)ev->num[2],
 			 (unsigned long)((u32)ev->num[1] >> 16));
+		if (g_sg_pay >= 0) {
+			const char *name = map_zone_name(
+				(u16)sg_zone(g_hp_list[g_sg_pay]));
+
+			page_list(name ? name : "?", gil, 2, g_sg_pay_at, 0,
+				  sg_pay_row, "", "A: go  B: back");
+			return;
+		}
 		snprintf(help, sizeof(help),
-			 "A: %lu gil  Y: %lu tabs  X: fav  SEL: view",
-			 (unsigned long)sg_gil(), (unsigned long)sg_tabs());
+			 "A: go  Y: %lu tabs  X: fav  SEL: view",
+			 (unsigned long)sg_tabs());
 		page_list(view[g_sg_view], gil, g_hp_n, g_hp_at, g_hp_top,
 			  hp_row,
 			  g_sg_view == SG_FAVORITES ? "X marks a favorite." :
@@ -6930,6 +6955,7 @@ static void sg_reply(u32 option)
 	xi_zone_event_reply(&g_zone, option, 0);
 	log_line("survival guide option %08lx\n", option);
 	g_hp_page = g_sg = 0;
+	g_sg_pay = -1;
 	show_hp();
 }
 
@@ -6969,19 +6995,57 @@ static void sg_open(void)
 	g_hp_at = g_hp_top = 0;
 	sg_list();
 	g_sg = 1;
+	g_sg_pay = -1;
 	g_hp_page = 2;
 	g_hp_at = g_hp_top = 0;
+	show_hp();
+}
+
+/*
+ * The fare page's buttons: A pays as lit, if there is enough, B goes back
+ * to the list
+ */
+static void sg_pay_pad(u32 down)
+{
+	u32 tabs = (u32)g_zone.event.num[1] >> 16, guide;
+	int top = 0;
+
+	guide = (u32)g_hp_list[g_sg_pay] << 16;
+	list_move(down, 2, PAGE_ROWS, &g_sg_pay_at, &top);
+	if (down & KEY_A && !g_sg_pay_at &&
+	    (u32)g_zone.event.num[2] >= sg_gil()) {
+		sg_reply(1u | guide);
+		return;
+	}
+	if (down & KEY_A && g_sg_pay_at && tabs >= sg_tabs()) {
+		sg_reply(1u | 0x100u | guide);
+		return;
+	}
+	if (down & KEY_B)
+		g_sg_pay = -1;
 	show_hp();
 }
 
 static void sg_pad(u32 down)
 {
 	u32 tabs = (u32)g_zone.event.num[1] >> 16;
+	int gil_ok = (u32)g_zone.event.num[2] >= sg_gil();
 
+	if (g_sg_pay >= 0) {
+		sg_pay_pad(down);
+		return;
+	}
 	list_move(down, g_hp_n, g_ui ? PAGE_ROWS : HP_ROWS, &g_hp_at,
 		  &g_hp_top);
-	if (down & KEY_A && g_hp_n && (u32)g_zone.event.num[2] >= sg_gil()) {
+	/* a free trip, or no page to ask on, goes at once */
+	if (down & KEY_A && g_hp_n && gil_ok && (!sg_gil() || !g_ui)) {
 		sg_reply(1u | (u32)g_hp_list[g_hp_at] << 16);
+		return;
+	}
+	if (down & KEY_A && g_hp_n && g_ui) {
+		g_sg_pay = g_hp_at;
+		g_sg_pay_at = !gil_ok && tabs >= sg_tabs();
+		show_hp();
 		return;
 	}
 	if (down & KEY_Y && g_hp_n && tabs >= sg_tabs()) {
@@ -7368,6 +7432,8 @@ void chat_line(u8 kind, const char *line)
 }
 
 /* the lines of chat come, with who said them and how */
+static void npc_chat(const struct xi_chat *c);
+
 static void chats(void)
 {
 	static u32 seen;
@@ -7387,6 +7453,7 @@ static void chats(void)
 
 		snprintf(line, sizeof(line), "%s%s: %s", how, c->name, c->text);
 		chat_line(c->kind, line);
+		npc_chat(c);
 	}
 }
 
@@ -7407,6 +7474,23 @@ static void forget_said(void)
 {
 	g_said_first = g_said_end;
 	g_said_page = 0;
+}
+
+/* the line just written at g_said_end shown, unless it repeats the last */
+static void said_keep(void)
+{
+	const struct said *s = &g_said[g_said_end % SAID_LINES];
+
+	if (g_said_end != g_said_first) {
+		const struct said *last =
+			&g_said[(g_said_end - 1) % SAID_LINES];
+
+		if (last != s && !strcmp(last->text, s->text) &&
+		    !strcmp(last->by, s->by))
+			return;
+	}
+	if (++g_said_end - g_said_first > SAID_LINES)
+		g_said_first = g_said_end - SAID_LINES;
 }
 static void shops(void);
 
@@ -7452,20 +7536,31 @@ static void talks(void)
 		chat_line(0, line);
 		log_line("talk %08lx %u: %s\n", t->npc, t->message, line);
 		/* the server's own notices come as from us: the log's alone */
-		if (t->npc < FIRST_NPC)
-			continue;
-		/* said again as it still shows: once */
-		if (g_said_end != g_said_first) {
-			const struct said *last =
-				&g_said[(g_said_end - 1) % SAID_LINES];
-
-			if (last != s && !strcmp(last->text, s->text) &&
-			    !strcmp(last->by, s->by))
-				continue;
-		}
-		if (++g_said_end - g_said_first > SAID_LINES)
-			g_said_first = g_said_end - SAID_LINES;
+		if (t->npc >= FIRST_NPC)
+			said_keep();
 	}
+}
+
+/*
+ * A chat line from an NPC near us shows over the world too. Server
+ * scripts send their own NPCs' words that way, the custom menus' among
+ * them.
+ */
+static void npc_chat(const struct xi_chat *c)
+{
+	struct said *s = &g_said[g_said_end % SAID_LINES];
+	int npc = 0;
+
+	for (int i = 0; i < XI_ENTITIES && !npc; ++i)
+		npc = g_zone.entity[i].seen &&
+		      g_zone.entity[i].id >= FIRST_NPC &&
+		      !strncmp(g_zone.entity[i].name, c->name, 15);
+	if (!npc)
+		return;
+	snprintf(s->text, sizeof(s->text), "%s", c->text);
+	snprintf(s->by, sizeof(s->by), "%s", c->name);
+	log_line("npc chat %s: %s\n", c->name, c->text);
+	said_keep();
 }
 
 /* A: the shown line's next page, or the next line; B: none */
