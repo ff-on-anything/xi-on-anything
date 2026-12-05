@@ -15,8 +15,14 @@
 #include "audio.h"
 #include "iolock.h"
 
-#define BUFFERS 4
+/*
+ * About a second of music queued on the DSP, and the file read 64 KB at
+ * a time: a card busy with a spell's effect or a battle motion (other
+ * threads) can keep a read waiting for most of a second.
+ */
+#define BUFFERS 12
 #define BUFFER_SAMPLES 4096 /* a channel's, a buffer */
+#define READ_AHEAD (64 * 1024)
 #define MAX_SAMPLES 64 /* a frame's */
 #define MAX_CHANNELS 2
 #define CHANNEL 0
@@ -39,6 +45,9 @@ static s16 *g_pcm;
 
 /* the file playing, and where it is */
 static FILE *g_file;
+static char g_read_ahead[READ_AHEAD];
+/* times the DSP ran out of music, and the longest refill (audio_gaps) */
+static u32 g_gaps, g_slowest, g_primed;
 static u32 g_length, g_loop, g_data, g_at;
 static int g_channels, g_samples, g_frame_bytes;
 static int g_h1[MAX_CHANNELS], g_h2[MAX_CHANNELS];
@@ -67,6 +76,8 @@ static int start_file(int number)
 		return 0;
 	snprintf(path, sizeof(path), "%s/music/%d.bgw", g_dir, number);
 	g_file = fopen(path, "rb");
+	if (g_file)
+		setvbuf(g_file, g_read_ahead, _IOFBF, READ_AHEAD);
 	if (!g_file || fread(head, sizeof(head), 1, g_file) != 1 ||
 	    memcmp(head, "BGMStream", 9)) {
 		stop_file();
@@ -101,6 +112,7 @@ static int start_file(int number)
 	}
 	for (int i = 0; i < BUFFERS; ++i)
 		g_wave[i].status = NDSP_WBUF_DONE;
+	g_primed = 0;
 	return 1;
 }
 
@@ -145,6 +157,45 @@ static u32 decode(s16 *out)
 	return n;
 }
 
+/* the buffers the DSP has played filled again, in the order they play */
+static void refill(void)
+{
+	u64 from = svcGetSystemTick();
+	int done = 0;
+	u32 ms;
+
+	for (int i = 0; i < BUFFERS; ++i)
+		done += g_wave[i].status == NDSP_WBUF_DONE ||
+			g_wave[i].status == NDSP_WBUF_FREE;
+	if (g_file && g_primed && done == BUFFERS)
+		__atomic_add_fetch(&g_gaps, 1, __ATOMIC_RELAXED);
+	for (int i = 0; g_file && i < BUFFERS; ++i) {
+		ndspWaveBuf *w = &g_wave[i];
+		s16 *pcm = g_pcm + i * BUFFER_SAMPLES * MAX_CHANNELS;
+
+		if (w->status != NDSP_WBUF_DONE && w->status != NDSP_WBUF_FREE)
+			continue;
+		w->nsamples = decode(pcm);
+		if (!w->nsamples) {
+			stop_file();
+			return;
+		}
+		w->data_vaddr = pcm;
+		DSP_FlushDataCache(pcm, w->nsamples * g_channels * 2);
+		ndspChnWaveBufAdd(CHANNEL, w);
+		g_primed = 1;
+	}
+	ms = (u32)((svcGetSystemTick() - from) / (SYSCLOCK_ARM11 / 1000));
+	if (ms > __atomic_load_n(&g_slowest, __ATOMIC_RELAXED))
+		__atomic_store_n(&g_slowest, ms, __ATOMIC_RELAXED);
+}
+
+void audio_gaps(u32 *gaps, u32 *slowest_ms)
+{
+	*gaps = __atomic_exchange_n(&g_gaps, 0, __ATOMIC_RELAXED);
+	*slowest_ms = __atomic_exchange_n(&g_slowest, 0, __ATOMIC_RELAXED);
+}
+
 static void run(void *arg)
 {
 	(void)arg;
@@ -158,22 +209,7 @@ static void run(void *arg)
 			g_playing = wanted;
 			start_file(wanted);
 		}
-		for (int i = 0; g_file && i < BUFFERS; ++i) {
-			ndspWaveBuf *w = &g_wave[i];
-			s16 *pcm = g_pcm + i * BUFFER_SAMPLES * MAX_CHANNELS;
-
-			if (w->status != NDSP_WBUF_DONE &&
-			    w->status != NDSP_WBUF_FREE)
-				continue;
-			w->nsamples = decode(pcm);
-			if (!w->nsamples) {
-				stop_file();
-				break;
-			}
-			w->data_vaddr = pcm;
-			DSP_FlushDataCache(pcm, w->nsamples * g_channels * 2);
-			ndspChnWaveBufAdd(CHANNEL, w);
-		}
+		refill();
 		svcSleepThread(10 * 1000 * 1000);
 	}
 }

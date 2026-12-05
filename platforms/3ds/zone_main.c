@@ -16739,6 +16739,17 @@ static int held_b(void)
 	return 1;
 }
 
+/* the music's gaps, when it ran out while the card was busy */
+static void log_music(void)
+{
+	u32 gaps, slowest;
+
+	audio_gaps(&gaps, &slowest);
+	if (gaps || slowest >= 100)
+		log_line("  music: %lu gaps, slowest refill %lu ms\n",
+			 (unsigned long)gaps, (unsigned long)slowest);
+}
+
 /* an effect played, the first few results logged */
 static void effect(int number)
 {
@@ -18760,6 +18771,7 @@ int main(void)
 					 (unsigned long)gear_posed(),
 					 (unsigned long)made);
 			}
+			log_music();
 			memset(dpart, 0, sizeof(dpart));
 			g_asked_bytes = 0;
 			if (g_net) {

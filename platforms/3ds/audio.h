@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <3ds.h>
+
 /* The DSP, and the music in dir/music; 0 without the DSP's firmware. */
 int audio_open(const char *dir);
 
@@ -40,5 +42,11 @@ enum {
 
 /* The music's and the effects' loudness, from 0 (silent) to 1 (as made) */
 void audio_volume(float music, float effects);
+
+/*
+ * Since the last call: how many times the music ran out before its
+ * thread could decode more, and the longest that decoding took (ms)
+ */
+void audio_gaps(u32 *gaps, u32 *slowest_ms);
 
 void audio_close(void);
