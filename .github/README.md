@@ -70,9 +70,12 @@ Not done yet: the Old 3DS (too slow) and sleep mode.
 - A New 3DS or New 2DS XL with custom firmware (Luma3DS), or the Azahar
   emulator.
 - A Windows PC with Python 3.12 and about 20 GB free.
-- Your own FINAL FANTASY XI install, of a
-  [supported version](../docs/new-client-version.md#supported-builds).
-- A LandSandBoat server to play on.
+- Your own FINAL FANTASY XI install from a private server's launcher,
+  of a [supported version](../docs/new-client-version.md#supported-builds).
+  It has been tested with CatsEyeXI's, whose game folder is
+  `catseyexi-launcher\catseyexi-client\Game\FINAL FANTASY XI`. A retail
+  PlayOnline install has not been tried.
+- A LandSandBoat server to play on, such as that private server.
 - About 5 GB free on the SD card.
 
 The setup installs the rest when it is missing: devkitPro's 3DS
@@ -86,8 +89,10 @@ Studio when you have it, else it downloads llvm-mingw).
    and unzip it somewhere with 20 GB free.
 2. Put the 3DS's SD card in the PC.
 3. Double-click `platforms\3ds\setup-3ds.bat`.
-4. In the window, pick the game folder and the SD card. The server is
-   filled in from your launcher when it can be found.
+4. In the window, pick the game folder (the `FINAL FANTASY XI` folder
+   inside your launcher's folder) and the SD card. The server is filled
+   in from your launcher's settings when it can be found, as with
+   CatsEyeXI's Ashita boot file.
 5. Click **Build and install**.
 
 <img src="../docs/images/3ds_setup.png" alt="The 3DS setup window" width="560">
