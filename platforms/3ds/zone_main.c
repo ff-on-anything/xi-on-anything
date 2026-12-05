@@ -1967,7 +1967,11 @@ static u32 g_fx_tick;
  * when no frame being drawn can use it
  */
 #define FX_GPU_FRAMES 3
-#define FX_GRAVES (FX_SPELLS * FX_SPRITES)
+/*
+ * room for all that every effect kept holds, let go at once (checked
+ * by RFX_GRAVES): one with no grave would never be freed
+ */
+#define FX_GRAVES 640
 static struct fx_grave {
 	C3D_Tex tex;
 	u8 *geo;
@@ -2367,14 +2371,18 @@ static void draw_effects(const C3D_Mtx *view, u32 *tris)
  */
 #define RFX_SPELLS 32
 /*
- * the bytes the effects kept may take: a melee hit's is a tenth of a
- * weapon skill's, so they are kept by size, the least used let go
+ * the linear memory the effects kept may take: a melee hit's is a tenth
+ * of a weapon skill's, so they are kept by size, the least used let go.
+ * Characters come first: gear.c asks for it back (rfx_make_room).
  */
-#define RFX_KEPT (8u << 20)
+#define RFX_KEPT (4u << 20)
 #define RFX_PLAYS 4
 /* a world recording's number: WORLD_RFX and its model's */
 #define WORLD_RFX 100000
 #define RFX_TEXTURES 16
+_Static_assert(FX_GRAVES >=
+		       RFX_SPELLS * (RFX_TEXTURES + 1) + FX_SPELLS * FX_SPRITES,
+	       "a grave for all the effects hold");
 #define RFX_ATEST 1
 #define RFX_ADDED 2
 #define RFX_BLENDED 4
@@ -2399,7 +2407,7 @@ static struct rfx_spell {
 	struct rfx_batch *batch; /* all frames' */
 	u32 *first; /* each frame's first batch; first[nframes] the end */
 	u32 lead_ms; /* from where it lands to its first drawing */
-	u32 bytes; /* its file's, as made: what keeping it takes */
+	u32 bytes; /* the linear memory its textures and vertices take */
 } g_rfx[RFX_SPELLS];
 /* a playing effect follows its caster and target, where last seen */
 static struct rfx_play {
@@ -2513,6 +2521,7 @@ static int rfx_load(struct rfx_spell *r, int number, const u8 *f, size_t size)
 				u32 room = C3D_TexCalcTotalSize(tx->size,
 								tx->maxLevel);
 
+				r->bytes += room;
 				memcpy(tx->data, f + at,
 				       t[4] < room ? t[4] : room);
 				C3D_TexFlush(tx);
@@ -2582,6 +2591,7 @@ static int rfx_load(struct rfx_spell *r, int number, const u8 *f, size_t size)
 			r->batch = calloc(k ? k : 1, sizeof(*r->batch));
 			r->first = calloc(r->nframes + 1, sizeof(*r->first));
 			r->geo = geo_bytes ? linearAlloc(geo_bytes) : NULL;
+			r->bytes += (u32)geo_bytes;
 			if (!r->batch || !r->first || (geo_bytes && !r->geo)) {
 				g_rfx_short = 1;
 				goto done;
@@ -2769,11 +2779,29 @@ static struct rfx_spell *rfx_make(int number, const u8 *f, size_t size)
 		}
 	}
 	old->used = ++g_rfx_tick;
-	old->bytes = (u32)size;
 	log_line("recorded effect %d made in %lu ms\n", number,
 		 (unsigned long)((svcGetSystemTick() - from) /
 				 (SYSCLOCK_ARM11 / 1000)));
 	return old;
+}
+
+/*
+ * gear.c's room for a character (gear_room_hook): the effects kept and
+ * not playing are let go, the least used first; 1 while any of theirs is
+ * still to be freed
+ */
+static int rfx_make_room(void)
+{
+	struct rfx_spell *idle = rfx_idle();
+
+	for (int i = 0; i < FX_GRAVES; ++i)
+		if (g_fx_grave[i].used)
+			return 1;
+	if (!idle)
+		return 0;
+	log_line("recorded effect %d let go for a character\n", idle->number);
+	rfx_forget(idle);
+	return 1;
 }
 
 /*
@@ -18972,6 +19000,7 @@ int main(void)
 	chars_load();
 	anim_load();
 	geared = gear_open("sdmc:/3ds/xinet");
+	gear_room_hook(rfx_make_room);
 	log_line("gear %s, %lu models, %lu KB linear free\n",
 		 geared ? "open" : "not open", gear_models(),
 		 (unsigned long)(linearSpaceFree() / 1024));

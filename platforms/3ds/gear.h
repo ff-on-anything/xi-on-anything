@@ -80,6 +80,13 @@ enum {
 int gear_named(const char *name);
 
 /*
+ * make_room is called when there is too little linear memory for a new
+ * kind of character: it gives up what it keeps for itself and returns 1
+ * while that is on its way to being freed, 0 when it has nothing left
+ */
+void gear_room_hook(int (*make_room)(void));
+
+/*
  * Puts a character where it stands, playing a motion at rate times its
  * own speed, made for its race and Look the first time and when its Look
  * changes: id keeps it apart from the others (the server's entity

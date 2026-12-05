@@ -1314,12 +1314,29 @@ static float far_from_focus(const float *at)
 	return dx * dx + dz * dz;
 }
 
-/* room for a new kind, for a character standing where at says, or 0 */
+/* set when make_kind or model_kind made none as the card is read yet */
+static int g_waiting;
+static int (*g_room_hook)(void);
+
+void gear_room_hook(int (*make_room)(void))
+{
+	g_room_hook = make_room;
+}
+
+/*
+ * Room for a new kind, for a character standing where at says, or 0.
+ * What gear_room_hook gives up goes first: while it frees some, the kind
+ * waits (g_waiting) rather than letting characters go.
+ */
 static int room_for_kind(const float *at)
 {
 	float d = far_from_focus(at);
 
 	sweep();
+	if (linearSpaceFree() < KIND_FLOOR && g_room_hook && g_room_hook()) {
+		g_waiting = 1;
+		return 0;
+	}
 	while (linearSpaceFree() < KIND_FLOOR) {
 		struct gchar *far = NULL;
 		float most = (sqrtf(d) + NEARER) * (sqrtf(d) + NEARER);
@@ -1348,9 +1365,6 @@ void gear_focus(const float at[3])
 {
 	memcpy(g_focus, at, sizeof(g_focus));
 }
-
-/* set when make_kind or model_kind made none as the card is read yet */
-static int g_waiting;
 
 /* 1 when every piece of a Look is read, else the reader asked for them */
 static int pieces_read(int race, const u16 look[SLOTS])
