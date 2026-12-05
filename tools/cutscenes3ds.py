@@ -13,16 +13,25 @@ and a length (in units): 0x01 starts it, 0x04 plays a chunk for the
 ticks in its +6 (16 bits), by the chunk's four letters at +8 (here,
 those of camera paths), 0x00 ends it. The paths play one after another.
 
+A command's +4 (16 bits) is how long after its start the next one
+starts. Kinds 0x0F, 0x51 and 0x72 fade the screen: over the ticks in
+their +6 it goes to the colour at +8 (red, green, blue, then 0x80),
+where 0x80 is the picture as it is, 0 black and 0xFF white. A fade
+holds until the next. File 200's schedules are the events' own fades:
+fai1 and fai2 fade in, fao1 and fao2 out to black, fdil to white.
+
 A camera path: how many keys at +0x10, then 0x30 bytes a key from +0x20:
 where the camera is (3 floats), a fourth not used here, where it looks
 (3 floats), one not used, and when the key is, from 0 at the path's
 start to 1 at its end.
 
-  <out>/zones/cut<n>.bin   "XC3T0001", the schedules (32 bits), then
-                           each: its four letters, its paths (32 bits),
-                           then each path: its ticks and keys (16 bits
-                           each), then each key: x, y, z, look x, y, z,
-                           when (floats)
+  <out>/zones/cut<n>.bin   "XC3T0002", the schedules (32 bits), then
+                           each: its four letters, its paths and its
+                           fades (32 bits each), then each path: its
+                           ticks and keys (16 bits each), then each
+                           key: x, y, z, look x, y, z, when (floats);
+                           then each fade: its start and ticks (16 bits
+                           each) and its colour (4 bytes)
 
 Made from your own game files. Keep them on your own console.
 """
@@ -38,6 +47,7 @@ import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 BASE = 30704
 SCHEDULE, CAMERA = 0x07, 0x06
 PLAY, END = 0x04, 0x00
+FADES = (0x0F, 0x51, 0x72)
 MOST = 1000
 
 
@@ -64,49 +74,62 @@ def camera_path(b):
 
 def schedule_paths(b):
     """A schedule's camera paths, in order: (four letters, ticks)."""
+    return schedule(b)[0]
+
+
+def schedule(b):
+    """A schedule's camera paths and its fades: (start, ticks, colour)."""
     if len(b) < 0x20:
-        return []
+        return [], []
     at = struct.unpack_from('<I', b, 0x10)[0]
-    out = []
+    paths, fades, now = [], [], 0
     while 0 <= at < len(b) - 4:
         kind, units = b[at], b[at + 1]
         if kind == END or units == 0:
             break
-        if kind == PLAY and at + 12 <= len(b):
-            ticks = struct.unpack_from('<H', b, at + 6)[0]
-            out.append((bytes(b[at + 8:at + 12]), ticks))
+        if at + 12 <= len(b):
+            after, ticks = struct.unpack_from('<2H', b, at + 4)
+            if kind == PLAY:
+                paths.append((bytes(b[at + 8:at + 12]), ticks))
+            elif kind in FADES:
+                fades.append((min(now, 0xFFFF), ticks,
+                              bytes(b[at + 8:at + 12])))
+            now += after
         at += 4 * units
-    return out
+    return paths, fades
 
 
 def cutscenes(data):
-    """Each schedule's paths, with the camera paths' keys."""
+    """Each schedule's paths, with the camera paths' keys, and fades."""
     schedules, paths = {}, {}
     for at, name, kind, size in xidat.chunks(data):
         body = data[at + 16:at + size]
         key = name.encode('latin-1')[:4]
         if kind == SCHEDULE:
-            schedules[key] = schedule_paths(body)
+            schedules[key] = schedule(body)
         elif kind == CAMERA:
             paths[key] = camera_path(body)
     out = {}
-    for name, plays in schedules.items():
+    for name, (plays, fades) in schedules.items():
         found = [(ticks, paths[p]) for p, ticks in plays
                  if p in paths and paths[p]]
-        if found:
-            out[name] = found
+        if found or fades:
+            out[name] = (found, fades)
     return out
 
 
 def write(path, found):
-    body = bytearray(b'XC3T0001' + struct.pack('<I', len(found)))
+    body = bytearray(b'XC3T0002' + struct.pack('<I', len(found)))
     for name in sorted(found):
+        plays, fades = found[name]
         body += name.ljust(4, b'\0')[:4]
-        body += struct.pack('<I', len(found[name]))
-        for ticks, keys in found[name]:
+        body += struct.pack('<2I', len(plays), len(fades))
+        for ticks, keys in plays:
             body += struct.pack('<2H', ticks, len(keys))
             for eye, look, when in keys:
                 body += struct.pack('<7f', *eye, *look, when)
+        for start, ticks, colour in fades:
+            body += struct.pack('<2H', start, ticks) + colour
     with open(path, 'wb') as f:
         f.write(body)
 

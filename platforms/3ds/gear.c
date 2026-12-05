@@ -5,9 +5,9 @@
  * file holds the skeleton and the idle, walk and run, each in layers.
  *
  * A kind (a race and a Look) is made once and shared by every character
- * that looks the same. Its pieces are read from gear.pak into linear
- * memory, where the GPU draws them in place, and their textures are
- * shared by their hash. The classes any of its pieces hides are left out
+ * that looks the same. Its pieces' geometry is kept in linear memory,
+ * where the GPU draws it in place, and their textures are shared by
+ * their hash. The classes any of its pieces hides are left out
  * of all of them, and each motion takes each bone from the last layer
  * that moves it: a layer that moves a bone with a scale counts only for
  * the bones a weapon hangs from and their parents (tools/char3ds.py).
@@ -443,7 +443,7 @@ static u16 texture(const struct gear_tex *t, const u8 *data)
 	return (u16)(at + 1);
 }
 
-/* a piece's parts, from its "XG3P0001" in linear memory */
+/* a piece's parts, from its "XG3P0001" */
 static int parse_piece(struct piece *p, const u8 *blob)
 {
 	const struct gear_tex *tt;
@@ -496,10 +496,53 @@ static u8 *read_at(FILE *f, u32 at, u32 n, int linear)
 	return blob;
 }
 
-/* an entry's bytes in linear memory, for the GPU, or NULL */
-static u8 *read_entry(FILE *f, const u32 *e)
+/*
+ * A piece's n bytes, read into the heap, parsed into p. Its texels are
+ * copied into textures of their own, so linear memory keeps only its
+ * head and its geometry, the geometry where the texels began. The blob
+ * kept, or NULL. The caller frees blob.
+ */
+static u8 *split_piece(const u8 *blob, u32 n, struct piece *p)
 {
-	return e ? read_at(f, e[1], e[2], 1) : NULL;
+	u32 tex_start, geo, geo_bytes;
+	u8 *keep;
+
+	if (n < 56)
+		return NULL;
+	memcpy(&tex_start, blob + 44, 4);
+	memcpy(&geo, blob + 48, 4);
+	memcpy(&geo_bytes, blob + 52, 4);
+	if (tex_start > geo || geo > n || geo_bytes > n - geo ||
+	    !parse_piece(p, blob))
+		return NULL;
+	keep = linearAlloc(tex_start + geo_bytes);
+	if (!keep)
+		return NULL;
+	memcpy(keep, blob, tex_start);
+	memcpy(keep + tex_start, blob + geo, geo_bytes);
+	p->geo = keep + tex_start;
+	p->batch = (const struct gear_batch *)(keep +
+					       ((const u8 *)p->batch - blob));
+	return keep;
+}
+
+/* the n bytes of a piece at offset at, as split_piece() keeps them */
+static u8 *read_piece(FILE *f, u32 at, u32 n, struct piece *p)
+{
+	u8 *heap = n >= 56 ? read_at(f, at, n, 0) : NULL, *keep;
+
+	if (!heap) {
+		/* no room in the heap: the whole piece in linear memory */
+		keep = n >= 56 ? read_at(f, at, n, 1) : NULL;
+		if (keep && !parse_piece(p, keep)) {
+			linearFree(keep);
+			keep = NULL;
+		}
+		return keep;
+	}
+	keep = split_piece(heap, n, p);
+	free(heap);
+	return keep;
 }
 
 /* the frames' lists a race file's layers were given (parse_race) */
@@ -520,11 +563,11 @@ static struct piece *load_piece(u32 number)
 	for (p = g_pieces; p; p = p->next)
 		if (p->number == number)
 			return p;
+	const u32 *e = find(g_index, g_npieces, number);
+
 	p = calloc(1, sizeof(*p));
-	p->blob = read_entry(g_pak, find(g_index, g_npieces, number));
-	if (!p->blob || !parse_piece(p, p->blob)) {
-		if (p->blob)
-			linearFree(p->blob);
+	p->blob = e ? read_piece(g_pak, e[1], e[2], p) : NULL;
+	if (!p->blob) {
 		free(p);
 		return NULL;
 	}
@@ -536,8 +579,8 @@ static struct piece *load_piece(u32 number)
 
 /*
  * A model's entry in model.pak: its head ("XM3M0001", where its piece and
- * race file are), its piece into linear memory and its race file into
- * the heap. 1, or 0 with what was read left in m to free.
+ * race file are), its piece parsed into linear memory and its race file
+ * into the heap. 1, or 0 with what was read left in m to free.
  */
 static int read_model(struct model *m, const u32 *e)
 {
@@ -553,7 +596,7 @@ static int read_model(struct model *m, const u32 *e)
 	if (!ok || head[0] + head[1] > e[2] || head[2] + head[3] > e[2] ||
 	    head[3] < 20)
 		return 0;
-	m->blob = read_at(g_mpak, e[1] + head[0], head[1], 1);
+	m->blob = read_piece(g_mpak, e[1] + head[0], head[1], &m->piece);
 	m->race_blob = read_at(g_mpak, e[1] + head[2], head[3], 0);
 	return m->blob && m->race_blob;
 }
@@ -574,7 +617,6 @@ static struct model *load_model(u32 number)
 	m = calloc(1, sizeof(*m));
 	if (!read_model(m, find(g_mindex, g_nmodels, number)) ||
 	    memcmp(m->race_blob, RACE_MAGIC, 8) ||
-	    !parse_piece(&m->piece, m->blob) ||
 	    !parse_race(&m->race, m->race_blob + 8)) {
 		if (m->blob)
 			linearFree(m->blob);

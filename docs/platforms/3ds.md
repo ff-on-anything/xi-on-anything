@@ -1172,3 +1172,143 @@ player's own card, as the game's data is: never committed or shared.
 Without them the Library shows only Basics.
 
 Not yet checked on the console.
+
+## Names in the world
+
+The console log of a CatsEyeXI session (Port Bastok, then Bastok Mines)
+showed the names over heads as the frame's largest cost: 24.1 ms on
+average over 687 samples, up to 175 ms, against 8.9 ms for the whole
+world. In Bastok Mines they took 42 of the 53 ms of CPU draw time.
+
+The letters themselves were cheap. The time went to hiding names behind
+things. Every frame a sixth of the names cast a ray from the camera to
+the head through the collision mesh, and tested the line against every
+other character's body. The ray walked every cell in its bounding box,
+not only those on the line, and Bastok Mines has cells of up to 3,500
+triangles. The cache held 24 cells, so rays in many directions read
+the card again each frame.
+
+Names are now drawn in the world, after the zone and the characters,
+with the depth buffer on and depth writes off (`tags.c`). Walls and
+bodies hide them with no rays at all. Each name's letters are copied
+once, on the CPU, from `ui.pak`'s font into a 512 by 512 LA4 texture
+(256 KB), in slots of 128 by 16 texels (two for a long name). A name
+not drawn for a while gives up its slots. The font is a black outline
+round a grey to white middle, so its red and alpha nibbles go into the
+texture's luminance and alpha as they are, and the vertex colour tints
+them. Each frame is one quad a name, sized in view space from the
+pixels the HUD gave it, so names keep their old size on screen. Names
+fade out over the last quarter of the draw distance. The target's
+cursor stays in the HUD and shows through walls.
+
+In Azahar, on the static server's name scene in zone 118, the names'
+time is 0.5 ms. It has not been measured on the console yet.
+
+## Memory: pieces without their texels
+
+Each character cost about 500 to 1,300 KB of linear memory, and the log
+showed 69 characters not made for lack of it. A gear piece or model was
+read whole into linear memory, and its textures were then copied into
+textures of their own, so the texels (52% of a piece, over 400 sampled
+pieces of `gear.pak`) were held twice. `gear.c`'s `split_piece()` now
+reads a piece into the heap, makes its textures, and keeps only its head
+and geometry in linear memory.
+
+In Azahar, on the same scene, each new character took about 390 KB of
+linear memory instead of about 600 KB, and the scene settled at 21,326
+KB free instead of 19,875 KB.
+
+## Stereoscopic 3D
+
+The 3D slider turns on a second picture for the right eye. Each eye has
+its own projection (`Mtx_PerspStereoTilt`), and the eyes meet at our
+character, so it sits at the screen and the world goes in behind. The
+whole of `render()` runs twice, and so do the names and the HUD. The
+second eye moves nothing on (its effects step by 0 seconds). Both eyes'
+triangles count against the frame's budget, so the draw distance
+shrinks to pay for the second eye. With the slider at 0 nothing changes
+but the second target's 750 KB of VRAM.
+
+**The cost.** The GPU work and the CPU's draw calls double. Posing, the
+network and the HUD's layout do not.
+
+| | One eye | Two eyes |
+|---|---|---|
+| Azahar, zone 118: triangles | 18,961 | 37,367 |
+| Azahar, zone 118: world CPU | 14.1 ms | 28.4 ms |
+| Console, Bastok Mines (estimate) | CPU 19 ms, GPU 14 ms | CPU 28 ms, GPU 27 ms |
+| Console, Bastok Markets at 60 fps | CPU 2.5 ms, GPU 5 ms | CPU 5 ms, GPU 10 ms |
+
+The Bastok Mines row takes the logged pose (8.5 ms), world (8.7 ms) and
+top (1.7 ms) without the names' cost, and doubles the world and the
+GPU. Open zones and quiet towns fit at 60 fps. Busy towns fit only at
+about 30 fps, and then with a shorter draw distance. So the prototype
+stays behind the slider.
+
+In Azahar's side-by-side mode with the slider full, our character is
+about 1 pixel apart between the eyes, someone 5 units further 6 pixels,
+and the far mountains 10 pixels. It has not been seen on the console's
+screen yet.
+
+## Cutscene fades and marks
+
+A schedule's command has, at +4, how long after its start the next one
+starts, and at +6 its own length. Kinds 0x0F, 0x51 and 0x72 fade the
+picture over their length to the colour at +8, where 0x80 is the picture
+as it is, 0 black and 0xFF white. File 200 holds the events' common
+fades: `fai1` and `fai2` fade in, `fao1` and `fao2` fade out to black,
+`fdil` fades to white. Others end a cutscene, such as `s2a9`, whose
+camera runs 420 ticks with a fade to black over its last 60.
+
+`tools/cutscenes3ds.py` writes them in `cut<n>.bin` from `XC3T0002`,
+schedules of fades alone too. The viewer reads both versions. A schedule
+of fades alone leaves the camera's path playing. A fade is drawn over
+the world, under the HUD's windows, as a black or white veil by the
+channels' mean. When an event ends with the picture faded, it comes back
+over half a second.
+
+Actors are put on their marks by the opcodes atom0s's XiEvents notes
+describe: 0x36 and 0x37 place the script's actor (with a heading for
+0x37), 0xBA places a given actor, and 0x1F, 0x31 and 0x5A walk the
+script's actor to a place. 0x7A mode 2 makes another actor the script's,
+and mode 3 gives it back. A place's numbers are thousandths of a unit,
+x, z, then height, and a heading is 4096 a turn. The viewer keeps each
+actor there while the event runs, since the server's updates would move
+it back, and puts it back where it was when the event ends. Our own
+character is not moved, since its place goes to the server every frame.
+Each mark is logged (`mark <id> at x y z`).
+
+Neither has been seen in a cutscene yet. The viewer runs only the
+event's own script, not those it starts on other actors, so marks given
+there are missed.
+
+## The Palborough Mines lift
+
+The pack's lifts rest at their node's height in the zone file, and go as
+far as LandSandBoat's doors are apart. That holds in Port Bastok and
+Pso'Xja, where the node is 2 units under its door. In Palborough Mines
+(zone 143) the node is at 0.85, and the collision mesh has a floor there
+in the shaft, so the lift rests at the right height. But its doors
+(-14.194 and -36.407) are 22.2 apart, and the landing at the top is the
+collision mesh's large floor at -32.0 beside the shaft, 32.85 up. The
+doors' trip would stop it 10.6 units short. `tools/zone3ds.py` now takes
+a lift's trip from `LIFTS` where it is given, -32.85 for this one.
+
+Zone 143's pack is not on the card yet. Fort Ghelsba (141) and Davoi
+(149) are also off by about 1.2 units from the 2-unit rule and want the
+same check when their missions come.
+
+## Old 3DS
+
+Not feasible as the viewer stands. An Old 3DS runs its ARM11 at 268 MHz
+instead of 804, without the New 3DS's L2 cache, so the CPU work is about
+three to four times slower. Bastok Mines' CPU frame of about 19 ms would
+be 60 to 75 ms, under 15 fps, before the network and posing stalls. The
+viewer also asks for a 20 MB heap and 40 MB of linear memory, which with
+its 12 MB of code is more than the 64 MB an Old 3DS normally gives an
+application.
+
+A version for it would need its own limits: a much shorter draw
+distance, far characters as markers rather than models, fewer motions,
+and smaller zone packs. That is a separate project, after the New 3DS
+runs well in towns.
