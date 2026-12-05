@@ -567,6 +567,10 @@ CRITICALS = (67, 353)
 # Lafihna's, as CatsEyeXI sends her)
 TRUST_SPELLS = (896, 1023)
 TRUST_MODEL = 3044
+# the test player !motions plays its motions on, beside the character
+ACTOR_ID, ACTOR_INDEX = 0x00100100, TARGID + 0x40
+# the emotes !motions plays (LandSandBoat's xi.emote)
+EMOTES = list(range(0, 39)) + [43, 44, 65, 66, 67, 68]
 
 
 def action_packet(actor, category, arg, target, anim, message, value,
@@ -845,6 +849,11 @@ class ZoneSession:
                 self.start_logout()
         elif t == 0x0E8 and self.status == RESTING:  # standing up
             self.stop_logout()
+        elif t == 0x05D:  # an emote: back to the client, as from us
+            target, index = struct.unpack_from('<IH', p, 4)
+            self.queue.append(self.emote_packet(
+                self.srv.char['char_id'], TARGID, target, index, p[10],
+                struct.unpack_from('<H', p, 12)[0], p[11]))
         elif not handled:  # the rest needs no answer here; each is logged once
             log('zone', f'0x{t:03X} ({len(p)} bytes) ignored')
 
@@ -886,6 +895,14 @@ class ZoneSession:
                 anim = int(words[2], 0) if len(words) > 2 else \
                     self.srv.zones.animations.get(spell, spell)
                 self.cast(spell, anim)
+            elif words and words[0] == 'motions':
+                self.motions(words[1:])
+            elif words and words[0] == 'emote' and len(words) >= 2:
+                actor = (self.srv.char['char_id'], TARGID) \
+                    if 'me' in words else (ACTOR_ID, ACTOR_INDEX)
+                self.queue.append(self.emote_packet(
+                    *actor, self.srv.char['char_id'], TARGID,
+                    int(words[1], 0), 0, 0))
             elif words and words[0] == 'time' and len(words) >= 2:
                 self.srv.clock = vana_offset(float(words[1]))  # the client reads the clock at a zone-in
                 self.change_zone(self.zone, list(self.pos))
@@ -893,7 +910,9 @@ class ZoneSession:
                 self.say('commands: !zone <id> [x y z [rot]], '
                          '!pos <x> <y> <z> [rot], !where, !time <hour>, '
                          '!buffs [id ...], !cast <spell> [animation], '
-                         '!roe <record> <count>')
+                         '!roe <record> <count>, '
+                         '!motions [me] [from <step>] [race <n>], '
+                         '!emote <n> [me]')
         except ValueError:
             self.say('numbers, please')
 
@@ -1209,6 +1228,148 @@ class ZoneSession:
         timer = threading.Timer(brawl.get('every', 0.4), loop)
         timer.daemon = True
         timer.start()
+
+    def emote_packet(self, actor, actor_index, target, target_index, emote,
+                     param, mode):
+        """0x05A: an emote, as the server sends it to those near."""
+        return sub(0x05A, struct.pack(
+            '<IIHHHHHBx', actor, target, actor_index, target_index, emote,
+            param, 0, mode) + bytes(32))
+
+    def actor_packet(self, pos, status, speed=40, rot=0):
+        """0x00D: the test player (ACTOR_ID) where pos is."""
+        looks = self.looks()
+        looks[0] = self.actor_race << 8
+        b = bytearray(0x68)
+        struct.pack_into('<IHBBfff', b, 0, ACTOR_ID, ACTOR_INDEX, 0x1F,
+                         rot & 255, *pos)
+        struct.pack_into('<BBBB', b, 0x18, speed, 40, 100, status)
+        b[0x3F] = 10
+        struct.pack_into('<9H', b, 0x44, *looks)
+        b[0x56:0x66] = cstr('Actor', 16)
+        return sub(0x00D, b)
+
+    def motion_steps(self, me):
+        """!motions' steps: each a line said and what it sends, as
+        (label, status, packets) or (label, 'walk', speed) for a walk.
+        A status of None leaves the status as it is."""
+        c = self.srv.char['char_id']
+        actor, index = (c, TARGID) if me else (ACTOR_ID, ACTOR_INDEX)
+        other = (ACTOR_ID, ACTOR_INDEX) if me else (c, TARGID)
+
+        def synth(outcome):
+            return sub(0x030, struct.pack('<IHHBB2x', actor, index, 0x12,
+                                          outcome, 44))
+
+        steps = [
+            ('idle', 0, []),
+            ('fight: the weapon drawn', ENGAGED, []),
+            ('an attack', None,
+             [action_packet(actor, 1, 0, other[0], 0, 1, 20)]),
+            ('a critical hit', None,
+             [action_packet(actor, 1, 0, other[0], 0, 67, 90)]),
+            ('hit by the other', None,
+             [action_packet(other[0], 1, 0, actor, 0, 1, 20)]),
+            ('a weapon skill', None,
+             [action_packet(actor, 3, 32, other[0], 18, 185, 300)]),
+            ('casting starts', None,
+             [action_packet(actor, 8, CAST_START, other[0], 0, 327, 144)]),
+            ('casting ends', None,
+             [action_packet(actor, 4, 144, other[0], 144, 2, 50)]),
+            ('an ability', None,
+             [action_packet(actor, 6, 16, actor, 0, 100, 0)]),
+            ('the weapon sheathed', 0, []),
+            ('resting', RESTING, []), ('standing', 0, []),
+            ('sitting', 47, []), ('standing', 0, []),
+        ]
+        for outcome, name in ((0, 'made'), (1, 'the crystal breaks'),
+                              (2, 'high quality')):
+            steps += [(f'synthesis, {name}', 44, [synth(outcome)]),
+                      ('synthesis ends', 0, [])]
+        for ending in ((57, 'a bite'), (51, 'the fight'),
+                       (58, 'the catch')), \
+                ((57, 'a bite'), (59, 'the rod breaks')), \
+                ((60, 'the line breaks'),), ((62, 'giving up'),):
+            steps.append(('fishing: the cast', 56, []))
+            steps += [(f'fishing: {name}', status, [])
+                      for status, name in ending]
+            steps.append(('fishing ends', 0, []))
+        steps += [(f'emote {e}', None,
+                   [self.emote_packet(actor, index, other[0], other[1], e,
+                                      1 if e == 2 else 0, 0)])
+                  for e in EMOTES]
+        steps += [('a dance, cut short by walking off', None,
+                   [self.emote_packet(actor, index, 0, 0, 31, 0, 0)])]
+        if not me:
+            steps += [('walking off', 'walk', 40),
+                      ('walking slowly', 'walk', 20)]
+        steps += [('dying', 3, []), ('raised', 0, [])]
+        return steps
+
+    def motions(self, words):
+        """!motions: each motion in turn, on the test player beside the
+        character or with "me" on the character, MOTION_SECONDS apart,
+        each said in the chat. Again stops it."""
+        if getattr(self, 'motion_loop', None):
+            self.motion_loop = None
+            self.say('motions stopped')
+            return
+        me = 'me' in words
+        first = int(words[words.index('from') + 1]) \
+            if 'from' in words else 0
+        self.actor_race = int(words[words.index('race') + 1]) \
+            if 'race' in words else 1
+        steps = self.motion_steps(me)
+        token = self.motion_loop = object()
+        home = list(self.pos[:3])
+        home[0] += 2.0
+
+        def walk(speed, seconds):
+            """The test player round a circle, its updates sent
+            unevenly, as a busy server sends them."""
+            rng = random.Random(speed)
+            angle, end = 0.0, time.time() + seconds
+            last = time.time()
+            while time.time() < end and self.motion_loop is token:
+                time.sleep(rng.uniform(0.15, 0.7))
+                now = time.time()
+                angle += speed * 0.1 * (now - last) / 4.0
+                last = now
+                pos = (home[0] + 4.0 * math.cos(angle) - 4.0, home[1],
+                       home[2] + 4.0 * math.sin(angle))
+                facing = math.atan2(math.cos(angle), -math.sin(angle))
+                self.queue.append(self.actor_packet(
+                    pos, 0, speed, int(facing / (2 * math.pi) * 256)))
+            self.queue.append(self.actor_packet(home, 0))
+
+        def loop():
+            if not me:
+                self.queue.append(self.actor_packet(home, 0))
+            for k in range(first, len(steps)):
+                if self.motion_loop is not token:
+                    return
+                label, status, what = steps[k]
+                self.say(f'motion {k}: {label}')
+                log('zone', f'motion {k}: {label}')
+                if status == 'walk':
+                    walk(what, 8.0)
+                    continue
+                self.queue += what
+                if status is not None:
+                    if me:
+                        self.set_status(status)
+                    else:
+                        self.queue.append(self.actor_packet(home, status))
+                if label.endswith('walking off'):
+                    time.sleep(0.6)
+                    walk(40, 2.0)
+                time.sleep(self.MOTION_SECONDS)
+            self.motion_loop = None
+            self.say('motions done')
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    MOTION_SECONDS = 4.0
 
     def set_status(self, status):
         self.status = status

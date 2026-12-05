@@ -11,7 +11,16 @@
  * of all of them, and each motion takes each bone from the last layer
  * that moves it: a layer that moves a bone with a scale counts only for
  * the bones a weapon hangs from and their parents (tools/char3ds.py).
- * A character plays one motion at a time, from its start when it changes.
+ * A character plays one motion at a time, from its start when it changes,
+ * and eases out of the one before over BLEND seconds.
+ *
+ * The card is read on a thread of its own (battle_reader), as the
+ * sound's and the effects' readers keep it busy for a second or more:
+ * the main thread asks for a piece or a model and goes on, and a
+ * character is made once all it needs is read. Emotes, fishing and
+ * synthesis's endings are in each race's extra file (race/<r>.xe), read
+ * a motion at a time when one first plays and posed from its tracks, as
+ * they play seldom and expanded they would take a lot of memory.
  *
  * Posing and drawing are anim.c's: a far version past 10 units and a
  * farther one past 20, the nearest MAX_DRAWN, posing before the frame.
@@ -124,6 +133,15 @@ struct gchar {
 	u32 id;
 	int used, motion;
 	int once; /* a motion played once over motion, plus 1; 0 for none */
+	/*
+	 * an extra motion asked for and not read yet, plus 1, which plays
+	 * once if it is read by the frame wait_until
+	 */
+	int wanted;
+	u32 wait_until;
+	/* the motion eased out of and its frame then; fade 1 to 0 */
+	int from;
+	float from_time, fade, fade_for;
 	float rate; /* times the motion's own speed */
 	struct kind *kind;
 	float root[16];
@@ -235,6 +253,28 @@ static void track_frame(const u8 *t, u32 f, u32 frames, float *out)
 }
 
 /* a race file's skeleton and motions, from just past its RACE_MAGIC */
+/* a motion of a race file at p, as tools/gear3ds.py lays it; past its end */
+static const u8 *parse_motion(struct motion *mo, u32 nbones, const u8 *p)
+{
+	memcpy(&mo->frames, p, 4);
+	memcpy(&mo->speed, p + 4, 4);
+	p += 8;
+	for (int l = 0; l < LAYERS; ++l) {
+		struct layer *y = &mo->layer[l];
+
+		memcpy(&y->frames, p, 4);
+		y->kinds = p + 4;
+		p += 4 + ((nbones + 3) & ~3u);
+		y->bone = calloc(nbones, sizeof(*y->bone));
+		for (u32 b = 0; b < nbones; ++b)
+			if (y->kinds[b]) {
+				y->bone[b] = p;
+				p += track_bytes(p, y->frames);
+			}
+	}
+	return p;
+}
+
 static int parse_race(struct race *r, const u8 *p)
 {
 	memcpy(&r->nbones, p, 4);
@@ -246,26 +286,8 @@ static int parse_race(struct race *r, const u8 *p)
 	if (r->nmotions > GEAR_MOTIONS)
 		r->nmotions = GEAR_MOTIONS;
 	p += 12 + 4 * r->nbones + 40 * r->nbones;
-	for (u32 m = 0; m < r->nmotions; ++m) {
-		struct motion *mo = &r->motion[m];
-
-		memcpy(&mo->frames, p, 4);
-		memcpy(&mo->speed, p + 4, 4);
-		p += 8;
-		for (int l = 0; l < LAYERS; ++l) {
-			struct layer *y = &mo->layer[l];
-
-			memcpy(&y->frames, p, 4);
-			y->kinds = p + 4;
-			p += 4 + ((r->nbones + 3) & ~3u);
-			y->bone = calloc(r->nbones, sizeof(*y->bone));
-			for (u32 b = 0; b < r->nbones; ++b)
-				if (y->kinds[b]) {
-					y->bone[b] = p;
-					p += track_bytes(p, y->frames);
-				}
-		}
-	}
+	for (u32 m = 0; m < r->nmotions; ++m)
+		p = parse_motion(&r->motion[m], r->nbones, p);
 	return 1;
 }
 
@@ -284,11 +306,177 @@ static LightEvent g_battle_event;
 static Thread g_battle_reader;
 static int g_battle_quit; /* __atomic */
 
+/*
+ * What the main thread asks the reader for (ask()): a piece of gear.pak,
+ * a model of model.pak, or from a race's extra file its index (at 0) or
+ * a motion, each into the heap. The main thread copies what the GPU
+ * draws into linear memory itself, as it makes the textures. A read's
+ * state goes from asked to read to done, and the main thread frees it
+ * when it takes what was read (taken()).
+ */
+enum { READ_FREE, READ_ASKED, READ_READING, READ_DONE };
+enum { FROM_PIECES, FROM_MODELS, FROM_EXTRA };
+#define READS 48
+struct read {
+	u32 state; /* __atomic */
+	int from, race;
+	u32 number, at, bytes;
+	u8 *blob;
+	int ok;
+};
+static struct read g_reads[READS];
+/* the extra files, which only the reader opens */
+static FILE *g_extra_file[RACES + 1];
+
+static FILE *extra_file(int race)
+{
+	char path[160];
+
+	if (!g_extra_file[race]) {
+		snprintf(path, sizeof(path), "%s/race/%d.xe", g_dir, race);
+		g_extra_file[race] = fopen(path, "rb");
+	}
+	return g_extra_file[race];
+}
+
+/* an extra file's index: its magic, count and entries, in the heap */
+static int read_extra_index(struct read *r)
+{
+	FILE *f = extra_file(r->race);
+	u8 head[12];
+	u32 n;
+
+	if (!f || fseek(f, 0, SEEK_SET) || fread(head, 1, 12, f) != 12 ||
+	    memcmp(head, "XR3E0001", 8))
+		return 0;
+	memcpy(&n, head + 8, 4);
+	if (n > 256)
+		return 0;
+	r->bytes = 12 + 12 * n;
+	r->blob = malloc(r->bytes);
+	if (!r->blob)
+		return 0;
+	memcpy(r->blob, head, 12);
+	return fread(r->blob + 12, 12, n, f) == n;
+}
+
+static void do_read(struct read *r)
+{
+	FILE *f = r->from == FROM_PIECES ? g_pak :
+		  r->from == FROM_MODELS ? g_mpak :
+					   extra_file(r->race);
+
+	if (r->from == FROM_EXTRA && !r->at) {
+		r->ok = read_extra_index(r);
+		return;
+	}
+	r->blob = malloc(r->bytes);
+	r->ok = f && r->blob && !fseek(f, r->at, SEEK_SET) &&
+		fread(r->blob, 1, r->bytes, f) == r->bytes;
+}
+
+static void do_reads(void)
+{
+	for (int i = 0; i < READS; ++i) {
+		struct read *r = &g_reads[i];
+		u32 asked = READ_ASKED;
+
+		if (!__atomic_compare_exchange_n(
+			    &r->state, &asked, READ_READING, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			continue;
+		io_lock();
+		do_read(r);
+		io_unlock();
+		__atomic_store_n(&r->state, READ_DONE, __ATOMIC_RELEASE);
+	}
+}
+
+/*
+ * The read of from's number, asked for the first time it is called:
+ * NULL when no read is free. Without the reader the read is done at
+ * once.
+ */
+static struct read *ask(int from, int race, u32 number, u32 at, u32 bytes)
+{
+	struct read *free_read = NULL;
+
+	for (int i = 0; i < READS; ++i) {
+		struct read *r = &g_reads[i];
+		u32 state = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+
+		if (state == READ_FREE) {
+			if (!free_read)
+				free_read = r;
+		} else if (r->from == from && r->race == race &&
+			   r->number == number) {
+			return r;
+		}
+	}
+	if (!free_read)
+		return NULL;
+	memset(free_read, 0, sizeof(*free_read));
+	free_read->from = from;
+	free_read->race = race;
+	free_read->number = number;
+	free_read->at = at;
+	free_read->bytes = bytes;
+	if (!g_battle_reader) {
+		do_read(free_read);
+		free_read->state = READ_DONE;
+		return free_read;
+	}
+	__atomic_store_n(&free_read->state, READ_ASKED, __ATOMIC_RELEASE);
+	LightEvent_Signal(&g_battle_event);
+	return free_read;
+}
+
+static int read_done(const struct read *r)
+{
+	return __atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == READ_DONE;
+}
+
+/* a done read's blob, which the caller keeps if it was read, else NULL */
+static u8 *taken(struct read *r)
+{
+	u8 *blob = r->blob;
+
+	if (!r->ok) {
+		free(blob);
+		blob = NULL;
+	}
+	r->blob = NULL;
+	__atomic_store_n(&r->state, READ_FREE, __ATOMIC_RELEASE);
+	return blob;
+}
+
+/* every read dropped, once those under way are done: at a zone change */
+static void drop_reads(void)
+{
+	for (int i = 0; i < READS; ++i) {
+		struct read *r = &g_reads[i];
+		u32 asked = READ_ASKED;
+
+		if (__atomic_compare_exchange_n(&r->state, &asked, READ_DONE,
+						false, __ATOMIC_ACQ_REL,
+						__ATOMIC_ACQUIRE))
+			r->ok = 0;
+		while (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) ==
+		       READ_READING)
+			svcSleepThread(1000000);
+		if (read_done(r)) {
+			r->ok = 0;
+			taken(r);
+		}
+	}
+}
+
 static void battle_reader(void *arg)
 {
 	(void)arg;
 	while (!__atomic_load_n(&g_battle_quit, __ATOMIC_ACQUIRE)) {
 		LightEvent_Wait(&g_battle_event);
+		do_reads();
 		for (int race = 1; race <= RACES; ++race)
 			for (int kind = 0; kind < 256; ++kind) {
 				char path[160];
@@ -466,6 +654,174 @@ static int parse_piece(struct piece *p, const u8 *blob)
 }
 
 /* a pak's entry for number (its index: number, where, bytes), or NULL */
+/*
+ * The extra motions are numbered from GEAR_MOTIONS by their names'
+ * places in g_extra_name: gear.h's first, then those gear_named() adds.
+ */
+#define EXTRA_NAMES 128
+static char g_extra_name[EXTRA_NAMES][4] = {
+	"xe1", "xe0", "xe2", "xe3", "xe4", "xe5", "xe6", "ce2", "ce4", "ce5",
+};
+static int g_extra_names = GEAR_NAMED - GEAR_MOTIONS;
+/* the most bytes of extra motions kept: the one posed longest ago goes */
+#define EXTRA_BYTES (1u << 20)
+/* frames a character waits for an extra motion to be read */
+#define WANT_FRAMES 45
+
+struct extra {
+	char name[4];
+	u32 at, bytes;
+	u8 *blob; /* NULL until read */
+	struct motion mo;
+	u32 posed; /* the frame it was last asked for in */
+};
+
+/* a race's extra file: its index once read */
+struct extras {
+	int state;
+	u32 n;
+	struct extra *e;
+	/* each name's entry, plus 1: 0 when it has none, -1 not looked for */
+	s16 of[EXTRA_NAMES];
+};
+enum { EXTRA_UNREAD, EXTRA_READ, EXTRA_NONE };
+static struct extras g_extras[RACES + 1];
+static u32 g_extra_bytes;
+
+int gear_named(const char *name)
+{
+	for (int i = 0; i < g_extra_names; ++i)
+		if (!strncmp(g_extra_name[i], name, 3))
+			return GEAR_MOTIONS + i;
+	if (g_extra_names == EXTRA_NAMES)
+		return -1;
+	snprintf(g_extra_name[g_extra_names], 4, "%.3s", name);
+	return GEAR_MOTIONS + g_extra_names++;
+}
+
+/* 1 once race's extra index is read: 0 while it is, or if it has none */
+static int extra_index(int race)
+{
+	struct extras *x = &g_extras[race];
+	struct read *r;
+	u8 *blob;
+
+	if (x->state != EXTRA_UNREAD)
+		return x->state == EXTRA_READ;
+	r = ask(FROM_EXTRA, race, 0, 0, 0);
+	if (!r || !read_done(r))
+		return 0;
+	blob = taken(r);
+	if (blob)
+		memcpy(&x->n, blob + 8, 4);
+	x->e = blob ? calloc(x->n, sizeof(*x->e)) : NULL;
+	if (!x->e) {
+		free(blob);
+		x->state = EXTRA_NONE;
+		return 0;
+	}
+	for (u32 i = 0; i < x->n; ++i) {
+		const u8 *at = blob + 12 + 12 * i;
+
+		memcpy(x->e[i].name, at, 3);
+		memcpy(&x->e[i].at, at + 4, 4);
+		memcpy(&x->e[i].bytes, at + 8, 4);
+	}
+	for (int k = 0; k < EXTRA_NAMES; ++k)
+		x->of[k] = -1;
+	free(blob);
+	x->state = EXTRA_READ;
+	return 1;
+}
+
+/* whether a character of race plays m, or eases out of it */
+static int extra_in_use(int race, int m)
+{
+	for (int i = 0; i < CHARS; ++i) {
+		const struct gchar *c = &g_char[i];
+
+		if (c->used && c->kind && c->kind->race == race &&
+		    (c->motion == m || c->once == m + 1 ||
+		     (c->fade > 0.0f && c->from == m)))
+			return 1;
+	}
+	return 0;
+}
+
+static void free_extra(struct extra *e)
+{
+	for (int l = 0; l < LAYERS; ++l) {
+		free(e->mo.layer[l].bone);
+		e->mo.layer[l].bone = NULL;
+	}
+	free(e->blob);
+	e->blob = NULL;
+	g_extra_bytes -= e->bytes;
+}
+
+/* room for bytes more of extra motions, made by letting the oldest go */
+static void extra_room(u32 bytes)
+{
+	while (g_extra_bytes + bytes > EXTRA_BYTES) {
+		struct extra *oldest = NULL;
+
+		for (int race = 1; race <= RACES; ++race)
+			for (u32 i = 0; i < g_extras[race].n; ++i) {
+				struct extra *e = &g_extras[race].e[i];
+
+				if (e->blob &&
+				    (!oldest || e->posed < oldest->posed) &&
+				    !extra_in_use(race, gear_named(e->name)))
+					oldest = e;
+			}
+		if (!oldest)
+			return;
+		free_extra(oldest);
+	}
+}
+
+/*
+ * A race's extra motion m, asked for the first time: NULL while it is
+ * read, or when the race has none
+ */
+static const struct motion *extra_motion(int race, int m)
+{
+	struct extras *x = &g_extras[race];
+	int k = m - GEAR_MOTIONS;
+	struct extra *e;
+	struct read *r;
+	u8 *blob;
+
+	if (k < 0 || k >= g_extra_names || !g_race[race].blob ||
+	    !extra_index(race))
+		return NULL;
+	if (x->of[k] < 0) {
+		x->of[k] = 0;
+		for (u32 i = 0; i < x->n; ++i)
+			if (!strncmp(x->e[i].name, g_extra_name[k], 3))
+				x->of[k] = (s16)(i + 1);
+	}
+	if (!x->of[k])
+		return NULL;
+	e = &x->e[x->of[k] - 1];
+	e->posed = g_tick;
+	if (e->blob)
+		return &e->mo;
+	r = ask(FROM_EXTRA, race, (u32)x->of[k], e->at, e->bytes);
+	if (!r || !read_done(r))
+		return NULL;
+	blob = taken(r);
+	if (!blob) {
+		x->of[k] = 0;
+		return NULL;
+	}
+	extra_room(e->bytes);
+	e->blob = blob;
+	parse_motion(&e->mo, g_race[race].nbones, blob);
+	g_extra_bytes += e->bytes;
+	return &e->mo;
+}
+
 static const u32 *find(const u32 *index, u32 n, u32 number)
 {
 	u32 lo = 0, hi = n;
@@ -481,27 +837,6 @@ static const u32 *find(const u32 *index, u32 n, u32 number)
 	return lo < n && index[3 * lo] == number ? index + 3 * lo : NULL;
 }
 
-/* n bytes from offset at of a file, in linear memory or the heap, or NULL */
-static u8 *read_at(FILE *f, u32 at, u32 n, int linear)
-{
-	u8 *blob = linear ? linearAlloc(n) : malloc(n);
-
-	if (blob && (fseek(f, at, SEEK_SET) || fread(blob, 1, n, f) != n)) {
-		if (linear)
-			linearFree(blob);
-		else
-			free(blob);
-		blob = NULL;
-	}
-	return blob;
-}
-
-/* an entry's bytes in linear memory, for the GPU, or NULL */
-static u8 *read_entry(FILE *f, const u32 *e)
-{
-	return e ? read_at(f, e[1], e[2], 1) : NULL;
-}
-
 /* the frames' lists a race file's layers were given (parse_race) */
 static void free_layers(struct race *r)
 {
@@ -512,23 +847,47 @@ static void free_layers(struct race *r)
 		}
 }
 
+/* load_piece's and load_model's answer while the card is read */
+static struct piece g_wait_piece;
+static struct model g_wait_model;
+/*
+ * A piece just read is kept this many frames for the rest of its kind,
+ * which may be read later, though no kind uses it yet
+ */
+#define READ_GRACE 300
+
 /* a gear file's piece, read the first time it is needed */
 static struct piece *load_piece(u32 number)
 {
+	const u32 *e;
+	struct read *r;
 	struct piece *p;
+	u8 *entry, *blob;
 
 	for (p = g_pieces; p; p = p->next)
 		if (p->number == number)
 			return p;
-	p = calloc(1, sizeof(*p));
-	p->blob = read_entry(g_pak, find(g_index, g_npieces, number));
-	if (!p->blob || !parse_piece(p, p->blob)) {
-		if (p->blob)
-			linearFree(p->blob);
+	e = find(g_index, g_npieces, number);
+	if (!e)
+		return NULL;
+	r = ask(FROM_PIECES, 0, number, e[1], e[2]);
+	if (!r || !read_done(r))
+		return &g_wait_piece;
+	entry = taken(r);
+	blob = entry ? linearAlloc(e[2]) : NULL;
+	if (blob)
+		memcpy(blob, entry, e[2]);
+	free(entry);
+	p = blob ? calloc(1, sizeof(*p)) : NULL;
+	if (!p || !parse_piece(p, blob)) {
+		if (blob)
+			linearFree(blob);
 		free(p);
 		return NULL;
 	}
+	p->blob = blob;
 	p->number = number;
+	p->drawn = g_tick + READ_GRACE;
 	p->next = g_pieces;
 	g_pieces = p;
 	return p;
@@ -539,41 +898,55 @@ static struct piece *load_piece(u32 number)
  * race file are), its piece into linear memory and its race file into
  * the heap. 1, or 0 with what was read left in m to free.
  */
-static int read_model(struct model *m, const u32 *e)
+static int read_model(struct model *m, const u8 *entry, u32 bytes)
 {
 	u32 head[4];
-	u8 *top = e && e[2] >= 8 + sizeof(head) ?
-			  read_at(g_mpak, e[1], 8 + sizeof(head), 0) :
-			  NULL;
-	int ok = top && !memcmp(top, "XM3M0001", 8);
 
-	if (ok)
-		memcpy(head, top + 8, sizeof(head));
-	free(top);
-	if (!ok || head[0] + head[1] > e[2] || head[2] + head[3] > e[2] ||
+	if (bytes < 8 + sizeof(head) || memcmp(entry, "XM3M0001", 8))
+		return 0;
+	memcpy(head, entry + 8, sizeof(head));
+	if (head[0] + head[1] > bytes || head[2] + head[3] > bytes ||
 	    head[3] < 20)
 		return 0;
-	m->blob = read_at(g_mpak, e[1] + head[0], head[1], 1);
-	m->race_blob = read_at(g_mpak, e[1] + head[2], head[3], 0);
-	return m->blob && m->race_blob;
+	m->blob = linearAlloc(head[1]);
+	m->race_blob = malloc(head[3]);
+	if (!m->blob || !m->race_blob)
+		return 0;
+	memcpy(m->blob, entry + head[0], head[1]);
+	memcpy(m->race_blob, entry + head[2], head[3]);
+	return 1;
 }
 
 /*
  * An NPC's or a monster's model (tools/model3ds.py), read the first time
- * it is needed: one piece, and a race file of its own
+ * it is needed: one piece, and a race file of its own. The reader reads
+ * its entry whole into the heap, and the piece is copied to linear
+ * memory from there.
  */
 static struct model *load_model(u32 number)
 {
+	const u32 *e;
+	struct read *r;
 	struct model *m;
+	u8 *entry;
+	int ok;
 
 	for (m = g_models; m; m = m->next)
 		if (m->number == number)
 			return m;
-	if (!g_mpak)
+	e = g_mpak ? find(g_mindex, g_nmodels, number) : NULL;
+	if (!e)
 		return NULL;
-	m = calloc(1, sizeof(*m));
-	if (!read_model(m, find(g_mindex, g_nmodels, number)) ||
-	    memcmp(m->race_blob, RACE_MAGIC, 8) ||
+	r = ask(FROM_MODELS, 0, number, e[1], e[2]);
+	if (!r || !read_done(r))
+		return &g_wait_model;
+	entry = taken(r);
+	m = entry ? calloc(1, sizeof(*m)) : NULL;
+	ok = m && read_model(m, entry, e[2]);
+	free(entry);
+	if (!m)
+		return NULL;
+	if (!ok || memcmp(m->race_blob, RACE_MAGIC, 8) ||
 	    !parse_piece(&m->piece, m->blob) ||
 	    !parse_race(&m->race, m->race_blob + 8)) {
 		if (m->blob)
@@ -639,25 +1012,34 @@ static void mat_mul(float *out, const float *a, const float *b)
 }
 
 /* a motion's frames for a kind: each bone from the last layer moving it */
+/* the layer bone b of mo is taken from, NULL for its rest */
+static const struct layer *layer_of(const struct motion *mo,
+				    const u32 weapon[4], int armed, u32 b)
+{
+	const int order[3] = { 0, 1, armed ? 2 : 3 };
+	const struct layer *from = NULL;
+
+	for (int i = 0; i < 3; ++i) {
+		const struct layer *y = &mo->layer[order[i]];
+		int kind = y->kinds[b];
+
+		if (kind == 1 ||
+		    (kind == 2 && (weapon[b / 32] >> (b % 32)) & 1))
+			from = y;
+	}
+	return from;
+}
+
 static float *compose(const struct race *r, const struct motion *mo,
 		      const u32 weapon[4], int armed)
 {
-	const int order[3] = { 0, 1, armed ? 2 : 3 };
 	float *frames = malloc(mo->frames * r->nbones * 10 * sizeof(float));
 
 	if (!frames)
 		return NULL;
 	for (u32 b = 0; b < r->nbones; ++b) {
-		const struct layer *from = NULL;
+		const struct layer *from = layer_of(mo, weapon, armed, b);
 
-		for (int i = 0; i < 3; ++i) {
-			const struct layer *y = &mo->layer[order[i]];
-			int kind = y->kinds[b];
-
-			if (kind == 1 ||
-			    (kind == 2 && (weapon[b / 32] >> (b % 32)) & 1))
-				from = y;
-		}
 		for (u32 f = 0; f < mo->frames; ++f) {
 			float *to = frames + 10 * (f * r->nbones + b);
 			u32 ff = from && f >= from->frames ? from->frames - 1 :
@@ -674,10 +1056,6 @@ static float *compose(const struct race *r, const struct motion *mo,
 	return frames;
 }
 
-/*
- * A kind's motion: a model's from its race file, a player's battle
- * motions from its battle file; NULL when it has none
- */
 /* each motion's place in a player's battle file, plus one; 0 if not */
 static const u8 g_in_battle[GEAR_MOTIONS] = {
 	[GEAR_BATTLE] = 1,     [GEAR_ATTACK] = 2, [GEAR_ATTACK2] = 3,
@@ -685,11 +1063,18 @@ static const u8 g_in_battle[GEAR_MOTIONS] = {
 	[GEAR_BATTLE_RUN] = 7,
 };
 
+/*
+ * A kind's motion: a model's from its race file, a player's battle
+ * motions from its battle file, its extra motions from its race's extra
+ * file; NULL when it has none, or while it is read
+ */
 static const struct motion *motion_of(struct kind *k, int m)
 {
 	const struct race *r = k->r;
 
-	if (m < 0 || m >= GEAR_MOTIONS)
+	if (m >= GEAR_MOTIONS)
+		return k->race ? extra_motion(k->race, m) : NULL;
+	if (m < 0)
 		return NULL;
 	if (k->race && g_in_battle[m]) {
 		r = battle_of(k);
@@ -708,7 +1093,8 @@ static const struct motion *motion_of(struct kind *k, int m)
  */
 static const float *frames_of(struct kind *k, int m)
 {
-	const struct motion *mo = motion_of(k, m);
+	const struct motion *mo = m >= 0 && m < GEAR_MOTIONS ? motion_of(k, m) :
+							       NULL;
 
 	if (!mo)
 		return NULL;
@@ -718,11 +1104,19 @@ static const float *frames_of(struct kind *k, int m)
 	return k->frames[m];
 }
 
+/* whether a kind can play m now: an extra motion once it is read */
+static int has_motion(struct kind *k, int m)
+{
+	return m < GEAR_MOTIONS ? frames_of(k, m) != NULL :
+				  motion_of(k, m) != NULL;
+}
+
 /*
- * The motion a kind plays for m: m, or the one that stands in for it,
- * or -1 for a motion played once that has none
+ * The motion that stands in for m: the idle for fishing's held motions
+ * until they are read, and none for the other extra motions, which are
+ * played once
  */
-static int playable(struct kind *k, int m)
+static int instead_of(int m)
 {
 	static const s8 instead[GEAR_MOTIONS] = {
 		[GEAR_ATTACK] = -1,
@@ -748,8 +1142,19 @@ static int playable(struct kind *k, int m)
 		[GEAR_FISH] = GEAR_IDLE,
 	};
 
-	while (m > GEAR_IDLE && !frames_of(k, m))
-		m = instead[m];
+	if (m < GEAR_MOTIONS)
+		return instead[m];
+	return m == GEAR_FISH_WAIT || m == GEAR_FISH_FIGHT ? GEAR_IDLE : -1;
+}
+
+/*
+ * The motion a kind plays for m: m, or the one that stands in for it,
+ * or -1 for a motion played once that has none
+ */
+static int playable(struct kind *k, int m)
+{
+	while (m > GEAR_IDLE && !has_motion(k, m))
+		m = instead_of(m);
 	return m;
 }
 
@@ -909,6 +1314,26 @@ void gear_focus(const float at[3])
 	memcpy(g_focus, at, sizeof(g_focus));
 }
 
+/* set when make_kind or model_kind made none as the card is read yet */
+static int g_waiting;
+
+/* 1 when every piece of a Look is read, else the reader asked for them */
+static int pieces_read(int race, const u16 look[SLOTS])
+{
+	int read = 1;
+
+	for (int slot = 0; slot < SLOTS; ++slot) {
+		u32 model = look[slot] & 0xfff, number;
+
+		if (slot >= 6 && !model)
+			continue;
+		number = gear_file(race, slot, model);
+		if (number && load_piece(number) == &g_wait_piece)
+			read = 0;
+	}
+	return read;
+}
+
 static struct kind *make_kind(int race, const u16 look[SLOTS], const float *at)
 {
 	struct kind *k = NULL;
@@ -922,6 +1347,10 @@ static struct kind *make_kind(int race, const u16 look[SLOTS], const float *at)
 			return &g_kind[i];
 	if (!room_for_kind(at) || race < 1 || race > RACES || !load_race(race))
 		return NULL;
+	if (!pieces_read(race, look)) {
+		g_waiting = 1;
+		return NULL;
+	}
 	k = free_kind();
 	if (!k)
 		return NULL;
@@ -990,6 +1419,10 @@ static struct kind *model_kind(int model, const float *at)
 	if (!room_for_kind(at))
 		return NULL;
 	m = load_model((u32)model);
+	if (m == &g_wait_model) {
+		g_waiting = 1;
+		return NULL;
+	}
 	k = m ? free_kind() : NULL;
 	if (!k)
 		return NULL;
@@ -1112,6 +1545,48 @@ static struct gchar *char_of(u32 id)
 	return free_slot;
 }
 
+/*
+ * how long a character takes to ease from one motion into the next, and
+ * into a blow, a hit or dying, which must not lag
+ */
+#define BLEND 0.2f
+#define QUICK_BLEND 0.08f
+
+/* the character eases out of what it shows now, if it was posed */
+static void ease_out(struct gchar *c)
+{
+	if (!c->posed)
+		return;
+	c->from = c->once ? c->once - 1 : c->motion;
+	c->from_time = c->time;
+	c->fade = 1.0f;
+	c->fade_for = BLEND;
+}
+
+static int moving(int m)
+{
+	return m == GEAR_WALK || m == GEAR_RUN || m == GEAR_BATTLE_RUN;
+}
+
+/* a motion played once that walking off does not cut short */
+static int keeps_going(int m)
+{
+	return m == GEAR_DIE || m == GEAR_ATTACK || m == GEAR_ATTACK2 ||
+	       m == GEAR_ATTACK3;
+}
+
+/* motion m played once from its start */
+static void start_once(struct gchar *c, int m)
+{
+	ease_out(c);
+	if (m == GEAR_HIT || m == GEAR_DIE || m == GEAR_ATTACK ||
+	    m == GEAR_ATTACK2 || m == GEAR_ATTACK3)
+		c->fade_for = QUICK_BLEND;
+	c->once = m + 1;
+	c->time = 0.0f;
+	c->wanted = 0;
+}
+
 static int place(struct gchar *c, struct kind *k, const float at[3], float yaw,
 		 int motion, float rate)
 {
@@ -1126,17 +1601,30 @@ static int place(struct gchar *c, struct kind *k, const float at[3], float yaw,
 		c->time = (float)(c->id % 97) * 0.618034f;
 		c->posed = 0;
 		c->once = 0;
+		c->wanted = 0;
+		c->fade = 0.0f;
+	}
+	if (motion < 0 || motion >= GEAR_MOTIONS + g_extra_names)
+		motion = GEAR_IDLE;
+	/* setting off cuts short what plays once, but for an attack or dying */
+	if (moving(motion)) {
+		c->wanted = 0;
+		if (c->once && !keeps_going(c->once - 1)) {
+			ease_out(c);
+			c->once = 0;
+			c->time = 0.0f;
+		}
 	}
 	/* a new motion starts from its first frame, after one played once */
-	if (motion < 0 || motion >= GEAR_MOTIONS)
-		motion = GEAR_IDLE;
 	motion = playable(k, motion);
 	if (motion < 0)
 		motion = GEAR_IDLE;
 	if (motion != c->motion) {
-		c->motion = motion;
-		if (!c->once)
+		if (!c->once) {
+			ease_out(c);
 			c->time = 0.0f;
+		}
+		c->motion = motion;
 	}
 	c->rate = rate > 0.0f ? rate : 1.0f;
 	standing(w, at, yaw, k->scale);
@@ -1154,8 +1642,15 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 	if (!c)
 		return 0;
 	k = c->kind;
-	if (!k || k->race != race || memcmp(k->look, look, sizeof(k->look)))
+	if (!k || k->race != race || memcmp(k->look, look, sizeof(k->look))) {
+		g_waiting = 0;
 		k = make_kind(race, look, at);
+		/* until it is read: as it was, or not shown yet */
+		if (!k && g_waiting)
+			return c->kind ? place(c, c->kind, at, yaw, motion,
+					       rate) :
+					 1;
+	}
 	return place(c, k, at, yaw, motion, rate);
 }
 
@@ -1168,8 +1663,14 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 	if (!c)
 		return 0;
 	k = c->kind;
-	if (!k || k->model != model)
+	if (!k || k->model != model) {
+		g_waiting = 0;
 		k = model_kind(model, at);
+		if (!k && g_waiting)
+			return c->kind ? place(c, c->kind, at, yaw, motion,
+					       rate) :
+					 1;
+	}
 	return place(c, k, at, yaw, motion, rate);
 }
 
@@ -1212,16 +1713,30 @@ int gear_play(u32 id, int motion)
 	for (int i = 0; i < CHARS; ++i) {
 		struct gchar *c = &g_char[i];
 
+		int m;
+
 		if (!c->used || c->id != id || !c->kind)
 			continue;
-		if (motion < 0 || motion >= GEAR_MOTIONS)
+		if (motion < 0 || motion >= GEAR_MOTIONS + g_extra_names)
 			return 0;
-		motion = playable(c->kind, motion);
-		if (motion < 0)
-			return 0;
-		c->once = motion + 1;
-		c->time = 0.0f;
-		return 1;
+		m = playable(c->kind, motion);
+		if (m >= 0) {
+			start_once(c, m);
+			return 1;
+		}
+		/* an extra motion plays once it is read, if that is soon */
+		if (motion >= GEAR_MOTIONS && c->kind->race) {
+			c->wanted = motion + 1;
+			c->wait_until = g_tick + WANT_FRAMES;
+			return 1;
+		}
+		/* a hit with no motion of its own still ends an emote */
+		if (motion == GEAR_HIT && c->once > GEAR_MOTIONS) {
+			ease_out(c);
+			c->once = 0;
+			c->time = 0.0f;
+		}
+		return 0;
 	}
 	return 0;
 }
@@ -1243,6 +1758,7 @@ int gear_busy(u32 id)
 
 void gear_clear(void)
 {
+	drop_reads();
 	for (int i = 0; i < CHARS; ++i) {
 		free(g_char[i].rows);
 		memset(&g_char[i], 0, sizeof(g_char[i]));
@@ -1295,37 +1811,33 @@ void gear_counts(u32 *characters, u32 *kinds)
 		*kinds += g_kind[i].used;
 }
 
-/* as anim.c's local_of: a bone's local transform as 3 rows of 4 */
-static void local_of(float *l, const float *f0, const float *f1, float a)
+/*
+ * a bone's rotation, offset and scale a of the way from f0 to f1, the
+ * rotation by normalized lerp
+ */
+static void mix(float *out, const float *f0, const float *f1, float a)
 {
-	float q[4], t[3], s[3], x, y, z, w;
+	float n = 0.0f, dot = 0.0f;
 
-	if (f1) {
-		float n = 0.0f, dot = 0.0f;
-
-		for (int i = 0; i < 4; ++i)
-			dot += f0[i] * f1[i];
-		for (int i = 0; i < 4; ++i) {
-			q[i] = f0[i] +
-			       a * ((dot < 0.0f ? -f1[i] : f1[i]) - f0[i]);
-			n += q[i] * q[i];
-		}
-		n = n > 0.0f ? 1.0f / sqrtf(n) : 1.0f;
-		for (int i = 0; i < 4; ++i)
-			q[i] *= n;
-		for (int i = 0; i < 3; ++i) {
-			t[i] = f0[4 + i] + a * (f1[4 + i] - f0[4 + i]);
-			s[i] = f0[7 + i] + a * (f1[7 + i] - f0[7 + i]);
-		}
-	} else {
-		memcpy(q, f0, sizeof(q));
-		memcpy(t, f0 + 4, sizeof(t));
-		memcpy(s, f0 + 7, sizeof(s));
+	for (int i = 0; i < 4; ++i)
+		dot += f0[i] * f1[i];
+	for (int i = 0; i < 4; ++i) {
+		out[i] = f0[i] + a * ((dot < 0.0f ? -f1[i] : f1[i]) - f0[i]);
+		n += out[i] * out[i];
 	}
-	x = q[0];
-	y = q[1];
-	z = q[2];
-	w = q[3];
+	n = n > 0.0f ? 1.0f / sqrtf(n) : 1.0f;
+	for (int i = 0; i < 4; ++i)
+		out[i] *= n;
+	for (int i = 4; i < 10; ++i)
+		out[i] = f0[i] + a * (f1[i] - f0[i]);
+}
+
+/* as anim.c's local_of: a bone's local transform as 3 rows of 4 */
+static void local_of(float *l, const float *f)
+{
+	float x = f[0], y = f[1], z = f[2], w = f[3];
+	const float *t = f + 4, *s = f + 7;
+
 	l[0] = (1 - 2 * (y * y + z * z)) * s[0];
 	l[1] = 2 * (x * y - z * w) * s[1];
 	l[2] = 2 * (x * z + y * w) * s[2];
@@ -1340,26 +1852,67 @@ static void local_of(float *l, const float *f0, const float *f1, float a)
 	l[11] = t[2];
 }
 
+/*
+ * Bone b at frame f of a kind's motion m: from its frames, or for an
+ * extra motion from its track, into buf
+ */
+static const float *bone_at(const struct kind *k, int m,
+			    const struct motion *mo, u32 f, u32 b, float *buf)
+{
+	const struct layer *y;
+
+	if (m < GEAR_MOTIONS)
+		return k->frames[m] + 10 * (f * k->r->nbones + b);
+	y = layer_of(mo, k->weapon, k->armed, b);
+	if (!y)
+		return k->r->rest + 10 * b;
+	track_frame(y->bone[b], f < y->frames ? f : y->frames - 1, y->frames,
+		    buf);
+	return buf;
+}
+
 static void pose(struct gchar *c, int blend)
 {
 	const struct race *r = c->kind->r;
 	int m = c->once ? c->once - 1 : c->motion;
 	const struct motion *mo = motion_of(c->kind, m);
-	const float *frames = c->kind->frames[m];
-	u32 nb = r->nbones, f0 = (u32)c->time, f1 = (f0 + 1) % mo->frames;
-	float a = c->time - (float)f0, l[12];
+	const struct motion *was =
+		c->fade > 0.0f ? motion_of(c->kind, c->from) : NULL;
+	u32 nb = r->nbones, f0, f1, g = 0;
+	float a, ease = 0.0f, l[12];
 	C3D_FVec root[3];
 
+	if (!mo)
+		return;
+	f0 = (u32)c->time;
+	f1 = (f0 + 1) % mo->frames;
+	a = c->time - (float)f0;
 	if (!blend && a >= 0.5f)
 		f0 = f1;
+	/* the motion eased out of holds its frame, weighed by a smoothstep */
+	if (was) {
+		g = (u32)c->from_time < was->frames ? (u32)c->from_time :
+						      was->frames - 1;
+		ease = c->fade * c->fade * (3.0f - 2.0f * c->fade);
+	}
 	for (int i = 0; i < 3; ++i)
 		root[i] = FVec4_New(c->root[i], c->root[4 + i], c->root[8 + i],
 				    c->root[12 + i]);
 	for (u32 k = 0; k < nb; ++k) {
 		const C3D_FVec *p = k ? c->rows + 3 * r->parents[k] : root;
+		float b0[10], b1[10], now[10], then[10];
+		const float *f = bone_at(c->kind, m, mo, f0, k, b0);
 
-		local_of(l, frames + 10 * (f0 * nb + k),
-			 blend ? frames + 10 * (f1 * nb + k) : NULL, a);
+		if (blend) {
+			mix(now, f, bone_at(c->kind, m, mo, f1, k, b1), a);
+			f = now;
+		}
+		if (was) {
+			mix(then, f, bone_at(c->kind, c->from, was, g, k, b1),
+			    ease);
+			f = then;
+		}
+		local_of(l, f);
 		for (int i = 0; i < 3; ++i)
 			c->rows[3 * k + i] = FVec4_New(
 				p[i].x * l[0] + p[i].y * l[4] + p[i].z * l[8],
@@ -1441,14 +1994,31 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 
 		if (!c->used)
 			continue;
+		if (c->wanted) {
+			if (motion_of(c->kind, c->wanted - 1))
+				start_once(c, c->wanted - 1);
+			else if (g_tick > c->wait_until)
+				c->wanted = 0;
+		}
 		mo = motion_of(c->kind, c->once ? c->once - 1 : c->motion);
+		if (!mo) {
+			/* an extra motion let go: the idle again */
+			c->once = 0;
+			c->motion = GEAR_IDLE;
+			c->time = 0.0f;
+			mo = motion_of(c->kind, GEAR_IDLE);
+		}
 		c->was = c->seen;
+		if (c->fade > 0.0f)
+			c->fade = fmaxf(0.0f, c->fade - dt / c->fade_for);
 		t = c->time + dt * mo->speed * c->rate * TICKS;
 		/* a motion played once gives way to the other at its end */
 		if (c->once && t >= (float)(mo->frames - 1)) {
+			ease_out(c);
 			c->once = 0;
 			c->time = 0.0f;
-		} else if (!c->once && g_held[c->motion]) {
+		} else if (!c->once && c->motion < GEAR_MOTIONS &&
+			   g_held[c->motion]) {
 			c->time = 0.0f;
 		} else {
 			c->time = fmodf(t, (float)mo->frames);

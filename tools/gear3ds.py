@@ -86,9 +86,20 @@ REST = ('si0', 'si1', 'si2')
 # race has none.
 EMOTES, HOLD = 2984, 2988
 # synthesis (ce0 kneeling to it, ce1 while it lasts) and fishing (ye0,
-# the rod held), from the files CRAFT and FISH after the race's first
+# the cast, thrown standing), from the files CRAFT and FISH after the
+# race's first
 CRAFT, FISH = 3013, 2993
 CLASSES = 16
+# The extra file's motions come from the race's files EXTRA after its
+# first, each one's layers named with a digit after its 3 letters:
+# emotes (2984 to 2991: bow, kne, che...), seated fishing (2992, xe0 to
+# xe6), /toss, the dances, /bell, the job emotes (3001 on) and
+# synthesis's endings (3013, ce2 to ce6). Those the race file has
+# already, the other casts (ye1 to ye6) and mq*, which the game plays in
+# cutscenes, are left out.
+EXTRA = range(2984, 3014)
+EXTRA_SKIP = ('ce0', 'ce1', 'ye', 'rs0', 'si', 'ma', 'ms', 'mq')
+EXTRA_MAGIC = b'XR3E0001'
 
 
 def read(path):
@@ -303,6 +314,41 @@ def race_file(files, client, race):
         out += motion_blob(skel, [_motion(data, f'{motion}{layer}')
                                   for layer in (0, 1)] +
                            [None] * (len(LAYERS) - 2))
+    return bytes(out)
+
+
+def extra_file(files, client, race):
+    """A race's extra motions (EXTRA), which the console reads one at a
+    time when one first plays: EXTRA_MAGIC, the count, then each
+    motion's name (3 letters and a 0), where it starts and its bytes,
+    then the motions as race_file's, in LAYERS from their names' digit
+    (0 the legs, 1 the body, 2 the arms when armed)."""
+    base_number = client.race_files[race]
+    skel = skeleton_of(read(files.path(base_number)))
+    names, blobs = [], []
+    for k in EXTRA:
+        path = files.path(base_number + k)
+        if not path or not os.path.exists(path):
+            continue
+        data = read(path)
+        found = sorted({n[:3] for _, n, typ, _ in xidat.chunks(data)
+                        if typ == 0x2b and len(n) == 4})
+        for name in found:
+            if name in names or name.startswith(EXTRA_SKIP):
+                continue
+            layers = [_motion(data, f'{name}{layer}') for layer in (0, 1, 2)]
+            if not any(layers):
+                continue
+            names.append(name)
+            blobs.append(motion_blob(skel, layers + [None]))
+    at = len(EXTRA_MAGIC) + 4 + 12 * len(names)
+    out = bytearray(EXTRA_MAGIC + struct.pack('<I', len(names)))
+    for name, blob in zip(names, blobs):
+        out += name.encode('ascii') + b'\0' + struct.pack('<2I', at,
+                                                          len(blob))
+        at += len(blob)
+    for blob in blobs:
+        out += blob
     return bytes(out)
 
 
@@ -575,6 +621,8 @@ def main():
     for race in races:
         with open(os.path.join(args.out, 'race', f'{race}.xr'), 'wb') as f:
             f.write(race_file(files, client, race))
+        with open(os.path.join(args.out, 'race', f'{race}.xe'), 'wb') as f:
+            f.write(extra_file(files, client, race))
     battle(args.out, files, client, races)
 
     jobs = []
