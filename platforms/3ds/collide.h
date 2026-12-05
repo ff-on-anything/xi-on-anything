@@ -31,3 +31,6 @@ float col_ray(const float a[3], const float b[3], int camera);
  * picks the map it shows: -1 when there is no floor there.
  */
 int col_map(float x, float y, float z);
+
+/* How many cells were read from the card since the last call. */
+int col_reads(void);

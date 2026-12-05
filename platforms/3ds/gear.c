@@ -183,6 +183,7 @@ static DVLB_s *g_dvlb;
 static shaderProgram_s g_prog;
 static int g_u_proj, g_u_view, g_u_bones, g_open;
 static u32 g_tick;
+static u32 g_posed; /* how many gear_pose() posed */
 
 /* the shared textures, by the hash of their texels */
 static struct {
@@ -2050,18 +2051,29 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 		c->seen = c->hidden ? OUT : in_view(&pv, c, &c->depth);
 	}
 	keep_nearest();
+	g_posed = 0;
 	for (int i = 0; i < CHARS; ++i) {
 		struct gchar *c = &g_char[i];
+		/*
+		 * far away: every second frame, past AFARTHER every fourth,
+		 * so each frame poses a share of them
+		 */
+		u32 every = c->seen > NEAR + 1 ? 3 : 1;
 
 		if (!c->used || c->seen == OUT)
 			continue;
-		/* far away: every second frame, half of them each frame */
 		if (c->seen > NEAR && c->was != OUT && c->posed &&
-		    (i + g_tick) & 1)
+		    (i + g_tick) & every)
 			continue;
 		pose(c, c->seen == NEAR);
 		c->posed = 1;
+		++g_posed;
 	}
+}
+
+u32 gear_posed(void)
+{
+	return g_posed;
 }
 
 static int g_textured = -1;

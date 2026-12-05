@@ -140,4 +140,6 @@ u32 gear_models(void);
 void gear_counts(u32 *characters, u32 *kinds);
 /* As anim_pose and anim_draw (anim.h), for these characters */
 void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt);
+/* how many characters the last gear_pose() posed */
+u32 gear_posed(void);
 void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris);

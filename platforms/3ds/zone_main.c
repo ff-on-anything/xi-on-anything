@@ -5420,8 +5420,14 @@ static void keep_marks(int running)
 
 /* how fast each entity goes where it is drawn, units a second */
 static float g_pace[XI_ENTITIES];
+/* the server's height each entity's ground was found for */
+static float g_ground_for[XI_ENTITIES];
 
-/* 1 while the entity moves toward its place (walk.c) */
+/*
+ * 1 while the entity moves toward its place (walk.c). The ground is
+ * looked for again only when it moves: ground() can read collision
+ * cells from the card, and most NPCs stand still.
+ */
 static int glide(int i, const struct xi_entity *e)
 {
 	float *s = g_shown[i], at[2];
@@ -5431,15 +5437,19 @@ static int glide(int i, const struct xi_entity *e)
 		s[0] = e->pos[0];
 		s[2] = e->pos[2];
 		s[1] = ground(s[0], e->pos[1], s[2]);
+		g_ground_for[i] = e->pos[1];
 		g_shown_ok[i] = 1;
 		walk_reset(i, s[0], s[2]);
 		return 0;
 	}
 	moving =
 		walk_step(i, e->pos[0], e->pos[2], osGetTime(), at, &g_pace[i]);
+	if (at[0] == s[0] && at[1] == s[2] && e->pos[1] == g_ground_for[i])
+		return moving;
 	s[0] = at[0];
 	s[2] = at[1];
 	s[1] = ground(s[0], s[1], s[2]);
+	g_ground_for[i] = e->pos[1];
 	return moving;
 }
 
@@ -8502,9 +8512,12 @@ static u64 g_net_part[4];
 static void slow_frame(const u64 mark[6])
 {
 	const float tick_ms = 1000.0f / SYSCLOCK_ARM11;
+	int cells_read = col_reads();
 
 	if ((mark[5] - mark[0]) * tick_ms < SLOW_MS)
 		return;
+	if (cells_read)
+		log_line("collision cells read: %d\n", cells_read);
 	log_line("slow frame: input %.1f, net %.1f, cells %.1f, ",
 		 (mark[4] - mark[0]) * tick_ms, (mark[1] - mark[4]) * tick_ms,
 		 (mark[2] - mark[1]) * tick_ms);
@@ -9913,10 +9926,17 @@ static void emote_row(int k, struct row *r)
 	snprintf(r->left, sizeof(r->left), "/%s", emote_command(k));
 }
 
+/* 1 while the Emotes page shows as opened by its tab, as Config's */
+static int g_emote_tab;
+
 static void page_emote(void)
 {
 	page_list("Emotes", "", emote_count(), g_main_at, g_main_top, emote_row,
-		  "", "A: at the target  B: back  X: close");
+		  "",
+		  g_emote_tab ? "A: at the target  B: close" :
+				"A: at the target  B: back  X: close");
+	if (g_emote_tab)
+		draw_tab_row();
 }
 
 /* A sends the emote at the target, or at ourselves for none */
@@ -9925,6 +9945,16 @@ static void emote_pad(u32 down)
 	int t = g_target >= 0 ? g_target : g_zone.self_index;
 	u32 id = g_target >= 0 ? g_zone.entity[t].id : g_login.character;
 
+	if (down & KEY_B && g_emote_tab) {
+		g_emote_tab = 0;
+		shut_main();
+		return;
+	}
+	if (down & KEY_B) {
+		page_leave();
+		page_enter(MAIN_TOP);
+		return;
+	}
 	if (!(down & KEY_A))
 		return;
 	emote_send(&g_zone, g_main_at, id, (u16)t, g_zone.stats.job);
@@ -12619,7 +12649,19 @@ static void shut_main(void)
 {
 	page_leave();
 	g_main = MAIN_SHUT;
+	g_emote_tab = 0;
 	set_tab(g_tab);
+}
+
+/* the Emote tab: the Emotes page, the tabs under it */
+static void open_emotes(void)
+{
+	if (g_tab == TAB_MAP || g_tab == TAB_DEBUG)
+		set_tab(g_last_tab == TAB_DEBUG ? TAB_MAIN : g_last_tab);
+	g_menu = 0;
+	page_enter(MAIN_EMOTE);
+	g_emote_tab = 1;
+	show_main();
 }
 
 /* the Config tab: our settings, the debug log among them */
@@ -16059,7 +16101,9 @@ static void show_tabs(void)
  * the tabs along the foot: one Chat tab holds the party's and the
  * linkshells' lines too, and Config opens the settings
  */
-static const int g_tab_row[] = { TAB_MAIN, TAB_MAP, TAB_CHAT, TAB_DEBUG };
+#define TAB_EMOTE TABS /* not a tab: its button opens the Emotes page */
+static const int g_tab_row[] = { TAB_MAIN, TAB_MAP, TAB_CHAT, TAB_EMOTE,
+				 TAB_DEBUG };
 #define ROW_TABS ((int)ARRAY_SIZE(g_tab_row))
 #define TAB_BUTTON_W (UI_W / ROW_TABS)
 
@@ -16553,8 +16597,10 @@ static void draw_tab_row(void)
 	for (int i = 0; i < ROW_TABS; ++i) {
 		int t = g_tab_row[i];
 		float x = i * TAB_BUTTON_W;
-		int on = g_config_tab ? t == TAB_DEBUG : t == g_tab;
-		const char *label = name[t];
+		int on = g_config_tab ? t == TAB_DEBUG :
+			 g_emote_tab  ? t == TAB_EMOTE :
+					t == g_tab;
+		const char *label = t == TAB_EMOTE ? "Emote" : name[t];
 
 		ui_frame(x + 1, TABS_Y + 1, TAB_BUTTON_W - 2, UI_H - TABS_Y - 2,
 			 1.0f, on);
@@ -16905,13 +16951,15 @@ static void pad(u32 down)
  * A touch of a page of ours: a row is the cursor's, and touched again,
  * chosen, as A chooses it
  */
-/* a tab touched: the LS tab again the other linkshell, Config opened */
+/* a tab touched: Config's or Emote's page opened, else the tab shown */
 static void tab_touch(int px)
 {
 	int k = tab_at(px);
 
 	if (k == TAB_DEBUG)
 		open_config();
+	else if (k == TAB_EMOTE)
+		open_emotes();
 	else
 		set_tab(k);
 }
@@ -16933,13 +16981,14 @@ static void ui_touch(int px, int py)
 		else if (!party_touch(px, py) && py >= CARDS_H &&
 			 tab_page(g_tab) && !kb_is_open())
 			say_line();
-	} else if (g_main == MAIN_CONFIG && g_config_tab && py >= TABS_Y) {
-		/* Config's tabs: another one shuts it */
+	} else if (py >= TABS_Y && ((g_main == MAIN_CONFIG && g_config_tab) ||
+				    (g_main == MAIN_EMOTE && g_emote_tab))) {
+		/* the tabs under Config or Emotes: another one shuts it */
 		k = tab_at(px);
-		if (k != TAB_DEBUG) {
+		if (k != (g_main == MAIN_CONFIG ? TAB_DEBUG : TAB_EMOTE)) {
 			g_config_tab = 0;
 			shut_main();
-			set_tab(k);
+			tab_touch(px);
 		}
 	} else if (g_main == MAIN_TOP) {
 		cmd_touch(px, py);
@@ -18687,6 +18736,14 @@ int main(void)
 			log_line("top %.1f, bottom %.1f ms\n",
 				 dpart[3] * 1000.0f / SYSCLOCK_ARM11 / frames,
 				 dpart[4] * 1000.0f / SYSCLOCK_ARM11 / frames);
+			{
+				u32 made, kinds;
+
+				gear_counts(&made, &kinds);
+				log_line("  posed %lu of %lu characters\n",
+					 (unsigned long)gear_posed(),
+					 (unsigned long)made);
+			}
 			memset(dpart, 0, sizeof(dpart));
 			g_asked_bytes = 0;
 			if (g_net) {

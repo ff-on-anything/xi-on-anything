@@ -293,6 +293,8 @@ static const char *title(char *buf, size_t n)
 	}
 }
 
+static int searching(void);
+
 static const char *keys(char *buf, size_t n)
 {
 	if (g_confirm)
@@ -303,6 +305,8 @@ static const char *keys(char *buf, size_t n)
 		snprintf(buf, n, "Waiting for the auction house...");
 	else if (g_note[0])
 		snprintf(buf, n, "%s", g_note);
+	else if (searching() && (g_page == AUC_ITEMS || g_page == AUC_ITEM))
+		snprintf(buf, n, "Searching...  B: back");
 	else if (g_page == AUC_ITEM && !item_stacks())
 		snprintf(buf, n, "A: bid  B: back");
 	else if (g_page == AUC_ITEM)
@@ -339,6 +343,8 @@ void menus_draw(void)
 		 (unsigned long)g_z->bag[0][0].count);
 	page_list(title(t, sizeof(t)), gil, rows(), g_at[g_page], g_top[g_page],
 		  auction_row,
+		  searching() && (g_page == AUC_ITEMS || g_page == AUC_ITEM) ?
+			  "Searching..." :
 		  g_page == AUC_ITEMS ? "Nothing in this category." :
 		  g_page == AUC_ITEM  ? "No sales yet." :
 					"Nothing to sell.",
@@ -352,35 +358,126 @@ static void go(int page)
 	g_note[0] = 0;
 }
 
+/*
+ * The search server answers on a thread of its own, one search at a
+ * time, as an answer can take seconds. The thread fills g_found_* and
+ * the main thread copies them in when it is done, if the page still
+ * wants them. A search asked for meanwhile waits in g_want.
+ */
+enum { SEARCH_ITEMS, SEARCH_SOLD };
+enum { SEARCH_IDLE, SEARCH_BUSY, SEARCH_DONE };
+struct search {
+	int kind, stack;
+	u8 cat;
+	u16 item;
+};
+static struct search g_want, g_doing;
+static int g_wanted; /* g_want waits to be started */
+static u32 g_search_state; /* __atomic */
+static Thread g_searcher;
+static struct xi_ah_item g_found_items[AH_ITEMS];
+static struct xi_ah_sold g_found_sold[AH_SOLD];
+static int g_found;
+static char g_search_err[96];
+
+static void search_run(void *arg)
+{
+	(void)arg;
+	if (g_doing.kind == SEARCH_ITEMS)
+		g_found = xi_search_ah_items(g_l, g_doing.cat, g_found_items,
+					     AH_ITEMS, g_search_err,
+					     sizeof(g_search_err));
+	else
+		g_found = xi_search_ah_sold(g_l, g_doing.item, g_doing.stack,
+					    g_found_sold, AH_SOLD, g_search_err,
+					    sizeof(g_search_err));
+	__atomic_store_n(&g_search_state, SEARCH_DONE, __ATOMIC_RELEASE);
+}
+
+static void search_start(void)
+{
+	s32 prio = 0x30;
+
+	if (!g_wanted ||
+	    __atomic_load_n(&g_search_state, __ATOMIC_ACQUIRE) != SEARCH_IDLE)
+		return;
+	g_doing = g_want;
+	g_wanted = 0;
+	__atomic_store_n(&g_search_state, SEARCH_BUSY, __ATOMIC_RELEASE);
+	svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+	/* below the main thread: it mostly waits on the network */
+	g_searcher =
+		threadCreate(search_run, NULL, 32 * 1024, prio + 1, -2, false);
+	if (!g_searcher)
+		search_run(NULL);
+}
+
+static int searching(void)
+{
+	return g_wanted || __atomic_load_n(&g_search_state, __ATOMIC_ACQUIRE) !=
+				   SEARCH_IDLE;
+}
+
+/* a finished search's answer, onto its page if that still shows */
+static void search_take(void)
+{
+	const struct search *d = &g_doing;
+	int n = g_found;
+
+	if (d->kind == SEARCH_ITEMS) {
+		log_line("auction: category %u, %d items%s%s\n", d->cat, n,
+			 n < 0 ? ": " : "", n < 0 ? g_search_err : "");
+		if (g_page != AUC_ITEMS || cat()->id != d->cat)
+			return;
+		g_nitems = n < 0 ? 0 : n;
+		memcpy(g_items, g_found_items, g_nitems * sizeof(g_items[0]));
+	} else {
+		log_line("auction: item %u %s, %d sales%s%s\n", d->item,
+			 d->stack ? "stack" : "single", n, n < 0 ? ": " : "",
+			 n < 0 ? g_search_err : "");
+		if (g_page != AUC_ITEM || g_stack != d->stack ||
+		    g_items[g_at[AUC_ITEMS]].item != d->item)
+			return;
+		g_nsold = n < 0 ? 0 : n;
+		memcpy(g_sold, g_found_sold, g_nsold * sizeof(g_sold[0]));
+	}
+	if (n < 0)
+		snprintf(g_note, sizeof(g_note), "%.60s", g_search_err);
+}
+
+/* 1 when a search finished this frame */
+static int search_poll(void)
+{
+	if (__atomic_load_n(&g_search_state, __ATOMIC_ACQUIRE) != SEARCH_DONE)
+		return 0;
+	if (g_searcher) {
+		threadJoin(g_searcher, U64_MAX);
+		threadFree(g_searcher);
+		g_searcher = NULL;
+	}
+	search_take();
+	__atomic_store_n(&g_search_state, SEARCH_IDLE, __ATOMIC_RELEASE);
+	search_start();
+	return 1;
+}
+
 static void ask_items(void)
 {
-	char err[96];
-
-	g_nitems = xi_search_ah_items(g_l, cat()->id, g_items, AH_ITEMS, err,
-				      sizeof(err));
-	log_line("auction: category %u, %d items%s%s\n", cat()->id, g_nitems,
-		 g_nitems < 0 ? ": " : "", g_nitems < 0 ? err : "");
 	go(AUC_ITEMS);
-	if (g_nitems < 0) {
-		g_nitems = 0;
-		snprintf(g_note, sizeof(g_note), "%.60s", err);
-	}
+	g_nitems = 0;
+	g_want = (struct search){ .kind = SEARCH_ITEMS, .cat = cat()->id };
+	g_wanted = 1;
+	search_start();
 }
 
 static void ask_sold(void)
 {
-	char err[96];
-	u16 item = g_items[g_at[AUC_ITEMS]].item;
-
-	g_nsold = xi_search_ah_sold(g_l, item, g_stack, g_sold, AH_SOLD, err,
-				    sizeof(err));
-	log_line("auction: item %u %s, %d sales%s%s\n", item,
-		 g_stack ? "stack" : "single", g_nsold, g_nsold < 0 ? ": " : "",
-		 g_nsold < 0 ? err : "");
-	if (g_nsold < 0) {
-		g_nsold = 0;
-		snprintf(g_note, sizeof(g_note), "%.60s", err);
-	}
+	g_nsold = 0;
+	g_want = (struct search){ .kind = SEARCH_SOLD,
+				  .stack = g_stack,
+				  .item = g_items[g_at[AUC_ITEMS]].item };
+	g_wanted = 1;
+	search_start();
 }
 
 /* a price from the system's number pad, 0 when none was given */
@@ -496,6 +593,8 @@ int menus_poll(struct xi_zone *z, const struct xi_login *l)
 		if (g_open == M_AUCTION && g_page == AUC_SALES && !opened)
 			menus_draw();
 	}
+	if (search_poll() && g_open == M_AUCTION && !opened)
+		menus_draw();
 	return opened;
 }
 

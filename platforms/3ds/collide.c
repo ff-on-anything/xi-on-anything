@@ -35,6 +35,7 @@ static struct cell {
 	short *tris;
 } g_cache[CACHED];
 static unsigned int g_tick;
+static int g_reads; /* cells read since col_reads() */
 
 static unsigned int rd32(const unsigned char *p)
 {
@@ -116,6 +117,7 @@ static struct cell *cell(int k)
 	if (!old->count)
 		return NULL;
 	old->tris = malloc(RECORD * old->count);
+	++g_reads;
 	if (!old->tris || fseek(g_file, g_index[2 * k], SEEK_SET) ||
 	    fread(b, 4, 1, g_file) != 1 ||
 	    fread(old->tris, RECORD, old->count, g_file) != old->count) {
@@ -298,4 +300,12 @@ float col_ray(const float a[3], const float b[3], int camera)
 			}
 		}
 	return hit;
+}
+
+int col_reads(void)
+{
+	int n = g_reads;
+
+	g_reads = 0;
+	return n;
 }
