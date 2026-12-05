@@ -5880,22 +5880,73 @@ static u32 g_ndone, g_actions_seen;
  */
 #define HIST 40
 #define LOG_COLOUR 0xE8E8F0FFu
+/*
+ * The compact log's marks on a line (compact_line): an icon before it,
+ * the line a later one with the same key takes the place of (a spell's
+ * start, its end), and how many times the same line came in a row
+ */
+enum { LOG_NONE, LOG_ELEMENT, LOG_ITEM, LOG_STATUS, LOG_BADGE };
+/* LOG_BADGE's: g_badge's letters and colours */
+enum {
+	BADGE_ATTACK = 1,
+	BADGE_MISS,
+	BADGE_CRIT,
+	BADGE_JA,
+	BADGE_WS,
+	BADGE_KO,
+	BADGE_XP,
+	BADGE_SKILL,
+	BADGE_RANGED,
+};
+struct log_mark {
+	u8 icon;
+	u16 id;
+	u32 key;
+};
 static struct {
 	char text[160];
 	u32 colour;
+	struct log_mark mark;
+	u16 count;
 } g_hist[4][HIST];
 static u32 g_nhist[4];
 static int g_tab_dirty; /* a tab's page to be made again */
 static u32 g_bags_shown; /* the bag changes the Items page shows */
+/* the next Main log line's mark, taken by hist_add */
+static struct log_mark g_mark;
+/* lines back a key's line is looked for, to take its place */
+#define KEY_REACH 8
 
 static void hist_add(int which, const char *line, u32 colour)
 {
-	u32 k = g_nhist[which]++ % HIST;
+	struct log_mark mark = which ? (struct log_mark){ 0 } : g_mark;
+	u32 n = g_nhist[which], k;
 
+	if (!which)
+		memset(&g_mark, 0, sizeof(g_mark));
+	g_tab_dirty = 1;
+	for (u32 back = 0; mark.key && back < KEY_REACH && back < n; ++back) {
+		k = (n - 1 - back) % HIST;
+		if (g_hist[which][k].mark.key != mark.key)
+			continue;
+		snprintf(g_hist[which][k].text, sizeof(g_hist[which][k].text),
+			 "%s", line);
+		g_hist[which][k].colour = colour;
+		g_hist[which][k].mark = mark;
+		return;
+	}
+	k = (n - 1) % HIST;
+	if (n && !strcmp(g_hist[which][k].text, line) &&
+	    g_hist[which][k].mark.icon == mark.icon) {
+		++g_hist[which][k].count;
+		return;
+	}
+	k = g_nhist[which]++ % HIST;
 	snprintf(g_hist[which][k].text, sizeof(g_hist[which][k].text), "%s",
 		 line);
 	g_hist[which][k].colour = colour;
-	g_tab_dirty = 1;
+	g_hist[which][k].mark = mark;
+	g_hist[which][k].count = 1;
 }
 static u32 g_foe; /* the last we hit or were hit by */
 
@@ -6998,7 +7049,9 @@ static void chat_line(u8 kind, const char *line)
 	/* NPCs', events' and the game's own lines, for the steps */
 	if (!kind)
 		prog_chat(line);
-	say_coloured(line, c);
+	/* shouts, yells and the linkshells' only in the Chat tab */
+	if (kind != 1 && kind != 26 && kind != 5 && kind != 27)
+		say_coloured(line, c);
 	add_log(0, line, c);
 	if (kind == 4)
 		add_log(1, line, c);
@@ -7251,6 +7304,238 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 	out[n] = 0;
 }
 
+/*
+ * The compact log (Config's Log style): a battle message in few words,
+ * us as "You", with an icon (struct log_mark) before it. A spell's start
+ * and end share a line. 1 with the line in out, its colour in *colour.
+ */
+#define HURT_COLOUR 0xFF8C8CFFu
+#define HEAL_COLOUR 0x96F096FFu
+#define EFFECT_COLOUR 0xA0D2FFFFu
+#define CAST_KEY 0x43000000u
+#define SKILL_KEY 0x53000000u
+static int g_log_compact = 1;
+
+static const char *who(u32 id)
+{
+	return id == g_login.character ? "You" : name_of(id);
+}
+
+static void mark_spell(u16 spell, u32 caster)
+{
+	const u8 *r = spell_row(spell);
+
+	g_mark.icon = r && r[6] < 8 ? LOG_ELEMENT : LOG_NONE;
+	g_mark.id = r ? r[6] : 0;
+	g_mark.key = CAST_KEY | (caster & 0xFFFFFF);
+}
+
+static void mark_badge(int badge)
+{
+	g_mark.icon = LOG_BADGE;
+	g_mark.id = (u16)badge;
+}
+
+static void mark_status(u32 status)
+{
+	g_mark.icon = LOG_STATUS;
+	g_mark.id = (u16)status;
+}
+
+static int compact_line(const struct xi_basic *b, char *out, size_t size,
+			u32 *colour)
+{
+	const char *a = who(b->actor), *t = who(b->target);
+	long v1 = (long)b->number[0], v2 = (long)b->number[1];
+	const char *s1 = name_in(&g_spell_names, (u16)v1);
+	const char *s2 = name_in(&g_spell_names, (u16)v2);
+	const char *j1 = name_in(&g_ability_names, (u16)v1);
+	const char *e1 = name_in(&g_statuses, (u16)v1);
+	const char *e2 = name_in(&g_statuses, (u16)v2);
+	int hurt = b->target == g_login.character;
+	int ability = v1 >= 512 ? BADGE_JA : BADGE_WS;
+
+	memset(&g_mark, 0, sizeof(g_mark));
+	*colour = LOG_COLOUR;
+	switch (b->message) {
+	case 1:
+	case 67:
+		snprintf(out, size, "%s > %s  %ld%s", a, t, v2,
+			 b->message == 67 ? "!" : "");
+		mark_badge(b->message == 67 ? BADGE_CRIT : BADGE_ATTACK);
+		*colour = hurt ? HURT_COLOUR : LOG_COLOUR;
+		break;
+	case 15:
+		snprintf(out, size, "%s > %s  miss", a, t);
+		mark_badge(BADGE_MISS);
+		*colour = UI_GREY;
+		break;
+	case 32:
+		snprintf(out, size, "%s dodges", t);
+		mark_badge(BADGE_MISS);
+		*colour = UI_GREY;
+		break;
+	case 352:
+	case 353:
+		snprintf(out, size, "%s > %s  %ld%s", a, t, v2,
+			 b->message == 353 ? "!" : "");
+		mark_badge(BADGE_RANGED);
+		*colour = hurt ? HURT_COLOUR : LOG_COLOUR;
+		break;
+	case 354:
+		snprintf(out, size, "%s  miss", a);
+		mark_badge(BADGE_RANGED);
+		*colour = UI_GREY;
+		break;
+	case 3:
+		snprintf(out, size, "%s: %s...", a, s2);
+		mark_spell((u16)v2, b->actor);
+		*colour = UI_GREY;
+		break;
+	case 327:
+		snprintf(out, size, "%s: %s > %s...", a, s2, t);
+		mark_spell((u16)v2, b->actor);
+		*colour = UI_GREY;
+		break;
+	case 2:
+	case 252:
+		snprintf(out, size, "%s: %s > %s  %ld", a, s1, t, v2);
+		mark_spell((u16)v1, b->actor);
+		*colour = hurt ? HURT_COLOUR : LOG_COLOUR;
+		break;
+	case 7:
+		snprintf(out, size, "%s: %s > %s  +%ld HP", a, s1, t, v2);
+		mark_spell((u16)v1, b->actor);
+		*colour = HEAL_COLOUR;
+		break;
+	case 230:
+	case 237:
+		snprintf(out, size, "%s: %s > %s  +%s", a, s1, t, e2);
+		mark_spell((u16)v1, b->actor);
+		*colour = EFFECT_COLOUR;
+		break;
+	case 236:
+		snprintf(out, size, "%s: %s > %s  %s", a, s1, t, e2);
+		mark_spell((u16)v1, b->actor);
+		*colour = EFFECT_COLOUR;
+		break;
+	case 309:
+		snprintf(out, size, "%s: %s > %s", a, s1, t);
+		mark_spell((u16)v1, b->actor);
+		break;
+	case 100:
+	case 101:
+		snprintf(out, size, "%s: %s", a, j1);
+		mark_badge(ability);
+		break;
+	case 102:
+	case 103:
+		snprintf(out, size, "%s: %s > %s  +%ld HP", a, j1, t, v2);
+		mark_badge(ability);
+		*colour = HEAL_COLOUR;
+		break;
+	case 185:
+	case 187:
+		snprintf(out, size, "%s: %s > %s  %ld%s", a, j1, t, v2,
+			 b->message == 187 ? " drained" : "");
+		mark_badge(ability);
+		*colour = hurt ? HURT_COLOUR : LOG_COLOUR;
+		break;
+	case 194:
+	case 242:
+		snprintf(out, size, "%s: %s > %s  %s%s", a, j1, t,
+			 b->message == 194 ? "+" : "", e2);
+		mark_badge(ability);
+		*colour = EFFECT_COLOUR;
+		break;
+	case 6:
+		snprintf(out, size, "%s defeated %s", a, t);
+		mark_badge(BADGE_KO);
+		break;
+	case 8:
+		snprintf(out, size, "+%ld EXP", v1);
+		mark_badge(BADGE_XP);
+		*colour = HEAL_COLOUR;
+		break;
+	case 24:
+	case 263:
+	case 367:
+		snprintf(out, size, "%s  +%ld HP", t, v2);
+		*colour = HEAL_COLOUR;
+		break;
+	case 264:
+		snprintf(out, size, "%s  %ld", t, v2);
+		*colour = hurt ? HURT_COLOUR : LOG_COLOUR;
+		break;
+	case 205:
+	case 203:
+		snprintf(out, size, "%s  %s%s", t, b->message == 205 ? "+" : "",
+			 e1);
+		mark_status((u32)v1);
+		*colour = EFFECT_COLOUR;
+		break;
+	case 266:
+	case 280:
+	case 270:
+	case 277:
+		snprintf(out, size, "%s  %s%s", t,
+			 b->message == 266 || b->message == 280 ? "+" : "", e2);
+		mark_status((u32)v2);
+		*colour = EFFECT_COLOUR;
+		break;
+	case 206:
+		snprintf(out, size, "%s  -%s", t, e1);
+		mark_status((u32)v1);
+		*colour = UI_GREY;
+		break;
+	case 38:
+	case 53:
+		snprintf(out, size,
+			 b->message == 38 ? "%s skill +0.%ld" : "%s skill %ld",
+			 name_in(&g_words, (u16)v1), v2);
+		mark_badge(BADGE_SKILL);
+		g_mark.key = SKILL_KEY | (u32)(v1 & 0xFFFF);
+		*colour = HEAL_COLOUR;
+		break;
+	default:
+		return 0;
+	}
+	return 1;
+}
+
+/* the game's own words of a message, for the steps (progress.c) */
+static void steps_hear(char *text)
+{
+	char *line = text;
+
+	while (line) {
+		char *next = strchr(line, '\n');
+
+		if (next)
+			*next++ = 0;
+		if (*line)
+			prog_chat(line);
+		line = next;
+	}
+}
+
+static void say_lines(char *text);
+
+/* message b, its game words in game: in the log compact, or as they are */
+static void say_message(const struct xi_basic *b, char *game)
+{
+	char line[160];
+	u32 colour;
+
+	if (g_log_compact && compact_line(b, line, sizeof(line), &colour)) {
+		steps_hear(game);
+		say_coloured(line, colour);
+		return;
+	}
+	memset(&g_mark, 0, sizeof(g_mark));
+	say_lines(game);
+}
+
 /* each line of text in the chat */
 static void say_lines(char *text)
 {
@@ -7280,7 +7565,7 @@ static void basic_messages(void)
 
 		basic_text(b, text, sizeof(text));
 		log_line("basic %u: %s\n", b->message, text);
-		say_lines(text);
+		say_message(b, text);
 	}
 }
 
@@ -7382,7 +7667,7 @@ static void added_text(const struct xi_action *a)
 	    !strcmp(name_in(&g_messages, a->added_message), "?"))
 		return;
 	basic_text(&b, line, sizeof(line));
-	say_lines(line);
+	say_message(&b, line);
 }
 
 /*
@@ -7711,10 +7996,19 @@ static void battle(void)
 			snprintf(line, sizeof(line), "%s: %u/%u on %s: %lu",
 				 name_of(a->actor), a->category, a->message,
 				 name_of(a->target), a->value);
-		if (action_text(a, line, sizeof(line)))
-			say_lines(line);
-		else
+		if (action_text(a, line, sizeof(line))) {
+			struct xi_basic b = { a->actor,
+					      a->target,
+					      { a->arg, a->value },
+					      a->message };
+
+			/* job abilities' names follow the weapon skills' */
+			if (a->category == 6)
+				b.number[0] += 512;
+			say_message(&b, line);
+		} else {
 			say_long(line);
+		}
 		if (a->added)
 			added_text(a);
 	}
@@ -8838,6 +9132,7 @@ enum {
 	CFG_CHARS,
 	CFG_MAP_CLOSE,
 	CFG_BATTLE_CAM,
+	CFG_LOG_STYLE,
 	CFG_KEYBOARD,
 	CFG_DEBUG,
 	CONFIGS
@@ -8845,7 +9140,8 @@ enum {
 static const char *const cfg_label[CONFIGS] = {
 	"Draw distance",  "Far model detail", "Music volume",
 	"Effects volume", "Characters",	      "Map",
-	"Battle camera",  "Keyboard",	      "Debug log",
+	"Battle camera",  "Log style",	      "Keyboard",
+	"Debug log",
 };
 /* Config opened by its tab: B shuts it, as the tab is not the Main Menu */
 static int g_config_tab;
@@ -8876,9 +9172,10 @@ static void config_save(void)
 		return;
 	fprintf(f,
 		"far=%d\nlod=%d\nmusic=%d\neffects=%d\ncharacters=%d\n"
-		"map_close=%d\nkeyboard=%d\nbattle_camera=%d\n",
+		"map_close=%d\nkeyboard=%d\nbattle_camera=%d\nlog_compact=%d\n",
 		(int)g_far, (int)g_lod, g_music_level, g_effect_level,
-		g_chars_on, g_gmap_close, g_kb_full, g_battle_cam);
+		g_chars_on, g_gmap_close, g_kb_full, g_battle_cam,
+		g_log_compact);
 	if (g_time_speed > 1)
 		fprintf(f, "time_speed=%d\n", g_time_speed);
 	fclose(f);
@@ -8916,6 +9213,8 @@ static void config_load(void)
 				g_kb_full = !!v;
 			else if (!strcmp(line, "battle_camera"))
 				g_battle_cam = !!v;
+			else if (!strcmp(line, "log_compact"))
+				g_log_compact = !!v;
 		}
 		fclose(f);
 	}
@@ -8949,6 +9248,10 @@ static void config_row(int k, struct row *r)
 	case CFG_BATTLE_CAM:
 		snprintf(r->right, sizeof(r->right), "%s",
 			 g_battle_cam ? "Pulls back" : "Off");
+		break;
+	case CFG_LOG_STYLE:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_log_compact ? "Compact" : "Game");
 		break;
 	case CFG_KEYBOARD:
 		snprintf(r->right, sizeof(r->right), "%s",
@@ -9030,6 +9333,9 @@ static void config_pad(u32 down)
 		break;
 	case CFG_BATTLE_CAM:
 		g_battle_cam = !g_battle_cam;
+		break;
+	case CFG_LOG_STYLE:
+		g_log_compact = !g_log_compact;
 		break;
 	default:
 		g_kb_full = !g_kb_full;
@@ -14120,21 +14426,72 @@ static int wrap(const char *s, float w, int *start, int *len, int max)
 }
 
 /* a log's newest lines, wrapped, filling rows from the foot up */
+/*
+ * A log line's icon, LOG_ICON square at x, y: a spell's element, an
+ * item's, a status effect's, or a badge of two letters on a colour
+ */
+#define LOG_ICON 14
+static void status_icon(u16 status, float x, float y, float size);
+static const struct {
+	char text[3];
+	u32 colour;
+} g_badge[] = {
+	{ "", 0 },
+	{ "At", 0x8C5A28FFu },
+	{ "Mi", 0x505A6EFFu },
+	{ "Cr", 0xB48C28FFu },
+	{ "JA", 0xB4783CFFu },
+	{ "WS", 0xB43C3CFFu },
+	{ "KO", 0x6E2828FFu },
+	{ "XP", 0x3C8C64FFu },
+	{ "Sk", 0x3C64B4FFu },
+	{ "RA", 0x8C6E28FFu },
+};
+
+static void log_icon(const struct log_mark *m, float x, float y)
+{
+	static const char *const element[8] = {
+		"elfire",   "elice",   "elwind", "elearth",
+		"elthunde", "elwater", "elholy", "eldark",
+	};
+
+	if (m->icon == LOG_ELEMENT && m->id < 8) {
+		ui_image(x, y, x + LOG_ICON, y + LOG_ICON, element[m->id], 0, 0,
+			 16, 16);
+	} else if (m->icon == LOG_ITEM) {
+		item_icon(m->id, x - 1, y - 1);
+	} else if (m->icon == LOG_STATUS) {
+		status_icon(m->id, x, y, LOG_ICON);
+	} else if (m->icon == LOG_BADGE && m->id < ARRAY_SIZE(g_badge)) {
+		ui_fill(x, y, x + LOG_ICON, y + LOG_ICON,
+			g_badge[m->id].colour);
+		ui_print_small(
+			x + (LOG_ICON - ui_small_width(g_badge[m->id].text)) /
+					2,
+			y, g_badge[m->id].text, UI_WHITE);
+	}
+}
+
 static void draw_log(int which, float x, float y, float w, int rows)
 {
 	struct {
 		u32 line;
 		int start, len;
 	} row[LOG_ROWS_MAX];
+	static char shown[HIST][180];
 	int nrow = 0;
 
 	for (u32 back = 0; back < HIST && back < g_nhist[which] &&
 			   nrow < rows && nrow < LOG_ROWS_MAX;
 	     ++back) {
 		u32 k = (g_nhist[which] - 1 - back) % HIST;
-		int start[WRAP_ROWS], len[WRAP_ROWS];
-		int n = wrap(g_hist[which][k].text, w, start, len, WRAP_ROWS);
+		int start[WRAP_ROWS], len[WRAP_ROWS], n;
+		float iw = g_hist[which][k].mark.icon ? LOG_ICON + 3 : 0;
 
+		snprintf(shown[k], sizeof(shown[k]),
+			 g_hist[which][k].count > 1 ? "%s  x%u" : "%s",
+			 g_hist[which][k].text, g_hist[which][k].count);
+		n = wrap(shown[k], w - iw, start, len, WRAP_ROWS);
 		for (int i = n - 1; i >= 0 && nrow < rows; --i) {
 			row[nrow].line = k;
 			row[nrow].start = start[i];
@@ -14142,12 +14499,16 @@ static void draw_log(int which, float x, float y, float w, int rows)
 		}
 	}
 	for (int r = 0; r < nrow; ++r) {
-		char text[160];
+		const struct log_mark *m = &g_hist[which][row[r].line].mark;
+		float ry = y + (rows - 1 - r) * LOG_ROW_H;
+		float iw = m->icon ? LOG_ICON + 3 : 0;
+		char text[180];
 
+		if (m->icon && !row[r].start)
+			log_icon(m, x, ry + 1);
 		snprintf(text, sizeof(text), "%.*s", row[r].len,
-			 g_hist[which][row[r].line].text + row[r].start);
-		ui_print(x, y + (rows - 1 - r) * LOG_ROW_H, text,
-			 g_hist[which][row[r].line].colour);
+			 shown[row[r].line] + row[r].start);
+		ui_print(x + iw, ry, text, g_hist[which][row[r].line].colour);
 	}
 }
 
@@ -14291,13 +14652,23 @@ static u32 cards_seen(void)
 #define KB_X (UI_W * 2 / 3)
 
 /* what the keyboard has typed, after where it goes, its end in w */
+/*
+ * The line being typed, where it goes before it: touched there (or L),
+ * it goes to the next kind (chat_mode_next). Where it was drawn, for the
+ * touch.
+ */
+static float g_typed_x, g_typed_y, g_typed_w;
+
 static void typed_line(float x, float y, float w)
 {
 	char line[160];
 	const char *from = line;
 
-	snprintf(line, sizeof(line), say_kind() == 3 ? ">>%s : %s_" : "%s: %s_",
-		 say_name(say_kind()), kb_text());
+	g_typed_x = x;
+	g_typed_y = y;
+	g_typed_w = w;
+	snprintf(line, sizeof(line), "<%s> %s_", say_name(say_kind()),
+		 kb_text());
 	while (*from && ui_print_width(from) > w)
 		++from;
 	ui_print(x, y, from, chat_colour((u8)say_kind()));
@@ -14355,6 +14726,8 @@ static void chat_mode_button(void)
 
 static void chat_mode_next(void)
 {
+	/* a tell begun from the target menu gives way to the kind chosen */
+	g_tell_to[0] = 0;
 	g_chat_mode = (g_chat_mode + 1) % CHAT_MODES;
 	if (g_chat_modes[g_chat_mode] == 3) {
 		SwkbdState kb;
@@ -14650,6 +15023,12 @@ static void pad(u32 down)
 		escape();
 		return;
 	}
+	/* L on the chat keyboard: where the line goes, not autorun */
+	if (kb_is_open() && !g_chr_searching && down & KEY_L) {
+		g_zoomed = 1;
+		chat_mode_next();
+		return;
+	}
 	if (kb_is_open() && down & KEY_B) {
 		kb_close();
 		g_tell_to[0] = 0;
@@ -14912,6 +15291,13 @@ static int kb_touches(u32 down)
 		hidTouchRead(&last);
 		if (last.py >= TABS_Y || (last.py < CARDS_H && party_cards(c)))
 			return 0;
+		/* the typed line: where it goes, the next kind */
+		if (!g_chr_searching && last.px >= g_typed_x &&
+		    last.px < g_typed_x + g_typed_w && last.py >= g_typed_y &&
+		    last.py < g_typed_y + LOG_ROW_H) {
+			chat_mode_next();
+			return 1;
+		}
 		touching = 1;
 		kb_touch(KB_DOWN, last.px, last.py);
 	} else if (touching && held) {
@@ -15860,6 +16246,19 @@ static void load_effect_icons(const char *path)
 	g_effect_grid = h[2];
 done:
 	free(f);
+}
+
+/* status effect e's icon, size square, its top left at x, y */
+static void status_icon(u16 e, float x, float y, float size)
+{
+	float u, v;
+
+	if (!g_effect_grid || !e || e >= g_neffect_icons)
+		return;
+	u = (float)(e % g_effect_grid * g_effect_icon);
+	v = (float)(e / g_effect_grid * g_effect_icon);
+	ui_image(x, y, x + size, y + size, "effects", u, v, u + g_effect_icon,
+		 v + g_effect_icon);
 }
 
 static float effect_icons(void)
