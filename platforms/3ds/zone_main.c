@@ -9472,6 +9472,9 @@ static void fish_game(void);
 static void inspects(void);
 static void bazaar_news(void);
 static void dbox_news(void);
+static void scan_news(void);
+static void page_scan(void);
+static void scan_pad(u32 down);
 
 #define SLOW_MS 30
 /* net_frame's last: the poll, the entities, battle(), the rest */
@@ -9797,6 +9800,7 @@ static void net_frame(float dt)
 	inspects();
 	bazaar_news();
 	dbox_news();
+	scan_news();
 	g_net_part[3] = svcGetSystemTick() - tick;
 }
 
@@ -10000,6 +10004,7 @@ enum {
 	MAIN_LIB_TEXT, /* one library macro, to read */
 	MAIN_LIB_TYPES, /* the library's Commands: their types */
 	MAIN_LINE, /* a macro's line made from lists */
+	MAIN_SCAN, /* Widescan: what is around us; A tracks one */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -10037,22 +10042,23 @@ enum {
 	CMD_EMOTES,
 	CMD_TRADE,
 	CMD_CONFIG,
+	CMD_WIDESCAN, /* last, as the tabs keep the buttons' numbers */
 	CMDS
 };
 static const char *const g_cmd_name[CMDS] = {
 	"Status",   "Equipment", "Items",	"Magic",	"Abilities",
 	"Hotbar",   "Party",	 "Linkshell",	"Map",		"Quests",
 	"Missions", "Key Items", "Region Info", "Current Time", "Synthesis",
-	"Emotes",   "Trade",	 "Config",
+	"Emotes",   "Trade",	 "Config",	"Widescan",
 };
 #define CMD_COLS 2
 #define CMD_ROWS ((CMDS + CMD_COLS - 1) / CMD_COLS)
 #define CMD_X 10
-#define CMD_Y 28
+#define CMD_Y 26
 #define CMD_W 146
-#define CMD_H 20
+#define CMD_H 18
 #define CMD_STEP_X 154
-#define CMD_STEP_Y 21
+#define CMD_STEP_Y 19
 static int g_cmd;
 static void open_list(int magic);
 static void main_trade(void);
@@ -12020,7 +12026,8 @@ static void time_text(void)
 /* the rows of the log pages, for the D-pad and a touch */
 static int log_page_rows(void)
 {
-	return g_main == MAIN_QUESTS	  ? QUEST_AREAS :
+	return g_main == MAIN_SCAN	  ? g_zone.nscan :
+	       g_main == MAIN_QUESTS	  ? QUEST_AREAS :
 	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
 	       g_main == MAIN_LOG	  ? g_nlog_rows :
 	       g_main == MAIN_REGIONS	  ? XI_REGIONS :
@@ -14130,6 +14137,8 @@ static void show_main(void)
 			page_config();
 		else if (g_main == MAIN_PARTY)
 			page_party();
+		else if (g_main == MAIN_SCAN)
+			page_scan();
 		else if (hotbar_page(g_main))
 			page_hotbar();
 		else if (g_main >= MAIN_CHR_HOME)
@@ -14252,6 +14261,11 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_PARTY) {
 		page_leave();
 		page_enter(MAIN_PARTY);
+	} else if (g_cmd == CMD_WIDESCAN) {
+		xi_zone_widescan(&g_zone);
+		page_leave();
+		page_enter(MAIN_SCAN);
+		g_main_at = g_main_top = 0;
 	} else {
 		shut_main();
 		/* Linkshell: the Chat tab, saying to the linkshell */
@@ -14393,6 +14407,8 @@ static void main_pad(u32 down)
 		  &g_main_top);
 	if (g_main == MAIN_CONFIG) {
 		config_pad(down);
+	} else if (g_main == MAIN_SCAN && down & (KEY_A | KEY_Y)) {
+		scan_pad(down);
 	} else if (g_main == MAIN_PARTY) {
 		party_pad(down);
 	} else if (g_main == MAIN_SYNTH) {
@@ -17966,6 +17982,146 @@ static void bazaar_news(void)
 	}
 }
 
+/*
+ * Widescan's page: what the last scan found, nearest first, each its
+ * name from the zone's list (<zone>.npc, by index), a monster's level,
+ * and how far and which way it is from where we stand now. Its places
+ * are from where we stood when the scan came.
+ */
+static float g_scan_from[2];
+
+static void scan_at(const struct xi_scan *s, float *x, float *z)
+{
+	*x = g_scan_from[0] + s->dx;
+	*z = g_scan_from[1] + s->dz;
+}
+
+static float scan_far(const struct xi_scan *s)
+{
+	float x, z;
+
+	scan_at(s, &x, &z);
+	return hypotf(x - g_me[0], z - g_me[2]);
+}
+
+/* the scan's entries nearest first, as places in g_zone.scan */
+static int scan_order(int *out)
+{
+	int n = 0;
+
+	for (int i = 0; i < g_zone.nscan; ++i) {
+		int at = n;
+		float far = scan_far(&g_zone.scan[i]);
+
+		while (at > 0 && scan_far(&g_zone.scan[out[at - 1]]) > far) {
+			out[at] = out[at - 1];
+			--at;
+		}
+		out[at] = i;
+		++n;
+	}
+	return n;
+}
+
+static const char *scan_name(u16 index)
+{
+	if (index < XI_ENTITIES && g_zone.entity[index].id &&
+	    g_zone.entity[index].name[0])
+		return g_zone.entity[index].name;
+	if (index < g_nnpc_names) {
+		u8 *r = g_npc_names + index * NPC_RECORD;
+
+		if ((r[28] | r[29] << 8) % 0x1000 == index) {
+			r[27] = 0;
+			return (const char *)r;
+		}
+	}
+	return "?";
+}
+
+static void scan_row(int k, struct row *r)
+{
+	int at[XI_SCANS];
+	const struct xi_scan *s;
+	float x, z;
+
+	if (k >= scan_order(at))
+		return;
+	s = &g_zone.scan[at[k]];
+	scan_at(s, &x, &z);
+	snprintf(r->left, sizeof(r->left), "%s", scan_name(s->index));
+	if (s->kind == 2 && s->level)
+		snprintf(r->right, sizeof(r->right), "Lv.%u  %.0f' %s",
+			 s->level, scan_far(s), way_point(x, z));
+	else
+		snprintf(r->right, sizeof(r->right), "%.0f' %s", scan_far(s),
+			 way_point(x, z));
+	r->colour = s->index == g_zone.track ? UI_GOLD :
+		    s->kind == 2	     ? HURT_COLOUR :
+		    s->kind == 1	     ? 0x90E890FFu :
+					       UI_WHITE;
+}
+
+static void page_scan(void)
+{
+	char corner[16];
+
+	snprintf(corner, sizeof(corner), "%u", g_zone.nscan);
+	page_list("Widescan", corner, g_zone.nscan, g_main_at, g_main_top,
+		  scan_row,
+		  g_zone.scan_none ? "You can't use widescan." : "Scanning",
+		  "A: track  Y: scan again  B: back");
+}
+
+/* A tracks the entry under the cursor, or stops; Y scans again */
+static void scan_pad(u32 down)
+{
+	int at[XI_SCANS];
+	u16 index;
+
+	if (down & KEY_Y) {
+		xi_zone_widescan(&g_zone);
+		return;
+	}
+	if (g_main_at >= scan_order(at))
+		return;
+	index = g_zone.scan[at[g_main_at]].index;
+	xi_zone_track(&g_zone, index == g_zone.track ? 0 : index);
+	log_line("track %u\n", g_zone.track);
+}
+
+static void scan_news(void)
+{
+	static u32 scans, tracks;
+
+	if (g_zone.scans == scans && g_zone.tracks == tracks)
+		return;
+	if (g_zone.scans != scans) {
+		g_scan_from[0] = g_me[0];
+		g_scan_from[1] = g_me[2];
+	}
+	scans = g_zone.scans;
+	tracks = g_zone.tracks;
+	if (g_main == MAIN_SCAN)
+		show_main();
+}
+
+/* the tracked one at the top: its name, how far and which way */
+static void track_draw(void)
+{
+	char s[64];
+	float w;
+
+	if (!g_zone.track)
+		return;
+	snprintf(s, sizeof(s), "%s  %.0f' %s", scan_name(g_zone.track),
+		 hypotf(g_zone.track_x - g_me[0], g_zone.track_z - g_me[2]),
+		 way_point(g_zone.track_x, g_zone.track_z));
+	w = ui_small_width(s) + 12;
+	hud_box((UI_TOP_W - w) / 2, 26, w, 20, 0);
+	ui_print_small((UI_TOP_W - w) / 2 + 6, 29, s, UI_GOLD);
+}
+
 /* the delivery box's page made again as its slots come, and what we took */
 static void dbox_news(void)
 {
@@ -21070,6 +21226,7 @@ static void hud(void)
 	rbar();
 	fish_draw();
 	field_timer();
+	track_draw();
 	if (g_st_open)
 		subtarget_draw();
 	hud_window(x, y, HUD_H, 0);

@@ -895,6 +895,55 @@ void xi_zone_dbox_take(struct xi_zone *z, int slot)
 }
 
 /*
+ * Widescan's list (0x0F4): an entity's index (16 bits), level (8) and
+ * kind (3) in the word at +4, then its place from us in x and z (16
+ * bits each, signed) at +8 and +0xA. 0x0F6 starts (1) and ends (2) a
+ * list, or ends tracking (3); 0x0F5 is where the tracked one is: x and
+ * z at +4 and +0xC, its index +0x12 and its state +0x14 (2 lost, 3
+ * ended).
+ */
+static void read_scan(struct xi_zone *z, const uint8_t *m, int type)
+{
+	uint32_t w = rd32(m + 4);
+	struct xi_scan *s;
+
+	if (type == 0x0F6) {
+		if (m[4] == 1)
+			z->nscan = 0;
+		else if (m[4] == 2)
+			++z->scans;
+		else if (m[4] == 3)
+			z->track = 0;
+		z->scan_none = m[4] == 0x0A;
+		if (m[4] == 3 || m[4] == 0x0A) {
+			++z->tracks;
+			++z->scans;
+		}
+		return;
+	}
+	if (type == 0x0F5) {
+		if (rd16(m + 0x12) != z->track)
+			return;
+		if (m[0x14] == 2 || m[0x14] == 3) {
+			z->track = 0;
+		} else {
+			memcpy(&z->track_x, m + 4, 4);
+			memcpy(&z->track_z, m + 0x0C, 4);
+		}
+		++z->tracks;
+		return;
+	}
+	if (z->nscan >= XI_SCANS)
+		return;
+	s = &z->scan[z->nscan++];
+	s->index = (uint16_t)w;
+	s->level = (uint8_t)(w >> 16);
+	s->kind = (uint8_t)(w >> 24 & 7);
+	s->dx = (int16_t)rd16(m + 8);
+	s->dz = (int16_t)rd16(m + 0x0A);
+}
+
+/*
  * A line of the zone's dialogue with a name (0x027, messageName): the
  * speaker +4 and +8, the line +0x0A (top bit: no speaker), four numbers
  * from +0x10 and the name the line gives at +0x20 (32)
@@ -1802,6 +1851,10 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_party_effects(z, body + o, size);
 		else if (type == 0x036 || type == 0x02A)
 			read_talk(z, body + o, size, type == 0x02A);
+		else if ((type == 0x0F4 && size >= 0x0C) ||
+			 (type == 0x0F5 && size >= 0x15) ||
+			 (type == 0x0F6 && size >= 5))
+			read_scan(z, body + o, type);
 		else if (type == 0x04B && size >= 0x14)
 			read_dbox(z, body + o, size);
 		else if (type == 0x08C && size >= 8)
@@ -2447,6 +2500,28 @@ void xi_zone_roe_claim(struct xi_zone *z, uint16_t id)
 	memset(m, 0, sizeof(m));
 	message(m, 0x10E, sizeof(m), 0);
 	wr16(m + 4, id);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_widescan(struct xi_zone *z)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0F4, sizeof(m), 0);
+	wr32(m + 4, 1);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_track(struct xi_zone *z, uint16_t index)
+{
+	uint8_t m[8];
+
+	memset(m, 0, sizeof(m));
+	message(m, index ? 0x0F5 : 0x0F6, sizeof(m), 0);
+	wr32(m + 4, index);
+	z->track = index;
 	queue(m, sizeof(m));
 }
 

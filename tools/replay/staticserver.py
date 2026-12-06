@@ -1050,6 +1050,8 @@ class ZoneSession:
                 self.queue.append(sub(0x08C, struct.pack('<HH', 1, 0)
                                       + self.merit_entry(mid) + bytes(4)))
             self.queue.append(self.merit_info())
+        elif t in (0x0F4, 0x0F5, 0x0F6):  # widescan and tracking
+            self.queue += self.widescan(t, struct.unpack_from('<I', p, 4)[0])
         elif t == 0x04D:  # the delivery box we receive in
             self.queue += self.dbox(p)
         elif t == 0x10E:  # a record's reward claimed: done, taken off
@@ -1779,6 +1781,30 @@ class ZoneSession:
             self.logout_timer = None
             self.say('Logout cancelled.')
         self.set_status(0)
+
+    # Widescan's finds: index, level, kind (1 an NPC, 2 a monster) and
+    # place from us in x and z
+    SCAN_DEMO = ((5, 0, 1, 10, 20), (40, 0, 1, -30, 5), (300, 25, 2, 60, -40),
+                 (301, 30, 2, -80, -80))
+
+    def widescan(self, t, word):
+        """0x0F4 asks for a scan: its start, finds and end (0x0F6 1, each
+        0x0F4, 0x0F6 2). 0x0F5 tracks an index: where it is (0x0F5).
+        0x0F6 stops tracking (0x0F6 3)."""
+        if t == 0x0F6:
+            return [sub(0x0F6, bytes([3, 0, 0, 0]))]
+        if t == 0x0F5:
+            for index, level, _, dx, dz in self.SCAN_DEMO:
+                if index == word:
+                    x, y, z = self.pos[:3]
+                    return [sub(0x0F5, struct.pack(
+                        '<fffBxHBxxx', x + dx, y, z + dz, level, index, 1))]
+            return []
+        out = [sub(0x0F6, bytes([1, 0, 0, 0]))]
+        for index, level, kind, dx, dz in self.SCAN_DEMO:
+            out.append(sub(0x0F4, struct.pack(
+                '<HBBhh16s', index, level, kind, dx, dz, b'')))
+        return out + [sub(0x0F6, bytes([2, 0, 0, 0]))]
 
     @staticmethod
     def pbx(command, slot, result, item=None, count=-1, box=1):

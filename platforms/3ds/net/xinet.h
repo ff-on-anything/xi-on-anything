@@ -677,6 +677,26 @@ struct xi_zone {
 	uint16_t dbox_got; /* the item the last Get took */
 	uint32_t dbox_changes, dbox_gets;
 	/*
+	 * Widescan (0x0F4 to 0x0F6): what the last scan found, each its
+	 * index, level (monsters only), kind (0 a player, 1 an NPC, 2 a
+	 * monster) and place from us in x and z when we scanned. scans
+	 * counts the scans ended; scan_none is set when the server said we
+	 * can't scan. track is the index we track (0 for none), at
+	 * track_x, track_z; tracks counts its moves and its end.
+	 */
+#define XI_SCANS 192
+	struct xi_scan {
+		uint16_t index;
+		uint8_t level, kind;
+		int16_t dx, dz;
+	} scan[XI_SCANS];
+	uint16_t nscan;
+	uint8_t scan_none;
+	uint32_t scans;
+	uint16_t track;
+	float track_x, track_z;
+	uint32_t tracks;
+	/*
 	 * A fish hooked (0x115), as fish.h's fish_params takes it: stamina,
 	 * arrow delay, regen, how often it moves, an arrow's damage and
 	 * regen, the time limit, sense and intuition; one more in bites
@@ -928,6 +948,10 @@ void xi_zone_merit(struct xi_zone *z, uint16_t id, int raise);
 void xi_zone_dbox_open(struct xi_zone *z, int open);
 /* Takes the item in a slot of the delivery box into our inventory */
 void xi_zone_dbox_take(struct xi_zone *z, int slot);
+/* Asks for a widescan (0x0F4) */
+void xi_zone_widescan(struct xi_zone *z);
+/* Tracks the entity of a widescan's index (0x0F5), or stops (0: 0x0F6) */
+void xi_zone_track(struct xi_zone *z, uint16_t index);
 /* Earns limit points (1) or experience (0) from now on (0x0BE) */
 void xi_zone_merit_mode(struct xi_zone *z, int limit);
 /* The server sorts a bag (0x03A) and sends its items again */
