@@ -238,6 +238,16 @@ struct xi_shop_item {
 };
 
 #define XI_SHOP_ITEMS 128
+/*
+ * a guild shop's item (0x083, 0x085): its price, its stock (what the
+ * guild sells) or how many it has bought (what it buys), and the most
+ */
+struct xi_guild_item {
+	uint16_t item;
+	uint8_t count, most;
+	int32_t price;
+};
+#define XI_GUILD_ITEMS 64
 
 struct xi_item {
 	uint16_t id; /* 0 for none; 65535, in the inventory's first, gil */
@@ -529,6 +539,18 @@ struct xi_zone {
 	struct xi_shop_item shop[XI_SHOP_ITEMS];
 	uint16_t nshop;
 	uint32_t shop_opens;
+	/*
+	 * A guild shop: its state when it opens (0x086: 0 open, 1 closed,
+	 * 2 a holiday), what it sells (0x083) and buys (0x085), and our
+	 * last purchase or sale (0x082, 0x084): the item and how many, or
+	 * a refusal (0 or less)
+	 */
+	struct xi_guild_item guild_buy[XI_GUILD_ITEMS];
+	struct xi_guild_item guild_sell[XI_GUILD_ITEMS];
+	uint8_t nguild_buy, nguild_sell, guild_state, guild_sold;
+	uint16_t guild_item;
+	int8_t guild_traded;
+	uint32_t guild_opens, guild_lists, guild_trades;
 	/*
 	 * one more each time the Moogle's menu opens (0x02E, empty: the
 	 * game's own Mog House menu, of the bags and the room)
@@ -957,6 +979,14 @@ void xi_zone_merit(struct xi_zone *z, uint16_t id, int raise);
 void xi_zone_dbox_open(struct xi_zone *z, int open);
 /* Takes the item in a slot of the delivery box into our inventory */
 void xi_zone_dbox_take(struct xi_zone *z, int slot);
+/* Asks what the guild shop sells (0x0AB), or buys (0x0AD) */
+void xi_zone_guild_list(struct xi_zone *z, int selling);
+/*
+ * Buys count of item from the guild shop (0x0AA), or sells it from an
+ * inventory slot (0x0AC)
+ */
+void xi_zone_guild_trade(struct xi_zone *z, uint16_t item, int slot, int count,
+			 int sell);
 /* Asks for the first linkshell's message (0x0E1) */
 void xi_zone_lsmes_get(struct xi_zone *z);
 /* Sets the first linkshell's message (0x0E2) */

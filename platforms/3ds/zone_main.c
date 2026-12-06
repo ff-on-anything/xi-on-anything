@@ -7563,6 +7563,8 @@ static int g_shop;
 #define SHOP_BUY 1
 #define SHOP_SELL 2
 #define SHOP_MENUS 3
+/* 1 while the shop is a guild's (0x086), whose lists are its own */
+static int g_guild;
 /* our bags' page: 0 shut, else 1 and the bag shown in g_bag */
 static int g_bags;
 /* the Moogle's or the door's page (MOG_TOP...): 0 shut */
@@ -17164,11 +17166,57 @@ static void sell_list(void)
 
 static int shop_rows(void)
 {
+	if (g_guild)
+		return g_shop == SHOP_BUY ? g_zone.nguild_buy :
+					    g_zone.nguild_sell;
 	return g_shop == SHOP_BUY ? g_zone.nshop : g_nsell;
+}
+
+/* the inventory slot holding item, and how many it holds; 0 for none */
+static int held_slot(u16 item, u32 *count)
+{
+	for (int i = 1; i < XI_BAG_SLOTS; ++i)
+		if (g_zone.bag[0][i].id == item && g_zone.bag[0][i].count) {
+			*count = g_zone.bag[0][i].count;
+			return i;
+		}
+	*count = 0;
+	return 0;
+}
+
+/*
+ * A guild's row: what it sells with its stock and price, or what it
+ * buys with how many more it takes and its price, grey when we hold
+ * none of it
+ */
+static void guild_row(int k, struct row *r)
+{
+	const struct xi_guild_item *it = g_shop == SHOP_BUY ?
+						 &g_zone.guild_buy[k] :
+						 &g_zone.guild_sell[k];
+	u32 have;
+
+	snprintf(r->left, sizeof(r->left), "%s", item_name(it->item));
+	r->icon = it->item;
+	if (g_shop == SHOP_BUY) {
+		snprintf(r->right, sizeof(r->right), "x%u  %ld gil", it->count,
+			 (long)it->price);
+		if (!it->count)
+			r->colour = UI_GREY;
+		return;
+	}
+	snprintf(r->right, sizeof(r->right), "%u/%u  %ld gil", it->count,
+		 it->most, (long)it->price);
+	if (!held_slot(it->item, &have) || it->count >= it->most)
+		r->colour = UI_GREY;
 }
 
 static void shop_row(int k, struct row *r)
 {
+	if (g_guild) {
+		guild_row(k, r);
+		return;
+	}
 	if (g_shop == SHOP_BUY) {
 		const struct xi_shop_item *it = &g_zone.shop[k];
 
@@ -17211,8 +17259,11 @@ static void show_shop(void)
 			 g_shop == SHOP_BUY ? "A: buy" : "A: sell",
 			 (unsigned long)g_shop_count,
 			 g_shop == SHOP_BUY ? "sell" : "buy");
-	page_list(g_shop == SHOP_BUY ? "Buy" : "Sell", gil, shop_rows(),
-		  g_shop_at, g_shop_top, shop_row,
+	page_list(g_guild ?
+			  (g_shop == SHOP_BUY ? "Guild: Buy" : "Guild: Sell") :
+		  g_shop == SHOP_BUY ? "Buy" :
+				       "Sell",
+		  gil, shop_rows(), g_shop_at, g_shop_top, shop_row,
 		  g_shop == SHOP_BUY ? "Nothing for sale." : "Nothing to sell.",
 		  keys);
 }
@@ -17227,6 +17278,70 @@ static void shop_set(int page)
 	show_shop();
 }
 
+/*
+ * A guild shop: opened or closed (0x086), its lists come, and what we
+ * bought or sold, said as the game says it
+ */
+static void guilds(void)
+{
+	static u32 opens, lists, trades;
+	char line[96];
+
+	if (g_zone.guild_opens != opens) {
+		opens = g_zone.guild_opens;
+		if (g_zone.guild_state) {
+			say_long(g_zone.guild_state == 2 ?
+					 "The guild is closed today." :
+					 "The guild is closed now.");
+		} else if (g_ui) {
+			forget_said();
+			g_menu = 0;
+			g_guild = 1;
+			g_zone.nguild_buy = g_zone.nguild_sell = 0;
+			xi_zone_guild_list(&g_zone, 0);
+			shop_set(SHOP_BUY);
+		}
+	}
+	if (g_zone.guild_lists != lists) {
+		lists = g_zone.guild_lists;
+		if (g_guild && g_shop)
+			show_shop();
+	}
+	if (g_zone.guild_trades == trades)
+		return;
+	trades = g_zone.guild_trades;
+	if (g_zone.guild_traded > 0)
+		snprintf(line, sizeof(line), "You %s %d %s.",
+			 g_zone.guild_sold ? "sold" : "bought",
+			 g_zone.guild_traded, item_name(g_zone.guild_item));
+	else
+		snprintf(line, sizeof(line), "You could not %s it.",
+			 g_zone.guild_sold ? "sell" : "buy");
+	chat_line(0, line);
+	if (g_guild && g_shop)
+		show_shop();
+}
+
+/* A on a guild's row: buys, or sells from the first stack we hold */
+static void guild_trade(void)
+{
+	const struct xi_guild_item *it = g_shop == SHOP_BUY ?
+						 &g_zone.guild_buy[g_shop_at] :
+						 &g_zone.guild_sell[g_shop_at];
+	u32 have;
+	int slot = held_slot(it->item, &have);
+
+	if (g_shop == SHOP_BUY) {
+		xi_zone_guild_trade(&g_zone, it->item, 0, (int)g_shop_count, 0);
+	} else if (slot) {
+		xi_zone_guild_trade(
+			&g_zone, it->item, slot,
+			(int)(g_shop_count < have ? g_shop_count : have), 1);
+	}
+	log_line("guild: %s %lu of %u\n", g_shop == SHOP_BUY ? "buy" : "sell",
+		 (unsigned long)g_shop_count, it->item);
+}
+
 /* the server's shop: opened, a price, a purchase, the inventory changed */
 static void shops(void)
 {
@@ -17238,8 +17353,10 @@ static void shops(void)
 	}
 	if (g_shop == SHOP_MENUS)
 		return;
+	guilds();
 	if (g_zone.shop_opens != g_shop_opens) {
 		g_shop_opens = g_zone.shop_opens;
+		g_guild = 0;
 		log_line("shop: %u items\n", g_zone.nshop);
 		forget_said();
 		g_menu = 0;
@@ -17307,7 +17424,7 @@ static void shop_pad(u32 down)
 		list_move(down, n, PAGE_ROWS, &g_shop_at, &g_shop_top);
 		g_shop_count = 1;
 	}
-	most = g_shop == SHOP_BUY ? 99 :
+	most = g_shop == SHOP_BUY || g_guild ? 99 :
 	       n ? g_zone.bag[0][g_sell_slots[g_shop_at]].count :
 		   1;
 	if (down & KEY_DRIGHT)
@@ -17316,7 +17433,9 @@ static void shop_pad(u32 down)
 		g_shop_count -= count_step(g_shop_count, 0);
 	if (g_shop_count > most)
 		g_shop_count = most;
-	if (down & KEY_A && n && g_shop == SHOP_BUY) {
+	if (down & KEY_A && n && g_guild) {
+		guild_trade();
+	} else if (down & KEY_A && n && g_shop == SHOP_BUY) {
 		xi_zone_shop_buy(&g_zone, g_zone.shop[g_shop_at].index,
 				 g_shop_count);
 		log_line("shop: buy %lu of %u\n", (unsigned long)g_shop_count,
@@ -17329,6 +17448,8 @@ static void shop_pad(u32 down)
 		g_asked = 1;
 	}
 	if (down & KEY_Y) {
+		if (g_guild)
+			xi_zone_guild_list(&g_zone, g_shop == SHOP_BUY);
 		shop_set(g_shop == SHOP_BUY ? SHOP_SELL : SHOP_BUY);
 		return;
 	}

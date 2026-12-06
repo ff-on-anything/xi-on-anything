@@ -895,6 +895,52 @@ void xi_zone_dbox_take(struct xi_zone *z, int slot)
 }
 
 /*
+ * A guild shop's lists (0x083 what it sells, 0x085 what it buys): 30
+ * items of 8 bytes from +4 (the item, the count and most, a byte each,
+ * the price), then how many +0xF4 and which part +0xF5 (0x40 the first
+ * of several, 0x80 and up the last)
+ */
+static void read_guild_list(struct xi_zone *z, const uint8_t *m, int sell)
+{
+	struct xi_guild_item *list = sell ? z->guild_sell : z->guild_buy;
+	uint8_t *n = sell ? &z->nguild_sell : &z->nguild_buy;
+	int part = m[0xF5];
+
+	if (part == 0x40 || part == 0x80)
+		*n = 0;
+	for (int k = 0; k < m[0xF4] && k < 30 && *n < XI_GUILD_ITEMS; ++k) {
+		const uint8_t *e = m + 4 + 8 * k;
+		struct xi_guild_item *it = &list[(*n)++];
+
+		it->item = rd16(e);
+		it->count = e[2];
+		it->most = e[3];
+		it->price = (int32_t)rd32(e + 4);
+	}
+	if (part & 0x80)
+		++z->guild_lists;
+}
+
+/*
+ * A guild purchase's or sale's answer (0x082, 0x084): the item +4, the
+ * guild's stock of it after +6, how many we traded +7 (signed: 0 or
+ * less, refused)
+ */
+static void read_guild_trade(struct xi_zone *z, const uint8_t *m, int sell)
+{
+	struct xi_guild_item *list = sell ? z->guild_sell : z->guild_buy;
+	int n = sell ? z->nguild_sell : z->nguild_buy;
+
+	z->guild_item = rd16(m + 4);
+	z->guild_traded = (int8_t)m[7];
+	z->guild_sold = (uint8_t)sell;
+	for (int k = 0; k < n && z->guild_traded > 0; ++k)
+		if (list[k].item == z->guild_item)
+			list[k].count = m[6];
+	++z->guild_trades;
+}
+
+/*
  * The linkshell's message (0x0CC): flags +4 (stat 3 in the low 4 bits:
  * we may not set it), the text +8 (128), who set it +0x8C (16) and the
  * kind +0x9C (1 newly set, 2 loaded, 3 an answer with no text)
@@ -1879,7 +1925,14 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_party_effects(z, body + o, size);
 		else if (type == 0x036 || type == 0x02A)
 			read_talk(z, body + o, size, type == 0x02A);
-		else if (type == 0x0CC && size >= 0xA0)
+		else if ((type == 0x083 || type == 0x085) && size >= 0xF6)
+			read_guild_list(z, body + o, type == 0x085);
+		else if ((type == 0x082 || type == 0x084) && size >= 8)
+			read_guild_trade(z, body + o, type == 0x084);
+		else if (type == 0x086 && size >= 5) {
+			z->guild_state = body[o + 4];
+			++z->guild_opens;
+		} else if (type == 0x0CC && size >= 0xA0)
 			read_ls_message(z, body + o);
 		else if ((type == 0x0F4 && size >= 0x0C) ||
 			 (type == 0x0F5 && size >= 0x15) ||
@@ -2530,6 +2583,30 @@ void xi_zone_roe_claim(struct xi_zone *z, uint16_t id)
 	memset(m, 0, sizeof(m));
 	message(m, 0x10E, sizeof(m), 0);
 	wr16(m + 4, id);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_guild_list(struct xi_zone *z, int selling)
+{
+	uint8_t m[4];
+
+	(void)z;
+	message(m, selling ? 0x0AD : 0x0AB, sizeof(m), 0);
+	queue(m, sizeof(m));
+}
+
+/* 0x0AA and 0x0AC: the item +4, the inventory slot +6, how many +7 */
+void xi_zone_guild_trade(struct xi_zone *z, uint16_t item, int slot, int count,
+			 int sell)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, sell ? 0x0AC : 0x0AA, sizeof(m), 0);
+	wr16(m + 4, item);
+	m[6] = (uint8_t)slot;
+	m[7] = (uint8_t)count;
 	queue(m, sizeof(m));
 }
 

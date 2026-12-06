@@ -1050,6 +1050,10 @@ class ZoneSession:
                 self.queue.append(sub(0x08C, struct.pack('<HH', 1, 0)
                                       + self.merit_entry(mid) + bytes(4)))
             self.queue.append(self.merit_info())
+        elif t in (0x0AB, 0x0AD):  # a guild shop's lists
+            self.queue.append(self.guild_list(t == 0x0AD))
+        elif t in (0x0AA, 0x0AC):  # a guild purchase or sale
+            self.queue += self.guild_trade(p, t == 0x0AC)
         elif t in (0x0E1, 0x0E2):  # the linkshell message: ask, set
             if t == 0x0E2:
                 text = p[0x10:0x90].split(b'\0')[0]
@@ -1186,6 +1190,11 @@ class ZoneSession:
                 self.queue.append(sub(0x075, b))
             elif words == ['mogmenu']:
                 self.queue.append(sub(0x02E, b''))
+            elif words and words[0] == 'guild':
+                # a guild shop opened (0), closed (1) or on holiday (2)
+                state = int(words[1]) if len(words) > 1 else 0
+                self.queue.append(sub(0x086, struct.pack(
+                    '<B3xI', state, 0)))
             elif words and words[0] == 'hp' and len(words) >= 3:
                 k = int(words[1], 0)
                 other = self.srv.char['others'][k]
@@ -1795,6 +1804,49 @@ class ZoneSession:
             self.logout_timer = None
             self.say('Logout cancelled.')
         self.set_status(0)
+
+    # a guild shop's goods: item, stock or bought, most, price
+    GUILD_SELLS = [[4096, 12, 20, 300], [17440, 1, 5, 900],
+                   [4097, 0, 20, 300]]
+    GUILD_BUYS = [[4096, 2, 30, 60]]
+
+    def guild_list(self, buys):
+        """0x085 (what the guild buys) or 0x083 (what it sells), in one
+        part"""
+        goods = self.GUILD_BUYS if buys else self.GUILD_SELLS
+        b = bytearray(0xF4)
+        for k, (iid, count, most, price) in enumerate(goods):
+            struct.pack_into('<HBBi', b, 8 * k, iid, count, most, price)
+        b[0xF0], b[0xF1] = len(goods), 0x80
+        return sub(0x085 if buys else 0x083, b)
+
+    def guild_trade(self, p, sell):
+        """0x0AA or 0x0AC answered (0x082, 0x084): the stock after, how
+        many traded (-1 refused); the inventory changed"""
+        iid, slot, count = struct.unpack_from('<HBB', p, 4)
+        goods = self.GUILD_BUYS if sell else self.GUILD_SELLS
+        for g in goods:
+            if g[0] != iid:
+                continue
+            if sell and 1 <= slot <= len(self.items) and \
+                    self.items[slot - 1][0] == iid:
+                count = min(count, self.items[slot - 1][1], g[2] - g[1])
+                self.items[slot - 1][1] -= count
+                if self.items[slot - 1][1] <= 0:
+                    self.items[slot - 1] = [0, 0]
+                g[1] += count
+            elif not sell and g[1]:
+                count = min(count, g[1])
+                g[1] -= count
+                self.items.append([iid, count])
+            else:
+                break
+            what = 'sell' if sell else 'buy'
+            log('zone', f'guild {what} {count} {iid}')
+            return [sub(0x084 if sell else 0x082, struct.pack(
+                '<HBb', iid, g[1], count))] + self.bag_packets()
+        return [sub(0x084 if sell else 0x082,
+                    struct.pack('<HBb', iid, 0, -1))]
 
     def ls_message(self, kind):
         """0x0CC: the linkshell's message, its kind 1 newly set or 2
