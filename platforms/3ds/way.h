@@ -3,7 +3,8 @@
  * way there from where we stand, on foot through zone lines, by the home
  * point crystals, survival guides and Adoulin's waypoints we have been
  * to, by the airships and ferries our key items let us on, as far as
- * our gil and kinetic units go, and by the Teleports we can cast.
+ * our gil and kinetic units go, by the Teleports we can cast, and on a
+ * chocobo rented at a stable or our own mount where chocobos may go.
  * tools/wayfinder3ds.py writes its data, way.bin.
  */
 #pragma once
@@ -22,7 +23,9 @@ enum {
 	WAY_GUIDE,
 	WAY_RIDE,
 	WAY_WAYPOINT,
-	WAY_SPELL
+	WAY_SPELL,
+	WAY_RENT, /* a chocobo from a stable's renter */
+	WAY_MOUNT /* our own mount called */
 };
 
 struct way_target {
@@ -43,6 +46,7 @@ struct way_leg {
 	 */
 	int to;
 	u32 gil;
+	u8 riding; /* on a chocobo or mount */
 };
 
 int way_load(const char *path);
@@ -74,6 +78,11 @@ void way_known_waypoints(const s32 words[5], u32 kinetic);
 void way_key_items(int (*has_key_item)(u16 id));
 /* Says which spells we can cast: learnt, our job's, and MP enough */
 void way_spells(int (*may_cast)(u16 spell));
+/*
+ * Our main job's level, which a stable and a mount ask for, and 1 when
+ * we ride now
+ */
+void way_rider(int level, int riding);
 
 /* the place step text of entry (kind, area, id) leads to: 1 if known */
 int way_target(int kind, int area, int entry, const char *text,

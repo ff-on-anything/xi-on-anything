@@ -5,10 +5,22 @@
  * home point, guide or waypoint we know takes us to any other of its
  * kind we know, and an airship or ferry to its other dock, if we can pay
  * (gil, or a waypoint's kinetic units) and hold its key item. A
- * Teleport we can cast takes us from anywhere to where it lands. The
- * cheapest way by Dijkstra is the route, its cost in seconds: walking is
- * a straight line made longer by WALK_DETOUR, and the cheapest mode
- * weighs gil far above time.
+ * Teleport we can cast takes us from anywhere to where it lands.
+ *
+ * Each place is in the graph twice: on foot, and riding. A stable's
+ * renter takes us riding to where its chocobo starts, and our own mount
+ * (a companion key item) puts us riding where we stand, each only where
+ * chocobos may go. Riding, we go RIDE_SPEED, and across zone lines into
+ * zones that let us. A zone that does not puts us on foot. Getting off
+ * is free, and the warps and rides are taken on foot. A rental's ride
+ * ends after RIDE_S. Our own mount is called again, so its rides have
+ * no end.
+ *
+ * The cheapest way by Dijkstra is the route, its cost in seconds:
+ * walking is a straight line made longer by WALK_DETOUR, and the
+ * cheapest mode weighs gil far above time. A place reaches only its own
+ * zone's places on foot or riding (g_bucket), so a route costs about
+ * the places times their zone's, not the places squared.
  */
 #include "way.h"
 #include "homepoint.h"
@@ -19,8 +31,8 @@
 
 /*
  * way.bin's head: its version's digit last in its magic. Version 1 had
- * no transports, version 2 no waypoints, version 3 no teleports, each
- * head a word shorter.
+ * no transports, version 2 no waypoints, version 3 no teleports and
+ * version 4 no stables, each head a word shorter.
  */
 #define HEAD_BYTES(version) (24 + 4 * (version))
 #define LINE_BYTES 20
@@ -29,6 +41,10 @@
 #define STOP_BYTES 16
 #define CAST_BYTES 16
 #define STEP_BYTES 24
+#define STABLE_BYTES 24
+#define MOUNT_ZONES 320
+#define ZONES 512
+#define VERSION_LAST '5'
 #define NO_KEY_ITEM 0xFFFF
 /* units a second we run, and how much longer than straight a way is */
 #define RUN_SPEED 5.0f
@@ -61,6 +77,23 @@
 #define WP_ALWAYS 0xFFFF
 /* the most places a route goes through */
 #define PATH_MOST 64
+/*
+ * A chocobo goes MOUNT_SPEED 80 to our BASE_SPEED 50 (LandSandBoat's
+ * map.lua). The seconds a rental's talk takes, calling a mount, and
+ * getting off.
+ */
+#define RIDE_SPEED (RUN_SPEED * 1.6f)
+#define RENT_S 20.0f
+#define MOUNT_S 5.0f
+#define DISMOUNT_S 1.0f
+/* a rental's ride: 30 minutes, 15 under MOUNT_LEVEL (rental_chocobo.lua) */
+#define RIDE_S 1800.0f
+#define RIDE_LOW_S 900.0f
+#define MOUNT_LEVEL 20
+/* key items: a stable's licence, the mounts' (Chocobo to Bubble Crab) */
+#define CHOCOBO_LICENSE 138
+#define COMPANION_FIRST 3072
+#define COMPANION_LAST 3110
 
 enum {
 	NODE_START,
@@ -72,7 +105,9 @@ enum {
 	NODE_BOARD,
 	NODE_LAND,
 	NODE_WAYPOINT,
-	NODE_CAST
+	NODE_CAST,
+	NODE_STABLE,
+	NODE_SADDLE /* where a stable's chocobo starts */
 };
 
 struct node {
@@ -85,7 +120,8 @@ struct node {
 static u8 *g_file;
 static size_t g_size;
 static u32 g_nlines, g_nhps, g_nsgs, g_nrides, g_nstops, g_ncasts;
-static u32 g_nsteps;
+static u32 g_nstables, g_nsteps;
+static int g_version;
 static u32 g_at_strings, g_head;
 static int (*g_has_key_item)(u16 id);
 static int (*g_may_cast)(u16 spell);
@@ -95,11 +131,24 @@ static s32 g_hp_known[WORDS], g_sg_known[WORDS];
 static s32 g_wp_known[WAYPOINT_WORDS];
 static u32 g_kinetic;
 
+static int g_level, g_riding, g_licensed, g_companion;
+static float g_limit;
+
+/*
+ * The places on foot (g_n of them), then the same places riding: the
+ * arrays after g_node have 2 * g_n. g_bucket holds each zone's places,
+ * from g_zone_first[zone]. The home points, guides, waypoints and
+ * teleports each follow on from g_hp_first, g_sg_first, g_wp_first and
+ * g_cast_first.
+ */
 static struct node *g_node;
-static int g_nnodes;
-static float *g_cost;
-static int *g_prev;
+static int g_nnodes, g_n;
+static float *g_cost, *g_ridden;
+static int *g_prev, *g_heap, *g_at, *g_bucket;
 static u8 *g_done;
+static int g_nheap;
+static int g_zone_first[ZONES + 1];
+static int g_hp_first, g_sg_first, g_wp_first, g_cast_first;
 
 static u16 rd16(const u8 *p)
 {
@@ -145,9 +194,54 @@ static const u8 *casts(void)
 	return stops() + (size_t)g_nstops * STOP_BYTES;
 }
 
-static const u8 *steps(void)
+static const u8 *stables(void)
 {
 	return casts() + (size_t)g_ncasts * CAST_BYTES;
+}
+
+static const u8 *mounts(void)
+{
+	return stables() + (size_t)g_nstables * STABLE_BYTES;
+}
+
+static const u8 *steps(void)
+{
+	return mounts() + (g_version >= 5 ? MOUNT_ZONES / 8 : 0);
+}
+
+static void free_all(void)
+{
+	free(g_file);
+	free(g_node);
+	free(g_cost);
+	free(g_ridden);
+	free(g_prev);
+	free(g_heap);
+	free(g_at);
+	free(g_bucket);
+	free(g_done);
+	g_file = NULL;
+	g_node = NULL;
+	g_cost = g_ridden = NULL;
+	g_prev = g_heap = g_at = g_bucket = NULL;
+	g_done = NULL;
+}
+
+/* each zone's places into g_bucket, counted first to find each start */
+static void fill_buckets(void)
+{
+	int at[ZONES];
+
+	memset(g_zone_first, 0, sizeof(g_zone_first));
+	for (int i = 2; i < g_n; ++i)
+		if (g_node[i].zone < ZONES)
+			++g_zone_first[g_node[i].zone + 1];
+	for (int z = 0; z < ZONES; ++z)
+		g_zone_first[z + 1] += g_zone_first[z];
+	memcpy(at, g_zone_first, sizeof(at));
+	for (int i = 2; i < g_n; ++i)
+		if (g_node[i].zone < ZONES)
+			g_bucket[at[g_node[i].zone]++] = i;
 }
 
 int way_load(const char *path)
@@ -156,13 +250,7 @@ int way_load(const char *path)
 	long size;
 	int n;
 
-	free(g_file);
-	free(g_node);
-	free(g_cost);
-	free(g_prev);
-	free(g_done);
-	g_file = NULL;
-	g_node = NULL;
+	free_all();
 	if (!f)
 		return 0;
 	fseek(f, 0, SEEK_END);
@@ -171,7 +259,7 @@ int way_load(const char *path)
 	g_file = size > HEAD_BYTES(4) ? malloc(size) : NULL;
 	if (!g_file || fread(g_file, 1, size, f) != (size_t)size ||
 	    memcmp(g_file, "XW3W000", 7) || g_file[7] < '1' ||
-	    g_file[7] > '4') {
+	    g_file[7] > VERSION_LAST) {
 		fclose(f);
 		free(g_file);
 		g_file = NULL;
@@ -179,6 +267,7 @@ int way_load(const char *path)
 	}
 	fclose(f);
 	g_size = (size_t)size;
+	g_version = g_file[7] - '0';
 	g_nlines = rd32(g_file + 8);
 	g_nhps = rd32(g_file + 12);
 	g_nsgs = rd32(g_file + 16);
@@ -186,24 +275,29 @@ int way_load(const char *path)
 	g_nrides = g_file[7] >= '2' ? rd32(g_file + 20) : 0;
 	g_nstops = g_file[7] >= '3' ? rd32(g_file + 24) : 0;
 	g_ncasts = g_file[7] >= '4' ? rd32(g_file + 28) : 0;
+	g_nstables = g_file[7] >= '5' ? rd32(g_file + 32) : 0;
 	g_nsteps = rd32(g_file + g_head - 8);
 	g_at_strings = rd32(g_file + g_head - 4);
 	if ((size_t)(steps() - g_file) + (size_t)g_nsteps * STEP_BYTES >
 		    g_size ||
 	    g_at_strings > g_size) {
-		free(g_file);
-		g_file = NULL;
+		free_all();
 		return 0;
 	}
 	n = 2 + 2 * (int)g_nlines + (int)g_nhps + (int)g_nsgs +
-	    2 * (int)g_nrides + (int)g_nstops + (int)g_ncasts;
+	    2 * (int)g_nrides + (int)g_nstops + (int)g_ncasts +
+	    2 * (int)g_nstables;
 	g_node = malloc(n * sizeof(*g_node));
-	g_cost = malloc(n * sizeof(*g_cost));
-	g_prev = malloc(n * sizeof(*g_prev));
-	g_done = malloc(n);
-	if (!g_node || !g_cost || !g_prev || !g_done) {
-		free(g_file);
-		g_file = NULL;
+	g_bucket = malloc(n * sizeof(*g_bucket));
+	g_cost = malloc(2 * n * sizeof(*g_cost));
+	g_ridden = malloc(2 * n * sizeof(*g_ridden));
+	g_prev = malloc(2 * n * sizeof(*g_prev));
+	g_heap = malloc(2 * n * sizeof(*g_heap));
+	g_at = malloc(2 * n * sizeof(*g_at));
+	g_done = malloc(2 * n);
+	if (!g_node || !g_bucket || !g_cost || !g_ridden || !g_prev ||
+	    !g_heap || !g_at || !g_done) {
+		free_all();
 		return 0;
 	}
 	g_nnodes = 2;
@@ -216,6 +310,8 @@ int way_load(const char *path)
 						    (int)i, rdf(l + 12),
 						    rdf(l + 16) };
 	}
+	g_hp_first = g_nnodes;
+	g_sg_first = g_nnodes + (int)g_nhps;
 	for (u32 i = 0; i < g_nhps + g_nsgs; ++i) {
 		const u8 *s = spots() + i * SPOT_BYTES;
 
@@ -233,6 +329,7 @@ int way_load(const char *path)
 						    (int)i, rdf(r + 12),
 						    rdf(r + 16) };
 	}
+	g_wp_first = g_nnodes;
 	for (u32 i = 0; i < g_nstops; ++i) {
 		const u8 *w = stops() + i * STOP_BYTES;
 
@@ -240,6 +337,7 @@ int way_load(const char *path)
 						    (int)i, rdf(w + 8),
 						    rdf(w + 12) };
 	}
+	g_cast_first = g_nnodes;
 	for (u32 i = 0; i < g_ncasts; ++i) {
 		const u8 *c = casts() + i * CAST_BYTES;
 
@@ -247,6 +345,19 @@ int way_load(const char *path)
 						    (int)i, rdf(c + 8),
 						    rdf(c + 12) };
 	}
+	/* a stable, then where its chocobo starts */
+	for (u32 i = 0; i < g_nstables; ++i) {
+		const u8 *s = stables() + i * STABLE_BYTES;
+
+		g_node[g_nnodes++] = (struct node){ NODE_STABLE, rd16(s),
+						    (int)i, rdf(s + 8),
+						    rdf(s + 12) };
+		g_node[g_nnodes++] = (struct node){ NODE_SADDLE, rd16(s + 2),
+						    (int)i, rdf(s + 16),
+						    rdf(s + 20) };
+	}
+	g_n = g_nnodes;
+	fill_buckets();
 	return 1;
 }
 
@@ -498,7 +609,7 @@ static float step_cost(int u, int v, u32 gil, u32 *paid)
 	if (b->kind == NODE_CAST)
 		return cast_known(b->ref) ? CAST_S : -1.0f;
 	if (a->zone != b->zone || b->kind == NODE_TO || b->kind == NODE_LAND ||
-	    b->kind == NODE_START)
+	    b->kind == NODE_START || b->kind == NODE_SADDLE)
 		return -1.0f;
 	/* a target that is a zone alone is reached by coming into it */
 	if (b->kind == NODE_TARGET && g_node[NODE_TARGET].ref == WAY_ZONE)
@@ -506,7 +617,205 @@ static float step_cost(int u, int v, u32 gil, u32 *paid)
 	return walk_s(a, b);
 }
 
-static u8 leg_how(const struct node *a, const struct node *b)
+/* 1 when chocobos may go in zone */
+static int zone_rides(u16 zone)
+{
+	return g_version >= 5 && zone < MOUNT_ZONES &&
+	       (mounts()[zone / 8] >> (zone % 8) & 1);
+}
+
+/* a stable's chocobo for us, as rental_chocobo.lua prices it */
+static u32 stable_gil(int i)
+{
+	const u8 *s = stables() + i * STABLE_BYTES;
+
+	return s[5] ? 100u + 2u * (u32)g_level : 50u + (u32)g_level;
+}
+
+static float ride_s(const struct node *a, const struct node *b)
+{
+	float dx = a->x - b->x, dz = a->z - b->z;
+
+	return sqrtf(dx * dx + dz * dz) * WALK_DETOUR / RIDE_SPEED;
+}
+
+/*
+ * As step_cost, from place u to v of either layer (riding past g_n): the
+ * seconds, and the gil paid; < 0 when there is no such step
+ */
+static float edge(int u, int v, u32 gil, u32 *paid)
+{
+	int ru = u >= g_n, rv = v >= g_n;
+	int bu = ru ? u - g_n : u, bv = rv ? v - g_n : v;
+	const struct node *a = &g_node[bu], *b = &g_node[bv];
+	int line = a->kind == NODE_FROM && b->kind == NODE_TO &&
+		   a->ref == b->ref;
+	float per_gil = g_mode == WAY_CHEAPEST ? GIL_CHEAPEST : GIL_FASTEST;
+
+	*paid = 0;
+	if (!ru && !rv)
+		return step_cost(bu, bv, gil, paid);
+	if (!ru) {
+		if (a->kind == NODE_STABLE && b->kind == NODE_SADDLE &&
+		    a->ref == b->ref) {
+			const u8 *s = stables() + a->ref * STABLE_BYTES;
+
+			*paid = stable_gil(a->ref);
+			if (!g_licensed || g_level < s[4] || *paid > gil)
+				return -1.0f;
+			return RENT_S + (a->zone != b->zone ? ZONE_S : 0.0f) +
+			       per_gil * *paid;
+		}
+		return bu == bv && g_companion && g_level >= MOUNT_LEVEL &&
+				       zone_rides(a->zone) ?
+			       MOUNT_S :
+			       -1.0f;
+	}
+	if (!rv) {
+		if (bu == bv)
+			return DISMOUNT_S;
+		/* a zone line into a zone without chocobos puts us down */
+		if (line)
+			return zone_rides(b->zone) ? -1.0f : ZONE_S;
+		if (b->kind != NODE_TARGET || a->zone != b->zone)
+			return -1.0f;
+		if (g_node[NODE_TARGET].ref == WAY_ZONE)
+			return 0.0f;
+		return ride_s(a, b);
+	}
+	if (line)
+		return zone_rides(b->zone) ? ZONE_S : -1.0f;
+	if (a->zone != b->zone || b->kind == NODE_TO || b->kind == NODE_LAND ||
+	    b->kind == NODE_START || b->kind == NODE_SADDLE ||
+	    b->kind == NODE_TARGET)
+		return -1.0f;
+	return ride_s(a, b);
+}
+
+static void heap_swap(int i, int k)
+{
+	int t = g_heap[i];
+
+	g_heap[i] = g_heap[k];
+	g_heap[k] = t;
+	g_at[g_heap[i]] = i;
+	g_at[g_heap[k]] = k;
+}
+
+static void heap_up(int i)
+{
+	while (i > 0 && g_cost[g_heap[(i - 1) / 2]] > g_cost[g_heap[i]]) {
+		heap_swap(i, (i - 1) / 2);
+		i = (i - 1) / 2;
+	}
+}
+
+static void heap_down(int i)
+{
+	for (;;) {
+		int l = 2 * i + 1, r = l + 1, least = i;
+
+		if (l < g_nheap && g_cost[g_heap[l]] < g_cost[g_heap[least]])
+			least = l;
+		if (r < g_nheap && g_cost[g_heap[r]] < g_cost[g_heap[least]])
+			least = r;
+		if (least == i)
+			return;
+		heap_swap(i, least);
+		i = least;
+	}
+}
+
+/* v in the heap at its cost, which only falls */
+static void heap_put(int v)
+{
+	if (g_at[v] < 0) {
+		g_at[v] = g_nheap;
+		g_heap[g_nheap++] = v;
+	}
+	heap_up(g_at[v]);
+}
+
+static int heap_take(void)
+{
+	int top = g_heap[0];
+
+	g_at[top] = -1;
+	if (--g_nheap > 0) {
+		g_heap[0] = g_heap[g_nheap];
+		g_at[g_heap[0]] = 0;
+		heap_down(0);
+	}
+	return top;
+}
+
+static void relax(int u, int v, u32 gil)
+{
+	u32 paid;
+	float c, ridden = 0.0f;
+
+	if (g_done[v])
+		return;
+	c = edge(u, v, gil, &paid);
+	if (c < 0.0f)
+		return;
+	if (u >= g_n && v >= g_n) {
+		ridden = g_ridden[u] + c;
+		if (ridden > g_limit)
+			return;
+	}
+	if (g_cost[u] + c >= g_cost[v])
+		return;
+	g_cost[v] = g_cost[u] + c;
+	g_prev[v] = u;
+	g_ridden[v] = ridden;
+	heap_put(v);
+}
+
+static void relax_both(int u, int v, u32 gil)
+{
+	relax(u, v, gil);
+	relax(u, v + g_n, gil);
+}
+
+static void relax_range(int u, int first, int end, u32 gil)
+{
+	for (int v = first; v < end; ++v)
+		relax(u, v, gil);
+}
+
+/*
+ * The places u may reach: its zone's, the target, itself in the other
+ * layer, a zone line's or ride's or stable's other end (the place after
+ * it), and on foot its kind's other warps and the teleports
+ */
+static void relax_from(int u, u32 gil)
+{
+	int base = u >= g_n ? u - g_n : u;
+	const struct node *a = &g_node[base];
+
+	if (a->zone < ZONES)
+		for (int k = g_zone_first[a->zone];
+		     k < g_zone_first[a->zone + 1]; ++k)
+			relax_both(u, g_bucket[k], gil);
+	if (a->zone == g_node[NODE_TARGET].zone)
+		relax(u, NODE_TARGET, gil);
+	relax(u, u >= g_n ? base : base + g_n, gil);
+	if (a->kind == NODE_FROM || a->kind == NODE_BOARD ||
+	    a->kind == NODE_STABLE)
+		relax_both(u, base + 1, gil);
+	if (u >= g_n)
+		return;
+	if (a->kind == NODE_HP)
+		relax_range(u, g_hp_first, g_sg_first, gil);
+	else if (a->kind == NODE_SG)
+		relax_range(u, g_sg_first, g_sg_first + (int)g_nsgs, gil);
+	else if (a->kind == NODE_WAYPOINT)
+		relax_range(u, g_wp_first, g_wp_first + (int)g_nstops, gil);
+	relax_range(u, g_cast_first, g_cast_first + (int)g_ncasts, gil);
+}
+
+static u8 how_between(const struct node *a, const struct node *b)
 {
 	if (a->kind == NODE_FROM && b->kind == NODE_TO)
 		return WAY_LINE;
@@ -523,6 +832,16 @@ static u8 leg_how(const struct node *a, const struct node *b)
 	return WAY_WALK;
 }
 
+/* the leg from place u to v, of either layer */
+static u8 leg_how(int u, int v)
+{
+	int bu = u >= g_n ? u - g_n : u, bv = v >= g_n ? v - g_n : v;
+
+	if (u < g_n && v >= g_n)
+		return bu == bv ? WAY_MOUNT : WAY_RENT;
+	return how_between(&g_node[bu], &g_node[bv]);
+}
+
 void way_key_items(int (*has_key_item)(u16 id))
 {
 	g_has_key_item = has_key_item;
@@ -533,44 +852,52 @@ void way_spells(int (*may_cast)(u16 spell))
 	g_may_cast = may_cast;
 }
 
+void way_rider(int level, int riding)
+{
+	g_level = level;
+	g_riding = riding;
+}
+
+static int has(u16 key_item)
+{
+	return g_has_key_item && g_has_key_item(key_item);
+}
+
 int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
 	      struct way_leg *legs, int most)
 {
-	int path[PATH_MOST], n = 0, at;
+	int path[PATH_MOST], n = 0, at, start;
 
 	if (!g_file || g_mode == WAY_OFF || !t)
 		return 0;
 	g_node[NODE_START] = (struct node){ NODE_START, zone, 0, x, z };
 	g_node[NODE_TARGET] =
 		(struct node){ NODE_TARGET, t->zone, t->found, t->x, t->z };
-	for (int i = 0; i < g_nnodes; ++i) {
+	g_licensed = has(CHOCOBO_LICENSE);
+	g_companion = 0;
+	for (u16 k = COMPANION_FIRST; k <= COMPANION_LAST && !g_companion; ++k)
+		g_companion = has(k);
+	g_limit = g_companion		? INFINITY :
+		  g_level < MOUNT_LEVEL ? RIDE_LOW_S :
+					  RIDE_S;
+	for (int i = 0; i < 2 * g_n; ++i) {
 		g_cost[i] = INFINITY;
+		g_ridden[i] = 0.0f;
 		g_prev[i] = -1;
+		g_at[i] = -1;
 		g_done[i] = 0;
 	}
-	g_cost[NODE_START] = 0.0f;
-	for (;;) {
-		int u = -1;
+	start = g_riding && zone_rides(zone) ? NODE_START + g_n : NODE_START;
+	g_cost[start] = 0.0f;
+	g_nheap = 0;
+	heap_put(start);
+	while (g_nheap > 0) {
+		int u = heap_take();
 
-		for (int i = 0; i < g_nnodes; ++i)
-			if (!g_done[i] && g_cost[i] < INFINITY &&
-			    (u < 0 || g_cost[i] < g_cost[u]))
-				u = i;
-		if (u < 0 || u == NODE_TARGET)
+		if (u == NODE_TARGET)
 			break;
 		g_done[u] = 1;
-		for (int v = 0; v < g_nnodes; ++v) {
-			u32 paid;
-			float c;
-
-			if (g_done[v])
-				continue;
-			c = step_cost(u, v, gil, &paid);
-			if (c >= 0.0f && g_cost[u] + c < g_cost[v]) {
-				g_cost[v] = g_cost[u] + c;
-				g_prev[v] = u;
-			}
-		}
+		relax_from(u, gil);
 	}
 	if (g_prev[NODE_TARGET] < 0)
 		return 0;
@@ -581,12 +908,18 @@ int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
 	/* the path is target first: its legs start from us */
 	at = 0;
 	for (int k = n - 1; k > 0 && at < most; --k) {
-		const struct node *a = &g_node[path[k]],
-				  *b = &g_node[path[k - 1]];
-		struct way_leg *l = &legs[at++];
+		int u = path[k], v = path[k - 1];
+		int bu = u >= g_n ? u - g_n : u, bv = v >= g_n ? v - g_n : v;
+		const struct node *a = &g_node[bu], *b = &g_node[bv];
+		struct way_leg *l;
 		u32 paid;
 
-		l->how = leg_how(a, b);
+		/* getting off is no leg of its own */
+		if (u >= g_n && v == bu)
+			continue;
+		l = &legs[at++];
+		l->how = leg_how(u, v);
+		l->riding = u >= g_n && (v >= g_n || v == NODE_TARGET);
 		l->zone = a->zone;
 		l->to_zone = b->zone;
 		l->x = a->x;
@@ -599,8 +932,9 @@ int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
 				rd16(rides() + a->ref * RIDE_BYTES + 24) :
 			l->how == WAY_SPELL ?
 				rd16(casts() + b->ref * CAST_BYTES) :
-				-1;
-		step_cost(path[k], path[k - 1], 0xFFFFFFFFu, &paid);
+			l->how == WAY_RENT ? a->ref :
+					     -1;
+		edge(u, v, 0xFFFFFFFFu, &paid);
 		l->gil = paid;
 	}
 	/* a zone alone is reached on coming in: no walk after that */

@@ -12,19 +12,21 @@ GPL-3.0) it reads each zone's lines and NPCs (data/zones/<zone>/zone.yaml
 and npcs.yaml), the zones' numbers (sql/zone_settings.sql), and where
 the home point crystals, survival guides and Adoulin's waypoints are
 (scripts/globals/homepoint.lua, teleports/survival_guide_map.lua,
-waypoint.lua), and where each Teleport spell lands
-(scripts/globals/teleports.lua).
+waypoint.lua), where each Teleport spell lands
+(scripts/globals/teleports.lua), the chocobo stables
+(scripts/globals/rental_chocobo.lua and the renters' scripts) and the
+zones a chocobo may go (zone.yaml's misc: mount).
 
 A step's place is found from its text, in this order: an NPC it names in
 the zone it is in, a map square it gives ("(G-8)"), or the zone alone.
 The zone is the one the step names, else the last one an earlier step
 of the same entry named, else where the entry starts.
 
-  <folder>/way.bin  "XW3W0004", then how many zone lines, home points,
-    survival guides, transports, waypoints, teleports and steps (32 bits
-    each) and where the strings start; then each zone line: its zone and
-    the zone it leads to (16 bits each), where it is and where it puts us
-    (x, z: 4 floats);
+  <folder>/way.bin  "XW3W0005", then how many zone lines, home points,
+    survival guides, transports, waypoints, teleports, stables and steps
+    (32 bits each) and where the strings start; then each zone line: its
+    zone and the zone it leads to (16 bits each), where it is and where
+    it puts us (x, z: 4 floats);
     each home point and guide: its number and zone (16 bits each), x, z
     (floats); each transport (TRANSPORTS): its zone and the one it goes
     to (16 bits each), where it leaves and lands (4 floats), its fare in
@@ -34,7 +36,11 @@ of the same entry named, else where the entry starts.
     group and the key item it needs (16 bits each, 0 none: a warp rune's),
     x, z (floats); each teleport (TELEPORTS): its spell, the key item it
     needs and the zone it lands in (16 bits each, 16 of nothing), x, z
-    (floats); each step, by key: its kind
+    (floats); each stable: its zone and the zone its chocobo starts in
+    (16 bits each), the level it asks for and 1 for the dearer price (a
+    byte each), 16 bits of nothing, where the renter stands and where we
+    start riding (x, z: 4 floats); the zones a chocobo may go (MOUNT_ZONES
+    bits, zone 0 the first byte's lowest); each step, by key: its kind
     and area (a byte each), entry (16 bits), the FNV-1a hash of its text
     (32 bits), its zone (16 bits), how it was found (16 bits: 1 an NPC,
     2 a square, 3 the zone alone), x, z (floats) and the name of what is
@@ -53,7 +59,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chronicle3ds  # noqa: E402  pylint: disable=wrong-import-position
 
-MAGIC = b'XW3W0004'
+MAGIC = b'XW3W0005'
+MOUNT_ZONES = 320
 FOUND_NPC, FOUND_SQUARE, FOUND_ZONE = 1, 2, 3
 SQUARE = re.compile(r'\(?\b([A-O])-?(\d{1,2})\b')
 
@@ -336,6 +343,61 @@ def teleports(lsb, spells, key_items):
     return out
 
 
+def stables(lsb, lua_zone):
+    """(zone, to zone, level, dearer, 0, x, z, to x, to z) for each chocobo
+    renter. Its zone's row in rental_chocobo.lua gives the level and the
+    price, and where a town's chocobo starts. A field's starts by the
+    renter. The past's stables ([S]) need a mission we cannot see."""
+    text = open(os.path.join(lsb, 'scripts', 'globals',
+                             'rental_chocobo.lua'), encoding='utf-8').read()
+    rows = {}
+    for m in re.finditer(r'\[xi\.zone\.(\w+)\]\s*=\s*\{\s*levelReq\s*=\s*'
+                         r'(\d+),[^,]*,\s*premiumCost\s*=\s*(\w+),\s*past\s*='
+                         r'\s*(\w+)\s*,\s*pos\s*=\s*(nil|\{[^}]*\})', text):
+        name, level, dear, past, pos = m.groups()
+        if past == 'true' or name.lower() not in lua_zone:
+            continue
+        start = None
+        if pos != 'nil':
+            to = re.search(r'xi\.zone\.(\w+)', pos)
+            at = floats(pos.split('xi.zone')[0])
+            if to and to.group(1).lower() in lua_zone and len(at) >= 3:
+                start = (lua_zone[to.group(1).lower()], at[0], at[2])
+        rows[lua_zone[name.lower()]] = (int(level), dear == 'true', start)
+    out = []
+    for path in sorted(glob.glob(os.path.join(lsb, 'scripts', 'zones', '*',
+                                              'npcs', '*.lua'))):
+        if 'renterOnTrigger' not in open(path, encoding='utf-8').read():
+            continue
+        folder = os.path.basename(os.path.dirname(os.path.dirname(path)))
+        zone = lua_zone.get(re.sub(r'[^a-z0-9_]', '', folder.lower()))
+        if zone not in rows:
+            continue
+        level, dear, start = rows[zone]
+        at = npc_place(lsb, folder.lower(),
+                       os.path.splitext(os.path.basename(path))[0])
+        if not at:
+            print(f'stable {folder}/{os.path.basename(path)}: not placed')
+            continue
+        to_zone, to_x, to_z = start or (zone, *at)
+        out.append((zone, to_zone, level, int(dear), 0, *at, to_x, to_z))
+    return out
+
+
+def mount_zones(lsb, ids):
+    """The zones a chocobo may go, as MOUNT_ZONES bits."""
+    bits = bytearray(MOUNT_ZONES // 8)
+    for path in glob.glob(os.path.join(lsb, 'data', 'zones', '*',
+                                       'zone.yaml')):
+        zone = ids.get(os.path.basename(os.path.dirname(path)))
+        misc = re.search(r'^misc:\s*\[([^\]]*)\]',
+                         open(path, encoding='utf-8').read(), re.M)
+        if (zone is not None and zone < MOUNT_ZONES and misc and
+                'mount' in re.split(r'[\s,]+', misc.group(1))):
+            bits[zone // 8] |= 1 << zone % 8
+    return bytes(bits)
+
+
 def npc_place(lsb, zone, script):
     """x, z of the NPC with this script name in a zone's npcs.yaml."""
     text = open(os.path.join(lsb, 'data', 'zones', zone, 'npcs.yaml'),
@@ -446,16 +508,21 @@ def build(lsb, data, spells_bin):
                       names_bin(os.path.join(data, 'keyitems.bin')))
     for cast in casts:
         out += struct.pack('<4H2f', *cast)
+    rents = stables(lsb, lua_zone)
+    for rent in rents:
+        out += struct.pack('<HHBBH4f', *rent)
+    mounts = mount_zones(lsb, ids)
+    out += mounts
     for key in sorted(steps):
         zone, found, x, z, name = steps[key]
         out += struct.pack('<BBHIHH2fI', *key, zone, found, x, z,
                            strings(name))
-    head = MAGIC + struct.pack('<8I', len(lines), len(hps), len(sgs),
+    head = MAGIC + struct.pack('<9I', len(lines), len(hps), len(sgs),
                                len(rides), len(stops), len(casts),
-                               len(steps), 8 + 32 + len(out))
+                               len(rents), len(steps), 8 + 36 + len(out))
     return (bytes(head + out + strings.blob), how,
             (len(lines), len(hps), len(sgs), len(rides), len(stops),
-             len(casts)))
+             len(casts), len(rents), sum(bin(b).count('1') for b in mounts)))
 
 
 def main():
@@ -467,14 +534,15 @@ def main():
     args = ap.parse_args()
     blob, how, counts = build(args.lsb, args.data, args.spells or
                               os.path.join(args.data, 'spells.bin'))
-    nlines, nhps, nsgs, nrides, nstops, ncasts = counts
+    nlines, nhps, nsgs, nrides, nstops, ncasts, nrents, nmounts = counts
     path = os.path.join(args.data, 'way.bin')
     with open(path, 'wb') as f:
         f.write(blob)
     total = sum(how.values())
     print(f'{nlines} zone lines, {nhps} home points, {nsgs} guides, '
           f'{nrides} airship and ferry trips, {nstops} waypoints, '
-          f'{ncasts} teleports')
+          f'{ncasts} teleports, {nrents} chocobo stables, {nmounts} zones '
+          'to ride in')
     print(f'{total} steps: {how[FOUND_NPC]} at an NPC, {how[FOUND_SQUARE]} '
           f'at a map square, {how[FOUND_ZONE]} at a zone only, {how[0]} '
           f'with no place; {len(blob) // 1024} KB in {path}')
