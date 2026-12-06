@@ -326,6 +326,12 @@ typedef struct GfxDraw {
      * each content of them a number of its own, 0 for one not known; the queue then compares and copies a block
      * only when its version isn't the one the render thread already has */
 	uint32_t u_ver[GFX_NUV];
+	/*
+	 * Monotonic generations from the D3D8 front end (0 when unversioned).
+	 * u_gen bumps on any GfxU change; pipe_gen bumps on vs, fs, or pipe.
+	 */
+	uint64_t u_gen;
+	uint64_t pipe_gen;
 	GfxU u;
 	GfxTex *tex[8];
 	GfxSampler samp[8];
@@ -379,6 +385,10 @@ uint64_t gfx_window_flags(void);
 int gfx_init(void *sdl_window, int vsync);
 /* A window of this many pixels: the back buffer's new size after Reset. */
 void gfx_resize(uint32_t w, uint32_t h);
+#if defined(XI_GFX_VULKAN)
+/* Tears down the swapchain and surface before SDL destroys the window. */
+void gfx_vk_detach_window(void *sdl_window);
+#endif
 
 /* A vertex or index buffer the game fills once and draws many times: kept on the GPU, uploaded
  * whole when it changes (into a fresh buffer when the GPU may still read the old contents). */

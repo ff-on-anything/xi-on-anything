@@ -197,7 +197,8 @@ static const struct {
 	 * Not an effect: the scene renderer (host/scene.c) draws the zone from
 	 * the game's data instead of the game's draws. 0 off (the game's
 	 * draws), 1 lit per vertex as the game lights it, 2 lit per pixel.
-	 * Works with or without the effects.
+	 * Defaults to 1 on desktop Vulkan with gfx_world_supported()
+	 * (fx_config). Works with or without the effects.
 	 */
 	{ "scene", offsetof(GfxFxSettings, scene), 0.0f },
 	/*
@@ -651,6 +652,57 @@ static const char *const FX_FIXED[] = { "fx",	  "gameshadows",
 					"rays",	  "bloom",
 					"fog",	  "scene_shadow_chars" };
 
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+#define FX_NSETTINGS ARRAY_SIZE(FX_SETTINGS)
+
+enum { FX_HT_SIZE = 512, FX_HT_MASK = FX_HT_SIZE - 1 };
+_Static_assert(FX_NSETTINGS * 2 <= FX_HT_SIZE, "FX_HT_SIZE holds FX_SETTINGS");
+static uint16_t g_fx_ht[FX_HT_SIZE];
+static int g_fx_ht_ready;
+
+static uint32_t fx_hash(const char *s)
+{
+	uint32_t h = 2166136261u;
+
+	for (; *s; ++s)
+		h = (h ^ (uint8_t)*s) * 16777619u;
+	return h;
+}
+
+static void fx_ht_init(void)
+{
+	if (g_fx_ht_ready)
+		return;
+	for (size_t i = 0; i < FX_NSETTINGS; ++i) {
+		uint32_t h = fx_hash(FX_SETTINGS[i].key) & FX_HT_MASK;
+
+		while (g_fx_ht[h])
+			h = (h + 1) & FX_HT_MASK;
+		g_fx_ht[h] = (uint16_t)(i + 1);
+	}
+	g_fx_ht_ready = 1;
+}
+
+static int fx_index(const char *key)
+{
+	if (!key)
+		return -1;
+	if (!g_fx_ht_ready)
+		fx_ht_init();
+	uint32_t h = fx_hash(key) & FX_HT_MASK;
+
+	while (g_fx_ht[h]) {
+		int idx = (int)g_fx_ht[h] - 1;
+
+		if (!strcmp(FX_SETTINGS[idx].key, key))
+			return idx;
+		h = (h + 1) & FX_HT_MASK;
+	}
+	return -1;
+}
+
 static int fx_fixed(const char *key)
 {
 	for (size_t i = 0; i < sizeof FX_FIXED / sizeof FX_FIXED[0]; ++i)
@@ -661,10 +713,10 @@ static int fx_fixed(const char *key)
 
 static float *fx_setting(const char *key)
 {
-	for (size_t i = 0; i < sizeof FX_SETTINGS / sizeof FX_SETTINGS[0]; ++i)
-		if (!strcmp(FX_SETTINGS[i].key, key))
-			return (float *)((char *)&g_fxs + FX_SETTINGS[i].at);
-	return NULL;
+	int idx = fx_index(key);
+
+	return idx >= 0 ? (float *)((char *)&g_fxs + FX_SETTINGS[idx].at) :
+			  NULL;
 }
 
 /*
@@ -798,8 +850,23 @@ static void fx_layers_apply(void)
 
 static void fx_change_open(void);
 
+static atomic_flag g_fx_spin = ATOMIC_FLAG_INIT;
+static atomic_flag g_pass_spin = ATOMIC_FLAG_INIT;
+
+static inline void spin_lock(atomic_flag *f)
+{
+	while (atomic_flag_test_and_set_explicit(f, memory_order_acquire))
+		;
+}
+
+static inline void spin_unlock(atomic_flag *f)
+{
+	atomic_flag_clear_explicit(f, memory_order_release);
+}
+
 void gfx_fx_set(const char *key, float v)
 {
+	spin_lock(&g_fx_spin);
 	float *p = fx_setting(key);
 
 	if (p && *p != v && strcmp(key, "scene_veil"))
@@ -809,19 +876,24 @@ void gfx_fx_set(const char *key, float v)
 	/* (the zone-in veil sets its key every frame) */
 	if (p && strcmp(key, "scene_veil"))
 		fx_layers_apply();
+	spin_unlock(&g_fx_spin);
 }
 
 float gfx_fx_get(const char *key)
 {
+	spin_lock(&g_fx_spin);
 	float *p = fx_setting(key);
-	return p ? *p : 0.0f;
+	float v = p ? *p : 0.0f;
+
+	spin_unlock(&g_fx_spin);
+	return v;
 }
 
-static int g_sun_unseen;
+static _Atomic int g_sun_unseen;
 
 void gfx_set_sun_shadows_unseen(int unseen)
 {
-	g_sun_unseen = unseen != 0;
+	atomic_store_explicit(&g_sun_unseen, unseen != 0, memory_order_relaxed);
 }
 
 /*
@@ -831,16 +903,22 @@ void gfx_set_sun_shadows_unseen(int unseen)
  */
 int gfx_sun_shadows_on(void)
 {
+	int unseen = atomic_load_explicit(&g_sun_unseen, memory_order_relaxed);
+	int on;
+
+	spin_lock(&g_fx_spin);
 	if (g_fxs.scene >= 0.5f && g_fxs.scene_shadows > 0.0f &&
-	    gfx_world_supported() && !g_sun_unseen)
-		return 1; /* the scene renderer's own, characters casting */
-	return g_fxs.fx != 0.0f && g_fxs.sun > 0.0f &&
-	       g_fxs.sun_casters != 2.0f;
+	    gfx_world_supported() && !unseen)
+		on = 1; /* the scene renderer's own, characters casting */
+	else
+		on = g_fxs.fx != 0.0f && g_fxs.sun > 0.0f &&
+		     g_fxs.sun_casters != 2.0f;
+	spin_unlock(&g_fx_spin);
+	return on;
 }
 
 static char g_fx_file[1024];
 static struct timespec g_fx_mtime;
-#define FX_NSETTINGS (sizeof FX_SETTINGS / sizeof FX_SETTINGS[0])
 static float g_fx_start
 	[FX_NSETTINGS]; /* each setting as the environment and defaults gave it */
 static uint8_t g_fx_from_file[FX_NSETTINGS]; /* set by the file's last read */
@@ -998,18 +1076,30 @@ void fx_reload(void)
 		return;
 	char line[256], key[64];
 	float v;
+	float vals[FX_NSETTINGS];
+	uint8_t parsed[FX_NSETTINGS] = { 0 };
 	uint8_t seen[FX_NSETTINGS] = { 0 };
 	float before[FX_NSETTINGS];
 
-	for (size_t i = 0; i < FX_NSETTINGS; ++i)
-		before[i] = *(float *)((char *)&g_fxs + FX_SETTINGS[i].at);
-	while (fgets(line, sizeof line, f))
-		if (sscanf(line, " %63[a-z_] = %f", key, &v) == 2)
-			for (size_t i = 0; i < FX_NSETTINGS; ++i)
-				if (!strcmp(FX_SETTINGS[i].key, key) &&
-				    !fx_fixed(key))
-					fx_file_set(i, v, seen);
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, " %63[a-z_] = %f", key, &v) == 2) {
+			int idx = fx_index(key);
+
+			if (idx >= 0 && !fx_fixed(key)) {
+				vals[idx] = v;
+				parsed[idx] = 1;
+			}
+		}
+	}
 	fclose(f);
+	int fx_on;
+
+	spin_lock(&g_fx_spin);
+	for (size_t i = 0; i < FX_NSETTINGS; ++i) {
+		before[i] = *(float *)((char *)&g_fxs + FX_SETTINGS[i].at);
+		if (parsed[i])
+			fx_file_set(i, vals[i], seen);
+	}
 	/*
 	 * A line removed from the file: reset its key to the start value, not
 	 * the file's last value.
@@ -1021,8 +1111,7 @@ void fx_reload(void)
 		g_fx_from_file[i] = seen[i];
 	}
 	fx_layers_apply();
-	fprintf(stderr, "[recomp] gfx: scene effects %s from %s\n",
-		g_fxs.fx != 0.0f ? "on" : "off", g_fx_file);
+	fx_on = g_fxs.fx != 0.0f;
 	int moved = 0;
 
 	for (size_t i = 0; i < FX_NSETTINGS; ++i)
@@ -1037,36 +1126,41 @@ void fx_reload(void)
 	if (started && g_chg.left && !g_chg.ticks)
 		fx_change_log();
 	started = 1;
+	spin_unlock(&g_fx_spin);
+	fprintf(stderr, "[recomp] gfx: scene effects %s from %s\n",
+		fx_on ? "on" : "off", g_fx_file);
 }
 
 /* Whether key was set in the environment or the fx file. */
 static int fx_given(const char *key)
 {
-	for (size_t i = 0; i < FX_NSETTINGS; ++i)
-		if (!strcmp(FX_SETTINGS[i].key, key))
-			return g_fx_env[i] || g_fx_from_file[i];
-	return 0;
+	int idx = fx_index(key);
+
+	return idx >= 0 && (g_fx_env[idx] || g_fx_from_file[idx]);
 }
 
 void gfx_fx_default(const char *key, float v)
 {
-	for (size_t i = 0; i < FX_NSETTINGS; ++i) {
-		if (strcmp(FX_SETTINGS[i].key, key) || g_fx_env[i] ||
-		    g_fx_from_file[i])
-			continue;
-		g_fx_start[i] = v;
-		*(float *)((char *)&g_fxs + FX_SETTINGS[i].at) = v;
+	spin_lock(&g_fx_spin);
+	int idx = fx_index(key);
+
+	if (idx >= 0 && !g_fx_env[idx] && !g_fx_from_file[idx]) {
+		g_fx_start[idx] = v;
+		*(float *)((char *)&g_fxs + FX_SETTINGS[idx].at) = v;
 		fx_layers_apply();
 	}
+	spin_unlock(&g_fx_spin);
 }
 
 float gfx_render_scale(void)
 {
+	spin_lock(&g_fx_spin);
 	float s = g_fxs.render_scale;
 
 	if (!fx_given("render_scale") && fx_given("upscale_scale") &&
 	    g_fxs.upscale >= 0.5f)
 		s = g_fxs.upscale_scale;
+	spin_unlock(&g_fx_spin);
 	return s < 0.33f ? 0.33f : s > 2.0f ? 2.0f : s;
 }
 
@@ -1119,7 +1213,15 @@ void fx_config(void)
 	}
 	gfx_trace.pass_names = k_pass_name;
 	gfx_trace.npasses = GFX_NPASSES;
+	fx_ht_init();
 	fx_layers_apply();
+#if defined(XI_GFX_VULKAN) && !defined(FFXI_WII) && !defined(__SWITCH__) && \
+	!defined(__ANDROID__) && !defined(FFXI_ANDROID_VULKAN) &&           \
+	!defined(FFXI_MOBILE) && !defined(FFXI_IOS) && !defined(XI_WEB) &&  \
+	!defined(__EMSCRIPTEN__) && !defined(GFX_GL)
+	if (gfx_world_supported())
+		gfx_fx_default("scene", 1.0f);
+#endif
 }
 
 /* --- GPU time per pass --- */
@@ -1136,8 +1238,8 @@ static const char *const k_pass_name[GFX_NPASSES] = {
 };
 _Static_assert(GFX_NPASSES <= GFX_TRACE_PASSES, "gfx.h's trace holds them");
 static _Atomic uint64_t g_pass_ns[GFX_NPASSES], g_pass_gpu_ns, g_pass_frames;
-static int g_pass_asked; /* /fx prof turned it on */
-static uint64_t g_pass_since; /* the window's start */
+static _Atomic int g_pass_asked; /* /fx prof turned it on */
+static _Atomic uint64_t g_pass_since; /* the window's start */
 static double g_pass_last[GFX_NPASSES],
 	g_pass_last_gpu; /* last window's ms per frame */
 static uint64_t g_pass_last_frames;
@@ -1145,7 +1247,8 @@ static double g_pass_last_secs;
 
 int gfx_pass_timing_on(void)
 {
-	return gfx_profiling || g_pass_asked;
+	return gfx_profiling ||
+	       atomic_load_explicit(&g_pass_asked, memory_order_acquire);
 }
 
 void gfx_pass_add(int pass, uint64_t ns)
@@ -1166,9 +1269,9 @@ void gfx_pass_frame(void)
 
 void gfx_pass_timing(int on)
 {
-	if (on && !g_pass_asked)
-		g_pass_since = 0; /* a fresh window */
-	g_pass_asked = on;
+	if (on && !atomic_load_explicit(&g_pass_asked, memory_order_relaxed))
+		atomic_store_explicit(&g_pass_since, 0, memory_order_relaxed);
+	atomic_store_explicit(&g_pass_asked, on != 0, memory_order_release);
 }
 
 void gfx_pass_tick(void)
@@ -1176,25 +1279,30 @@ void gfx_pass_tick(void)
 	if (!gfx_pass_timing_on())
 		return;
 	uint64_t now = gfx_now_ns();
-	if (!g_pass_since) {
-		g_pass_since = now;
+	uint64_t since =
+		atomic_load_explicit(&g_pass_since, memory_order_relaxed);
+	if (!since) {
+		atomic_store_explicit(&g_pass_since, now, memory_order_relaxed);
 		for (int i = 0; i < GFX_NPASSES; ++i)
 			atomic_store(&g_pass_ns[i], 0);
 		atomic_store(&g_pass_gpu_ns, 0),
 			atomic_store(&g_pass_frames, 0);
 		return;
 	}
-	if (now - g_pass_since < 2000000000ull)
+	if (now - since < 2000000000ull)
 		return;
 	uint64_t frames = atomic_exchange(&g_pass_frames, 0);
 	double per = frames ? 1e-6 / (double)frames : 0.0;
+
+	spin_lock(&g_pass_spin);
 	for (int i = 0; i < GFX_NPASSES; ++i)
 		g_pass_last[i] =
 			(double)atomic_exchange(&g_pass_ns[i], 0) * per;
 	g_pass_last_gpu = (double)atomic_exchange(&g_pass_gpu_ns, 0) * per;
 	g_pass_last_frames = frames,
-	g_pass_last_secs = (double)(now - g_pass_since) * 1e-9;
-	g_pass_since = now;
+	g_pass_last_secs = (double)(now - since) * 1e-9;
+	spin_unlock(&g_pass_spin);
+	atomic_store_explicit(&g_pass_since, now, memory_order_relaxed);
 	if (gfx_profiling && frames) {
 		char lines[4][96];
 		int n = gfx_pass_report(lines, 4);
@@ -1205,27 +1313,37 @@ void gfx_pass_tick(void)
 
 int gfx_pass_report(char (*out)[96], int max)
 {
-	if (!g_pass_last_frames || max < 1)
+	double last[GFX_NPASSES], last_gpu, last_secs;
+	uint64_t last_frames;
+
+	if (max < 1)
+		return 0;
+	spin_lock(&g_pass_spin);
+	last_frames = g_pass_last_frames;
+	last_gpu = g_pass_last_gpu;
+	last_secs = g_pass_last_secs;
+	memcpy(last, g_pass_last, sizeof(last));
+	spin_unlock(&g_pass_spin);
+	if (!last_frames)
 		return 0;
 	double fx = 0.0;
 	for (int i = GFX_PASS_LINZ; i <= GFX_PASS_FXAA; ++i)
-		fx += g_pass_last[i];
+		fx += last[i];
 	int n = 0;
 	snprintf(
 		out[n++], 96,
 		"GPU ms a frame over %.0f s (%llu frames): frame %.2f, sun maps %.2f, effects %.2f",
-		g_pass_last_secs, (unsigned long long)g_pass_last_frames,
-		g_pass_last_gpu, g_pass_last[GFX_PASS_SUN], fx);
+		last_secs, (unsigned long long)last_frames, last_gpu,
+		last[GFX_PASS_SUN], fx);
 	/* the passes that ran, four to a line */
 	int at = 0;
 	for (int i = GFX_PASS_LINZ; i < GFX_NPASSES && n < max; ++i) {
-		if (g_pass_last[i] <= 0.0)
+		if (last[i] <= 0.0)
 			continue;
 		if (!at)
 			out[n][0] = 0;
 		at += snprintf(out[n] + at, at < 96 ? 96 - at : 0, "%s%s %.2f",
-			       at ? ", " : "  ", k_pass_name[i],
-			       g_pass_last[i]);
+			       at ? ", " : "  ", k_pass_name[i], last[i]);
 		if (at > 60)
 			n++, at = 0;
 	}
