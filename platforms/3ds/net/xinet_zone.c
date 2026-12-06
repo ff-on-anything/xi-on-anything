@@ -705,6 +705,67 @@ static void read_talk(struct xi_zone *z, const uint8_t *m, size_t n,
 }
 
 /*
+ * A battlefield's extra (0x075): with the countdown flag (1 at +0x24),
+ * its start +8 on Vana'diel's clock (the zone-in's, earth seconds), its
+ * length +0x0C and the warning +0x10, in seconds; without it, none
+ */
+static void read_battlefield(struct xi_zone *z, const uint8_t *m)
+{
+	uint64_t now = xi_ms();
+	uint32_t clock =
+		z->vana_seconds + (uint32_t)((now - z->vana_ms) / 1000);
+	int32_t left = (int32_t)(rd32(m + 8) + rd32(m + 0x0C) - clock);
+
+	z->field_end = z->field_warn = 0;
+	if (!(m[0x24] & 1) || !rd32(m + 0x0C) || left <= 0)
+		return;
+	z->field_end = now + (uint64_t)left * 1000;
+	if (rd32(m + 0x10) && (int32_t)rd32(m + 0x10) < left)
+		z->field_warn = z->field_end - (uint64_t)rd32(m + 0x10) * 1000;
+}
+
+/*
+ * Our pet (0x068, LandSandBoat's CPetSyncPacket): our id +8, then with
+ * a pet its index +0x0C, HP and MP percent +0x0E and +0x0F, TP +0x10 and
+ * name from +0x18; a short one is the pet gone
+ */
+static void read_pet(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	struct xi_pet *p = &z->pet;
+
+	memset(p, 0, sizeof(*p));
+	if (n < 0x19)
+		return;
+	p->index = rd16(m + 0x0C);
+	p->hpp = m[0x0E];
+	p->mpp = m[0x0F];
+	p->tp = rd16(m + 0x10);
+	memcpy(p->name, m + 0x18, n - 0x18 < 16 ? n - 0x18 : 16);
+}
+
+/*
+ * A line of the zone's dialogue with a name (0x027, messageName): the
+ * speaker +4 and +8, the line +0x0A (top bit: no speaker), four numbers
+ * from +0x10 and the name the line gives at +0x20 (32)
+ */
+static void read_named_talk(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	struct xi_talk *t = &z->talk[z->ntalks % XI_TALKS];
+
+	if (n < 0x40)
+		return;
+	memset(t, 0, sizeof(*t));
+	t->npc = rd32(m + 4);
+	t->index = rd16(m + 8);
+	t->message = rd16(m + 0x0A) & 0x7FFF;
+	t->named = !(rd16(m + 0x0A) & 0x8000);
+	for (int i = 0; i < 4; ++i)
+		t->num[i] = (int32_t)rd32(m + 0x10 + 4 * i);
+	memcpy(t->name, m + 0x20, 32);
+	++z->ntalks;
+}
+
+/*
  * Our own status (0x037, GP_SERV_SERVERSTATUS): our id after 32 bytes
  * of status icons, our HP percent in the flags after it, then
  * server_status: 3 when we are dead, 0 again when we get up
@@ -1590,6 +1651,16 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_party_effects(z, body + o, size);
 		else if (type == 0x036 || type == 0x02A)
 			read_talk(z, body + o, size, type == 0x02A);
+		else if (type == 0x027)
+			read_named_talk(z, body + o, size);
+		else if (type == 0x075 && size >= 0x28)
+			read_battlefield(z, body + o);
+		else if (type == 0x068 && size >= 0x0C &&
+			 rd32(body + o + 8) == z->login->character)
+			read_pet(z, body + o, size);
+		else if (type == 0x067 && size >= 0x28 && body[o + 4] == 2 &&
+			 rd32(body + o + 8) == z->login->character)
+			z->mog_2f = body[o + 0x27] & 1;
 		else if (type == 0x065 || type == 0x05B)
 			read_place(z, body + o, size);
 		else if (type == 0x01F || type == 0x020)
@@ -2209,6 +2280,17 @@ void xi_zone_roe(struct xi_zone *z, uint16_t id, int set)
 	(void)z;
 	memset(m, 0, sizeof(m));
 	message(m, set ? 0x10C : 0x10D, sizeof(m), 0);
+	wr16(m + 4, id);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_roe_claim(struct xi_zone *z, uint16_t id)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x10E, sizeof(m), 0);
 	wr16(m + 4, id);
 	queue(m, sizeof(m));
 }

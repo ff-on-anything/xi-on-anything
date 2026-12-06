@@ -296,6 +296,7 @@ struct xi_talk {
 	uint16_t index, message;
 	uint8_t named;
 	int32_t num[4];
+	char name[33]; /* 0x027's: the one the line names; else empty */
 };
 
 #define XI_TALKS 8
@@ -384,6 +385,8 @@ struct xi_zone {
 	 * Adoulin; 0 none)
 	 */
 	uint8_t mog_upstairs, mog_exit;
+	/* the 2F open to us (0x067's MogExpansionFlag, +0x27) */
+	uint8_t mog_2f;
 	/* where we are */
 	uint16_t zone;
 	float pos[3];
@@ -634,6 +637,20 @@ struct xi_zone {
 	int nbazaar;
 	uint32_t bazaar_changes, bazaar_buys, bazaar_result;
 	/*
+	 * A battlefield's countdown (0x075): when it ends and when its
+	 * warning comes, in xi_ms(); 0 for none
+	 */
+	uint64_t field_end, field_warn;
+	/*
+	 * Our pet (0x068): its index (0 for none), HP and MP in percent, TP
+	 * and name
+	 */
+	struct xi_pet {
+		uint16_t index, tp;
+		uint8_t hpp, mpp;
+		char name[17];
+	} pet;
+	/*
 	 * A fish hooked (0x115), as fish.h's fish_params takes it: stamina,
 	 * arrow delay, regen, how often it moves, an arrow's damage and
 	 * regen, the time limit, sense and intuition; one more in bites
@@ -874,6 +891,8 @@ void xi_zone_synth(struct xi_zone *z, uint16_t crystal, int crystal_slot, int n,
 void xi_zone_ask(struct xi_zone *z, uint16_t type);
 /* A Records of Eminence objective set (0x10C) or taken off (0x10D) */
 void xi_zone_roe(struct xi_zone *z, uint16_t id, int set);
+/* Claims a record's reward, its count at its goal (0x10E) */
+void xi_zone_roe_claim(struct xi_zone *z, uint16_t id);
 /* The server sorts a bag (0x03A) and sends its items again */
 void xi_zone_sort(struct xi_zone *z, int bag);
 /* Checks an entity (0x0DD): a monster's answer is a basic message */

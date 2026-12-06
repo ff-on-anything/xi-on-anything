@@ -837,8 +837,8 @@ of four upstairs styles. LandSandBoat uses 16 rooms
       `moghouseCityExit` order;
     - 126 to go downstairs;
     - 127 for the Mog Garden.
-  - Downstairs, Change floors stays grey. The zone-in doesn't say
-    whether the 2F is open, so the viewer can't go up.
+  - Downstairs, Change floors goes up (125) when 0x067's
+    MogExpansionFlag (+0x27) says the 2F is open, and is grey when not.
 - **Checking on the PC:** the static server's `!mog <room> <town>
   <exit>` sets `MyRoomExitBit`, and `!mogmenu` sends 0x02E.
 - **On CatsEyeXI, 2026-12-06:** the Moogle's menu opened (0x02E),
@@ -1365,6 +1365,12 @@ Neither has been seen in a cutscene yet. The viewer runs only the
 event's own script, not those it starts on other actors, so marks given
 there are missed.
 
+An actor's emote in an event is opcode 0x63 (the script's own actor,
+the emote a word at +1) or 0x6E (the actor at +1, the emote at +5): the
+emote's number is the low byte, its parameter the high one, and the
+viewer plays its motion as a chat emote's. Port Bastok's events 249,
+347, 351 and 378 use them.
+
 Text an event asks for (a password, a partner's name) is opcode 0x71,
 as XiEvents notes it: mode 0 opens the system keyboard (15 letters),
 mode 1 waits for it and sends what was typed (0x060, even nothing), and
@@ -1701,6 +1707,9 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x105, 0x106 | a bazaar's items, one a message (slot, item, count, price), and a purchase's answer (0 bought, 1 not, 2 sold out) | the bazaar page; "You buy it." and the like |
 | 0x0C9 | a player checked: mode 1 their jobs and linkshell, mode 3 their gear, 8 items a message | a page of their jobs, linkshell and each slot's item |
 | 0x033, 0x05D | an event begun with four strings and eight numbers (0x033), and an update with nine numbers and four strings (0x05D) | the strings named by a line's code 0x1C k; the event goes on as 0x032's |
+| 0x027 | a line of the zone's dialogue naming someone: speaker, line (top bit: no speaker), four numbers, the name at +0x20 | said as 0x036's, the name for the line's name codes |
+| 0x075 | a battlefield's extra: with the countdown flag (+0x24), its start on Vana'diel's clock (+8), length (+0x0C) and warning (+0x10) | the time left at the top, red after the warning; progress bars and fences skipped |
+| 0x068 | our pet: its index, HP and MP percent, TP and name | a window left of ours |
 | 0x0F9 | a Raise (1) or a Tractor (2) offered while we are dead | "Accept revival?" or "Accept Tractor?" (the game's own words, file 54); A sends 0x01A 0x0D or 0x13 with 0, B with 1 |
 | 0x05B | an entity put somewhere by the server: a script's `setPos`, a monster's draw-in | we or the entity moved there, as 0x065 moves us; modes 2, 8 and 9 move nothing, 10 only turns |
 | 0x0CA | a checked player's bazaar message | the message, and if they have a bazaar |
@@ -1708,7 +1717,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x041 | the blacklist | skipped: no blacklist menu |
 | 0x009, 0x053 | a standard message by number, from file 7031 (`sysmes.bin`): 0x009 with a text of keys (`Para0` to `Para3`, `string2`, `string3`, `CasUniqueNo`, `TarUniqueNo`), 0x053 with two numbers | said in the log, as 0x029's are |
 | 0x058 | the answer to /assist | skipped: the viewer finds the target itself |
-| 0x067 | a character's or a trust's extra data (level sync, mounts, trust master) | skipped: nothing shows it yet |
+| 0x067 | a character's or a trust's extra data (level sync, mounts, trust master, the Mog House 2F open at +0x27) | the 2F flag, for the door's Change floors; the rest skipped |
 | 0x076 | party members' status effects | a targeted member's icons, over the target window |
 | 0x063 kind 9 | when each of our effects ends (Vana'diel's timestamp times 60, kept to 32 bits) | an effect's last minute counts down over its icon |
 | 0x08C | merit points | skipped: no merits menu |
@@ -1881,7 +1890,6 @@ player does not get.
 | 0x008 | the zones we have been to | yes | none |
 | 0x012, 0x013 | GM | | none |
 | 0x026 | an item's sub-container | | none |
-| 0x027 | an NPC's line with a name and numbers (`messageName`) | | lost |
 | 0x02F | chocobo digging | | can't, with 0x01A 0x11 |
 | 0x031 | a recipe's skills, for guild support | | lost |
 | 0x038 | an entity's animation (a monster fading out, NPC motions) | yes | cosmetic |
@@ -1898,10 +1906,9 @@ player does not get.
 | 0x058 | /assist's answer | yes | none: the viewer finds the target |
 | 0x059 | world pass | | can't |
 | 0x060 | the music's volume | | cosmetic |
-| 0x067, 0x068 | a character's and a pet's extra data (level sync, mount, the pet's HP and owner) | yes (067) | lost: no pet HP |
+| 0x067 | a character's extra data (level sync, mount) | yes | lost: our 2F flag is read, the rest not |
 | 0x069, 0x073, 0x074 | chocobo racing | | can't |
 | 0x071 | Campaign and Colonization | | lost |
-| 0x075 | a battlefield's time and state | | lost: no BCNM timer |
 | 0x077 | which NPCs a script shows to us | | cosmetic: such NPCs show wrongly |
 | 0x078, 0x079 | alliance votes | | can't |
 | 0x082 to 0x086 | guild shops | | can't |
@@ -1937,9 +1944,9 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x034, 0x036, 0x037, 0x03A, 0x041, 0x042, 0x04E, 0x050, 0x059, 0x05A,
 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E, 0x06F, 0x071, 0x074, 0x077,
 0x083 to 0x085, 0x096, 0x0B5, 0x0B6, 0x0DC, 0x0DD, 0x0E7, 0x0E8, 0x100,
-0x105, 0x106, 0x10C, 0x10D, 0x10F, 0x110 and 0x115. Of 0x01A's actions
-it sends Talk, Attack, Magic, Disengage, Weapon skill, Job ability,
-Ranged attack, the home point, Raise, Tractor and SendResRdy.
+0x105, 0x106, 0x10C, 0x10D, 0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's
+actions it sends Talk, Attack, Magic, Disengage, Weapon skill, Job
+ability, Ranged attack, the home point, Raise, Tractor and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -1978,7 +1985,6 @@ written yet. These are the ones a player misses:
 | 0x0FA to 0x0FF | furniture and gardening | can't |
 | 0x102 | set BLU spells, the automaton | can't |
 | 0x104, 0x107 to 0x10B | set up our own bazaar | can't sell |
-| 0x10E | claim a Records of Eminence reward | can't |
 | 0x116 to 0x118 | Unity | can't |
 | 0x11C | ask to join a party | can't |
 | 0x11D | /jump | can't |
@@ -1995,7 +2001,7 @@ session, **medium** for something regular, **low** for something rare.
 | Weapon skills, job abilities | done | high | |
 | Magic | done | high | |
 | Ranged attacks | done | high | the target menu's Ranged Attack (with a ranged weapon or ammunition worn), and `/ra` in a macro or typed |
-| Pets | partial | medium | commands from the hotbar; no pet HP |
+| Pets | done | medium | commands from the hotbar; the pet's name, HP and TP in a window by ours (0x068) |
 | Trusts | done | high | |
 | Status effects, recasts | done | high | our icons, their last minute, ability recasts; a targeted member's icons |
 | Death | done | high | home point, Raise and Tractor |
@@ -2016,13 +2022,13 @@ session, **medium** for something regular, **low** for something rare.
 | Digging | missing | low | |
 | Gardening, furniture | missing | low | |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |
-| Mog House 2F, another's Mog House | missing | low | |
+| Mog House 2F, another's Mog House | partial | low | the door goes up and down; another's Mog House not |
 | Job change | done | high | the Moogle's Change Jobs (0x100) |
 | Equipment | done | high | |
 | Equipment sets, lockstyle | missing | medium | macros' `/equip` stands in |
 | Merits | partial | medium | the points show; can't spend |
 | Job points | partial | low | they show; can't spend |
-| Records of Eminence | partial | medium | set and drop objectives; can't claim |
+| Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
 | Unity | partial | low | which Unity we are in shows; no Unity menu |
 | Currencies | done | low | read only, as on the PC |
 | Mounts, chocobos | missing | medium | |
@@ -2033,7 +2039,7 @@ session, **medium** for something regular, **low** for something rare.
 | Treasure pool | done | high | on the Party page: lot, pass, the best lot |
 | Missions, quests | done | high | logs and walkthroughs |
 | Key items | done | medium | |
-| Events | partial | high | talk, choices, numbers and typed text; events with strings; no camera or motions |
+| Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); no cutscene camera or scheduled motions (see Cutscenes) |
 | Cutscenes | partial | medium | fades and marks only |
 | Weather | missing | low | |
 | Time, day | done | low | |
@@ -2042,8 +2048,8 @@ session, **medium** for something regular, **low** for something rare.
 | Emotes | done | low | no job emotes owned list |
 | Widescan, tracking | missing | medium | |
 | /check | done | medium | a monster's strength; a player's jobs, linkshell and gear on a page (0x0C9) |
-| System messages | partial | high | 0x009, 0x029, 0x02D and 0x053 read; 0x027 not |
-| Battlefields (BCNM) | partial | medium | no timer; entering not checked |
+| System messages | done | high | 0x009, 0x027, 0x029, 0x02D and 0x053 |
+| Battlefields (BCNM) | partial | medium | the countdown (0x075); entering not checked; no progress bars or fences |
 | Logout | done | high | |
 
 ### Next to build

@@ -22,6 +22,9 @@ In the zone, chat commands (say them, e.g. "!zone 245"):
                              San d'Oria native's, 0x267 to 0x26A upstairs);
                              exit is the door's MyRoomExitBit (0 none)
   !mogmenu                   the Moogle's menu (0x02E)
+  !timer <s> [warn s]        a battlefield's countdown (0x075); 0 ends it
+  !pet <name>|off [hp% tp]   our pet's line (0x068)
+  !named <line> <name>       the zone's dialogue line naming name (0x027)
   !ghost                     an NPC's update without its spawn; sent whole
                              when the client asks for it (0x016)
   !cs <event> [s0 ...]       an event of the zone's, with strings (0x033)
@@ -141,6 +144,7 @@ DEFAULT_CHAR = {
     # takes it, and the town whose areas its door offers (0 none)
     'mog': 0,
     'mog_exit': 0,
+    'mog_2f': False,  # the 2F open (0x067's MogExpansionFlag)
     # trusts in our party, sent as LandSandBoat sends them (a dynamic
     # entity, its first 0x00E the long one with flags 0x57): each
     # {"name", "race", "face", "dx", "dz", "index"} in the character's gear
@@ -561,6 +565,7 @@ RESTING = 33  # the status while /heal (or a logout) rests the character
 ENGAGED = 1  # the status while it fights
 DEAD = 3
 GHOST_INDEX = 0x320  # !ghost's NPC, whose spawn is sent only when asked
+PET_INDEX = 0x330  # !pet's
 CAST_START = 0x6163  # a spell's start's argument ("ca")
 LOGOUT_SECONDS = 30
 VANA_EPOCH = 1009810800  # the game clock counts Earth seconds from here
@@ -1028,6 +1033,14 @@ class ZoneSession:
             self.queue.append(basic_message(
                 self.srv.char['char_id'], target, TARGID, index,
                 170 + self.checks % 9, 10, 64 + self.checks % 8))
+        elif t == 0x10E:  # a record's reward claimed: done, taken off
+            rid = struct.unpack_from('<H', p, 4)[0]
+            log('zone', f'record {rid} claimed')
+            self.roe_packets()
+            self.roe_slots = [0 if v & 0xFFF == rid else v
+                              for v in self.roe_slots]
+            self.srv.char.setdefault('roe_done', []).append(rid)
+            self.queue += self.roe_packets()
         elif t in (0x10C, 0x10D):  # a record set, or taken off
             self.roe_set(struct.unpack_from('<H', p, 4)[0], t == 0x10C)
         elif t == 0x04E:  # the auction house
@@ -1108,6 +1121,34 @@ class ZoneSession:
                 x, y, z, _ = self.pos
                 self.queue.append(npc_packet(GHOST_INDEX, 0, (x + 3, y, z),
                                              flags=0x01, name=''))
+            elif words and words[0] == 'named' and len(words) >= 3:
+                # a dialogue line of the zone's, naming someone (0x027)
+                self.queue.append(sub(0x027, struct.pack(
+                    '<IHHHBB4I', self.srv.char['char_id'], TARGID,
+                    int(words[1], 0) | 0x8000, 4, 0, 0, 0, 0, 0, 0)
+                    + cstr(words[2], 32) + bytes(16 + 32)))
+            elif words and words[0] == 'pet' and len(words) >= 2:
+                # our pet (0x068), or none for "off"
+                b = bytearray(0x28)
+                struct.pack_into('<BBHI', b, 0, 0x04, 0x18, TARGID,
+                                 self.srv.char['char_id'])
+                if words[1] != 'off':
+                    hpp = int(words[2], 0) if len(words) > 2 else 100
+                    tp = int(words[3], 0) if len(words) > 3 else 0
+                    struct.pack_into('<HBBH', b, 0x08, PET_INDEX, hpp, 100,
+                                     tp)
+                    b[0x14:0x24] = cstr(words[1], 16)
+                    self.queue.append(sub(0x068, b))
+                else:
+                    self.queue.append(sub(0x068, b[:0x08]))
+            elif words and words[0] == 'timer' and len(words) >= 2:
+                # a battlefield's countdown (0x075): seconds, and the warning
+                clock = int(time.time()) - VANA_EPOCH + self.srv.clock
+                b = bytearray(0xA8)
+                struct.pack_into('<IIII', b, 0, 1, clock, int(words[1], 0),
+                                 int(words[2], 0) if len(words) > 2 else 0)
+                b[0x20] = 1  # the countdown's flag
+                self.queue.append(sub(0x075, b))
             elif words == ['mogmenu']:
                 self.queue.append(sub(0x02E, b''))
             elif words and words[0] == 'hp' and len(words) >= 3:
@@ -2097,6 +2138,7 @@ class ZoneSession:
         b = bytearray(0x24)
         struct.pack_into('<BBHI', b, 0, 2, 9, TARGID, c['char_id'])
         b[0x21] = c['main_level']
+        b[0x23] = 1 if c.get('mog_2f') else 0  # MogExpansionFlag
         return sub(0x067, b)
 
     def build(self, client_hdr, next_id=True):

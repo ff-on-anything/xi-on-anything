@@ -1165,6 +1165,7 @@ static int fishing(int status)
 }
 
 static void keep_marks(int running);
+static int status_of(u32 id);
 
 static int event_camera(float dt)
 {
@@ -1184,6 +1185,19 @@ static int event_camera(float dt)
 		held = 1;
 	}
 
+	{
+		int emote, param;
+
+		/* an actor's motion the script plays (0x63, 0x6E) */
+		while (ev_emote(&who, &emote, &param)) {
+			struct xi_emote m = { who, 0, (u16)emote, (u16)param,
+					      2 };
+			int motion = emote_motion(&m, status_of(who));
+
+			if (motion >= 0)
+				gear_play(who, motion);
+		}
+	}
 	while (ev_look(&who, &at)) {
 		const float *a = place_of(who), *b = place_of(at);
 		float yaw;
@@ -8386,7 +8400,8 @@ static void talks(void)
 		struct said *s = &g_said[g_said_end % SAID_LINES];
 		char line[600];
 
-		ev_line(t->message, t->num, s->text, sizeof(s->text));
+		ev_line_named(t->message, t->num, t->name, s->text,
+			      sizeof(s->text));
 		if (!s->text[0])
 			snprintf(s->text, sizeof(s->text), "(line %u)",
 				 t->message);
@@ -13019,6 +13034,15 @@ static void roe_find_current(void)
 	}
 }
 
+/* a set record whose count has reached its goal: its reward to claim */
+static int roe_claimable(int id)
+{
+	int slot = roe_slot(id);
+	u32 goal = roe_word(roe_record(id), 8);
+
+	return slot >= 0 && goal && (g_zone.roe_slot[slot] >> 12) >= goal;
+}
+
 static void roe_name_row(int id, struct row *r)
 {
 	int slot = roe_slot(id), st = roe_status(id, NULL, NULL);
@@ -13161,6 +13185,7 @@ static void roe_guide(int id)
 	}
 	chr_add(st == ROE_LOCKED ?
 			"Not offered yet: another record or a choice opens it." :
+		roe_claimable(id)	 ? "A: claim its reward" :
 		slot >= 0		 ? "Y: take it off your objectives" :
 		st == ROE_DONE && !r[33] ? "Done, and not to be done again." :
 					   "A: set it as an objective",
@@ -13757,6 +13782,8 @@ static void chr_pad(u32 down)
 					       g_chr_top;
 		if (down & KEY_A && roe_status(g_roe_id, NULL, NULL) == ROE_NOT)
 			xi_zone_roe(&g_zone, (u16)g_roe_id, 1);
+		else if (down & KEY_A && roe_claimable(g_roe_id))
+			xi_zone_roe_claim(&g_zone, (u16)g_roe_id);
 		else if (down & KEY_Y && roe_slot(g_roe_id) >= 0)
 			xi_zone_roe(&g_zone, (u16)g_roe_id, 0);
 		else if (down & KEY_B) {
@@ -17356,6 +17383,7 @@ static const struct {
 };
 #define MOG_GARDEN_MODE 127
 #define DOWNSTAIRS_MODE 126
+#define UPSTAIRS_MODE 125
 /* the game's tint for the Mog Garden, which the server may turn away */
 #define MOG_GARDEN_COLOUR 0xE8A0B0FFu
 static int g_mog_at, g_mog_top, g_mog_main;
@@ -17421,7 +17449,8 @@ static int mog_row_open(int k)
 	case MOG_JOB_LIST:
 		return job_level(k + 1) > 0;
 	case DOOR_AREA:
-		return k < 2 || (k == 2 && g_zone.mog_upstairs) ||
+		return k < 2 ||
+		       (k == 2 && (g_zone.mog_upstairs || g_zone.mog_2f)) ||
 		       (k == 3 && mog_town(&n));
 	}
 	return 1;
@@ -17557,7 +17586,7 @@ static void door_open(void)
 	int n;
 
 	g_menu = 0;
-	if (g_zone.mog_upstairs || mog_town(&n))
+	if (g_zone.mog_upstairs || g_zone.mog_2f || mog_town(&n))
 		mog_go(DOOR_AREA, 0);
 	else
 		mog_go(DOOR_ASK, 1);
@@ -17619,7 +17648,8 @@ static void mog_choose(void)
 		else if (k == 1)
 			mog_leave(0);
 		else if (k == 2)
-			mog_leave(DOWNSTAIRS_MODE);
+			mog_leave(g_zone.mog_upstairs ? DOWNSTAIRS_MODE :
+							UPSTAIRS_MODE);
 		else
 			mog_go(DOOR_TOWN, 0);
 		break;
@@ -19666,6 +19696,53 @@ static void hud_window(float x, float y, float h, int lit)
 }
 
 /*
+ * A battlefield's time left (0x075), at the top of the middle: red once
+ * its warning has come
+ */
+static void field_timer(void)
+{
+	u64 now = osGetTime();
+	u32 left;
+	char s[24];
+	float w;
+
+	if (!g_zone.field_end || now >= g_zone.field_end)
+		return;
+	left = (u32)((g_zone.field_end - now + 999) / 1000);
+	snprintf(s, sizeof(s), "Time %lu:%02lu", (unsigned long)(left / 60),
+		 (unsigned long)(left % 60));
+	w = ui_small_width(s) + 12;
+	hud_box((UI_TOP_W - w) / 2, 4, w, 20, 0);
+	ui_print_small((UI_TOP_W - w) / 2 + 6, 7, s,
+		       g_zone.field_warn && now >= g_zone.field_warn ?
+			       HURT_COLOUR :
+			       UI_WHITE);
+}
+
+/*
+ * Our pet (0x068), at the left of our own window as the game puts it
+ * under our line: its name and HP percent, its HP bar and its TP
+ */
+static void pet_window(float x, float y)
+{
+	const struct xi_pet *p = &g_zone.pet;
+	char v[12], name[20];
+	float w;
+
+	if (!p->index)
+		return;
+	hud_window(x, y, HUD_H, g_target == p->index);
+	snprintf(v, sizeof(v), "%u%%", p->hpp);
+	w = ui_small_width(v);
+	ui_print_small(x + 91 - w, y + 4, v, UI_WHITE);
+	snprintf(name, sizeof(name), "%s", p->name);
+	fit_small(name, sizeof(name), 82 - w);
+	ui_print_small(x + 5, y + 4, name, UI_WHITE);
+	gauge(x + 5, y + 17, 56, 3, p->hpp, 100, HP_COLOUR);
+	gauge(x + 65, y + 17, 26, 3, p->tp, TP_MOST, TP_COLOUR);
+}
+
+/*
  * The cross hotbar over the world: two pairs of diamonds, ZL's on the
  * left and ZR's on the right, each pair a D-pad's four slots and the
  * face buttons'. The layer held is lit, and its slots' names show in the
@@ -20738,9 +20815,11 @@ static void hud(void)
 	crossbar();
 	rbar();
 	fish_draw();
+	field_timer();
 	if (g_st_open)
 		subtarget_draw();
 	hud_window(x, y, HUD_H, 0);
+	pet_window(x - HUD_W - 3, y);
 	snprintf(v, sizeof(v), "%ld", our_hp());
 	ui_print_small(x + 35 - ui_small_width(v), y + 4, v, UI_WHITE);
 	gauge(x + 5, y + 17, 30, 3, our_hp(), s->hp_max, HP_COLOUR);

@@ -70,6 +70,13 @@ struct ev_mark {
 /* The next place given: 1 with it, 0 when there are no more */
 int ev_mark(struct ev_mark *m);
 
+/*
+ * The next motion the script plays on an actor (0x63 on its own actor,
+ * 0x6E on any): the actor's id and an emote's number (LandSandBoat's
+ * xi.emote) and parameter. 1 with them, 0 when there are no more.
+ */
+int ev_emote(uint32_t *who, int *emote, int *param);
+
 /* The item whose details the script shows (0x93), or 0 */
 int ev_item(void);
 
@@ -129,6 +136,9 @@ int ev_reply(uint32_t *option, int *update);
  * to 3] (an NPC's 0x02A): for the lines NPCs say outside an event
  */
 void ev_line(int message, const int32_t num[4], char *out, int size);
+/* As ev_line, the name its name codes give being name (0x027's) */
+void ev_line_named(int message, const int32_t num[4], const char *name,
+		   char *out, int size);
 
 /* Names an entity by id, for a line's speaker: the viewer's */
 const char *ev_name_of(uint32_t id);

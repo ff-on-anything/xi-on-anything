@@ -74,6 +74,8 @@ static struct {
 
 /* the event's strings (0x033, 0x05D): ev_strings() */
 static char g_strings[4][16];
+/* the name a line gives in place of ours (0x027): ev_line_named() */
+static const char *g_line_name;
 
 /* the zone's words, kept from event to event in the zone */
 static int32_t g_zone_w[ZONE_WORDS], g_memo[ZONE_WORDS], g_z1700[ZONE_WORDS];
@@ -107,6 +109,9 @@ static struct {
 	/* the camera held (0x46), and who turns to whom, waiting */
 	int camera_held, nlooks;
 	uint32_t look[LOOKS][2];
+	/* motions played on actors (0x63, 0x6E): who, the emote, waiting */
+	int nemotes;
+	uint32_t emote[LOOKS][2];
 	/*
 	 * the actor the script places (its own, or another's after 0x7A
 	 * mode 2), and the places it gave, waiting
@@ -401,7 +406,7 @@ static void decode(const uint8_t *s, int n, long (*num)(int k), char *out,
 				    ev_name_in(s[i + 2], num(s[i + 4] & 0x7F)));
 			i += 2 + len;
 		} else if (b == 0x1C && i + 1 < n && s[i + 1] < 4 &&
-			   g_strings[s[i + 1]][0]) {
+			   g_strings[s[i + 1]][0] && !g_line_name) {
 			/* the event's string k (0x033, 0x05D), at most 15 */
 			char str[17];
 
@@ -410,7 +415,7 @@ static void decode(const uint8_t *s, int n, long (*num)(int k), char *out,
 			put(&o, str);
 			i += 2;
 		} else if ((b == 0x18 || b == 0x1C) && i + 1 < n) {
-			put(&o, g_me.name);
+			put(&o, g_line_name ? g_line_name : g_me.name);
 			i += 2;
 		} else if (b >= 0x0E && b < 0x20 && i + 1 < n) {
 			/* colours and other names, an argument each */
@@ -573,6 +578,15 @@ static void turn_to(uint32_t who, uint32_t at)
 	if (g_ev.nlooks < LOOKS && who != at) {
 		g_ev.look[g_ev.nlooks][0] = who;
 		g_ev.look[g_ev.nlooks++][1] = at;
+	}
+}
+
+/* emote's low byte the emote, its high byte the parameter */
+static void play_emote(uint32_t who, uint32_t emote)
+{
+	if (who && g_ev.nemotes < LOOKS) {
+		g_ev.emote[g_ev.nemotes][0] = who;
+		g_ev.emote[g_ev.nemotes++][1] = emote;
 	}
 }
 
@@ -1203,6 +1217,14 @@ static int step(void)
 	case 0x4A:
 		turn_to(actor(code32(1)), actor(code32(5)));
 		break;
+	case 0x63:
+		/* the script's actor plays an emote (its word at +1) */
+		play_emote(g_ev.actor, (uint32_t)word(1));
+		break;
+	case 0x6E:
+		/* the actor at +1 plays an emote (its word at +5) */
+		play_emote(actor(code32(1)), (uint32_t)word(5));
+		break;
 	case 0x79:
 		if (code8(1) == 1)
 			turn_to(actor(code32(2)), actor(code32(6)));
@@ -1508,6 +1530,18 @@ int ev_look(uint32_t *who, uint32_t *at)
 	return 1;
 }
 
+int ev_emote(uint32_t *who, int *emote, int *param)
+{
+	if (!g_ev.nemotes)
+		return 0;
+	*who = g_ev.emote[0][0];
+	*emote = (int)(g_ev.emote[0][1] & 0xFF);
+	*param = (int)((g_ev.emote[0][1] >> 8) & 0xFF);
+	memmove(g_ev.emote, g_ev.emote + 1,
+		sizeof(g_ev.emote[0]) * --g_ev.nemotes);
+	return 1;
+}
+
 int ev_item(void)
 {
 	return g_ev.state == EV_OFF ? 0 : g_ev.item;
@@ -1622,6 +1656,14 @@ static const int32_t *g_line_num;
 static long line_number(int k)
 {
 	return k < 4 && g_line_num ? g_line_num[k] : 0;
+}
+
+void ev_line_named(int message, const int32_t num[4], const char *name,
+		   char *out, int size)
+{
+	g_line_name = name && name[0] ? name : NULL;
+	ev_line(message, num, out, size);
+	g_line_name = NULL;
 }
 
 void ev_line(int message, const int32_t num[4], char *out, int size)
