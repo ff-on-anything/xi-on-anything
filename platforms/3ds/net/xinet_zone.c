@@ -270,6 +270,21 @@ static void read_head(struct xi_entity *e, const uint8_t *m)
 }
 
 /*
+ * The name at off, as much as the update holds: the server sizes it to
+ * the name, so a short one ends the update before 15 bytes
+ */
+static void read_name(struct xi_entity *e, const uint8_t *m, size_t n,
+		      size_t off)
+{
+	size_t len = n > off ? n - off : 0;
+
+	if (len > 15)
+		len = 15;
+	memcpy(e->name, m + off, len);
+	e->name[len] = 0;
+}
+
+/*
  * An NPC or monster (0x00E, XiPackets world/server/0x000E): after the
  * head, its SubKind (3 bits at +48), then for SubKind 1 the Look it
  * wears, for 0 its model. They are read when SendFlg's Model is set, and
@@ -316,10 +331,8 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 	 */
 	sub = rd16(m + 48) & 7;
 	if ((flags & 0x08 || (flags == 0x57 && m[24] == 1)) &&
-	    (sub == 0 || sub == 1) && n >= (sub ? 68u : 52u) + 16) {
-		memcpy(e->name, m + (sub ? 68 : 52), 15);
-		e->name[15] = 0;
-	}
+	    (sub == 0 || sub == 1) && n > (sub ? 68u : 52u))
+		read_name(e, m, n, sub ? 68 : 52);
 	/* a lift (SubKind 3) or a ship (4): its trip */
 	if ((sub == 3 || sub == 4) && n >= 0x40) {
 		e->trip_from = rd32(m + 0x38);
@@ -371,10 +384,8 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 		e->race = (uint8_t)(e->look[0] >> 8);
 		e->look[0] &= 0xff;
 	}
-	if (flags & 0x08 && n >= 90 + 15) {
-		memcpy(e->name, m + 90, 15);
-		e->name[15] = 0;
-	}
+	if (flags & 0x08 && n > 90)
+		read_name(e, m, n, 90);
 }
 
 /*
