@@ -1710,6 +1710,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x027 | a line of the zone's dialogue naming someone: speaker, line (top bit: no speaker), four numbers, the name at +0x20 | said as 0x036's, the name for the line's name codes |
 | 0x075 | a battlefield's extra: with the countdown flag (+0x24), its start on Vana'diel's clock (+8), length (+0x0C) and warning (+0x10) | the time left at the top, red after the warning; progress bars and fences skipped |
 | 0x068 | our pet: its index, HP and MP percent, TP and name | a window left of ours |
+| 0x04B | the delivery box's answers: opened, its slots (Work), new items waiting (Check), one brought in (Recv), taken (Accept, Get), closed | the box we receive in, from the Moogle's menu; sending skipped |
 | 0x0F9 | a Raise (1) or a Tractor (2) offered while we are dead | "Accept revival?" or "Accept Tractor?" (the game's own words, file 54); A sends 0x01A 0x0D or 0x13 with 0, B with 1 |
 | 0x05B | an entity put somewhere by the server: a script's `setPos`, a monster's draw-in | we or the entity moved there, as 0x065 moves us; modes 2, 8 and 9 move nothing, 10 only turns |
 | 0x0CA | a checked player's bazaar message | the message, and if they have a bazaar |
@@ -1720,7 +1721,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x067 | a character's or a trust's extra data (level sync, mounts, trust master, the Mog House 2F open at +0x27) | the 2F flag, for the door's Change floors; the rest skipped |
 | 0x076 | party members' status effects | a targeted member's icons, over the target window |
 | 0x063 kind 9 | when each of our effects ends (Vana'diel's timestamp times 60, kept to 32 bits) | an effect's last minute counts down over its icon |
-| 0x08C | merit points | skipped: no merits menu |
+| 0x08C | our merits: each one's number, its next upgrade's cost and its count, a whole list in several messages or one after a change | Status → Merits, a page a category |
 | 0x0AE | mounts owned | skipped: no mount menu |
 | 0x0B4 | the client's settings | skipped: the viewer has its own |
 | 0x0C8 | who is in the party and the alliance, each with their party's number | players it leaves out are dropped; each member's party kept |
@@ -1900,7 +1901,7 @@ player does not get.
 | 0x044 | BLU spells set, the automaton, Monstrosity | | can't set them |
 | 0x047, 0x049 | /translate and /itemsearch answers | | can't |
 | 0x048 | linkshell concierge | | can't |
-| 0x04B | the delivery box | | can't |
+| 0x04B | the delivery box | | receive only |
 | 0x04D | the server's message of the day, fishing rankings | | lost |
 | 0x057 | the weather | yes | cosmetic, and weather-bound content is not shown |
 | 0x058 | /assist's answer | yes | none: the viewer finds the target |
@@ -1912,7 +1913,7 @@ player does not get.
 | 0x077 | which NPCs a script shows to us | | cosmetic: such NPCs show wrongly |
 | 0x078, 0x079 | alliance votes | | can't |
 | 0x082 to 0x086 | guild shops | | can't |
-| 0x08C, 0x08D | merit categories, job points per job | yes (08C) | lost, and can't spend them |
+| 0x08C, 0x08D | merit categories, job points per job | yes (08C) | job points lost, and can't spend them |
 | 0x08E, 0x08F | trust ascension | | can't |
 | 0x096, 0x097 | another's Mog House | | can't |
 | 0x0A0 | the party's places on the map | | lost |
@@ -1941,12 +1942,13 @@ player does not get.
 ### Requests the viewer does not make
 
 The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
-0x034, 0x036, 0x037, 0x03A, 0x041, 0x042, 0x04E, 0x050, 0x059, 0x05A,
-0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E, 0x06F, 0x071, 0x074, 0x077,
-0x083 to 0x085, 0x096, 0x0B5, 0x0B6, 0x0DC, 0x0DD, 0x0E7, 0x0E8, 0x100,
-0x105, 0x106, 0x10C, 0x10D, 0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's
-actions it sends Talk, Attack, Magic, Disengage, Weapon skill, Job
-ability, Ranged attack, the home point, Raise, Tractor and SendResRdy.
+0x034, 0x036, 0x037, 0x03A, 0x041, 0x042, 0x04D, 0x04E, 0x050, 0x059,
+0x05A, 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E, 0x06F, 0x071, 0x074,
+0x077, 0x083 to 0x085, 0x096, 0x0B5, 0x0B6, 0x0BE, 0x0DC, 0x0DD, 0x0E7,
+0x0E8, 0x100, 0x105, 0x106, 0x10C, 0x10D, 0x10E, 0x10F, 0x110 and 0x115.
+Of 0x01A's actions it sends Talk, Attack, Magic, Disengage, Weapon
+skill, Job ability, Ranged attack, the home point, Raise, Tractor and
+SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -1961,7 +1963,7 @@ written yet. These are the ones a player misses:
 | 0x028 | drop an item | can't |
 | 0x03B | a sub-container | none |
 | 0x03C, 0x03D | the blacklist | can't |
-| 0x04D | the delivery box | can't |
+| 0x04D | send from the delivery box, return an item | can't send |
 | 0x051 to 0x053 | equipment sets, lockstyle | can't |
 | 0x058 | ask a recipe's skills | can't |
 | 0x05C | answer an event with our place | some events that move us |
@@ -1972,7 +1974,7 @@ written yet. These are the ones a player misses:
 | 0x0A2 | /random | can't |
 | 0x0AA to 0x0AD | guild shops | can't |
 | 0x0B7 | the assist channel | can't |
-| 0x0BE to 0x0C0 | spend merits and job points | can't |
+| 0x0BF, 0x0C0 | spend job points | can't |
 | 0x0C1, 0x0C5, 0x0C6 | trust ascension | can't |
 | 0x0C3, 0x0C4 | make and wear a linkshell | can't |
 | 0x0CB | open the Mog House to others, the 2F | can't |
@@ -2014,7 +2016,7 @@ session, **medium** for something regular, **low** for something rare.
 | Trade with players and NPCs | done | high | |
 | Bazaar | partial | medium | a player's bazaar from the target menu: its items, A buys one; no bazaar of our own |
 | Auction house | done | medium | |
-| Delivery box | missing | medium | |
+| Delivery box | partial | medium | the Moogle's menu opens it; A takes an item. No sending, returning, or the towns' post NPCs |
 | Shops | done | high | |
 | Guild shops | missing | medium | |
 | Synthesis | done | medium | no guild support or recipe skills |
@@ -2026,7 +2028,7 @@ session, **medium** for something regular, **low** for something rare.
 | Job change | done | high | the Moogle's Change Jobs (0x100) |
 | Equipment | done | high | |
 | Equipment sets, lockstyle | missing | medium | macros' `/equip` stands in |
-| Merits | partial | medium | the points show; can't spend |
+| Merits | done | medium | the points and categories show; A raises a merit and Y lowers it in a Mog House; A on Earn chooses experience or limit points |
 | Job points | partial | low | they show; can't spend |
 | Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
 | Unity | partial | low | which Unity we are in shows; no Unity menu |

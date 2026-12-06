@@ -650,6 +650,32 @@ struct xi_zone {
 		uint8_t hpp, mpp;
 		char name[17];
 	} pet;
+#define XI_MERITS 320
+	/*
+	 * Our merits (0x08C), each its number (its category's 0x40 step and
+	 * twice its place there), the points its next upgrade costs (0
+	 * outside a Mog House, or at its cap) and the upgrades it has
+	 */
+	struct xi_merit {
+		uint16_t id;
+		uint8_t next, count;
+	} merit[XI_MERITS];
+	uint16_t merit_count;
+	/*
+	 * The delivery box we receive in (0x04B): its 8 slots, each its
+	 * item, how many and who sent it. dbox_open is set while the server
+	 * has it open; dbox_changes counts what came, dbox_result the last
+	 * Get's or Accept's answer (1 done, 0xB9 no room, else not done).
+	 */
+#define XI_DBOX 8
+	struct xi_dbox_slot {
+		uint16_t item;
+		uint32_t count;
+		char from[17];
+	} dbox[XI_DBOX];
+	uint8_t dbox_open, dbox_new, dbox_result;
+	uint16_t dbox_got; /* the item the last Get took */
+	uint32_t dbox_changes, dbox_gets;
 	/*
 	 * A fish hooked (0x115), as fish.h's fish_params takes it: stamina,
 	 * arrow delay, regen, how often it moves, an arrow's damage and
@@ -893,6 +919,17 @@ void xi_zone_ask(struct xi_zone *z, uint16_t type);
 void xi_zone_roe(struct xi_zone *z, uint16_t id, int set);
 /* Claims a record's reward, its count at its goal (0x10E) */
 void xi_zone_roe_claim(struct xi_zone *z, uint16_t id);
+/* Raises a merit by one upgrade, or lowers it (0x0BE), in a Mog House */
+void xi_zone_merit(struct xi_zone *z, uint16_t id, int raise);
+/*
+ * The delivery box we receive in: opens it, after which the server
+ * lists its slots and brings its new items in; closes it.
+ */
+void xi_zone_dbox_open(struct xi_zone *z, int open);
+/* Takes the item in a slot of the delivery box into our inventory */
+void xi_zone_dbox_take(struct xi_zone *z, int slot);
+/* Earns limit points (1) or experience (0) from now on (0x0BE) */
+void xi_zone_merit_mode(struct xi_zone *z, int limit);
 /* The server sorts a bag (0x03A) and sends its items again */
 void xi_zone_sort(struct xi_zone *z, int bag);
 /* Checks an entity (0x0DD): a monster's answer is a basic message */

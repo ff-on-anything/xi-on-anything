@@ -6673,6 +6673,8 @@ struct names {
 static struct names g_item_names, g_spell_names, g_ability_names;
 static struct names g_key_item_names, g_zone_names, g_item_descs;
 static struct names g_spell_descs, g_ability_descs, g_title_names;
+/* merits' and their categories' names and descriptions (skills3ds.py) */
+static struct names g_merit_names;
 /* the battle messages, their words and status effects (messages3ds.py) */
 static struct names g_messages, g_sysmes, g_words, g_statuses;
 
@@ -9469,6 +9471,7 @@ static void pool_news(void);
 static void fish_game(void);
 static void inspects(void);
 static void bazaar_news(void);
+static void dbox_news(void);
 
 #define SLOW_MS 30
 /* net_frame's last: the poll, the entities, battle(), the rest */
@@ -9793,6 +9796,7 @@ static void net_frame(float dt)
 	fish_game();
 	inspects();
 	bazaar_news();
+	dbox_news();
 	g_net_part[3] = svcGetSystemTick() - tick;
 }
 
@@ -11246,6 +11250,9 @@ static const struct {
 #define CURRENCIES ((int)ARRAY_SIZE(g_currency))
 static int g_stat_page;
 static u32 g_status_shown;
+/* the merit category open on the Merits page, or 0 for its top */
+static int g_merit_cat;
+#define MERIT_HEAD 3 /* the Merits page's rows before its categories */
 
 /* the skills of a page: their places in g_skill, how many */
 static int skills_of(int page, int *out)
@@ -11269,22 +11276,141 @@ static u16 status_word(const u8 *m, int at)
 	return (u16)(m[at] | m[at + 1] << 8);
 }
 
+/*
+ * A merit's category: its number's 0x40 step. A job's second group is
+ * numbered 0x680 past its first, and shows under the same job.
+ */
+static int merit_cat(u16 id)
+{
+	return (id >= 0x800 ? id - 0x680 : id) >> 6;
+}
+
+/* the categories we have merits in, in order, and how many */
+static int merit_cats(int *out)
+{
+	u64 seen = 0;
+	int n = 0;
+
+	for (int i = 0; i < g_zone.merit_count; ++i)
+		seen |= 1ull << (merit_cat(g_zone.merit[i].id) & 63);
+	for (int c = 1; c < 64; ++c)
+		if (seen >> c & 1)
+			out[n++] = c;
+	return n;
+}
+
+/* a category's merits, as places in g_zone.merit, in order of number */
+static int merits_of(int cat, int *out)
+{
+	int n = 0;
+
+	for (int i = 0; i < g_zone.merit_count; ++i) {
+		int at = n;
+
+		if (merit_cat(g_zone.merit[i].id) != cat)
+			continue;
+		while (at > 0 &&
+		       g_zone.merit[out[at - 1]].id > g_zone.merit[i].id) {
+			out[at] = out[at - 1];
+			--at;
+		}
+		out[at] = i;
+		++n;
+	}
+	return n;
+}
+
+/* the merit under the Merits page's cursor, or NULL */
+static const struct xi_merit *merit_at(void)
+{
+	int k[XI_MERITS];
+
+	if (g_main != MAIN_STAT_ROWS || g_stat_page != STAT_MERITS ||
+	    !g_merit_cat || g_main_at >= merits_of(g_merit_cat, k))
+		return NULL;
+	return &g_zone.merit[k[g_main_at]];
+}
+
 static int stat_rows(void)
 {
-	int k[SKILLS];
+	int c[64];
+	int k[XI_MERITS]; /* also enough for skills_of() */
 
 	switch (g_stat_page) {
 	case STAT_JOBS:
 	case STAT_JOB_POINTS:
 		return JOBS;
 	case STAT_MERITS:
-		return 2;
+		return g_merit_cat ? merits_of(g_merit_cat, k) :
+				     MERIT_HEAD + merit_cats(c);
 	case STAT_DETAILS:
 		return DETAILS;
 	case STAT_CURRENCIES:
 		return CURRENCIES;
 	default:
 		return skills_of(g_stat_page, k);
+	}
+}
+
+/*
+ * The Merits page: our points and what we earn, then a row a category;
+ * in a category, a row a merit with its upgrades and the next's cost.
+ * 0x063's word at 0xA has the merit points in its low 7 bits, bit 13
+ * set when we may earn limit points and bit 15 while we do.
+ */
+static void merit_row(int k, struct row *r)
+{
+	const struct xi_zone *z = &g_zone;
+	u16 w = status_word(z->merits, 0x0A);
+	int c[64], m[XI_MERITS];
+
+	if (g_merit_cat) {
+		const struct xi_merit *e;
+
+		if (k >= merits_of(g_merit_cat, m))
+			return;
+		e = &z->merit[m[k]];
+		snprintf(r->left, sizeof(r->left), "%s",
+			 name_in(&g_merit_names, e->id));
+		if (e->next)
+			snprintf(r->right, sizeof(r->right), "%u  next %u",
+				 e->count, e->next);
+		else
+			snprintf(r->right, sizeof(r->right), "%u", e->count);
+		r->colour = e->count ? UI_WHITE : UI_GREY;
+		return;
+	}
+	switch (k) {
+	case 0:
+		snprintf(r->left, sizeof(r->left), "Merit points");
+		snprintf(r->right, sizeof(r->right), "%u / %u", w & 0x7F,
+			 z->merits[0x0C]);
+		break;
+	case 1:
+		snprintf(r->left, sizeof(r->left), "Limit points");
+		snprintf(r->right, sizeof(r->right), "%u",
+			 status_word(z->merits, 8));
+		break;
+	case 2:
+		snprintf(r->left, sizeof(r->left), "Earn");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 w & 0x8000 ? "Limit points" : "Experience");
+		r->colour = w & 0x2000 ? UI_WHITE : UI_GREY;
+		break;
+	default: {
+		int n = merit_cats(c), spent = 0, cat, count;
+
+		if (k - MERIT_HEAD >= n)
+			return;
+		cat = c[k - MERIT_HEAD];
+		count = merits_of(cat, m);
+		for (int i = 0; i < count; ++i)
+			spent += z->merit[m[i]].count;
+		snprintf(r->left, sizeof(r->left), "%s",
+			 name_in(&g_merit_names, (u16)(2 * cat)));
+		snprintf(r->right, sizeof(r->right), "%d", spent);
+		break;
+	}
 	}
 }
 
@@ -11363,14 +11489,7 @@ static void stat_row(int k, struct row *r)
 		break;
 	}
 	case STAT_MERITS:
-		snprintf(r->left, sizeof(r->left), "%s",
-			 k ? "Limit points" : "Merit points");
-		if (k)
-			snprintf(r->right, sizeof(r->right), "%u",
-				 status_word(z->merits, 8));
-		else
-			snprintf(r->right, sizeof(r->right), "%u / %u",
-				 z->merits[0x0A] & 0x7F, z->merits[0x0C]);
+		merit_row(k, r);
 		break;
 	case STAT_CURRENCIES: {
 		const u8 *m = g_currency[k].which == 1 ? z->currency :
@@ -11416,16 +11535,65 @@ static void page_stats(void)
 	if (g_main == MAIN_STATUS_MENU)
 		page_list("Status", "", STAT_PAGES, g_main_at, g_main_top,
 			  stat_page_row, "", "A: open  B: back  X: close");
+	else if (g_stat_page == STAT_MERITS && g_merit_cat)
+		page_list(name_in(&g_merit_names, (u16)(2 * g_merit_cat)), "",
+			  stat_rows(), g_main_at, g_main_top, stat_row,
+			  "Not sent yet",
+			  g_zone.in_mog_house ?
+				  "A: raise  Y: lower  B: back  X: close" :
+				  "Raise them in a Mog House  B: back");
+	else if (g_stat_page == STAT_MERITS)
+		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
+			  g_main_top, stat_row, "Not sent yet",
+			  "A: open  B: back  X: close");
 	else
 		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
 			  g_main_top, stat_row, "Not sent yet",
 			  "B: back  X: close");
 }
 
+/* A, Y or B on the Merits page; 1 when it took the press */
+static int merits_pad(u32 down)
+{
+	const struct xi_merit *e = merit_at();
+	u16 w = status_word(g_zone.merits, 0x0A);
+	int c[64];
+
+	if (g_merit_cat && down & KEY_B) {
+		int n = merit_cats(c);
+
+		g_main_at = MERIT_HEAD;
+		g_main_top = 0;
+		for (int i = 0; i < n; ++i)
+			if (c[i] == g_merit_cat)
+				g_main_at = MERIT_HEAD + i;
+		g_merit_cat = 0;
+		list_move(0, stat_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
+		return 1;
+	}
+	if (e && g_zone.in_mog_house && down & (KEY_A | KEY_Y)) {
+		xi_zone_merit(&g_zone, e->id, !!(down & KEY_A));
+		return 1;
+	}
+	if (g_merit_cat || !(down & KEY_A))
+		return 0;
+	if (g_main_at == 2 && w & 0x2000)
+		xi_zone_merit_mode(&g_zone, !(w & 0x8000));
+	if (g_main_at >= MERIT_HEAD && g_main_at - MERIT_HEAD < merit_cats(c)) {
+		g_merit_cat = c[g_main_at - MERIT_HEAD];
+		g_main_at = g_main_top = 0;
+	}
+	return 1;
+}
+
 static void stats_pad(u32 down)
 {
+	if (g_main == MAIN_STAT_ROWS && g_stat_page == STAT_MERITS &&
+	    merits_pad(down))
+		return;
 	if (down & KEY_A && g_main == MAIN_STATUS_MENU) {
 		g_stat_page = g_main_at;
+		g_merit_cat = 0;
 		page_leave();
 		if (g_stat_page == STAT_PROFILE) {
 			page_enter(MAIN_STATUS);
@@ -17339,10 +17507,11 @@ enum {
 	DOOR_TOWN,
 	CHECK_GEAR, /* a player checked (0x0C9): their jobs and gear */
 	BAZAAR_LIST, /* a player's bazaar (0x105): A buys one */
+	DBOX_LIST, /* the delivery box (0x04B): A takes an item */
 };
 static void check_row(int k, struct row *r);
 static u32 g_bazaar_of; /* whose bazaar the page shows */
-enum { MOG_ROW_STORAGE, MOG_ROW_JOBS = 2, MOG_ROWS = 7 };
+enum { MOG_ROW_STORAGE, MOG_ROW_DBOX, MOG_ROW_JOBS, MOG_ROWS = 7 };
 static const char *const g_mog_rows[MOG_ROWS] = {
 	"Storage", "Delivery Box", "Change Jobs", "Gardening",
 	"Layout",  "Open Mog",	   "Remodel",
@@ -17435,6 +17604,8 @@ static int mog_count(void)
 		return 17;
 	case BAZAAR_LIST:
 		return g_zone.nbazaar;
+	case DBOX_LIST:
+		return XI_DBOX;
 	}
 	return 0;
 }
@@ -17445,7 +17616,8 @@ static int mog_row_open(int k)
 
 	switch (g_mog) {
 	case MOG_TOP:
-		return k == MOG_ROW_STORAGE || k == MOG_ROW_JOBS;
+		return k == MOG_ROW_STORAGE || k == MOG_ROW_DBOX ||
+		       k == MOG_ROW_JOBS;
 	case MOG_JOB_LIST:
 		return job_level(k + 1) > 0;
 	case DOOR_AREA:
@@ -17524,6 +17696,24 @@ static void mog_row(int k, struct row *r)
 			r->colour = UI_GREY;
 		break;
 	}
+	case DBOX_LIST: {
+		const struct xi_dbox_slot *d = &g_zone.dbox[k];
+
+		if (!d->item) {
+			snprintf(r->left, sizeof(r->left), "-");
+			r->colour = UI_GREY;
+			break;
+		}
+		if (d->count > 1)
+			snprintf(r->left, sizeof(r->left), "%s x%lu",
+				 item_name(d->item), (unsigned long)d->count);
+		else
+			snprintf(r->left, sizeof(r->left), "%s",
+				 item_name(d->item));
+		snprintf(r->right, sizeof(r->right), "%s", d->from);
+		r->icon = d->item;
+		break;
+	}
 	}
 	if (!mog_row_open(k))
 		r->colour = UI_GREY;
@@ -17561,6 +17751,12 @@ static void show_mog(void)
 			  "A: buy one  B: back");
 		return;
 	}
+	if (g_mog == DBOX_LIST) {
+		page_list("Delivery Box", g_zone.dbox_open ? "" : "Opening",
+			  mog_count(), g_mog_at, g_mog_top, mog_row, "",
+			  "A: take  B: back");
+		return;
+	}
 	page_list(title[g_mog], "", mog_count(), g_mog_at, g_mog_top, mog_row,
 		  "", "A: choose  B: back");
 }
@@ -17576,6 +17772,8 @@ static void mog_go(int page, int at)
 
 static void mog_close(void)
 {
+	if (g_mog == DBOX_LIST)
+		xi_zone_dbox_open(&g_zone, 0);
 	g_mog = 0;
 	page_closed();
 }
@@ -17611,10 +17809,14 @@ static void mog_choose(void)
 	}
 	switch (g_mog) {
 	case MOG_TOP:
-		if (k == MOG_ROW_STORAGE)
+		if (k == MOG_ROW_STORAGE) {
 			mog_go(MOG_STORAGE, 0);
-		else
+		} else if (k == MOG_ROW_DBOX) {
+			xi_zone_dbox_open(&g_zone, 1);
+			mog_go(DBOX_LIST, 0);
+		} else {
 			mog_go(MOG_JOBS, 0);
+		}
 		break;
 	case MOG_STORAGE:
 		g_mog = 0;
@@ -17663,6 +17865,10 @@ static void mog_choose(void)
 			log_line("bazaar buy slot %u\n", g_zone.bazaar[k].slot);
 		}
 		break;
+	case DBOX_LIST:
+		xi_zone_dbox_take(&g_zone, k);
+		log_line("delivery box take slot %d\n", k);
+		break;
 	}
 }
 
@@ -17674,14 +17880,18 @@ static void mog_pad(u32 down)
 	if (down & KEY_A) {
 		mog_choose();
 	} else if (down & KEY_B) {
-		if (g_mog == MOG_STORAGE || g_mog == MOG_JOBS)
+		if (g_mog == DBOX_LIST) {
+			xi_zone_dbox_open(&g_zone, 0);
+			mog_go(MOG_TOP, MOG_ROW_DBOX);
+		} else if (g_mog == MOG_STORAGE || g_mog == MOG_JOBS) {
 			mog_go(MOG_TOP, g_mog == MOG_JOBS ? MOG_ROW_JOBS : 0);
-		else if (g_mog == MOG_JOB_LIST)
+		} else if (g_mog == MOG_JOB_LIST) {
 			mog_go(MOG_JOBS, !g_mog_main);
-		else if (g_mog == DOOR_TOWN)
+		} else if (g_mog == DOOR_TOWN) {
 			mog_go(DOOR_AREA, 3);
-		else
+		} else {
 			mog_close();
+		}
 		return;
 	}
 	if (g_mog)
@@ -17754,6 +17964,31 @@ static void bazaar_news(void)
 			 g_zone.bazaar_result == 2 ? "It is sold out." :
 						     "You could not buy it.");
 	}
+}
+
+/* the delivery box's page made again as its slots come, and what we took */
+static void dbox_news(void)
+{
+	static u32 seen, gets;
+	char line[96];
+
+	if (g_zone.dbox_changes != seen) {
+		seen = g_zone.dbox_changes;
+		if (g_mog == DBOX_LIST)
+			show_mog();
+	}
+	if (g_zone.dbox_gets == gets)
+		return;
+	gets = g_zone.dbox_gets;
+	if (g_zone.dbox_result == 1)
+		snprintf(line, sizeof(line), "Obtained: %s.",
+			 item_name(g_zone.dbox_got));
+	else
+		snprintf(line, sizeof(line), "%s",
+			 g_zone.dbox_result == 0xB9 ?
+				 "Your inventory is full." :
+				 "You could not take it.");
+	say_long(line);
 }
 
 /*
@@ -20457,6 +20692,24 @@ static int item_window(u16 id, float y)
 	return 1;
 }
 
+/* the merit under the Merits page's cursor: its name and description */
+static int merit_window(const struct xi_merit *e, float y)
+{
+	char text[512];
+
+	if (!e)
+		return 0;
+	snprintf(text, sizeof(text), "%s",
+		 name_in(&g_merit_names, (u16)(e->id + 1)));
+	wrap_talk(text, TALK_W - 20);
+	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
+	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
+	ui_print(14, y + 4, name_in(&g_merit_names, e->id), UI_GOLD);
+	for (int k = 0; k < TALK_LINES && k < g_nwrapped; ++k)
+		ui_print(14, y + 20 + k * TALK_LINE_H, g_wrapped[k], UI_WHITE);
+	return 1;
+}
+
 /* the lost connection's box, over the top screen */
 static void lost_window(void)
 {
@@ -20806,7 +21059,8 @@ static void hud(void)
 	    synth_window(UI_H - TALK_H - 4) ||
 	    item_window(detail_item(), UI_H - TALK_H - 4) ||
 	    spell_window(detail_spell(), UI_H - TALK_H - 4) ||
-	    ability_window(detail_ability(), UI_H - TALK_H - 4)) {
+	    ability_window(detail_ability(), UI_H - TALK_H - 4) ||
+	    merit_window(merit_at(), UI_H - TALK_H - 4)) {
 		ui_screen(UI_BOTTOM);
 		return;
 	}
@@ -21167,6 +21421,7 @@ int main(void)
 		ui_image_free(TITLE_LOGO);
 		load_dust();
 		load_names(&g_spell_descs, "sdmc:/3ds/xinet/spelldescs.bin");
+		load_names(&g_merit_names, "sdmc:/3ds/xinet/merits.bin");
 		load_names(&g_ability_descs,
 			   "sdmc:/3ds/xinet/abilitydescs.bin");
 		g_spell_info = read_all("sdmc:/3ds/xinet/spellinfo.bin",

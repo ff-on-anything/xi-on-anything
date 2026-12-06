@@ -1033,6 +1033,25 @@ class ZoneSession:
             self.queue.append(basic_message(
                 self.srv.char['char_id'], target, TARGID, index,
                 170 + self.checks % 9, 10, 64 + self.checks % 8))
+        elif t == 0x0BE:  # merits: the mode, or one raised or lowered
+            kind, up, half = struct.unpack_from('<BBH', p, 4)
+            c = self.srv.char
+            if kind == 2:
+                c['merit_mode'] = up
+            elif kind == 3 and self.mog:
+                merits = c.setdefault('merits', {})
+                mid = half << 1
+                have, points = merits.get(mid, 0), c.get('merit_points', 7)
+                if up and have < 5 and points > have:
+                    merits[mid], c['merit_points'] = have + 1, points - have - 1
+                elif not up and have:
+                    merits[mid] = have - 1
+                log('zone', f'merit {mid:#x} now {merits.get(mid, 0)}')
+                self.queue.append(sub(0x08C, struct.pack('<HH', 1, 0)
+                                      + self.merit_entry(mid) + bytes(4)))
+            self.queue.append(self.merit_info())
+        elif t == 0x04D:  # the delivery box we receive in
+            self.queue += self.dbox(p)
         elif t == 0x10E:  # a record's reward claimed: done, taken off
             rid = struct.unpack_from('<H', p, 4)[0]
             log('zone', f'record {rid} claimed')
@@ -1353,7 +1372,7 @@ class ZoneSession:
               sub(0x0AE, bytes(8)),            # no mounts
               sub(0x0AC, self.abilities_known()),
               self.char_sync(),
-              sub(0x08C, bytes(8)),            # no merits
+              *self.merit_list(),
               self.blacklist()]
         if self.items is None:
             self.items = [list(i) for i in c.get('items') or []]
@@ -1761,6 +1780,62 @@ class ZoneSession:
             self.say('Logout cancelled.')
         self.set_status(0)
 
+    @staticmethod
+    def pbx(command, slot, result, item=None, count=-1, box=1):
+        """0x04B: what was asked, the box, a slot, the result, a count
+        (Check's at +0xE), then the item: Stat, who sent it, its number
+        and how many"""
+        b = bytearray(0x54)
+        struct.pack_into('<BbbbiBbbb', b, 0, command, box, slot, -1, -1,
+                         result, count if command != 5 else -1,
+                         count if command == 5 else -1, -1)
+        if item:
+            iid, many, sender = item
+            struct.pack_into('<I16s', b, 0x0C, 7, sender.encode()[:16])
+            struct.pack_into('<H', b, 0x2C, iid)
+            struct.pack_into('<I', b, 0x34, many)
+        return sub(0x04B, b)
+
+    def dbox(self, p):
+        """Answers a delivery box message (0x04D) as LandSandBoat does,
+        for the box we receive in: the char's 'dbox' [item, count,
+        sender] items wait to be brought in"""
+        command, _, slot = struct.unpack_from('<BBb', p, 4)
+        waiting = self.srv.char.setdefault('dbox', [])
+        if not hasattr(self, 'dbox_slots'):
+            self.dbox_slots = [None] * 8
+        slots = self.dbox_slots
+        log('zone', f'delivery box {command:#x} slot {slot}')
+        if command in (0x0E, 0x0F):
+            return [self.pbx(command, -1, 1, box=1 if command == 0x0E
+                             else -1)]
+        if command == 0x01:
+            return [self.pbx(1, i, 1, slots[i],
+                             sum(1 for s in slots if s))
+                    for i in range(8)]
+        if command == 0x05:
+            free = sum(1 for s in slots if not s)
+            return [self.pbx(5, -1, 2, count=-1),
+                    self.pbx(5, -1, 1, count=min(free, len(waiting)))]
+        if command == 0x06 and waiting and 0 <= slot < 8 and \
+                not slots[slot]:
+            iid, many, sender = waiting.pop(0)
+            slots[slot] = (iid, many, sender)
+            return [self.pbx(6, slot, 2), self.pbx(6, slot, 1, slots[slot])]
+        if command == 0x08 and 0 <= slot < 8 and slots[slot]:
+            return [self.pbx(8, slot, 1, slots[slot])]
+        if command == 0x0A and 0 <= slot < 8 and slots[slot]:
+            iid, many, _ = slots[slot]
+            for i in self.items:
+                if not i[0]:
+                    i[:] = [iid, many]
+                    break
+            else:
+                self.items.append([iid, many])
+            got, slots[slot] = slots[slot], None
+            return [self.pbx(0x0A, slot, 1, got)] + self.bag_packets()
+        return []
+
     def bag_packets(self):
         """0x020 for each inventory slot, empty ones too."""
         out = []
@@ -1885,16 +1960,47 @@ class ZoneSession:
         for craft in range(10):
             struct.pack_into('<H', skills, 0xDC + 2 * craft,
                              (craft * 11) << 5 | craft % 10)
-        # 0x063's type is the high byte of its first word
-        merits = bytearray(12)
-        struct.pack_into('<HHH', merits, 0, 0x0200, 0x0C, 1234)
-        merits[6], merits[8] = 7, 30  # merit points, the most
         jp = bytearray(0x9C)
-        struct.pack_into('<HH', jp, 0, 0x0500, 0x98)
+        struct.pack_into('<HH', jp, 0, 5, 0x98)
         for job in range(1, 23):
             struct.pack_into('<HHH', jp, 0x08 + 6 * job, job * 100,
                              job * 3, job * 50)
-        return [sub(0x062, skills), sub(0x063, merits), sub(0x063, jp)]
+        return [sub(0x062, skills), self.merit_info(), sub(0x063, jp)]
+
+    # With status_demo, a few merits: HP/MP, attributes, others, the
+    # warrior's two groups and a weapon skill
+    DEMO_MERITS = ([0x40, 0x42, 0x44] + list(range(0x80, 0x8E, 2))
+                   + list(range(0x140, 0x14A, 2))
+                   + list(range(0x180, 0x18A, 2))
+                   + list(range(0x800, 0x808, 2)) + [0x680, 0x682])
+
+    def merit_info(self):
+        """0x063 type 2: limit points, merit points (7 bits) with bit 13
+        set (we may earn limit points) and bit 15 while we do, the most
+        points, after its type (2)"""
+        c = self.srv.char
+        word = c.get('merit_points', 7) | 0x2000
+        if c.get('merit_mode'):
+            word |= 0x8000
+        b = bytearray(12)
+        struct.pack_into('<HHHHB', b, 0, 2, 0x0C, 1234, word, 30)
+        return sub(0x063, b)
+
+    def merit_entry(self, mid):
+        """A merit's number, next cost (0 outside a Mog House) and
+        count"""
+        count = self.srv.char.setdefault('merits', {}).get(mid, 0)
+        cost = 0 if not self.mog or count >= 5 else count + 1
+        return struct.pack('<HBB', mid, cost, count)
+
+    def merit_list(self):
+        """0x08C: the demo merits, or none"""
+        if not self.srv.char.get('status_demo'):
+            return [sub(0x08C, bytes(8))]
+        ids = self.DEMO_MERITS
+        return [sub(0x08C, struct.pack('<HH', len(ids), 0)
+                    + b''.join(self.merit_entry(m) for m in ids)
+                    + bytes(4))]
 
     def currencies(self, which):
         """0x113 or 0x118, a few of them set with status_demo"""

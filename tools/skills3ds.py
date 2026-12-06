@@ -54,6 +54,14 @@ or 768 and a weapon skill's.
                           weapon skill's own), each one's description
                           after its MP, when it costs any
 
+Merits' names are in 55686, a turned-over table of the kind above,
+one text field an entry: a merit's name at its number (a category's
+0x40 step and twice its place there), its description at the number
+after, and category n's name and description at 2n and 2n + 1. Unused
+entries are named "MeripoName" or "Meripo".
+
+  <out>/merits.bin      as items.bin, by those numbers
+
 Made from your own game files. Keep them on your own console.
 """
 import argparse
@@ -66,7 +74,7 @@ import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
 TABLES = (('spells.bin', 55702), ('abilities.bin', 55701))
 NAME_AT = 40
-KEY_ITEMS, ZONES = 55695, 55465
+KEY_ITEMS, ZONES, MERITS = 55695, 55465, 55686
 SPELL_DATA, SPELL = 86, 0x400
 JOBS = 24
 DESC_AT, DESC_SIZE = 0xD1, 0x80
@@ -200,6 +208,16 @@ def ability_descs(data):
     return out
 
 
+def merit_names(data):
+    out = {}
+    for k, entry in enumerate(entries(data)):
+        text = [v for kind, v in fields(entry) if kind == TEXT]
+        if text and text[0] not in ('', '0') and \
+                not text[0].startswith('Meripo'):
+            out[k] = text[0]
+    return out
+
+
 def write(path, found):
     index, text = bytearray(), bytearray()
     for number in sorted(found):
@@ -244,7 +262,8 @@ def main():
     print(f'{len(found)} abilities\' descriptions')
     print(f'{len(info)} spells\' costs and levels')
     for name, number, read in (('keyitems.bin', KEY_ITEMS, key_item_names),
-                               ('zones.bin', ZONES, zone_names)):
+                               ('zones.bin', ZONES, zone_names),
+                               ('merits.bin', MERITS, merit_names)):
         with open(files.path(number), 'rb') as f:
             found = read(f.read())
         write(os.path.join(args.out, name), found)

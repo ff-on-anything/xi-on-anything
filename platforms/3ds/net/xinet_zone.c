@@ -744,6 +744,157 @@ static void read_pet(struct xi_zone *z, const uint8_t *m, size_t n)
 }
 
 /*
+ * Merits (0x08C): how many +4, then from +8 each merit's number, the
+ * cost of its next upgrade and its count, 4 bytes a merit. A whole list
+ * comes in several messages and one merit after a change, so each
+ * merit replaces the one of its number.
+ */
+static void read_merits(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	size_t count = rd16(m + 4);
+
+	for (size_t k = 0; k < count && 8 + 4 * k + 4 <= n; ++k) {
+		const uint8_t *e = m + 8 + 4 * k;
+		uint16_t id = rd16(e);
+		int at = 0;
+
+		if (!id)
+			continue;
+		while (at < z->merit_count && z->merit[at].id != id)
+			++at;
+		if (at == z->merit_count) {
+			if (at == XI_MERITS)
+				continue;
+			++z->merit_count;
+		}
+		z->merit[at].id = id;
+		z->merit[at].next = e[2];
+		z->merit[at].count = e[3];
+	}
+	++z->status_changes;
+}
+
+enum {
+	PBX_WORK = 1,
+	PBX_CHECK = 5,
+	PBX_RECV,
+	PBX_ACCEPT = 8,
+	PBX_GET = 0x0A,
+	PBX_OPEN = 0x0E,
+	PBX_CLOSE,
+};
+#define PBX_IN 1 /* the box we receive in */
+
+/*
+ * A delivery box message (0x04D): what, which box, a slot and an item
+ * number the server checks (-1 for none, 1 for a Recv)
+ */
+static void pbx(int command, int box, int slot, int work)
+{
+	uint8_t m[0x20];
+
+	memset(m, 0, sizeof(m));
+	message(m, 0x04D, sizeof(m), 0);
+	m[4] = (uint8_t)command;
+	m[5] = (uint8_t)box;
+	m[6] = (uint8_t)slot;
+	m[7] = (uint8_t)work;
+	wr32(m + 8, 0xFFFFFFFFu);
+	queue(m, sizeof(m));
+}
+
+/* the first empty slot of the box, or -1 */
+static int dbox_free(const struct xi_zone *z)
+{
+	for (int i = 0; i < XI_DBOX; ++i)
+		if (!z->dbox[i].item)
+			return i;
+	return -1;
+}
+
+/*
+ * The delivery box's answers (0x04B, LandSandBoat's PBX_RESULT): what
+ * was asked +4, the box +5, the slot +6, the result +0xC (1 done), a
+ * count +0xD to +0xF, then in a long one who sent the item +0x14, the
+ * item +0x30 and how many +0x38. Once open we ask for its slots (Work),
+ * then for its new items (Check), and pull them one at a time into its
+ * empty slots (Recv). Taking one is an Accept, then a Get.
+ */
+static void read_dbox(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	int command = m[4], slot = (int8_t)m[6], result = m[0x0C];
+	struct xi_dbox_slot *d = slot >= 0 && slot < XI_DBOX ? &z->dbox[slot] :
+							       NULL;
+
+	if (m[5] != PBX_IN && command != PBX_CLOSE)
+		return;
+	switch (command) {
+	case PBX_OPEN:
+		memset(z->dbox, 0, sizeof(z->dbox));
+		z->dbox_open = result == 1;
+		if (z->dbox_open)
+			pbx(PBX_WORK, PBX_IN, -1, -1);
+		break;
+	case PBX_CLOSE:
+		z->dbox_open = 0;
+		break;
+	case PBX_WORK:
+	case PBX_RECV:
+		if (!d || result != 1)
+			break;
+		memset(d, 0, sizeof(*d));
+		if (n >= 0x3C) {
+			d->item = rd16(m + 0x30);
+			d->count = rd32(m + 0x38);
+			memcpy(d->from, m + 0x14, 16);
+		}
+		if (command == PBX_WORK && slot == XI_DBOX - 1)
+			pbx(PBX_CHECK, PBX_IN, -1, -1);
+		if (command == PBX_RECV && z->dbox_new && --z->dbox_new &&
+		    dbox_free(z) >= 0)
+			pbx(PBX_RECV, PBX_IN, dbox_free(z), 1);
+		break;
+	case PBX_CHECK:
+		if (result != 1)
+			break;
+		z->dbox_new = m[0x0E];
+		if (z->dbox_new && dbox_free(z) >= 0)
+			pbx(PBX_RECV, PBX_IN, dbox_free(z), 1);
+		break;
+	case PBX_ACCEPT:
+		if (d && result == 1)
+			pbx(PBX_GET, PBX_IN, slot, -1);
+		else {
+			z->dbox_result = (uint8_t)result;
+			++z->dbox_gets;
+		}
+		break;
+	case PBX_GET:
+		z->dbox_result = (uint8_t)result;
+		if (d && result == 1) {
+			z->dbox_got = d->item;
+			memset(d, 0, sizeof(*d));
+		}
+		++z->dbox_gets;
+		break;
+	}
+	++z->dbox_changes;
+}
+
+void xi_zone_dbox_open(struct xi_zone *z, int open)
+{
+	if (!open)
+		z->dbox_open = 0;
+	pbx(open ? PBX_OPEN : PBX_CLOSE, -1, -1, -1);
+}
+
+void xi_zone_dbox_take(struct xi_zone *z, int slot)
+{
+	if (z->dbox_open && slot >= 0 && slot < XI_DBOX && z->dbox[slot].item)
+		pbx(PBX_ACCEPT, PBX_IN, slot, -1);
+}
+
+/*
  * A line of the zone's dialogue with a name (0x027, messageName): the
  * speaker +4 and +8, the line +0x0A (top bit: no speaker), four numbers
  * from +0x10 and the name the line gives at +0x20 (32)
@@ -1651,6 +1802,10 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_party_effects(z, body + o, size);
 		else if (type == 0x036 || type == 0x02A)
 			read_talk(z, body + o, size, type == 0x02A);
+		else if (type == 0x04B && size >= 0x14)
+			read_dbox(z, body + o, size);
+		else if (type == 0x08C && size >= 8)
+			read_merits(z, body + o, size);
 		else if (type == 0x027)
 			read_named_talk(z, body + o, size);
 		else if (type == 0x075 && size >= 0x28)
@@ -2293,6 +2448,31 @@ void xi_zone_roe_claim(struct xi_zone *z, uint16_t id)
 	message(m, 0x10E, sizeof(m), 0);
 	wr16(m + 4, id);
 	queue(m, sizeof(m));
+}
+
+static void merit_message(int kind, int param, uint16_t id)
+{
+	uint8_t m[12];
+
+	memset(m, 0, sizeof(m));
+	message(m, 0x0BE, sizeof(m), 0);
+	m[4] = (uint8_t)kind;
+	m[5] = (uint8_t)param;
+	wr16(m + 6, id);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_merit(struct xi_zone *z, uint16_t id, int raise)
+{
+	(void)z;
+	/* the server takes the merit's number halved */
+	merit_message(3, !!raise, id >> 1);
+}
+
+void xi_zone_merit_mode(struct xi_zone *z, int limit)
+{
+	(void)z;
+	merit_message(2, !!limit, 0);
 }
 
 void xi_zone_sort(struct xi_zone *z, int bag)
