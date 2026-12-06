@@ -2724,7 +2724,8 @@ static struct rfx_spell *rfx_idle(void)
 	for (int i = 0; i < RFX_SPELLS; ++i) {
 		int playing = 0;
 
-		if (!g_rfx[i].first)
+		/* a world model's (a home point's crystal) shows always */
+		if (!g_rfx[i].first || g_rfx[i].number >= WORLD_RFX)
 			continue;
 		for (int k = 0; k < RFX_PLAYS; ++k)
 			playing |= g_rfx_play[k].s == &g_rfx[i];
@@ -4318,6 +4319,21 @@ static u32 tag_colour(const struct xi_entity *e)
 				  TAG_THEIRS;
 }
 
+/*
+ * With TAGS names already, the farthest's place (the target's kept) for
+ * one nearer than it (depth), else NULL: a crowd's nearest names show
+ */
+static struct tag *farthest_tag(float depth)
+{
+	struct tag *far = NULL;
+
+	for (int k = 0; k < g_ntags; ++k)
+		if (!g_tags[k].cursor && g_tags[k].depth > depth &&
+		    (!far || g_tags[k].depth > far->depth))
+			far = &g_tags[k];
+	return far;
+}
+
 static void names(const C3D_Mtx *view)
 {
 	C3D_Mtx proj, vp;
@@ -4326,7 +4342,7 @@ static void names(const C3D_Mtx *view)
 		  g_far, true);
 	Mtx_Multiply(&vp, &proj, view);
 	g_ntags = 0;
-	for (int i = 0; i < XI_ENTITIES && g_ntags < TAGS; ++i) {
+	for (int i = 0; i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
 		const float *at = i == g_zone.self_index ? g_me : e->pos;
 		float dx = at[0] - g_pos[0], dz = at[2] - g_pos[2];
@@ -4367,7 +4383,9 @@ static void names(const C3D_Mtx *view)
 			continue;
 		h = Mtx_MultiplyFVec4(view, FVec4_New(at[0], at[1] + top, at[2],
 						      1.0f));
-		t = &g_tags[g_ntags++];
+		t = g_ntags < TAGS ? &g_tags[g_ntags++] : farthest_tag(p.w);
+		if (!t)
+			continue;
 		t->x = x;
 		t->y = y;
 		t->depth = p.w;
@@ -4501,38 +4519,75 @@ static const struct game_map *game_map(int zone, int number)
 	return NULL;
 }
 
+/*
+ * The map's texture is kept from one map to the next while their sizes
+ * match, and the file is read straight into it: a fresh 700 KB block
+ * each time failed once memory was cut up, and the map was lost till
+ * a restart. A map that fails is tried again after GMAP_RETRY_MS.
+ */
+#define GMAP_RETRY_MS 3000
+
+static int gmap_texture(const u32 t[5])
+{
+	static u32 w, h, levels;
+
+	if (g_gmap_tex.data && w == t[1] && h == t[2] && levels == t[3])
+		return 1;
+	if (g_gmap_tex.data)
+		C3D_TexDelete(&g_gmap_tex);
+	memset(&g_gmap_tex, 0, sizeof(g_gmap_tex));
+	w = h = levels = 0;
+	if (t[3] > 1 ? !C3D_TexInitMipmap(&g_gmap_tex, t[1], t[2], GPU_RGB565) :
+		       !C3D_TexInit(&g_gmap_tex, t[1], t[2], GPU_RGB565))
+		return 0;
+	w = t[1];
+	h = t[2];
+	levels = t[3];
+	return 1;
+}
+
 /* m's image in g_gmap_tex: 0 when it cannot be read */
 static int game_map_load(const struct game_map *m)
 {
+	static const struct game_map *failed;
+	static u64 failed_at;
 	char path[64];
-	size_t size = 0;
-	u8 *f;
-	u32 t[5];
-	int ok = 0;
+	const char *why = NULL;
+	FILE *f;
+	u32 t[5], room;
 
 	if (m == g_gmap)
 		return 1;
+	if (m == failed && osGetTime() - failed_at < GMAP_RETRY_MS)
+		return 0;
 	if (g_gmap) {
 		ui_texture(GMAP_NAME, NULL, 0, 0);
-		C3D_TexDelete(&g_gmap_tex);
 		g_gmap = NULL;
 	}
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/maps/%u_%u.tex", m->zone,
 		 m->number);
-	f = read_all(path, &size, 0);
-	if (!f || size < 20)
-		goto done;
-	memcpy(t, f, 20);
-	if ((t[3] > 1 ?
-		     !C3D_TexInitMipmap(&g_gmap_tex, t[1], t[2], GPU_RGB565) :
-		     !C3D_TexInit(&g_gmap_tex, t[1], t[2], GPU_RGB565)))
-		goto done;
-	{
-		u32 room = C3D_TexCalcTotalSize(g_gmap_tex.size,
-						g_gmap_tex.maxLevel);
-		u32 have = (u32)size - 20 < t[4] ? (u32)size - 20 : t[4];
-
-		memcpy(g_gmap_tex.data, f + 20, have < room ? have : room);
+	io_lock();
+	f = fopen(path, "rb");
+	if (!f || fread(t, 4, 5, f) != 5)
+		why = "no file";
+	else if (!gmap_texture(t))
+		why = "no room for its texture";
+	if (!why) {
+		room = C3D_TexCalcTotalSize(g_gmap_tex.size,
+					    g_gmap_tex.maxLevel);
+		fread(g_gmap_tex.data, 1, t[4] < room ? t[4] : room, f);
+	}
+	if (f)
+		fclose(f);
+	io_unlock();
+	if (why) {
+		if (m != failed)
+			log_line("map %u_%u: %s, %lu KB linear free\n", m->zone,
+				 m->number, why,
+				 (unsigned long)(linearSpaceFree() / 1024));
+		failed = m;
+		failed_at = osGetTime();
+		return 0;
 	}
 	C3D_TexFlush(&g_gmap_tex);
 	C3D_TexSetFilter(&g_gmap_tex, GPU_LINEAR, GPU_LINEAR);
@@ -4540,10 +4595,8 @@ static int game_map_load(const struct game_map *m)
 		C3D_TexSetFilterMipmap(&g_gmap_tex, GPU_LINEAR);
 	ui_texture(GMAP_NAME, &g_gmap_tex, t[1], t[2]);
 	g_gmap = m;
-	ok = 1;
-done:
-	free(f);
-	return ok;
+	failed = NULL;
+	return 1;
 }
 
 /* where place p is on map m's image, as the game works it out */
@@ -4576,9 +4629,18 @@ static const float g_gmap_zooms[] = { 0.46875f, 0.75f, 1.0f, 1.5f, 2.0f };
 #define GMAP_SQUARES 15
 #define GMAP_BUTTON_H 26.0f
 #define GMAP_DRAG 4
-enum { GB_IN, GB_OUT, GB_CENTER, GB_MAPS, GB_PIN, GB_DRAW, GMAP_BUTTONS };
+enum {
+	GB_IN,
+	GB_OUT,
+	GB_CENTER,
+	GB_MAPS,
+	GB_FIND,
+	GB_PIN,
+	GB_DRAW,
+	GMAP_BUTTONS
+};
 static const char *const g_gmap_button[GMAP_BUTTONS] = {
-	"+", "-", "Recenter", "Maps", "Pin", "Draw",
+	"+", "-", "Recenter", "Maps", "Find", "Pin", "Draw",
 };
 static int g_gmap_zoom = -1; /* -1 till the config says */
 static int g_gmap_follow = 1;
@@ -5066,10 +5128,202 @@ static float gmap_k(void)
 	return g_gmap_zooms[g_gmap_zoom];
 }
 
-static void gmap_button_box(int b, float *y0, float *y1)
+/* button b's box: + and - share the first row, half each */
+static void gmap_button_box(int b, float *x0, float *x1, float *y0, float *y1)
 {
-	*y0 = 30.0f + b * (GMAP_BUTTON_H + 4.0f);
+	int row = b <= GB_OUT ? 0 : b - 1;
+
+	*y0 = 30.0f + row * (GMAP_BUTTON_H + 4.0f);
 	*y1 = *y0 + GMAP_BUTTON_H;
+	*x0 = GMAP_BUTTON_X +
+	      (b == GB_OUT ? GMAP_BUTTON_W / 2.0f + 1.0f : 0.0f);
+	*x1 = GMAP_BUTTON_X +
+	      (b == GB_IN ? GMAP_BUTTON_W / 2.0f - 1.0f : GMAP_BUTTON_W);
+}
+
+/*
+ * Find, the Wayfinder's search (way_search()), over the map: what is
+ * typed with the keyboard under it, and the places it names, best
+ * first. With nothing typed, the kinds of place (g_wf_chips), each
+ * listing its places nearest first. The place picked is where the
+ * Wayfinder goes (way_set_found()) till we reach it.
+ */
+#define WF_MOST 40
+#define WF_ROWS_TYPING 4
+#define WF_ROWS 8
+#define WF_ROWS_Y 26
+#define WF_KB_Y 118
+enum { WF_SHUT, WF_TYPING, WF_LISTED };
+static int g_wf, g_wf_at, g_wf_top, g_wf_n, g_wf_chip = -1;
+static int g_wf_rows[WF_MOST];
+static char g_wf_query[64];
+static const struct {
+	const char *name;
+	int kind, tags;
+} g_wf_chips[] = {
+	{ "Home points", PLACE_HOME_POINT, 0 },
+	{ "Survival guides", PLACE_GUIDE, 0 },
+	{ "Airships and ferries", PLACE_DOCK, 0 },
+	{ "Chocobo stables", PLACE_STABLE, 0 },
+	{ "Waypoints", PLACE_WAYPOINT, 0 },
+	{ "Shops", 0, TAG_SHOP },
+	{ "Guilds", 0, TAG_GUILD },
+	{ "Moogles", 0, TAG_MOOGLE },
+	{ "Auction counters", 0, TAG_AUCTION },
+};
+#define WF_CHIPS ((int)ARRAY_SIZE(g_wf_chips))
+
+static void way_ready(void);
+static void say_long(const char *line);
+static int g_tab_dirty;
+
+/* the chips show while nothing is typed and none is open */
+static int wf_chips_shown(void)
+{
+	return g_wf_chip < 0 && !g_wf_query[0];
+}
+
+static int wf_count(void)
+{
+	return wf_chips_shown() ? WF_CHIPS : g_wf_n;
+}
+
+static int wf_visible(void)
+{
+	return g_wf == WF_TYPING ? WF_ROWS_TYPING : WF_ROWS;
+}
+
+static void wf_find(void)
+{
+	int kind = g_wf_chip >= 0 ? g_wf_chips[g_wf_chip].kind : 0;
+	int tags = g_wf_chip >= 0 ? g_wf_chips[g_wf_chip].tags : 0;
+
+	g_wf_n = wf_chips_shown() ? 0 :
+				    way_search(g_wf_chip >= 0 ? "" : g_wf_query,
+					       kind, tags, g_zone.zone, g_me[0],
+					       g_me[2], g_wf_rows, WF_MOST);
+	g_wf_at = g_wf_top = 0;
+}
+
+static void wf_open(void)
+{
+	way_ready();
+	g_wf = WF_TYPING;
+	g_wf_chip = -1;
+	g_wf_query[0] = 0;
+	g_wf_n = g_wf_at = g_wf_top = 0;
+	g_gmap_list = 0;
+	g_gmap_mode = 0;
+	kb_open(1);
+}
+
+static void wf_shut(void)
+{
+	if (g_wf == WF_TYPING)
+		kb_close();
+	g_wf = WF_SHUT;
+}
+
+/* row at picked: a chip lists its places, a place is where we go */
+static void wf_pick(int at)
+{
+	struct way_place p;
+	char line[96];
+
+	if (at < 0 || at >= wf_count())
+		return;
+	if (wf_chips_shown()) {
+		if (g_wf == WF_TYPING)
+			kb_close();
+		g_wf = WF_LISTED;
+		g_wf_chip = at;
+		wf_find();
+		return;
+	}
+	way_set_found(g_wf_rows[at]);
+	if (way_place(g_wf_rows[at], &p)) {
+		snprintf(line, sizeof(line), "Wayfinder: to %s.", p.name);
+		say_long(line);
+	}
+	wf_shut();
+	g_tab_dirty = 1;
+}
+
+/* while typing: the places for what is typed so far */
+static void wf_follow(void)
+{
+	if (g_wf != WF_TYPING || !strcmp(g_wf_query, kb_text()))
+		return;
+	snprintf(g_wf_query, sizeof(g_wf_query), "%s", kb_text());
+	g_wf_chip = -1;
+	wf_find();
+}
+
+static int wf_pad(u32 down)
+{
+	int n = wf_count();
+
+	if (down & KEY_DUP && g_wf_at > 0)
+		--g_wf_at;
+	if (down & KEY_DDOWN && g_wf_at + 1 < n)
+		++g_wf_at;
+	if (g_wf_at < g_wf_top)
+		g_wf_top = g_wf_at;
+	if (g_wf_at >= g_wf_top + wf_visible())
+		g_wf_top = g_wf_at - wf_visible() + 1;
+	if (down & KEY_A)
+		wf_pick(g_wf_at);
+	else if (down & KEY_B)
+		wf_shut();
+	return !!(down & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT | KEY_A |
+			  KEY_B));
+}
+
+static void wf_draw(void)
+{
+	int n = wf_count();
+	float bottom = g_wf == WF_TYPING ? GMAP_H - 2 :
+					   WF_ROWS_Y + WF_ROWS * GMAP_ROW_H;
+
+	wf_follow();
+	ui_fill(2, 2, UI_W - 2, bottom, 0x101828F0u);
+	ui_print(8, 4, "Find:", UI_GOLD);
+	ui_print(52, 4,
+		 g_wf_chip >= 0 ? g_wf_chips[g_wf_chip].name : g_wf_query,
+		 UI_WHITE);
+	ui_print_small(UI_W - 76, 6, "A: go  B: shut", UI_GREY);
+	for (int r = 0; r < wf_visible(); ++r) {
+		int at = g_wf_top + r;
+		float y = WF_ROWS_Y + r * GMAP_ROW_H;
+		struct way_place p;
+		char row[48], where[40];
+
+		if (at >= n)
+			break;
+		if (at == g_wf_at)
+			ui_fill(4, y - 2, UI_W - 4, y + GMAP_ROW_H - 4,
+				0x806020D0u);
+		if (wf_chips_shown()) {
+			ui_print(10, y, g_wf_chips[at].name, UI_WHITE);
+			continue;
+		}
+		if (!way_place(g_wf_rows[at], &p))
+			continue;
+		snprintf(row, sizeof(row), "%.26s", p.name);
+		if (p.zone == g_zone.zone && p.kind != PLACE_ZONE)
+			snprintf(where, sizeof(where), "%.0f'",
+				 hypotf(p.x - g_me[0], p.z - g_me[2]));
+		else
+			snprintf(where, sizeof(where), "%.20s",
+				 map_zone_name(p.zone));
+		ui_print(10, y, row, UI_WHITE);
+		ui_print_small(UI_W - 10 - ui_small_width(where), y + 2, where,
+			       0x88D8FFFFu);
+	}
+	if (!n)
+		ui_print(10, WF_ROWS_Y, "Nothing found.", UI_GREY);
+	if (g_wf == WF_TYPING)
+		kb_draw(8, WF_KB_Y, UI_W - 16, GMAP_H - 4 - WF_KB_Y);
 }
 
 /* the game's map, when it has one for where we stand: 1 when drawn */
@@ -5160,13 +5414,11 @@ static int render_game_map(void)
 					    g_gmap_button[b];
 		int lit = (b == GB_MAPS && g_gmap_list && !g_gmap_mode) ||
 			  b == g_gmap_mode;
-		float b0, b1;
+		float a0, a1, b0, b1;
 
-		gmap_button_box(b, &b0, &b1);
-		ui_fill(GMAP_BUTTON_X, b0, GMAP_BUTTON_X + GMAP_BUTTON_W, b1,
-			lit ? 0x806020D0u : 0x00000090u);
-		ui_print(GMAP_BUTTON_X +
-				 (GMAP_BUTTON_W - ui_print_width(label)) / 2.0f,
+		gmap_button_box(b, &a0, &a1, &b0, &b1);
+		ui_fill(a0, b0, a1, b1, lit ? 0x806020D0u : 0x00000090u);
+		ui_print(a0 + (a1 - a0 - ui_print_width(label)) / 2.0f,
 			 b0 + 4.0f, label, UI_WHITE);
 	}
 	if (g_gmap_list) {
@@ -5203,6 +5455,8 @@ static int render_game_map(void)
 		if (!g_gmap_nrows)
 			ui_print(10, 28, "No maps.", UI_WHITE);
 	}
+	if (g_wf)
+		wf_draw();
 	ui_fill(0, GMAP_H, UI_W, UI_H, 0x18203CFFu);
 	draw_tab_row();
 	ui_screen(UI_BOTTOM);
@@ -5234,14 +5488,21 @@ static int our_square(char *out, size_t size)
 /* a tap on the map: a button, or in the list a map to show */
 static void gmap_tap(int px, int py)
 {
-	float b0, b1;
+	float a0, a1, b0, b1;
 
 	if (py >= GMAP_H) /* the tabs' row */
 		return;
+	if (g_wf) {
+		int r = (py - WF_ROWS_Y + 2) / GMAP_ROW_H;
+
+		if (py >= WF_ROWS_Y - 2 && r < wf_visible())
+			wf_pick(g_wf_top + r);
+		return;
+	}
 	if (px >= GMAP_BUTTON_X) {
 		for (int b = 0; b < GMAP_BUTTONS; ++b) {
-			gmap_button_box(b, &b0, &b1);
-			if (py < b0 || py >= b1)
+			gmap_button_box(b, &a0, &a1, &b0, &b1);
+			if (py < b0 || py >= b1 || px < a0 || px >= a1)
 				continue;
 			gmap_k();
 			if (b == GB_IN &&
@@ -5264,6 +5525,8 @@ static void gmap_tap(int px, int py)
 				if (g_gmap_list)
 					gmap_list_make();
 			}
+			if (b == GB_FIND)
+				wf_open();
 			if (b == GB_PIN || b == GB_DRAW) {
 				g_gmap_mode = g_gmap_mode == b ? 0 : b;
 				g_gmap_list = 0;
@@ -5298,6 +5561,8 @@ static void gmap_tap(int px, int py)
  */
 static int gmap_pad(u32 down, u32 held)
 {
+	if (g_wf)
+		return wf_pad(down);
 	float k;
 
 	if (g_gmap_list) {
@@ -5354,6 +5619,9 @@ static void gmap_touch(void)
 	hidTouchRead(&t);
 	if (!held && t.py >= GMAP_H)
 		return; /* the tabs' (keys()) */
+	/* Find's keys are kb_touches()'s */
+	if (!held && g_wf == WF_TYPING && t.py >= WF_KB_Y)
+		return;
 	if (!held) {
 		held = 1;
 		moved = 0;
@@ -5363,6 +5631,8 @@ static void gmap_touch(void)
 	}
 	if (abs(t.px - sx) > GMAP_DRAG || abs(t.py - sy) > GMAP_DRAG)
 		moved = 1;
+	if (g_wf)
+		return;
 	if (moved && g_gmap_mode == GB_DRAW && !g_gmap_list && g_gmap_shown &&
 	    sx < GMAP_BUTTON_X) {
 		float x = (t.px - g_gmap_x0) / g_gmap_scale;
@@ -10095,6 +10365,7 @@ enum {
 	CFG_LOG_STYLE,
 	CFG_KEYBOARD,
 	CFG_WAY,
+	CFG_FPS,
 	CFG_TEST,
 	/* a row for each of the Main log's channels (logchan.h) */
 	CFG_LOG,
@@ -10102,11 +10373,22 @@ enum {
 	CONFIGS
 };
 static const char *const cfg_label[CONFIGS] = {
-	"Draw distance",  "Far model detail", "Music volume",
-	"Effects volume", "Characters",	      "Map",
-	"Battle camera",  "Log style",	      "Keyboard",
-	"Wayfinder",	  "Performance test", [CFG_DEBUG] = "Debug log",
+	"Draw distance",
+	"Far model detail",
+	"Music volume",
+	"Effects volume",
+	"Characters",
+	"Map",
+	"Battle camera",
+	"Log style",
+	"Keyboard",
+	"Wayfinder",
+	"Frame rate",
+	"Performance test",
+	[CFG_DEBUG] = "Debug log",
 };
+/* the most frames a second: 30 keeps the console cooler, 60 no cap */
+static int g_fps = 60;
 /* Config opened by its tab: B shuts it, as the tab is not the Main Menu */
 static int g_config_tab;
 static const float g_far_steps[] = { 60, 120, 180, 240, 320, 400 };
@@ -10126,6 +10408,7 @@ static int step_of(const float *steps, int n, float v)
 static void config_apply(void)
 {
 	audio_volume(g_music_level / 10.0f, g_effect_level / 10.0f);
+	C3D_FrameRate((float)g_fps);
 }
 
 static void config_save(void)
@@ -10142,6 +10425,7 @@ static void config_save(void)
 		g_log_compact);
 	if (g_time_speed > 1)
 		fprintf(f, "time_speed=%d\n", g_time_speed);
+	fprintf(f, "fps=%d\n", g_fps);
 	logchan_save(f);
 	tabslots_save(f);
 	way_save(f);
@@ -10175,6 +10459,8 @@ static void config_load(void)
 				g_far = (float)v;
 			else if (!strcmp(line, "time_speed") && v > 0)
 				g_time_speed = v;
+			else if (!strcmp(line, "fps") && (v == 30 || v == 60))
+				g_fps = v;
 			else if (!strcmp(line, "lod") && v > 0)
 				g_lod = (float)v;
 			else if (!strcmp(line, "music"))
@@ -10243,6 +10529,10 @@ static void config_row(int k, struct row *r)
 	case CFG_WAY:
 		snprintf(r->right, sizeof(r->right), "< %s >",
 			 way_mode_name(way_mode()));
+		break;
+	case CFG_FPS:
+		snprintf(r->right, sizeof(r->right), "< %s >",
+			 g_fps == 30 ? "30 a second" : "No cap");
 		break;
 	case CFG_TEST:
 		snprintf(r->right, sizeof(r->right), "< %s >", perf_name());
@@ -10326,6 +10616,10 @@ static void config_pad(u32 down)
 		break;
 	case CFG_LOG_STYLE:
 		g_log_compact = !g_log_compact;
+		break;
+	case CFG_FPS:
+		g_fps = g_fps == 30 ? 60 : 30;
+		log_line("frame rate: %d\n", g_fps);
 		break;
 	case CFG_TEST: {
 		/* no characters while that test runs */
@@ -11588,9 +11882,20 @@ static int chr_ready(void)
 		memset(g_crest_cell, 0xFF, sizeof(g_crest_cell));
 		crests_load();
 		chr_short_load("sdmc:/3ds/xinet/chronicle_short.bin");
-		way_load("sdmc:/3ds/xinet/way.bin");
+		way_ready();
 	}
 	return chr_loaded();
+}
+
+static void way_ready(void)
+{
+	static int loaded;
+
+	if (loaded)
+		return;
+	loaded = 1;
+	way_load("sdmc:/3ds/xinet/way.bin");
+	way_places_load("sdmc:/3ds/xinet/places.bin");
 }
 
 /* an area list's search: what is typed, and the keyboard open for it */
@@ -12841,7 +13146,9 @@ static size_t small_break(const char *s, float w)
  * WAY_EVERY_MS as we move. The map draws its legs in our zone.
  */
 #define WAY_EVERY_MS 2000
+#define WAY_THERE 5.0f /* this near a found place, we are there */
 #define EFFECT_MOUNTED 252
+static void config_save(void);
 
 static int riding(void)
 {
@@ -12858,7 +13165,9 @@ static void way_update(const struct chr_area *a, const struct chr_entry *e,
 	static u32 was_step;
 	static u16 was_zone;
 	static int was_mode = -1;
-	u32 key = (u32)(uintptr_t)step ^ (u32)e->id << 16 ^ a->which;
+	u32 key = way_to_found() ?
+			  0x80000000u | (u32)way_found() :
+			  (u32)(uintptr_t)step ^ (u32)e->id << 16 ^ a->which;
 
 	way_known_load(g_login.character);
 	if (key == was_step && g_zone.zone == was_zone &&
@@ -12870,9 +13179,29 @@ static void way_update(const struct chr_area *a, const struct chr_entry *e,
 	at = osGetTime();
 	g_nway = 0;
 	way_rider(g_zone.stats.level, riding());
-	if (way_target(a->kind, a->which, e->id, step, &g_way_to))
+	if (way_to_found()) {
+		way_place_target(way_found(), &g_way_to);
+		/* there: the pinned step is where we go again */
+		if (g_way_to.zone == g_zone.zone &&
+		    (g_way_to.found == WAY_ZONE ||
+		     hypotf(g_way_to.x - g_me[0], g_way_to.z - g_me[2]) <
+			     WAY_THERE)) {
+			char line[96];
+
+			snprintf(line, sizeof(line), "Arrived: %s.",
+				 g_way_to.name);
+			say_long(line);
+			way_set_found(-1);
+			g_tab_dirty = 1;
+			config_save();
+			return;
+		}
 		g_nway = way_route(g_zone.zone, g_me[0], g_me[2], &g_way_to,
 				   g_zone.bag[0][0].count, g_way, WAY_LEGS);
+	} else if (a && way_target(a->kind, a->which, e->id, step, &g_way_to)) {
+		g_nway = way_route(g_zone.zone, g_me[0], g_me[2], &g_way_to,
+				   g_zone.bag[0][0].count, g_way, WAY_LEGS);
+	}
 	/* the first leg on foot, along the ground (waygrid.h) */
 	if (g_nway && g_way[0].how == WAY_WALK)
 		waygrid_ask(g_zone.zone, g_me[0], g_me[2], g_way[0].to_x,
@@ -12889,6 +13218,10 @@ static const char *way_point(float x, float z)
 	return point[(int)floorf((a + 360.0f + 22.5f) / 45.0f) % 8];
 }
 
+/* where the Way line points (its next turn), for the compass; ok 1 */
+static float g_way_head[2];
+static int g_way_head_ok;
+
 /* the first leg to take, as the pin says it: "" with no route */
 static void way_line(char *out, size_t size)
 {
@@ -12901,6 +13234,7 @@ static void way_line(char *out, size_t size)
 	char where[64];
 
 	out[0] = 0;
+	g_way_head_ok = 0;
 	if (!g_nway)
 		return;
 	if (l->how == WAY_SPELL) {
@@ -12960,6 +13294,9 @@ static void way_line(char *out, size_t size)
 		snprintf(where, sizeof(where), "%s", g_way_to.name);
 	snprintf(out, size, "%s: %s, %.0f' %s", l->riding ? "Ride" : "Way",
 		 where, far, way_point(head[0], head[1]));
+	g_way_head[0] = head[0];
+	g_way_head[1] = head[1];
+	g_way_head_ok = l->zone == g_zone.zone;
 }
 
 /*
@@ -12977,7 +13314,26 @@ static void way_line(char *out, size_t size)
 #define PIN_ROWS_EVERY_MS 250
 #define PIN_CHARS 256
 #define WAY_COLOUR_TEXT 0x88D8FFFFu
+/* a row's colour that marks it the To: row: the found place's name */
+#define PIN_TO_ROW 0u
 static char g_pin_row[PIN_ROWS][PIN_CHARS];
+/* where the To: row was drawn on the Main tab, -1 when it was not */
+static float g_pin_to_y = -1.0f;
+
+/* the To: row touched: its x clears the found place, else it switches */
+static int pin_to_touch(int px, int py)
+{
+	if (g_pin_to_y < 0.0f || py < g_pin_to_y ||
+	    py >= g_pin_to_y + PIN_ROW_H)
+		return 0;
+	if (px >= UI_W - PIN_FRAME_X - PIN_FRAME_IN - 20)
+		way_set_found(-1);
+	else
+		way_toggle_found();
+	g_tab_dirty = 1;
+	config_save();
+	return 1;
+}
 static u32 g_pin_colour[PIN_ROWS];
 static int g_npin_rows;
 
@@ -13009,21 +13365,28 @@ static void pin_rows_set(char rows[][PIN_CHARS], const u32 *colour, int n)
 
 static void chr_pins_draw(void)
 {
-	char rows[PIN_ROWS][PIN_CHARS];
+	char rows[PIN_ROWS][PIN_CHARS], way[96];
 	u32 colour[PIN_ROWS];
+	const struct chr_area *way_a = NULL;
+	const struct chr_entry *way_e = NULL;
+	const char *way_step = NULL;
 	float y = 4.0f;
 	int nrows = 0;
+	int pins = !g_chr_pins_off && g_chr_npins;
+	struct way_place found;
 
 	chr_kept_load();
-	g_nway = g_chr_pins_off || !g_chr_npins ? 0 : g_nway;
-	if (g_chr_pins_off || !g_chr_npins || !chr_ready()) {
-		pin_rows_set(rows, colour, 0);
-		return;
+	if (way_found() >= 0) {
+		way_ready();
+		if (way_place(way_found(), &found))
+			pin_row(rows, colour, &nrows, found.name, PIN_TO_ROW);
 	}
-	for (int p = 0; p < g_chr_npins; ++p) {
+	if (pins && !chr_ready())
+		pins = 0;
+	for (int p = 0; pins && p < g_chr_npins; ++p) {
 		const struct chr_area *a =
 			chr_area(g_chr_pin[p].kind, g_chr_pin[p].which);
-		char name[64], next[256], first[256], way[96], *rest;
+		char name[64], next[256], first[256], *rest;
 		const char *step = NULL;
 		size_t cut;
 
@@ -13050,13 +13413,12 @@ static void chr_pins_draw(void)
 					 step ? chr_short(step) : "-");
 			}
 			/* the first pin's step: the way to its place */
-			way[0] = 0;
 			if (!step && e->nsteps)
 				step = chr_step(e, 0);
 			if (!p && step) {
-				way_update(a, e, step);
-				way_line(way, sizeof(way));
-				fit_small(way, sizeof(way), PIN_ROWS_W);
+				way_a = a;
+				way_e = e;
+				way_step = step;
 			}
 			/* the name here, the next step below on two lines */
 			cut = small_break(next, PIN_ROWS_W);
@@ -13074,12 +13436,21 @@ static void chr_pins_draw(void)
 			pin_row(rows, colour, &nrows, first, UI_WHITE);
 			if (*rest)
 				pin_row(rows, colour, &nrows, rest, UI_WHITE);
-			if (way[0])
-				pin_row(rows, colour, &nrows, way,
-					WAY_COLOUR_TEXT);
 			break;
 		}
 	}
+	/* the way: to the found place when chosen, else the first step */
+	way[0] = 0;
+	if (way_to_found() || way_step) {
+		way_update(way_a, way_e, way_step);
+		way_line(way, sizeof(way));
+		fit_small(way, sizeof(way), PIN_ROWS_W);
+	} else {
+		g_nway = 0;
+		g_way_head_ok = 0;
+	}
+	if (way[0])
+		pin_row(rows, colour, &nrows, way, WAY_COLOUR_TEXT);
 	pin_rows_set(rows, colour, nrows);
 }
 
@@ -15035,9 +15406,10 @@ static void show_bags(void);
 
 static int page_is_open(void)
 {
+	/* Find's keyboard is over the map, not a page over it */
 	return g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags ||
-	       kb_is_open() || ev_state() != EV_OFF || g_trade_prompt ||
-	       g_invite_prompt;
+	       (kb_is_open() && !g_wf) || ev_state() != EV_OFF ||
+	       g_trade_prompt || g_invite_prompt;
 }
 
 /*
@@ -17256,6 +17628,8 @@ static void stick_buttons(void)
  */
 #define MODE_W 84
 static float g_log_top;
+/* where the log's lines start: a touch below opens the keyboard */
+static float g_log_y = UI_H;
 
 static int chat_mode_at(int px, int py)
 {
@@ -17374,18 +17748,36 @@ static void show_tab_page(void)
 	 * the pins' lines under that, while the keyboard is shut
 	 */
 	log_y = top + 5 + (g_tab == TAB_MAIN ? STICK_H + 2 : 0);
+	g_pin_to_y = -1.0f;
 	if (g_tab == TAB_MAIN && !kb_is_open() && g_npin_rows) {
 		float h = g_npin_rows * PIN_ROW_H + 2 * PIN_FRAME_IN;
 
 		ui_frame(PIN_FRAME_X, log_y, UI_W - 2 * PIN_FRAME_X, h, 1.0f,
 			 0);
-		for (int r = 0; r < g_npin_rows; ++r)
-			ui_print_small(PIN_FRAME_X + PIN_FRAME_IN,
-				       log_y + PIN_FRAME_IN + r * PIN_ROW_H,
-				       g_pin_row[r], g_pin_colour[r]);
+		for (int r = 0; r < g_npin_rows; ++r) {
+			float x = PIN_FRAME_X + PIN_FRAME_IN;
+			float ry = log_y + PIN_FRAME_IN + r * PIN_ROW_H;
+
+			if (g_pin_colour[r] != PIN_TO_ROW) {
+				ui_print_small(x, ry, g_pin_row[r],
+					       g_pin_colour[r]);
+				continue;
+			}
+			g_pin_to_y = ry;
+			x += ui_print_small(x, ry, "To: ", UI_GOLD);
+			x += ui_print_small(x, ry, "Quest",
+					    way_to_found() ? UI_GREY :
+							     UI_WHITE);
+			x += ui_print_small(x, ry, "  |  ", UI_GREY);
+			ui_print_small(x, ry, g_pin_row[r],
+				       way_to_found() ? UI_WHITE : UI_GREY);
+			ui_print_small(UI_W - PIN_FRAME_X - PIN_FRAME_IN - 8,
+				       ry, "x", UI_GOLD);
+		}
 		log_y += h + 3;
 	}
 	rows = (int)((TABS_Y - 7 - log_y) / LOG_ROW_H);
+	g_log_y = log_y;
 	which = g_tab == TAB_MAIN ? 0 : 1 + g_tab - TAB_CHAT;
 	if (kb_is_open() && kb_is_full()) {
 		/* QWERTY across the log, what is typed over it */
@@ -17437,6 +17829,8 @@ static void set_tab(int tab)
 	if (tab != TAB_MAP) {
 		g_last_tab = tab;
 		g_map_from_guide = 0;
+		if (g_wf)
+			wf_shut();
 	}
 	g_tab = tab;
 	map_on(tab == TAB_MAP);
@@ -17630,9 +18024,13 @@ static void pad(u32 down)
 		return;
 	}
 	/* L on the chat keyboard: where the line goes, not autorun */
-	if (kb_is_open() && !g_chr_searching && down & KEY_L) {
+	if (kb_is_open() && !g_chr_searching && !g_wf && down & KEY_L) {
 		g_zoomed = 1;
 		chat_mode_next();
+		return;
+	}
+	if (kb_is_open() && down & KEY_B && g_wf) {
+		wf_shut();
 		return;
 	}
 	if (kb_is_open() && down & KEY_B) {
@@ -17659,7 +18057,7 @@ static void pad(u32 down)
 	}
 	/* the game's map shown: the D-pad (and A and B in its list) is its */
 	if (!paged && g_tab == TAB_MAP && g_map && g_gmap && g_hb_layer < 0) {
-		int list = g_gmap_list;
+		int list = g_gmap_list || g_wf;
 
 		if (gmap_pad(down, hidKeysHeld()))
 			down &= ~(u32)(KEY_DUP | KEY_DDOWN | KEY_DLEFT |
@@ -17826,10 +18224,12 @@ static void ui_touch(int px, int py)
 			tab_touch(px);
 		else if (stick_at(px, py))
 			stick_press(stick_at(px, py));
+		else if (g_tab == TAB_MAIN && pin_to_touch(px, py))
+			;
 		else if (chat_mode_at(px, py))
 			chat_mode_next();
 		/* the log touched: the keyboard, to say a line */
-		else if (!party_touch(px, py) && py >= CARDS_H &&
+		else if (!party_touch(px, py) && py >= g_log_y &&
 			 tab_page(g_tab) && !kb_is_open())
 			say_line();
 	} else if (py >= TABS_Y && ((g_main == MAIN_CONFIG && g_config_tab) ||
@@ -17919,15 +18319,26 @@ static int kb_touches(u32 down)
 	struct card c[CARDS];
 	int held = !!(hidKeysHeld() & KEY_TOUCH);
 
-	if (!kb_is_open() || !ui_shown() || (g_main && !g_chr_searching) ||
-	    g_menu) {
+	/* Find's keys are over the map, which is not the UI's page */
+	if (!kb_is_open() || (!ui_shown() && !g_wf) ||
+	    (g_main && !g_chr_searching) || g_menu) {
 		touching = 0;
 		return 0;
 	}
 	if (down & KEY_TOUCH) {
 		hidTouchRead(&last);
-		if (last.py >= TABS_Y || (last.py < CARDS_H && party_cards(c)))
+		if (last.py >= TABS_Y ||
+		    (last.py < CARDS_H && party_cards(c)) ||
+		    (g_wf && last.py < WF_KB_Y))
 			return 0;
+		/* the log beside the flick keys touched again: shut them */
+		if (!kb_is_full() && !g_chr_searching && !g_wf &&
+		    last.px < KB_X && last.py >= g_log_y &&
+		    last.py < g_typed_y) {
+			kb_close();
+			g_tab_dirty = 1;
+			return 1;
+		}
 		/* the typed line: where it goes, the next kind */
 		if (!g_chr_searching && last.px >= g_typed_x &&
 		    last.px < g_typed_x + g_typed_w && last.py >= g_typed_y &&
@@ -17941,15 +18352,21 @@ static int kb_touches(u32 down)
 		hidTouchRead(&last);
 		kb_touch(KB_MOVE, last.px, last.py);
 	} else if (touching) {
+		int sent = kb_touch(KB_UP, last.px, last.py);
+
 		touching = 0;
-		if (kb_touch(KB_UP, last.px, last.py) && g_chr_searching) {
+		if (sent && g_chr_searching) {
 			snprintf(g_chr_query, sizeof(g_chr_query), "%s",
 				 kb_text());
 			g_chr_searching = 0;
 			kb_close();
 			chr_list();
 			g_main_at = g_main_top = 0;
-		} else if (kb_touch(KB_UP, last.px, last.py)) {
+		} else if (sent && g_wf) {
+			/* the typed places listed whole, the keys put away */
+			kb_close();
+			g_wf = WF_LISTED;
+		} else if (sent) {
 			say_to(say_kind(), kb_text());
 			kb_close();
 		}
@@ -18812,6 +19229,44 @@ static void radar(float cx, float cy, float s, float c)
 	}
 }
 
+/* the way's next turn as a mark on the compass's rim, and one inside */
+static void way_on_compass(float cx, float cy, float s, float c)
+{
+	static int logged;
+	float dx = g_way_head[0] - g_me[0], dz = g_way_head[1] - g_me[2];
+	float d = sqrtf(dx * dx + dz * dz), x, up;
+
+	if (!g_nway || !g_way_head_ok)
+		return;
+	/*
+	 * a point that is not a number would draw quads that are not
+	 * either; the HOME Menu crashed taking the GPU while this mark drew
+	 */
+	if (!isfinite(d) || !isfinite(s) || !isfinite(c)) {
+		if (!logged)
+			log_line(
+				"compass: the way's point is not a number (%f %f, us %f %f)\n",
+				g_way_head[0], g_way_head[1], g_me[0], g_me[2]);
+		logged = 1;
+		return;
+	}
+	if (d < 1.0f)
+		return;
+	dx /= d;
+	dz /= d;
+	x = dx * c - dz * s;
+	up = dx * s + dz * c;
+	for (int k = 0; k < 2; ++k) {
+		float r = k ? 3.0f : 2.0f, in = k ? 3.0f : 10.0f;
+		float px = cx + x * (COMPASS_RX - in),
+		      py = cy - up * (COMPASS_RY - in * 0.6f);
+
+		ui_fill(px - r - 1, py - r - 1, px + r + 1, py + r + 1,
+			0x000000FFu);
+		ui_fill(px - r, py - r, px + r, py + r, WAY_COLOUR);
+	}
+}
+
 static void compass(void)
 {
 	static const char *const element[8] = { "elfire", "elearth", "elwater",
@@ -18851,6 +19306,7 @@ static void compass(void)
 			      letter[k].v + 16, letter[k].rgba);
 	}
 	radar(cx, cy, s, c);
+	way_on_compass(cx, cy, s, c);
 	ui_image(cx - 3, cy - 3, cx + 3, cy + 3, "marker", 48, 21, 54, 27);
 	if (!g_zone.vana_ms)
 		return;
@@ -19276,7 +19732,7 @@ int main(void)
 	 */
 	C3D_Init(4u << 20);
 	aptHook(&g_apt_hook, on_apt, NULL);
-	perf_init();
+	C3D_FrameRate((float)g_fps);
 	C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
 	target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8,
 					GPU_RB_DEPTH24_STENCIL8);

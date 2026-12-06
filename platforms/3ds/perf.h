@@ -37,8 +37,6 @@ enum perf_part {
 	PERF_PARTS
 };
 
-/* after C3D_Init */
-void perf_init(void);
 enum perf_test perf_test(void);
 const char *perf_name(void);
 /* the next test (dir 1) or the one before (-1), logged */

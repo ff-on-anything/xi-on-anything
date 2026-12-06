@@ -31,29 +31,11 @@ static u64 g_part[PERF_PARTS];
 static u32 g_batches;
 /* when the GPU was first given this frame's work, and the frame ended */
 static u64 g_start, g_ended;
-/* the queue's last drain, set by the GSP's event thread */
-static u64 g_done;
 /* the GPU from its start to its drain, and from the frame's end */
 static u64 g_span, g_after;
 /* the last frame's: its work before drawing, its draw, the GPU after */
 static u64 g_pre, g_begun, g_tail;
 static float g_need;
-static void (*g_c3d_done)(gxCmdQueue_s *queue);
-
-static void done(gxCmdQueue_s *queue)
-{
-	__atomic_store_n(&g_done, svcGetSystemTick(), __ATOMIC_RELEASE);
-	if (g_c3d_done)
-		g_c3d_done(queue);
-}
-
-void perf_init(void)
-{
-	gxCmdQueue_s *q = &__C3D_Context;
-
-	g_c3d_done = q->callback;
-	gxCmdQueueSetCallback(q, done, q->user);
-}
 
 enum perf_test perf_test(void)
 {
@@ -76,15 +58,20 @@ void perf_begin(void)
 {
 	u64 drained;
 
+	/*
+	 * C3D_FrameBegin waits for the last frame's queue to drain and for
+	 * the frame rate's pace, so when it returns is a bound on the GPU's
+	 * time, logged as such. It is no measure of the GPU's tail: the
+	 * frame budget (perf_need_ms()) leaves it out. A callback of our own
+	 * on citro3d's queue crashed the HOME Menu.
+	 */
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-	/* the queue is drained now: the last frame's GPU time is known */
-	drained = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
+	drained = svcGetSystemTick();
 	g_tail = 0;
 	if (g_start && drained > g_start) {
 		g_span += drained - g_start;
 		if (drained > g_ended)
-			g_tail = drained - g_ended;
-		g_after += g_tail;
+			g_after += drained - g_ended;
 	}
 	g_start = 0;
 	g_begun = svcGetSystemTick();
