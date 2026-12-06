@@ -1,0 +1,187 @@
+/*
+ * Frame timing and its tests (perf.h).
+ *
+ * citro3d keeps a frame's commands queued until C3D_FrameEnd, so the
+ * GPU only starts once the CPU has built the whole frame. PERF_EARLY
+ * starts the queue at each split instead. A running queue takes new
+ * entries as they come, and citro3d swaps the screens only when the
+ * queue drains after C3D_FrameEnd.
+ *
+ * The GPU reads what the CPU wrote before each split, so the split
+ * writes the linear heap's cached lines out to memory first. It only
+ * cleans them. C3D_FrameEnd's flush also empties the cache, and doing
+ * that at each split leaves the CPU's next work to read memory again.
+ */
+#include "perf.h"
+#include "page.h"
+
+#include <string.h>
+
+static const char *const g_names[PERF_TESTS] = {
+	[PERF_EARLY] = "GPU early",
+	[PERF_FLUSH] = "early, caches emptied",
+	[PERF_AS_IS] = "GPU late",
+	[PERF_QUARTER] = "quarter pixels",
+	[PERF_NO_CHARS] = "no characters",
+};
+
+/* the GPU late by default: GPU early is suspected of freezing the system */
+static enum perf_test g_test = PERF_AS_IS;
+static u64 g_part[PERF_PARTS];
+static u32 g_batches;
+/* when the GPU was first given this frame's work, and the frame ended */
+static u64 g_start, g_ended;
+/* the queue's last drain, set by the GSP's event thread */
+static u64 g_done;
+/* the GPU from its start to its drain, and from the frame's end */
+static u64 g_span, g_after;
+/* the last frame's: its work before drawing, its draw, the GPU after */
+static u64 g_pre, g_begun, g_tail;
+static float g_need;
+static void (*g_c3d_done)(gxCmdQueue_s *queue);
+
+static void done(gxCmdQueue_s *queue)
+{
+	__atomic_store_n(&g_done, svcGetSystemTick(), __ATOMIC_RELEASE);
+	if (g_c3d_done)
+		g_c3d_done(queue);
+}
+
+void perf_init(void)
+{
+	gxCmdQueue_s *q = &__C3D_Context;
+
+	g_c3d_done = q->callback;
+	gxCmdQueueSetCallback(q, done, q->user);
+}
+
+enum perf_test perf_test(void)
+{
+	return g_test;
+}
+
+const char *perf_name(void)
+{
+	return g_names[g_test];
+}
+
+enum perf_test perf_step(int dir)
+{
+	g_test = (g_test + PERF_TESTS + dir) % PERF_TESTS;
+	log_line("test: %s\n", g_names[g_test]);
+	return g_test;
+}
+
+void perf_begin(void)
+{
+	u64 drained;
+
+	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+	/* the queue is drained now: the last frame's GPU time is known */
+	drained = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
+	g_tail = 0;
+	if (g_start && drained > g_start) {
+		g_span += drained - g_start;
+		if (drained > g_ended)
+			g_tail = drained - g_ended;
+		g_after += g_tail;
+	}
+	g_start = 0;
+	g_begun = svcGetSystemTick();
+}
+
+void perf_end(void)
+{
+	u64 t = svcGetSystemTick();
+
+	C3D_FrameEnd(0);
+	g_ended = svcGetSystemTick();
+	if (!g_start)
+		g_start = g_ended;
+	g_part[PERF_END] += g_ended - t;
+	/*
+	 * The next frame starts drawing once both the work before it and
+	 * the GPU's tail of this one are done.
+	 */
+	g_need = (g_ended - g_begun + (g_tail > g_pre ? g_tail : g_pre)) *
+		 1000.0f / SYSCLOCK_ARM11;
+}
+
+float perf_need_ms(void)
+{
+	return g_need;
+}
+
+void perf_split(void)
+{
+	u64 t = svcGetSystemTick();
+
+	static int cleaned = 1;
+
+	if (g_test != PERF_EARLY && g_test != PERF_FLUSH) {
+		C3D_FrameSplit(0);
+		return;
+	}
+	if (g_test != PERF_FLUSH && cleaned &&
+	    R_FAILED(svcStoreProcessDataCache(CUR_PROCESS_HANDLE,
+					      __ctru_linear_heap,
+					      __ctru_linear_heap_size))) {
+		log_line("cleaning the cache failed: flushing it instead\n");
+		cleaned = 0;
+	}
+	if (g_test == PERF_FLUSH || !cleaned)
+		GSPGPU_FlushDataCache((void *)__ctru_linear_heap,
+				      __ctru_linear_heap_size);
+	C3D_FrameSplit(GX_CMDLIST_FLUSH);
+	if (!g_start)
+		g_start = svcGetSystemTick();
+	gxCmdQueueRun(&__C3D_Context);
+	g_part[PERF_SPLIT] += svcGetSystemTick() - t;
+}
+
+void perf_viewport(C3D_RenderTarget *target)
+{
+	if (g_test == PERF_QUARTER)
+		C3D_SetViewport(0, 0, target->frameBuf.width / 2,
+				target->frameBuf.height / 2);
+}
+
+void perf_add(enum perf_part part, u64 ticks)
+{
+	g_part[part] += ticks;
+}
+
+void perf_count(u32 batches)
+{
+	g_batches += batches;
+}
+
+void perf_marks(const u64 mark[6])
+{
+	g_part[PERF_INPUT] += mark[4] - mark[0];
+	g_part[PERF_NET] += mark[1] - mark[4];
+	g_part[PERF_CELLS] += mark[2] - mark[1];
+	g_part[PERF_CROWD] += mark[3] - mark[2];
+	g_part[PERF_GEAR] += mark[5] - mark[3];
+	g_pre = mark[5] - mark[0];
+}
+
+void perf_log(u32 frames)
+{
+	const float ms = 1000.0f / SYSCLOCK_ARM11 / frames;
+	const u64 *p = g_part;
+
+	log_line("  %s: input %.1f, net %.1f, cells %.1f, crowd %.1f, ",
+		 g_names[g_test], p[PERF_INPUT] * ms, p[PERF_NET] * ms,
+		 p[PERF_CELLS] * ms, p[PERF_CROWD] * ms);
+	log_line("gear %.1f, chars drawn %.1f, splits %.1f, end %.1f, ",
+		 p[PERF_GEAR] * ms, p[PERF_CHARS] * ms, p[PERF_SPLIT] * ms,
+		 p[PERF_END] * ms);
+	log_line("GPU %.1f from its start, %.1f past the end ms, ", g_span * ms,
+		 g_after * ms);
+	log_line("%lu batches\n", (unsigned long)(g_batches / frames));
+	memset(g_part, 0, sizeof(g_part));
+	g_span = 0;
+	g_after = 0;
+	g_batches = 0;
+}

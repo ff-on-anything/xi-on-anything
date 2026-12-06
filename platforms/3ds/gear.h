@@ -87,6 +87,12 @@ int gear_named(const char *name);
 void gear_room_hook(int (*make_room)(void));
 
 /*
+ * kept(id) is 1 for a character let go only when no other can be: us
+ * and our party, trusts too
+ */
+void gear_kept_hook(int (*kept)(u32 id));
+
+/*
  * Puts a character where it stands, playing a motion at rate times its
  * own speed, made for its race and Look the first time and when its Look
  * changes: id keeps it apart from the others (the server's entity
@@ -144,10 +150,17 @@ void gear_clear(void);
 void gear_stop(void);
 /* how many models model.pak holds: 0 when it is not there */
 u32 gear_models(void);
+/* 0 for a model the game shows no body for, a stand-in */
+int gear_model_shown(u32 number);
 /* how many characters there are, and how many kinds of them */
 void gear_counts(u32 *characters, u32 *kinds);
 /* As anim_pose and anim_draw (anim.h), for these characters */
 void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt);
+/*
+ * The distances characters are drawn to, and drawn in less detail
+ * past, times scale (1 as they are)
+ */
+void gear_reach(float scale);
 /* how many characters the last gear_pose() posed */
 u32 gear_posed(void);
 void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris);

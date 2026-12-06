@@ -199,6 +199,7 @@ def zone(pack=None, chars=None, char=None):
                             ('platforms/3ds/kb.c', flags),
                             ('platforms/3ds/hotbar.c', flags),
                             ('platforms/3ds/iolock.c', flags),
+                            ('platforms/3ds/perf.c', flags),
                             ('platforms/3ds/chronicle.c', flags),
                             ('platforms/3ds/progress.c', flags),
                             ('platforms/3ds/menus.c', flags),

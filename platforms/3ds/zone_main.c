@@ -65,6 +65,7 @@
 #include "notice.h"
 #include "way.h"
 #include "waygrid.h"
+#include "perf.h"
 #include "build_id.h"
 
 #define CLEAR_COLOR 0x8AB4E0FF
@@ -3389,22 +3390,33 @@ static C3D_RenderTarget *g_right;
 static int eyes(C3D_Mtx *left, C3D_Mtx *right)
 {
 	static int on;
+	static float logged;
 	float slider = osGet3DSliderState(), d = 0.0f, focus;
 
 	for (int i = 0; i < 3; ++i)
 		d += (g_me[i] - g_pos[i]) * (g_me[i] - g_pos[i]);
 	/* each change logged, so the log's frame rates read with or without */
+	/*
+	 * The right eye's target is linked to the screen only while 3D is
+	 * on. The HOME Menu crashed on HOME with it linked and 3D off.
+	 */
 	if (slider <= 0.0f || !g_right) {
 		if (on) {
 			gfxSet3D(false);
+			C3D_RenderTargetSetOutput(NULL, GFX_TOP, GFX_RIGHT, 0);
 			log_line("3d off\n");
 		}
 		on = 0;
 		return 0;
 	}
+	if (!on || fabsf(slider - logged) >= 0.1f) {
+		log_line("3d %s, slider %.2f\n", on ? "slider" : "on", slider);
+		logged = slider;
+	}
 	if (!on) {
+		C3D_RenderTargetSetOutput(g_right, GFX_TOP, GFX_RIGHT,
+					  DISPLAY_TRANSFER_FLAGS);
 		gfxSet3D(true);
-		log_line("3d on, slider %.2f\n", slider);
 	}
 	on = 1;
 	focus = fmaxf(FOCUS_LEAST, sqrtf(d));
@@ -3419,20 +3431,26 @@ static int eyes(C3D_Mtx *left, C3D_Mtx *right)
 
 /*
  * The GPU draws about 6000 of the zone's triangles a millisecond. Past
- * TRI_BUDGET a frame, the far models' distance and the draw distance
- * shrink by g_scale, and grow back when there is room. The cells are
- * still read out to the full distance.
+ * TRI_BUDGET a frame, or when a frame needs more than FRAME_LATE ms
+ * (perf_need_ms()) and so would miss 30 a second, the far models'
+ * distance and the draw distance shrink by g_scale. The characters'
+ * distances shrink with it, to CHAR_SCALE_MIN. All grow back when there
+ * is room. The cells are still read out to the full distance.
  */
 #define TRI_BUDGET 110000
+#define FRAME_LATE 32.0f
+#define FRAME_ROOM 28.0f
 #define SCALE_MIN 0.3f
+#define CHAR_SCALE_MIN 0.6f
 static float g_scale = 1.0f;
 
-static void fit_budget(u32 tris)
+static void fit_budget(u32 tris, float need)
 {
-	if (tris > TRI_BUDGET)
+	if (tris > TRI_BUDGET || need > FRAME_LATE)
 		g_scale = fmaxf(SCALE_MIN, g_scale * 0.93f);
-	else if (tris < TRI_BUDGET * 4 / 5)
+	else if (tris < TRI_BUDGET * 4 / 5 && need < FRAME_ROOM)
 		g_scale = fminf(1.0f, g_scale * 1.02f);
+	gear_reach(fmaxf(CHAR_SCALE_MIN, g_scale));
 }
 
 static void standins(const C3D_Mtx *view);
@@ -4030,6 +4048,8 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 
 	C3D_RenderTargetClear(target, C3D_CLEAR_ALL, CLEAR_COLOR, 0);
 	C3D_FrameDrawOn(target);
+	perf_viewport(target);
+	g_comb = -1;
 	sky(target);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
 	C3D_CullFace(GPU_CULL_NONE);
@@ -4086,15 +4106,18 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		 */
 		if (pass)
 			continue;
-		C3D_FrameSplit(0);
+		perf_split();
 		g_cdraws = 0;
 		g_ctris = 0;
 		if (g_chars_on) {
+			u64 t = svcGetSystemTick();
+
 			tint(g_light.people);
 			chars_draw(&proj, &view, &g_cdraws, &g_ctris);
 			anim_draw(&proj, &view, &g_cdraws, &g_ctris);
 			gear_draw(&proj, &view, &g_cdraws, &g_ctris);
-			C3D_FrameSplit(0);
+			perf_add(PERF_CHARS, svcGetSystemTick() - t);
+			perf_split();
 			C3D_BindProgram(&g_prog);
 			set_attributes();
 			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
@@ -5519,6 +5542,12 @@ static FILE *g_log;
  */
 #define LOG_WAITING (32u << 10)
 #define LOG_EVERY_MS 500
+/*
+ * For the first LOG_AT_ONCE_MS each line is written as it comes, so a
+ * freeze while the first zone loads leaves its last line on the card
+ */
+#define LOG_AT_ONCE_MS 30000
+static u64 g_log_opened;
 static char g_log_wait[LOG_WAITING];
 static u32 g_log_waits;
 static LightLock g_log_lock;
@@ -5579,6 +5608,7 @@ void log_line(const char *fmt, ...)
 		rename("sdmc:/3ds/xinet/zone_log.txt",
 		       "sdmc:/3ds/xinet/zone_log_prev.txt");
 		g_log = fopen("sdmc:/3ds/xinet/zone_log.txt", "w");
+		g_log_opened = osGetTime();
 		LightLock_Init(&g_log_lock);
 		svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
 		g_log_writer = threadCreate(log_writer, NULL, 32 * 1024,
@@ -5599,7 +5629,7 @@ void log_line(const char *fmt, ...)
 		g_log_waits += n;
 	}
 	LightLock_Unlock(&g_log_lock);
-	if (!g_log_writer)
+	if (!g_log_writer || osGetTime() - g_log_opened < LOG_AT_ONCE_MS)
 		log_write();
 }
 /* characters drawn, and of the NPCs those in player gear and the others */
@@ -7792,6 +7822,32 @@ void chat_line(u8 kind, const char *line)
 /* the lines of chat come, with who said them and how */
 static void npc_chat(const struct xi_chat *c);
 
+#define SAID_BY 24 /* a speaker's name over the world, with its end */
+
+/* the game's chat kinds that show no speaker (msg.lua's NS_ ones) */
+static int no_speaker(u8 kind)
+{
+	return (kind >= 13 && kind <= 16) || kind == 28;
+}
+
+/*
+ * A server script's NPC line sent to us alone comes in our own name, as
+ * "Name : words". 1 for one, with where its words start in *words.
+ */
+static int script_line(const struct xi_chat *c, const char **words)
+{
+	const char *sep = strstr(c->text, " : ");
+
+	if (g_zone.self_index >= XI_ENTITIES || !sep ||
+	    sep - c->text >= SAID_BY ||
+	    strncmp(c->name, g_zone.entity[g_zone.self_index].name,
+		    sizeof(c->name)))
+		return 0;
+	if (words)
+		*words = sep + 3;
+	return 1;
+}
+
 static void chats(void)
 {
 	static u32 seen;
@@ -7809,7 +7865,12 @@ static void chats(void)
 						  "";
 		char line[200];
 
-		snprintf(line, sizeof(line), "%s%s: %s", how, c->name, c->text);
+		/* a script's line, in our name or none shown: its text alone */
+		if (no_speaker(c->kind) || script_line(c, NULL))
+			snprintf(line, sizeof(line), "%s", c->text);
+		else
+			snprintf(line, sizeof(line), "%s%s: %s", how, c->name,
+				 c->text);
 		logchan_set(logchan_of_kind(c->kind));
 		chat_line(c->kind, line);
 		logchan_set(LOG_SYSTEM);
@@ -7824,7 +7885,7 @@ static void chats(void)
 #define SAID_LINES 8
 #define FIRST_NPC 0x01000000 /* ids below are players' */
 static struct said {
-	char text[512], by[24];
+	char text[512], by[SAID_BY];
 } g_said[SAID_LINES];
 static u32 g_said_first, g_said_end;
 static int g_said_page, g_said_pages;
@@ -7909,8 +7970,17 @@ static void talks(void)
 static void npc_chat(const struct xi_chat *c)
 {
 	struct said *s = &g_said[g_said_end % SAID_LINES];
+	const char *words;
 	int npc = 0;
 
+	if (script_line(c, &words)) {
+		snprintf(s->text, sizeof(s->text), "%s", words);
+		snprintf(s->by, sizeof(s->by), "%.*s",
+			 (int)(words - 3 - c->text), c->text);
+		log_line("script chat %s: %s\n", s->by, s->text);
+		said_keep();
+		return;
+	}
 	for (int i = 0; i < XI_ENTITIES && !npc; ++i)
 		npc = g_zone.entity[i].seen &&
 		      g_zone.entity[i].id >= FIRST_NPC &&
@@ -7980,6 +8050,17 @@ static int in_party(int i)
 		if (g_zone.member[k].index == i &&
 		    g_zone.entity[i].id == g_zone.member[k].id &&
 		    g_zone.entity[i].seen)
+			return 1;
+	return 0;
+}
+
+/* us and our party, trusts too: the last characters let go */
+static int kept_char(u32 id)
+{
+	if (id == g_login.character)
+		return 1;
+	for (int k = 0; k < g_zone.nmembers; ++k)
+		if (g_zone.member[k].id == id)
 			return 1;
 	return 0;
 }
@@ -8360,6 +8441,8 @@ static void emotes(void)
 	}
 }
 
+#define MSG_CANNOT_ATTACK 446 /* "You cannot attack that target." */
+
 /* the basic messages that came, each line of each in the chat */
 static void basic_messages(void)
 {
@@ -8374,6 +8457,14 @@ static void basic_messages(void)
 		basic_text(b, text, sizeof(text));
 		log_line("basic %u: %s\n", b->message, text);
 		say_message(b, text);
+		/*
+		 * the server refused our attack, so we never engaged: B and
+		 * the D-pad change the target again
+		 */
+		if (b->message == MSG_CANNOT_ATTACK && g_engaged) {
+			g_engaged = 0;
+			g_fought = 0;
+		}
 	}
 }
 
@@ -8977,8 +9068,15 @@ static void net_frame(float dt)
 		/* players, dressed NPCs and models: what gear.c draws */
 		int dressed = (e->kind == XI_PLAYER || e->kind == XI_DRESSED) &&
 			      e->race >= 1 && e->race <= 8;
+		/*
+		 * a stand-in model is not drawn, though one with a recorded
+		 * effect (a home point's crystal) is placed, for the effect
+		 */
+		int model = e->kind == XI_MODEL && e->model;
+		int stand_in = model && !gear_model_shown(e->model);
 		int here = e->seen && !e->hidden &&
-			   (dressed || (e->kind == XI_MODEL && e->model));
+			   (dressed ||
+			    (model && (!stand_in || world_fx(e->model))));
 		/*
 		 * the server does not say we fight in our own updates: we
 		 * know, from what we sent
@@ -9137,6 +9235,8 @@ static void net_frame(float dt)
 		g_status[i] = status;
 		if (ok) {
 			g_player[i] = e->id;
+			if (stand_in)
+				gear_hide(e->id, 1);
 			if (dressed)
 				++g_players;
 			else
@@ -9977,23 +10077,17 @@ enum {
 	CFG_LOG_STYLE,
 	CFG_KEYBOARD,
 	CFG_WAY,
+	CFG_TEST,
 	/* a row for each of the Main log's channels (logchan.h) */
 	CFG_LOG,
 	CFG_DEBUG = CFG_LOG + LOG_CHANNELS,
 	CONFIGS
 };
 static const char *const cfg_label[CONFIGS] = {
-	"Draw distance",
-	"Far model detail",
-	"Music volume",
-	"Effects volume",
-	"Characters",
-	"Map",
-	"Battle camera",
-	"Log style",
-	"Keyboard",
-	"Wayfinder",
-	[CFG_DEBUG] = "Debug log",
+	"Draw distance",  "Far model detail", "Music volume",
+	"Effects volume", "Characters",	      "Map",
+	"Battle camera",  "Log style",	      "Keyboard",
+	"Wayfinder",	  "Performance test", [CFG_DEBUG] = "Debug log",
 };
 /* Config opened by its tab: B shuts it, as the tab is not the Main Menu */
 static int g_config_tab;
@@ -10132,6 +10226,9 @@ static void config_row(int k, struct row *r)
 		snprintf(r->right, sizeof(r->right), "< %s >",
 			 way_mode_name(way_mode()));
 		break;
+	case CFG_TEST:
+		snprintf(r->right, sizeof(r->right), "< %s >", perf_name());
+		break;
 	default:
 		snprintf(r->right, sizeof(r->right), "A: open");
 		break;
@@ -10212,6 +10309,15 @@ static void config_pad(u32 down)
 	case CFG_LOG_STYLE:
 		g_log_compact = !g_log_compact;
 		break;
+	case CFG_TEST: {
+		/* no characters while that test runs */
+		int was = perf_test() == PERF_NO_CHARS;
+		int now = perf_step(dir) == PERF_NO_CHARS;
+
+		if (was != now)
+			g_chars_on = !now;
+		break;
+	}
 	case CFG_KEYBOARD:
 		g_kb_full = !g_kb_full;
 		break;
@@ -12719,6 +12825,15 @@ static size_t small_break(const char *s, float w)
  * WAY_EVERY_MS as we move. The map draws its legs in our zone.
  */
 #define WAY_EVERY_MS 2000
+#define EFFECT_MOUNTED 252
+
+static int riding(void)
+{
+	for (int i = 0; i < XI_EFFECTS; ++i)
+		if (g_zone.effects[i] == EFFECT_MOUNTED)
+			return 1;
+	return 0;
+}
 
 static void way_update(const struct chr_area *a, const struct chr_entry *e,
 		       const char *step)
@@ -12738,6 +12853,7 @@ static void way_update(const struct chr_area *a, const struct chr_entry *e,
 	was_mode = way_mode();
 	at = osGetTime();
 	g_nway = 0;
+	way_rider(g_zone.stats.level, riding());
 	if (way_target(a->kind, a->which, e->id, step, &g_way_to))
 		g_nway = way_route(g_zone.zone, g_me[0], g_me[2], &g_way_to,
 				   g_zone.bag[0][0].count, g_way, WAY_LEGS);
@@ -12777,6 +12893,15 @@ static void way_line(char *out, size_t size)
 			 map_zone_name(l->to_zone));
 		return;
 	}
+	if (l->how == WAY_MOUNT) {
+		snprintf(out, size, "Way: call your mount");
+		return;
+	}
+	if (l->how == WAY_RENT) {
+		snprintf(out, size, "Way: rent a chocobo here, %lu gil",
+			 (unsigned long)l->gil);
+		return;
+	}
 	/*
 	 * how far along the ground path when there is one for this leg, and
 	 * the way to its next turn; else straight to the leg's end
@@ -12809,30 +12934,79 @@ static void way_line(char *out, size_t size)
 		snprintf(where, sizeof(where), "%s to %s",
 			 next->to == 0xFFFF ? "ferry" : "airship",
 			 map_zone_name(next->to_zone));
+	else if (next && next->how == WAY_RENT)
+		snprintf(where, sizeof(where), "chocobo stable, %lu gil",
+			 (unsigned long)next->gil);
 	else if (g_way_to.found == WAY_ZONE)
 		snprintf(where, sizeof(where), "%s",
 			 map_zone_name(g_way_to.zone));
 	else
 		snprintf(where, sizeof(where), "%s", g_way_to.name);
-	snprintf(out, size, "Way: %s, %.0f' %s", where, far,
-		 way_point(head[0], head[1]));
+	snprintf(out, size, "%s: %s, %.0f' %s", l->riding ? "Ride" : "Way",
+		 where, far, way_point(head[0], head[1]));
+}
+
+/*
+ * The pins' next steps and the way to the first, on the Main tab under
+ * its row of L3, Pin, Guide and R3 (show_tab_page). The top screen keeps
+ * the pins' names. The way's distance changes as we walk, so the page is
+ * made again for new lines at most every PIN_ROWS_EVERY_MS.
+ */
+#define PIN_ROWS 6
+#define PIN_ROW_H 13
+#define PIN_ROWS_W (UI_W - 24)
+#define PIN_ROWS_EVERY_MS 250
+#define PIN_CHARS 256
+#define WAY_COLOUR_TEXT 0x88D8FFFFu
+static char g_pin_row[PIN_ROWS][PIN_CHARS];
+static u32 g_pin_colour[PIN_ROWS];
+static int g_npin_rows;
+
+static void pin_row(char rows[][PIN_CHARS], u32 *colour, int *n,
+		    const char *text, u32 c)
+{
+	if (*n >= PIN_ROWS)
+		return;
+	snprintf(rows[*n], sizeof(rows[0]), "%s", text);
+	colour[(*n)++] = c;
+}
+
+static void pin_rows_set(char rows[][PIN_CHARS], const u32 *colour, int n)
+{
+	static u64 at;
+	int same = n == g_npin_rows;
+
+	for (int r = 0; same && r < n; ++r)
+		same = colour[r] == g_pin_colour[r] &&
+		       !strcmp(rows[r], g_pin_row[r]);
+	if (same || (n == g_npin_rows && osGetTime() - at < PIN_ROWS_EVERY_MS))
+		return;
+	at = osGetTime();
+	memcpy(g_pin_row, rows, sizeof(g_pin_row[0]) * n);
+	memcpy(g_pin_colour, colour, sizeof(g_pin_colour[0]) * n);
+	g_npin_rows = n;
+	g_tab_dirty = 1;
 }
 
 static void chr_pins_draw(void)
 {
+	char rows[PIN_ROWS][PIN_CHARS];
+	u32 colour[PIN_ROWS];
 	float y = 4.0f;
+	int nrows = 0;
 
 	chr_kept_load();
 	g_nway = g_chr_pins_off || !g_chr_npins ? 0 : g_nway;
-	if (g_chr_pins_off || !g_chr_npins || !chr_ready())
+	if (g_chr_pins_off || !g_chr_npins || !chr_ready()) {
+		pin_rows_set(rows, colour, 0);
 		return;
+	}
 	for (int p = 0; p < g_chr_npins; ++p) {
 		const struct chr_area *a =
 			chr_area(g_chr_pin[p].kind, g_chr_pin[p].which);
 		char name[64], next[256], first[256], way[96], *rest;
 		const char *step = NULL;
 		size_t cut;
-		int lines;
 
 		for (int i = 0; a && i < a->n; ++i) {
 			const struct chr_entry *e = chr_entry(a, i);
@@ -12863,32 +13037,31 @@ static void chr_pins_draw(void)
 			if (!p && step) {
 				way_update(a, e, step);
 				way_line(way, sizeof(way));
-				fit_small(way, sizeof(way), PIN_TEXT_W);
+				fit_small(way, sizeof(way), PIN_ROWS_W);
 			}
-			/* the name, then the next step on up to two lines */
-			cut = small_break(next, PIN_TEXT_W);
+			/* the name here, the next step below on two lines */
+			cut = small_break(next, PIN_ROWS_W);
 			rest = next + cut;
 			snprintf(first, sizeof(first), "%.*s", (int)cut, next);
 			while (*rest == ' ')
 				++rest;
 			fit_small(name, sizeof(name), PIN_TEXT_W);
 			fit_small(rest, sizeof(next) - (size_t)(rest - next),
-				  PIN_TEXT_W);
-			lines = (*rest ? 3 : 2) + !!way[0];
-			ui_fill(PIN_X, y - 1, PIN_X + PIN_W, y + 13 * lines + 1,
+				  PIN_ROWS_W);
+			ui_fill(PIN_X, y - 1, PIN_X + PIN_W, y + 14,
 				0x00000070u);
-			if (way[0])
-				ui_print_small(PIN_X + 2, y + 13 * (lines - 1),
-					       way, 0x88D8FFFFu);
 			ui_print_small(PIN_X + 2, y, name, UI_GOLD);
-			ui_print_small(PIN_X + 2, y + 13, first, UI_WHITE);
+			y += 17.0f;
+			pin_row(rows, colour, &nrows, first, UI_WHITE);
 			if (*rest)
-				ui_print_small(PIN_X + 2, y + 26, rest,
-					       UI_WHITE);
-			y += 13.0f * lines + 4.0f;
+				pin_row(rows, colour, &nrows, rest, UI_WHITE);
+			if (way[0])
+				pin_row(rows, colour, &nrows, way,
+					WAY_COLOUR_TEXT);
 			break;
 		}
 	}
+	pin_rows_set(rows, colour, nrows);
 }
 
 static int chr_page_rows(void)
@@ -17177,8 +17350,17 @@ static void show_tab_page(void)
 		top = 26;
 	}
 	ui_frame(4, top, UI_W - 8, TABS_Y - 2 - top, 1.0f, 0);
-	/* Main's log starts under its row of L3, Pin, Guide and R3 */
+	/*
+	 * Main's log starts under its row of L3, Pin, Guide and R3, and
+	 * the pins' lines under that, while the keyboard is shut
+	 */
 	log_y = top + 5 + (g_tab == TAB_MAIN ? STICK_H + 2 : 0);
+	if (g_tab == TAB_MAIN && !kb_is_open() && g_npin_rows) {
+		for (int r = 0; r < g_npin_rows; ++r)
+			ui_print_small(12, log_y + r * PIN_ROW_H, g_pin_row[r],
+				       g_pin_colour[r]);
+		log_y += g_npin_rows * PIN_ROW_H + 3;
+	}
 	rows = (int)((TABS_Y - 7 - log_y) / LOG_ROW_H);
 	which = g_tab == TAB_MAIN ? 0 : 1 + g_tab - TAB_CHAT;
 	if (kb_is_open() && kb_is_full()) {
@@ -19069,16 +19251,15 @@ int main(void)
 	 * about 1.4 KB of commands each, past citro3d's default buffer.
 	 */
 	C3D_Init(4u << 20);
+	perf_init();
 	C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
 	target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8,
 					GPU_RB_DEPTH24_STENCIL8);
 	C3D_RenderTargetSetOutput(target, GFX_TOP, GFX_LEFT,
 				  DISPLAY_TRANSFER_FLAGS);
+	/* linked to the screen by eyes(), while 3D is on */
 	g_right = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8,
 					 GPU_RB_DEPTH24_STENCIL8);
-	if (g_right)
-		C3D_RenderTargetSetOutput(g_right, GFX_TOP, GFX_RIGHT,
-					  DISPLAY_TRANSFER_FLAGS);
 	g_top = target;
 	start_reader();
 	start_rfx_reader();
@@ -19097,6 +19278,7 @@ int main(void)
 	anim_load();
 	geared = gear_open("sdmc:/3ds/xinet");
 	gear_room_hook(rfx_make_room);
+	gear_kept_hook(kept_char);
 	way_key_items(have_key_item);
 	way_spells(may_cast);
 	waygrid_start();
@@ -19220,8 +19402,9 @@ int main(void)
 		mark[4] = t0;
 		mark[5] = t1;
 		slow_frame(mark);
+		perf_marks(mark);
 
-		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+		perf_begin();
 		u64 t2 = svcGetSystemTick();
 
 		C3D_Mtx left, right;
@@ -19247,6 +19430,7 @@ int main(void)
 			u32 eye_cells, eye_batches, eye_tris, ctris = g_ctris;
 			float dt = g_dt;
 
+			perf_split();
 			g_dt = 0.0f;
 			render(g_right, &right, &view, &eye_cells, &eye_batches,
 			       &eye_tris);
@@ -19347,12 +19531,13 @@ int main(void)
 			ui_render();
 			g_comb = -1;
 		}
-		fit_budget(tris + g_ctris);
+		fit_budget(tris + g_ctris, perf_need_ms());
+		perf_count(batches);
 		u64 t3 = svcGetSystemTick();
 
 		dpart[4] += t3 - d3;
 
-		C3D_FrameEnd(0);
+		perf_end();
 		part[3] += t1 - t0;
 		part[0] += t2 - t1;
 		part[1] += t3 - t2;
@@ -19409,6 +19594,7 @@ int main(void)
 					 (unsigned long)gear_posed(),
 					 (unsigned long)made);
 			}
+			perf_log(frames);
 			log_music();
 			memset(dpart, 0, sizeof(dpart));
 			g_asked_bytes = 0;

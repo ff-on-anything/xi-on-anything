@@ -27,6 +27,7 @@
  */
 #include "gear.h"
 #include "iolock.h"
+#include "page.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -45,6 +46,13 @@
  * the farther ones are, as a crowd's draws outlast the frame
  */
 #define FULL_MOST 8
+/*
+ * A piece reaching past this from its bones (piece_size()) is a large
+ * model. It changes to its simplified versions that many times farther
+ * away, and is not counted among the FULL_MOST: simplifying drops whole
+ * parts of a model made of many small ones, such as a tree.
+ */
+#define LOD_SIZE 1.5f
 #define MAX_BONES 128
 #define SAME_GROUP 0x100
 #define SLOTS 9
@@ -76,6 +84,7 @@ struct piece {
 	const u8 *geo;
 	struct piece *next;
 	u32 drawn; /* the frame it was last drawn in */
+	float size; /* piece_size() */
 	/* the textures, shared (a gear file has three, a model up to 22) */
 	u16 tex[PIECE_TEXTURES]; /* each one's place in g_tex, plus one */
 };
@@ -127,6 +136,7 @@ struct kind {
 	float unrest[16]; /* bone 0's first idle frame, inverted */
 	float scale;
 	int used;
+	u8 big_logged;
 };
 
 struct gchar {
@@ -147,6 +157,7 @@ struct gchar {
 	float root[16];
 	float time, depth;
 	u8 seen, was, posed;
+	float big; /* size_of() */
 	C3D_FVec *rows;
 	u32 tint; /* light added, 0xAABBGGRR as a constant colour; 0 none */
 	u8 hidden; /* not drawn: ours, seen from our own eyes */
@@ -184,6 +195,7 @@ static shaderProgram_s g_prog;
 static int g_u_proj, g_u_view, g_u_bones, g_open;
 static u32 g_tick;
 static u32 g_posed; /* how many gear_pose() posed */
+static float g_reach = 1.0f; /* gear_reach() */
 
 /* the shared textures, by the hash of their texels */
 static struct {
@@ -840,6 +852,37 @@ static const u32 *find(const u32 *index, u32 n, u32 number)
 }
 
 /*
+ * How far the whole version's vertices are from the bone they hang on
+ * most. A vertex's first bone part is its offset times its weight, with
+ * the weight last. A body's parts are each near a bone, but a tree or a
+ * statue is a few bones with everything hung on them.
+ */
+static float piece_size(const struct piece *p)
+{
+	const struct gear_batch *b = p->batch, *leader = b;
+	float most = 0.0f;
+
+	for (u32 i = 0; i < p->count[0]; ++i, ++b) {
+		const u16 *index = (const u16 *)(p->geo + b->ioff);
+
+		if (!(b->flags & SAME_GROUP))
+			leader = b;
+		for (u32 k = 0; k < b->indices; ++k) {
+			const float *v = (const float *)(p->geo + leader->voff +
+							 index[k] * VERTEX);
+			float d;
+
+			if (v[3] < 0.5f)
+				continue;
+			d = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) /
+			    (v[3] * v[3]);
+			most = fmaxf(most, d);
+		}
+	}
+	return sqrtf(most);
+}
+
+/*
  * A piece's n bytes, read into the heap, parsed into p. Its texels are
  * copied into textures of their own, so linear memory keeps only its
  * head and its geometry, the geometry where the texels began. The blob
@@ -866,6 +909,7 @@ static u8 *split_piece(const u8 *blob, u32 n, struct piece *p)
 	p->geo = keep + tex_start;
 	p->batch = (const struct gear_batch *)(keep +
 					       ((const u8 *)p->batch - blob));
+	p->size = piece_size(p);
 	return keep;
 }
 
@@ -1317,16 +1361,45 @@ static float far_from_focus(const float *at)
 /* set when make_kind or model_kind made none as the card is read yet */
 static int g_waiting;
 static int (*g_room_hook)(void);
+static int (*g_kept)(u32 id);
 
 void gear_room_hook(int (*make_room)(void))
 {
 	g_room_hook = make_room;
 }
 
+void gear_kept_hook(int (*kept)(u32 id))
+{
+	g_kept = kept;
+}
+
+/*
+ * The character farthest from the focus and farther than most, kept
+ * ones (gear_kept_hook) only if keep is 0; NULL for none
+ */
+static struct gchar *farthest(float most, int keep)
+{
+	struct gchar *far = NULL;
+
+	for (int i = 0; i < CHARS; ++i) {
+		float e;
+
+		if (!g_char[i].used || (keep && g_kept && g_kept(g_char[i].id)))
+			continue;
+		e = far_from_focus(g_char[i].root + 12);
+		if (e > most) {
+			most = e;
+			far = &g_char[i];
+		}
+	}
+	return far;
+}
+
 /*
  * Room for a new kind, for a character standing where at says, or 0.
  * What gear_room_hook gives up goes first: while it frees some, the kind
- * waits (g_waiting) rather than letting characters go.
+ * waits (g_waiting) rather than letting characters go. Then the
+ * characters farther than it go, farthest first, ours last.
  */
 static int room_for_kind(const float *at)
 {
@@ -1338,20 +1411,11 @@ static int room_for_kind(const float *at)
 		return 0;
 	}
 	while (linearSpaceFree() < KIND_FLOOR) {
-		struct gchar *far = NULL;
 		float most = (sqrtf(d) + NEARER) * (sqrtf(d) + NEARER);
+		struct gchar *far = farthest(most, 1);
 
-		for (int i = 0; i < CHARS; ++i) {
-			float e;
-
-			if (!g_char[i].used)
-				continue;
-			e = far_from_focus(g_char[i].root + 12);
-			if (e > most) {
-				most = e;
-				far = &g_char[i];
-			}
-		}
+		if (!far)
+			far = farthest(most, 0);
 		if (!far)
 			return 0;
 		far->used = 0;
@@ -1978,12 +2042,34 @@ static int in_view(const C3D_Mtx *pv, const struct gchar *c, float *w)
 						     c->root[14], 1.0f));
 
 	*w = p.w;
-	if (p.w <= -REACH || p.w >= FAR || fabsf(p.x) >= p.w + REACH ||
-	    fabsf(p.y) >= p.w + REACH)
+	if (p.w <= -REACH || p.w >= FAR * g_reach ||
+	    fabsf(p.x) >= p.w + REACH || fabsf(p.y) >= p.w + REACH)
 		return OUT;
-	if (p.w <= AFAR)
+	if (p.w <= AFAR * g_reach * c->big)
 		return NEAR;
-	return p.w > AFARTHER ? NEAR + 2 : NEAR + 1;
+	return p.w > AFARTHER * g_reach * c->big ? NEAR + 2 : NEAR + 1;
+}
+
+/* 1 for a body, else how many times past LOD_SIZE its pieces reach */
+static float size_of(struct kind *k)
+{
+	float most = 0.0f, big;
+
+	for (int s = 0; s < SLOTS; ++s)
+		if (k->piece[s])
+			most = fmaxf(most, k->piece[s]->size);
+	big = fmaxf(1.0f, most * k->scale / LOD_SIZE);
+	if (big > 1.0f && !k->big_logged) {
+		log_line("model %d: reaches %.1f, detailed %.1f times as far\n",
+			 k->model, most, big);
+		k->big_logged = 1;
+	}
+	return big;
+}
+
+void gear_reach(float scale)
+{
+	g_reach = scale;
 }
 
 static int by_depth(const void *a, const void *b)
@@ -2015,7 +2101,8 @@ static void keep_nearest(void)
 			continue;
 		if (n > MAX_DRAWN && c->depth > w[MAX_DRAWN - 1])
 			c->seen = OUT;
-		else if (c->seen == NEAR && c->depth > w[FULL_MOST - 1])
+		else if (c->seen == NEAR && c->big == 1.0f &&
+			 c->depth > w[FULL_MOST - 1])
 			c->seen = NEAR + 1;
 	}
 }
@@ -2072,6 +2159,7 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 		} else {
 			c->time = fmodf(t, (float)mo->frames);
 		}
+		c->big = size_of(c->kind);
 		c->seen = c->hidden ? OUT : in_view(&pv, c, &c->depth);
 	}
 	keep_nearest();
@@ -2227,4 +2315,18 @@ void gear_stop(void)
 u32 gear_models(void)
 {
 	return g_nmodels;
+}
+
+/*
+ * The game's stand-in models, a few triangles and an 8 by 8 texture, are
+ * under STAND_IN_BYTES in model.pak. The switches and "???" spots that
+ * use them are there to be talked to, and the game shows no body.
+ */
+#define STAND_IN_BYTES 2048
+
+int gear_model_shown(u32 number)
+{
+	const u32 *e = g_mpak ? find(g_mindex, g_nmodels, number) : NULL;
+
+	return !e || e[2] >= STAND_IN_BYTES;
 }
