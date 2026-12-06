@@ -341,6 +341,7 @@ static VkSemaphore
 	*g_swap_done; /* per image: its rendering finished, for the present */
 static int g_vsync, g_swap_stale, g_surface_lost, g_surface_err_logged;
 static VkResult g_swap_err_logged = VK_SUCCESS;
+static VkResult g_caps_err_logged = VK_SUCCESS;
 static uint64_t g_surface_retry_ns;
 static VkPipeline g_present_pipe, g_present_cas_pipe, g_overlay_pipe;
 static VkFormat g_present_pipe_format;
@@ -4872,11 +4873,14 @@ static VkSampler fx_sampler(VkImageView iv, VkPipeline p, int mip)
 		return g_r32_samp;
 	if (g_fx.depth_view && iv == g_fx.depth_view)
 		return depth_sampler(g_fx.depth_fmt);
-	if ((g_fx.gimap && iv == g_fx.gimap->view) ||
-	    (g_fx.smap && iv == g_fx.smap->view) ||
-	    (g_fx.smapn && iv == g_fx.smapn->view) ||
-	    (g_fx.sdummy && iv == g_fx.sdummy->view))
-		return g_d32_samp;
+	if (g_fx.gimap && iv == g_fx.gimap->view)
+		return depth_sampler(g_fx.gimap->vf);
+	if (g_fx.smap && iv == g_fx.smap->view)
+		return depth_sampler(g_fx.smap->vf);
+	if (g_fx.smapn && iv == g_fx.smapn->view)
+		return depth_sampler(g_fx.smapn->vf);
+	if (g_fx.sdummy && iv == g_fx.sdummy->view)
+		return depth_sampler(g_fx.sdummy->vf);
 	return mip ? g_fx.mipsamp : g_lin_samp;
 }
 
@@ -15071,17 +15075,22 @@ static void surface_drop(void)
 	}
 }
 
-static void surface_backoff(void)
+static void swap_backoff(void)
 {
 	int pw = 0, ph = 0;
 
-	surface_drop();
 	if (g_window)
 		SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
 	g_swap_win_w = pw;
 	g_swap_win_h = ph;
-	g_surface_lost = 1;
 	g_surface_retry_ns = gfx_now_ns() + 250000000ull;
+}
+
+static void surface_backoff(void)
+{
+	surface_drop();
+	g_surface_lost = 1;
+	swap_backoff();
 }
 
 static int recreate_surface(void)
@@ -15122,9 +15131,9 @@ static int swap_create(void)
 {
 	if (!g_surface && !g_surface_lost)
 		return 0;
-	if (!g_surface && g_surface_retry_ns &&
-	    gfx_now_ns() < g_surface_retry_ns)
+	if (g_surface_retry_ns && gfx_now_ns() < g_surface_retry_ns)
 		return 0;
+	g_surface_retry_ns = 0;
 	int recreated = 0;
 
 	if (!g_surface) {
@@ -15147,10 +15156,19 @@ static int swap_create(void)
 			g_phys, g_surface, &caps);
 	}
 	if (cr != VK_SUCCESS) {
+		if (cr != g_caps_err_logged) {
+			fprintf(stderr,
+				"[recomp] gfx: surface capabilities failed: %d\n",
+				(int)cr);
+			g_caps_err_logged = cr;
+		}
 		if (cr == VK_ERROR_SURFACE_LOST_KHR || recreated)
 			surface_backoff();
+		else
+			swap_backoff();
 		return 0;
 	}
+	g_caps_err_logged = VK_SUCCESS;
 	int pw = 0, ph = 0;
 
 	if (g_window)
@@ -15240,14 +15258,19 @@ static int swap_create(void)
 				g_swap_err_logged = r;
 			}
 			surface_backoff();
-		} else if (g_swap_err_logged != r) {
-			fprintf(stderr, "[recomp] gfx: swapchain failed: %d\n",
-				(int)r);
-			g_swap_err_logged = r;
+		} else {
+			if (g_swap_err_logged != r) {
+				fprintf(stderr,
+					"[recomp] gfx: swapchain failed: %d\n",
+					(int)r);
+				g_swap_err_logged = r;
+			}
+			swap_backoff();
 		}
 		return 0;
 	}
 	g_swap_err_logged = VK_SUCCESS;
+	g_surface_retry_ns = 0;
 	g_swap_format = sf.format;
 	g_swap_extent = ext;
 	g_swap_win_w = pw > 0 ? pw : (int)ext.width;
@@ -15600,7 +15623,7 @@ void gfx_present(GfxTex *bb)
 		    (pw != g_swap_win_w || ph != g_swap_win_h)) {
 			if (g_swap)
 				g_swap_stale = 1;
-			if (g_surface_lost) {
+			if (g_surface_lost || g_surface_retry_ns) {
 				g_swap_win_w = pw;
 				g_swap_win_h = ph;
 				g_surface_retry_ns = 0;
@@ -15801,8 +15824,11 @@ int gfx_init(void *window, int vsync)
 		 * Already up (host64's sign-in screen, on this same window):
 		 * apply the game's present interval.
 		 */
-		if (g_vsync != vsync)
-			g_vsync = vsync, g_swap_stale = 1;
+		if (g_vsync != vsync) {
+			g_vsync = vsync;
+			g_swap_stale = 1;
+			g_surface_retry_ns = 0;
+		}
 		return 1;
 	}
 	g_window = (SDL_Window *)window;
