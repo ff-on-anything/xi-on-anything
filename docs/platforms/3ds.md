@@ -1735,7 +1735,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x076 | party members' status effects | a targeted member's icons, over the target window |
 | 0x063 kind 9 | when each of our effects ends (Vana'diel's timestamp times 60, kept to 32 bits) | an effect's last minute counts down over its icon |
 | 0x08C | our merits: each one's number, its next upgrade's cost and its count, a whole list in several messages or one after a change | Status → Merits, a page a category |
-| 0x0AE | mounts owned | skipped: no mount menu |
+| 0x0AE | mounts owned: a bit each, mount n named by key item 3072 + n | the Mounts list |
 | 0x0B4 | the client's settings | skipped: the viewer has its own |
 | 0x0C8 | who is in the party and the alliance, each with their party's number | players it leaves out are dropped; each member's party kept |
 | 0x0E0 | the linkshell equipped | skipped: its name and colour are not shown |
@@ -1932,7 +1932,7 @@ player does not get.
 | 0x0A0 | the party's places on the map | | lost |
 | 0x0AB | (unknown) | | none |
 | 0x0AD | Moblin Maze Mongers | | can't |
-| 0x0AE | mounts owned | yes | can't mount |
+| 0x0AE | mounts owned | yes | yes; riding not drawn |
 | 0x0B4 | the client's settings | yes | none |
 | 0x0B5 to 0x0B7 | GM calls | | none |
 | 0x0BF | battlefield registration (Dynamis and others) | | can't |
@@ -1962,7 +1962,7 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C, 0x10D, 0x10E, 0x10F,
 0x110 and 0x115. Of 0x01A's actions it sends Talk, Attack, Magic,
 Disengage, Weapon skill, Job ability, Ranged attack, the home point,
-Raise, Tractor and SendResRdy.
+Raise, Tractor, Mount, Dismount and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -1972,7 +1972,6 @@ written yet. These are the ones a player misses:
 | Request | What it does | Cost |
 |---|---|---|
 | 0x01A 0x11 | chocobo digging | can't |
-| 0x01A 0x1A, 0x12 | mount and dismount | can't |
 | 0x01A 0x05, 0x0F | call for help, change target in a fight | can't |
 | 0x028 | drop an item | can't |
 | 0x03B | a sub-container | none |
@@ -2045,7 +2044,7 @@ session, **medium** for something regular, **low** for something rare.
 | Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
 | Unity | partial | low | which Unity we are in shows; no Unity menu |
 | Currencies | done | low | read only, as on the PC |
-| Mounts, chocobos | missing | medium | |
+| Mounts, chocobos | partial | medium | on ourselves the target menu offers Mount, a list of the mounts we know (0x0AE), or Dismount (0x01A 0x1A, 0x12). The mount isn't drawn: we stand as we ride |
 | Home points | done | high | travel and setting; Raise missing |
 | Survival guides | done | medium | |
 | Waypoints | done | medium | |

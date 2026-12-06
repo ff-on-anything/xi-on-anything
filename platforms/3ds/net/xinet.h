@@ -721,6 +721,8 @@ struct xi_zone {
 	 * more in ls_messages each time one comes; ls_denied counts the
 	 * server's refusals to set it
 	 */
+	/* the mounts we may call (0x0AE): bit n of the 64 for mount n */
+	uint8_t mounts[8];
 	char ls_message[129], ls_poster[17];
 	uint32_t ls_messages, ls_denied;
 #define XI_SCANS 192
@@ -906,6 +908,8 @@ enum {
 	 * SpawnConditionalNPCs)
 	 */
 	XI_RES_READY = 0x14,
+	XI_DISMOUNT = 0x12,
+	XI_MOUNT = 0x1A, /* what: the mount's number */
 };
 /* Acts on the entity id at index: to disengage, on our own */
 void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action);

@@ -9488,6 +9488,9 @@ static struct xi_seek g_sea[SEA_MOST];
 static int g_nsea, g_sea_total;
 static void page_sea(void);
 static void sea_tell(void);
+static int mount_count(void);
+static void page_mounts(void);
+static void mount_call(void);
 static void search_players(const char *what);
 static void page_sets(void);
 static void sets_pad(u32 down);
@@ -10026,6 +10029,7 @@ enum {
 	MAIN_BAZAAR, /* our bazaar's prices, set item by item */
 	MAIN_SETS, /* equipment sets: wear one, keep what we wear, lockstyle */
 	MAIN_SEA, /* the players /sea found; A tells one */
+	MAIN_MOUNTS, /* the mounts we know; A calls one */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -12066,6 +12070,7 @@ static int log_page_rows(void)
 	       g_main == MAIN_BAZAAR	  ? bazaar_rows() :
 	       g_main == MAIN_SETS	  ? SETS + 1 :
 	       g_main == MAIN_SEA	  ? g_nsea :
+	       g_main == MAIN_MOUNTS	  ? mount_count() :
 	       g_main == MAIN_QUESTS	  ? QUEST_AREAS :
 	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
 	       g_main == MAIN_LOG	  ? g_nlog_rows :
@@ -14184,6 +14189,8 @@ static void show_main(void)
 			page_sets();
 		else if (g_main == MAIN_SEA)
 			page_sea();
+		else if (g_main == MAIN_MOUNTS)
+			page_mounts();
 		else if (hotbar_page(g_main))
 			page_hotbar();
 		else if (g_main >= MAIN_CHR_HOME)
@@ -14463,6 +14470,9 @@ static void main_pad(u32 down)
 		bazaar_pad(down);
 	} else if (g_main == MAIN_SETS) {
 		sets_pad(down);
+	} else if (g_main == MAIN_MOUNTS && down & KEY_A) {
+		mount_call();
+		return;
 	} else if (g_main == MAIN_SEA && down & KEY_A) {
 		sea_tell();
 		return;
@@ -14534,6 +14544,8 @@ enum {
 	DO_KICK,
 	DO_LEADER,
 	DO_ALLIANCE,
+	DO_MOUNT,
+	DO_DISMOUNT,
 	DOS
 };
 #define MENU_ROWS 6
@@ -14657,6 +14669,11 @@ static int menu_top(u8 *what)
 	 */
 	if (g_target == g_zone.self_index && rod_worn())
 		what[n++] = DO_FISH;
+	/* ourselves: the mounts we know, or getting off one */
+	if (g_target == g_zone.self_index && riding())
+		what[n++] = DO_DISMOUNT;
+	else if (g_target == g_zone.self_index && mount_count())
+		what[n++] = DO_MOUNT;
 	/* a player who sells (0x00D's BazaarFlag), in a party or not */
 	if (g_target >= 0 && g_target != g_zone.self_index &&
 	    g_zone.entity[g_target].is_player && g_zone.entity[g_target].bazaar)
@@ -14700,6 +14717,8 @@ static const char *do_name(int what)
 		"Kick from party",
 		"Make leader",
 		"Invite to alliance",
+		"Mount",
+		"Dismount",
 	};
 
 	return name[what];
@@ -18316,6 +18335,67 @@ static void track_draw(void)
 }
 
 /*
+ * Mounts: those we may call are bits of 0x0AE, mount n named by key
+ * item 3072 + n ("Chocobo companion"). On ourselves the target menu
+ * offers Mount, which lists them, or Dismount while we ride.
+ */
+#define MOUNT_KEY_ITEMS 3072
+
+/* the mounts we know, in order, and how many */
+static int mounts_known(u8 *out)
+{
+	int n = 0;
+
+	for (int k = 0; k < 64; ++k)
+		if (g_zone.mounts[k / 8] >> (k % 8) & 1)
+			out[n++] = (u8)k;
+	return n;
+}
+
+static int mount_count(void)
+{
+	u8 m[64];
+
+	return mounts_known(m);
+}
+
+/* a mount's name: its key item's, from its first letter on */
+static const char *mount_name(int k)
+{
+	const char *s = name_in(&g_key_item_names, (u16)(MOUNT_KEY_ITEMS + k));
+
+	while (*s && !((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z')))
+		++s;
+	return s;
+}
+
+static void mount_row(int k, struct row *r)
+{
+	u8 m[64];
+
+	if (k < mounts_known(m))
+		snprintf(r->left, sizeof(r->left), "%s", mount_name(m[k]));
+}
+
+static void page_mounts(void)
+{
+	page_list("Mounts", "", mount_count(), g_main_at, g_main_top, mount_row,
+		  "", "A: call  B: back  X: close");
+}
+
+static void mount_call(void)
+{
+	u8 m[64];
+
+	if (g_main_at >= mounts_known(m))
+		return;
+	xi_zone_use(&g_zone, g_login.character, g_zone.self_index, XI_MOUNT,
+		    m[g_main_at]);
+	log_line("mount %u\n", m[g_main_at]);
+	shut_main();
+}
+
+/*
  * /sea, from the search server: with nothing more, the players in our
  * zone; "all", anywhere; else those whose names start so. The page lists
  * each with their zone and jobs (none for the anonymous), and A begins a
@@ -18790,6 +18870,17 @@ static void menu_pad(u32 down)
 			g_menu = 0;
 		} else if (what == DO_BAZAAR) {
 			bazaar_open(g_target);
+		} else if (what == DO_DISMOUNT) {
+			xi_zone_act(&g_zone, g_login.character,
+				    g_zone.self_index, XI_DISMOUNT);
+			g_menu = 0;
+		} else if (what == DO_MOUNT) {
+			g_menu = 0;
+			open_main();
+			page_leave();
+			page_enter(MAIN_MOUNTS);
+			g_main_at = g_main_top = 0;
+			show_main();
 		} else if (what == DO_FISH) {
 			xi_zone_act(&g_zone, g_login.character,
 				    g_zone.self_index, XI_FISH);

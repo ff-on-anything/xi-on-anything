@@ -949,6 +949,14 @@ class ZoneSession:
         # outcome (58 caught, 62 not) and the let-go (0)
         elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] == 0x0E:
             self.set_status(56)
+        # a mount called or let go: the Mounted effect (252) on or off
+        elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] in (
+                0x1A, 0x12):
+            on = struct.unpack_from('<H', p, 0x0A)[0] == 0x1A
+            log('zone', f'mount {p[0x0C]}' if on else 'dismount')
+            self.buffs = [b for b in getattr(self, 'buffs', None) or []
+                          if b != 252] + ([252] if on else [])
+            self.queue += [self.char_status(), self.effect_times()]
         elif t == 0x110:
             para, mode = struct.unpack_from('<i', p, 8)[0], p[14]
             log('zone', f'fishing mode {mode} para {para}')
@@ -1421,7 +1429,7 @@ class ZoneSession:
             q += self.status_demo()
         spells = b'\xff' * 128 if c.get('all_spells') else bytes(128)
         q += [sub(0x0AA, spells),
-              sub(0x0AE, bytes(8)),            # no mounts
+              sub(0x0AE, struct.pack('<Q', c.get('mounts', 0))),
               sub(0x0AC, self.abilities_known()),
               self.char_sync(),
               *self.merit_list(),

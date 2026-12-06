@@ -1944,6 +1944,8 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 		} else if (type == 0x086 && size >= 5) {
 			z->guild_state = body[o + 4];
 			++z->guild_opens;
+		} else if (type == 0x0AE && size >= 12) {
+			memcpy(z->mounts, body + o + 4, 8);
 		} else if (type == 0x0CC && size >= 0xA0)
 			read_ls_message(z, body + o);
 		else if ((type == 0x0F4 && size >= 0x0C) ||
