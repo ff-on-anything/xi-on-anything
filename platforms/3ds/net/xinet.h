@@ -242,7 +242,9 @@ struct xi_shop_item {
 struct xi_item {
 	uint16_t id; /* 0 for none; 65535, in the inventory's first, gil */
 	uint32_t count;
+	uint8_t lock; /* XI_LOCK_LINKSHELL: a linkshell worn */
 };
+#define XI_LOCK_LINKSHELL 0x13
 
 /* where each of our 16 equipment slots' item is: a bag and its slot */
 struct xi_worn {
@@ -684,6 +686,13 @@ struct xi_zone {
 	 * can't scan. track is the index we track (0 for none), at
 	 * track_x, track_z; tracks counts its moves and its end.
 	 */
+	/*
+	 * Our linkshell's message (0x0CC): its text, who set it, and one
+	 * more in ls_messages each time one comes; ls_denied counts the
+	 * server's refusals to set it
+	 */
+	char ls_message[129], ls_poster[17];
+	uint32_t ls_messages, ls_denied;
 #define XI_SCANS 192
 	struct xi_scan {
 		uint16_t index;
@@ -948,6 +957,15 @@ void xi_zone_merit(struct xi_zone *z, uint16_t id, int raise);
 void xi_zone_dbox_open(struct xi_zone *z, int open);
 /* Takes the item in a slot of the delivery box into our inventory */
 void xi_zone_dbox_take(struct xi_zone *z, int slot);
+/* Asks for the first linkshell's message (0x0E1) */
+void xi_zone_lsmes_get(struct xi_zone *z);
+/* Sets the first linkshell's message (0x0E2) */
+void xi_zone_lsmes_set(struct xi_zone *z, const char *text);
+/*
+ * Wears the linkshell or pearl in an inventory slot as our first
+ * linkshell, or takes it off (0x0C4)
+ */
+void xi_zone_linkshell(struct xi_zone *z, int slot, int wear);
 /* Asks for a widescan (0x0F4) */
 void xi_zone_widescan(struct xi_zone *z);
 /* Tracks the entity of a widescan's index (0x0F5), or stops (0: 0x0F6) */

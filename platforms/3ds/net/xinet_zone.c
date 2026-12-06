@@ -895,6 +895,25 @@ void xi_zone_dbox_take(struct xi_zone *z, int slot)
 }
 
 /*
+ * The linkshell's message (0x0CC): flags +4 (stat 3 in the low 4 bits:
+ * we may not set it), the text +8 (128), who set it +0x8C (16) and the
+ * kind +0x9C (1 newly set, 2 loaded, 3 an answer with no text)
+ */
+static void read_ls_message(struct xi_zone *z, const uint8_t *m)
+{
+	if (rd16(m + 0x9C) == 3) {
+		if ((m[4] & 0x0F) == 3)
+			++z->ls_denied;
+		return;
+	}
+	memcpy(z->ls_message, m + 8, 128);
+	z->ls_message[128] = 0;
+	memcpy(z->ls_poster, m + 0x8C, 16);
+	z->ls_poster[16] = 0;
+	++z->ls_messages;
+}
+
+/*
  * Widescan's list (0x0F4): an entity's index (16 bits), level (8) and
  * kind (3) in the word at +4, then its place from us in x and z (16
  * bits each, signed) at +8 and +0xA. 0x0F6 starts (1) and ends (2) a
@@ -1117,15 +1136,22 @@ static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 	p->name[16] = 0;
 }
 
-/* an item in a bag (0x01F: count, item, bag, slot; 0x020 has more) */
+/*
+ * an item in a bag (0x01F: count, item, bag, slot, then how it is held,
+ * as a linkshell worn; 0x020 has its price before the item)
+ */
 static void read_item(struct xi_zone *z, const uint8_t *m, size_t n, int attr)
 {
 	size_t at = attr ? 12 : 8;
 
-	if (n < at + 4 || m[at + 2] >= XI_BAGS || m[at + 3] >= XI_BAG_SLOTS)
+	struct xi_item *it;
+
+	if (n < at + 5 || m[at + 2] >= XI_BAGS || m[at + 3] >= XI_BAG_SLOTS)
 		return;
-	z->bag[m[at + 2]][m[at + 3]].id = rd16(m + at);
-	z->bag[m[at + 2]][m[at + 3]].count = rd32(m + 4);
+	it = &z->bag[m[at + 2]][m[at + 3]];
+	it->id = rd16(m + at);
+	it->count = rd32(m + 4);
+	it->lock = m[at + 4];
 	++z->bag_changes;
 }
 
@@ -1141,8 +1167,10 @@ static void read_count(struct xi_zone *z, const uint8_t *m, size_t n)
 		return;
 	it = &z->bag[m[8]][m[9]];
 	it->count = rd32(m + 4);
-	if (!it->count)
+	if (!it->count) {
 		it->id = 0;
+		it->lock = 0;
+	}
 	++z->bag_changes;
 }
 
@@ -1851,6 +1879,8 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_party_effects(z, body + o, size);
 		else if (type == 0x036 || type == 0x02A)
 			read_talk(z, body + o, size, type == 0x02A);
+		else if (type == 0x0CC && size >= 0xA0)
+			read_ls_message(z, body + o);
 		else if ((type == 0x0F4 && size >= 0x0C) ||
 			 (type == 0x0F5 && size >= 0x15) ||
 			 (type == 0x0F6 && size >= 5))
@@ -2500,6 +2530,54 @@ void xi_zone_roe_claim(struct xi_zone *z, uint16_t id)
 	memset(m, 0, sizeof(m));
 	message(m, 0x10E, sizeof(m), 0);
 	wr16(m + 4, id);
+	queue(m, sizeof(m));
+}
+
+/*
+ * 0x0E1 and 0x0E2: flags +4 (0x40 a new message), the linkshell +5 (its
+ * top 2 bits, 1 the first), then the text +0x10 (128)
+ */
+static void lsmes(int type, const char *text)
+{
+	uint8_t m[0x90];
+
+	memset(m, 0, sizeof(m));
+	message(m, type, sizeof(m), 0);
+	m[4] = text ? 0x40 : 0;
+	m[5] = 1 << 6;
+	if (text)
+		strncpy((char *)m + 0x10, text, 127);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_lsmes_get(struct xi_zone *z)
+{
+	(void)z;
+	lsmes(0x0E1, NULL);
+}
+
+void xi_zone_lsmes_set(struct xi_zone *z, const char *text)
+{
+	(void)z;
+	lsmes(0x0E2, text);
+}
+
+/*
+ * 0x0C4: the colour +4 (its alpha 15 in the top 4 bits; only a new
+ * linkshell's is used), the item's slot +6 and bag +7, 1 to wear or 0
+ * to take off +8, a new linkshell's name +0xC, which linkshell +0x1B
+ */
+void xi_zone_linkshell(struct xi_zone *z, int slot, int wear)
+{
+	uint8_t m[0x1C];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0C4, sizeof(m), 0);
+	wr16(m + 4, 0xF000);
+	m[6] = (uint8_t)slot;
+	m[8] = !!wear;
+	m[0x1B] = 1;
 	queue(m, sizeof(m));
 }
 

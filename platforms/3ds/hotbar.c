@@ -417,6 +417,8 @@ static const struct {
 	{ "shoot", HB_RANGED, 0 },
 	{ "throw", HB_RANGED, 0 },
 	{ "fish", HB_FISH, 0 },
+	{ "lsmes", HB_LSMES, 0 },
+	{ "linkshellmes", HB_LSMES, 0 },
 	{ "map", HB_MAP, 0 },
 	{ "targetnpc", HB_NEAREST, 0 },
 	{ "targetbnpc", HB_NEAREST, 0 },
@@ -514,6 +516,7 @@ void hb_parse(const char *line, struct hb_cmd *c)
 		c->ms = seconds_ms(rest);
 		return;
 	case HB_ECHO:
+	case HB_LSMES:
 		copy(c->what, sizeof(c->what), rest);
 		return;
 	case HB_SAY:

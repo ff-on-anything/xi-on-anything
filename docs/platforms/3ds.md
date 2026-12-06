@@ -1710,6 +1710,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x027 | a line of the zone's dialogue naming someone: speaker, line (top bit: no speaker), four numbers, the name at +0x20 | said as 0x036's, the name for the line's name codes |
 | 0x075 | a battlefield's extra: with the countdown flag (+0x24), its start on Vana'diel's clock (+8), length (+0x0C) and warning (+0x10) | the time left at the top, red after the warning; progress bars and fences skipped |
 | 0x068 | our pet: its index, HP and MP percent, TP and name | a window left of ours |
+| 0x0CC | the linkshell's message: its text, who set it, and whether it was loaded or newly set; or a refusal | to the log in the linkshell's colour; "You cannot change the linkshell message." |
 | 0x0F4 to 0x0F6 | widescan: each find's index, level, kind and place from us (0x0F4) between a start and an end (0x0F6); the tracked one's place (0x0F5) | the Widescan page and the tracking line |
 | 0x04B | the delivery box's answers: opened, its slots (Work), new items waiting (Check), one brought in (Recv), taken (Accept, Get), closed | the box we receive in, from the Moogle's menu; sending skipped |
 | 0x0F9 | a Raise (1) or a Tractor (2) offered while we are dead | "Accept revival?" or "Accept Tractor?" (the game's own words, file 54); A sends 0x01A 0x0D or 0x13 with 0, B with 1 |
@@ -1924,7 +1925,7 @@ player does not get.
 | 0x0B4 | the client's settings | yes | none |
 | 0x0B5 to 0x0B7 | GM calls | | none |
 | 0x0BF | battlefield registration (Dynamis and others) | | can't |
-| 0x0CC | the linkshell's message | | lost |
+| 0x0CC | the linkshell's message | | yes |
 | 0x0DE | an invite turned down | | lost |
 | 0x0E0 | the linkshell worn | yes | lost: no linkshell name or colour |
 | 0x0E1, 0x0E2 | the party's id, another party list | | none |
@@ -1945,11 +1946,11 @@ player does not get.
 The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x034, 0x036, 0x037, 0x03A, 0x041, 0x042, 0x04D, 0x04E, 0x050, 0x059,
 0x05A, 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E, 0x06F, 0x071, 0x074,
-0x077, 0x083 to 0x085, 0x096, 0x0B5, 0x0B6, 0x0BE, 0x0DC, 0x0DD, 0x0E7,
-0x0E8, 0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x10C, 0x10D, 0x10E, 0x10F,
-0x110 and 0x115. Of 0x01A's actions it sends Talk, Attack, Magic,
-Disengage, Weapon skill, Job ability, Ranged attack, the home point,
-Raise, Tractor and SendResRdy.
+0x077, 0x083 to 0x085, 0x096, 0x0B5, 0x0B6, 0x0BE, 0x0C4, 0x0DC, 0x0DD,
+0x0E1, 0x0E2, 0x0E7, 0x0E8, 0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x10C,
+0x10D, 0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's actions it sends Talk,
+Attack, Magic, Disengage, Weapon skill, Job ability, Ranged attack, the
+home point, Raise, Tractor and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -1977,11 +1978,11 @@ written yet. These are the ones a player misses:
 | 0x0B7 | the assist channel | can't |
 | 0x0BF, 0x0C0 | spend job points | can't |
 | 0x0C1, 0x0C5, 0x0C6 | trust ascension | can't |
-| 0x0C3, 0x0C4 | make and wear a linkshell | can't |
+| 0x0C3, 0x0C4 | make a linkshell or pearl, wear the second one | can't |
 | 0x0CB | open the Mog House to others, the 2F | can't |
 | 0x0D2 | ask for the party's places | can't show them |
 | 0x0DE, 0x0E0 | set our bazaar and search messages | can't |
-| 0x0E1, 0x0E2, 0x0E4 | the linkshell message and rights | can't |
+| 0x0E2 with rights, 0x0E4 | who may set the message | can't |
 | 0x0EA, 0x113 | /sit, /sitchair | can't (emotes still play) |
 | 0x0F1 | cancel a buff | can't |
 | 0x0FA to 0x0FF | furniture and gardening | can't |
@@ -2009,7 +2010,7 @@ session, **medium** for something regular, **low** for something rare.
 | Death | done | high | home point, Raise and Tractor |
 | Party | done | high | invite, leave, kick, leader, seek; cards' HP from 0x0DF; jobs on the Party page |
 | Alliance | partial | medium | the cards show our party; the others' members are on the Party page with their party and HP; no alliance invite or leaving |
-| Linkshells | partial | medium | chat; can't make, wear or set its message |
+| Linkshells | partial | medium | chat; A on a linkshell or pearl in Items wears it or takes it off; its message shows at the start and with `/lsmes`, and `/lsmes text` sets it. Can't make one, or wear a second |
 | Tells, say, shout, party chat | done | high | |
 | Blacklist | missing | low | |
 | Search (/sea) | missing | medium | the search server is used only for the AH |

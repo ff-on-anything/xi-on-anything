@@ -1050,6 +1050,20 @@ class ZoneSession:
                 self.queue.append(sub(0x08C, struct.pack('<HH', 1, 0)
                                       + self.merit_entry(mid) + bytes(4)))
             self.queue.append(self.merit_info())
+        elif t in (0x0E1, 0x0E2):  # the linkshell message: ask, set
+            if t == 0x0E2:
+                text = p[0x10:0x90].split(b'\0')[0]
+                self.srv.char['ls_message'] = text.decode('latin-1')
+            self.queue.append(self.ls_message(1 if t == 0x0E2 else 2))
+        elif t == 0x0C4:  # a linkshell worn or taken off
+            slot, wear = p[6], p[8]
+            if 1 <= slot <= len(self.items) and self.items[slot - 1][0]:
+                iid, count = self.items[slot - 1]
+                log('zone', f'linkshell slot {slot} worn {wear}')
+                self.queue.append(sub(0x01F, struct.pack(
+                    '<IHBBB', count, iid, 0, slot, 0x13 if wear else 0)))
+                if wear:
+                    self.queue.append(self.ls_message(2))
         elif t in (0x0F4, 0x0F5, 0x0F6):  # widescan and tracking
             self.queue += self.widescan(t, struct.unpack_from('<I', p, 4)[0])
         elif t == 0x04D:  # the delivery box we receive in
@@ -1781,6 +1795,17 @@ class ZoneSession:
             self.logout_timer = None
             self.say('Logout cancelled.')
         self.set_status(0)
+
+    def ls_message(self, kind):
+        """0x0CC: the linkshell's message, its kind 1 newly set or 2
+        loaded"""
+        b = bytearray(0xAC)
+        b[0] = 0x70
+        text = self.srv.char.get('ls_message', 'Welcome to the shell.')
+        b[4:4 + len(text[:128])] = text[:128].encode('latin-1')
+        b[0x88:0x88 + 6] = b'Tester'
+        struct.pack_into('<H', b, 0x98, kind)
+        return sub(0x0CC, b)
 
     # Widescan's finds: index, level, kind (1 an NPC, 2 a monster) and
     # place from us in x and z

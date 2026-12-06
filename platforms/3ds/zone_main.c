@@ -9473,6 +9473,7 @@ static void inspects(void);
 static void bazaar_news(void);
 static void dbox_news(void);
 static void scan_news(void);
+static void ls_news(void);
 static void page_scan(void);
 static void scan_pad(u32 down);
 
@@ -9801,6 +9802,7 @@ static void net_frame(float dt)
 	bazaar_news();
 	dbox_news();
 	scan_news();
+	ls_news();
 	g_net_part[3] = svcGetSystemTick() - tick;
 }
 
@@ -10310,7 +10312,7 @@ static void item_row(int k, struct row *r)
 	if (it->count > 1)
 		snprintf(r->right, sizeof(r->right), "x%lu",
 			 (unsigned long)it->count);
-	if (worn_slot(0, slots[k]))
+	if (worn_slot(0, slots[k]) || it->lock == XI_LOCK_LINKSHELL)
 		r->colour = WORN_COLOUR;
 }
 
@@ -10583,10 +10585,24 @@ static void pick_wear(void)
  * slot it fits, the empty one of a pair of ears or rings first. 0 when
  * it is not gear we can wear.
  */
+/* a linkshell, its pearlsack or a pearl, which A wears or takes off */
+static int is_linkshell(u16 id)
+{
+	return id >= 513 && id <= 515;
+}
+
 static int item_wear(int slot)
 {
 	u16 id = g_zone.bag[0][slot].id;
 	int at = worn_in(0, slot), to = -1;
+
+	if (is_linkshell(id)) {
+		int worn = g_zone.bag[0][slot].lock == XI_LOCK_LINKSHELL;
+
+		xi_zone_linkshell(&g_zone, slot, !worn);
+		log_line("linkshell slot %d\n", slot);
+		return 1;
+	}
 
 	if (at >= 0) {
 		xi_zone_equip(&g_zone, 0, 0, at);
@@ -15829,6 +15845,12 @@ static u32 macro_line(const char *text)
 	case HB_RANGED:
 		shoot(t >= 0 ? t : g_target);
 		break;
+	case HB_LSMES:
+		if (c.what[0])
+			xi_zone_lsmes_set(&g_zone, c.what);
+		else
+			xi_zone_lsmes_get(&g_zone);
+		break;
 	case HB_FISH:
 		xi_zone_act(&g_zone, g_login.character, g_zone.self_index,
 			    XI_FISH);
@@ -18120,6 +18142,30 @@ static void track_draw(void)
 	w = ui_small_width(s) + 12;
 	hud_box((UI_TOP_W - w) / 2, 26, w, 20, 0);
 	ui_print_small((UI_TOP_W - w) / 2 + 6, 29, s, UI_GOLD);
+}
+
+/*
+ * The linkshell's message, to the log as the game puts it when it comes
+ * (at zone-in, set, or asked for with /lsmes)
+ */
+static void ls_news(void)
+{
+	static u32 seen, denied;
+	char line[200];
+
+	if (g_zone.ls_denied != denied) {
+		denied = g_zone.ls_denied;
+		say_long("You cannot change the linkshell message.");
+	}
+	if (g_zone.ls_messages == seen)
+		return;
+	seen = g_zone.ls_messages;
+	if (!g_zone.ls_message[0])
+		return;
+	snprintf(line, sizeof(line), "[Linkshell] %s%s%s%s", g_zone.ls_message,
+		 g_zone.ls_poster[0] ? " (" : "", g_zone.ls_poster,
+		 g_zone.ls_poster[0] ? ")" : "");
+	chat_line(5, line);
 }
 
 /* the delivery box's page made again as its slots come, and what we took */
