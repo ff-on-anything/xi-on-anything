@@ -244,6 +244,18 @@ void user32_adopt_window(void *sdl_window)
 	g_adopt = sdl_window;
 }
 
+int user32_hidden(void)
+{
+	static int hidden = -1;
+
+	if (hidden < 0) {
+		const char *e = getenv("FFXI_HIDDEN");
+
+		hidden = e && e[0] && e[0] != '0';
+	}
+	return hidden;
+}
+
 static void sdl_up(void)
 {
 	if (g_sdl_up)
@@ -1337,7 +1349,7 @@ static int show_window(Wnd *w, int show)
 {
 	int was = w->visible;
 	if (show && !was) {
-		if (w->sdl) {
+		if (w->sdl && !user32_hidden()) {
 			SDL_ShowWindow(w->sdl);
 			SDL_RaiseWindow(w->sdl);
 #ifdef FFXI_MOBILE

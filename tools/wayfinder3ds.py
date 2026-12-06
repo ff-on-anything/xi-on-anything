@@ -4,7 +4,8 @@ step leads, and the ways between zones.
   py -3.12 tools/wayfinder3ds.py <LandSandBoat checkout> --data <folder>
 
 <folder> is the card's xinet folder as built (chronicle.bin,
-chronicle_steps.bin, zones.bin, keyitems.bin, spells.bin, maps/maps.bin);
+chronicle_steps.bin, zones.bin, keyitems.bin, spells.bin, maps/maps.bin;
+without the first two, no step has a place);
 way.bin is written there. --spells names another spells.bin.
 
 From the LandSandBoat checkout (https://github.com/LandSandBoat/server,
@@ -245,8 +246,11 @@ def square_place(square, game_map):
 
 def entries(data):
     """Each entry of chronicle.bin: (kind, area, id, start zone name,
-    start NPC, its steps' texts)."""
-    d = open(os.path.join(data, 'chronicle.bin'), 'rb').read()
+    start NPC, its steps' texts); none without the guides."""
+    path = os.path.join(data, 'chronicle.bin')
+    if not os.path.exists(path):
+        return []
+    d = open(path, 'rb').read()
     nareas, _, _, at_areas, at_rows, _, at_steps, at_str = \
         struct.unpack_from('<HHI5I', d, 8)
 
@@ -271,8 +275,12 @@ MATCHER = struct.calcsize('<BBbBHHIBBBBiii8iI')
 
 
 def mapped_steps(data):
-    """chronicle_steps.bin's step texts by (kind, area, entry)."""
-    d = open(os.path.join(data, 'chronicle_steps.bin'), 'rb').read()
+    """chronicle_steps.bin's step texts by (kind, area, entry); none
+    without the guides."""
+    path = os.path.join(data, 'chronicle_steps.bin')
+    if not os.path.exists(path):
+        return {}
+    d = open(path, 'rb').read()
     nrows, *counts = struct.unpack_from('<I6I', d, 8)
     at_str = counts[5]
     table = 8 + 4 + 6 * 4 + 4 * sum(counts[:5])

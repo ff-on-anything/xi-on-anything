@@ -218,6 +218,7 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 		for (int i = 0; i < 5; ++i)
 			z->music[i] = rd16(m + 0x56 + 2 * i);
 	z->in_mog_house = n >= 0x84 && rd32(m + 0x80) == 1;
+	z->mog_room = z->in_mog_house && n >= 0xAC ? rd16(m + 0xAA) : 0;
 	/* EventNum (+0x62) 0: the zone-in plays no event */
 	z->zonein_event = n >= 0x66 && rd16(m + 0x62) ? rd16(m + 0x64) : 0;
 	++z->zone_ins;
@@ -241,6 +242,9 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 		message(ask, 0x05A, sizeof(ask), 0);
 		queue(ask, sizeof(ask));
 	}
+	/* in the Mog House, as the game asks for its Moogle */
+	if (z->in_mog_house)
+		xi_zone_act(z, rd32(m + 4), z->self_index, XI_RES_READY);
 	z->logged_in = 1;
 }
 
@@ -898,13 +902,13 @@ static void read_bought(struct xi_zone *z, const uint8_t *m, size_t n)
 /* a message the Status pages show, kept whole (struct xi_zone) */
 static void read_status(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 {
-	uint8_t *to = type == 0x01B	 ? z->job_info :
-		      type == 0x062	 ? z->skills :
-		      type == 0x113	 ? z->currency :
-		      type == 0x118	 ? z->currency2 :
-		      n > 5 && m[5] == 2 ? z->merits :
-		      n > 5 && m[5] == 5 ? z->job_points :
-					   NULL;
+	uint8_t *to = type == 0x01B		? z->job_info :
+		      type == 0x062		? z->skills :
+		      type == 0x113		? z->currency :
+		      type == 0x118		? z->currency2 :
+		      n > 5 && rd16(m + 4) == 2 ? z->merits :
+		      n > 5 && rd16(m + 4) == 5 ? z->job_points :
+						  NULL;
 	size_t most = type == 0x01B   ? sizeof(z->job_info) :
 		      type == 0x062   ? sizeof(z->skills) :
 		      type == 0x113   ? sizeof(z->currency) :
@@ -1116,6 +1120,7 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 
 		if (!size || o + (long)size > len)
 			break;
+		++z->counts[type];
 		if (type == 0x00A)
 			read_login(z, body + o, size);
 		else if (type == 0x00D)
@@ -1167,6 +1172,8 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_shop_list(z, body + o, size);
 		else if (type == 0x03E)
 			++z->shop_opens;
+		else if (type == 0x02E)
+			++z->mog_menus;
 		else if (type == 0x03D)
 			read_appraisal(z, body + o, size);
 		else if (type == 0x03F)
@@ -1248,6 +1255,7 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 
 			z->unhandled[at].type = type;
 			z->unhandled[at].size = (uint16_t)size;
+			z->unread[type >> 3] |= (uint8_t)(1 << (type & 7));
 		}
 		o += size;
 	}

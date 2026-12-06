@@ -7,6 +7,12 @@ void user32_init(void);
 /* An SDL_Window already open (host64's sign-in screen, the graphics back end already on it) for
  * the game's first top-level window to take over instead of opening one: one window, start to end. */
 void user32_adopt_window(void *sdl_window);
+/*
+ * FFXI_HIDDEN=1 (tools/zonedump3ds.py): no window is ever shown, though
+ * the game is told its own is shown and has the focus. The sign-in
+ * screen's window is made hidden too.
+ */
+int user32_hidden(void);
 /* A full-screen device (D3D8 Windowed = FALSE) on hwnd: its window covers the display, in the
  * desktop's own mode. */
 void user32_set_fullscreen(uint32_t hwnd, int on);

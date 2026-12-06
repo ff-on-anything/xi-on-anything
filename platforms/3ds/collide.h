@@ -9,6 +9,8 @@
 
 /* The zone's mesh, from dir: 1 when it is there. */
 int col_zone(const char *dir, int zone, float up);
+/* A mesh by its file's path (a Mog House room's): 1 when it is there. */
+int col_file(const char *path, float up);
 int col_ready(void);
 
 /*

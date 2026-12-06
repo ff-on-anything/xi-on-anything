@@ -771,7 +771,16 @@ after the server has seen the client enter the zone it wants. The
 had stood 15 units under its ground.
 
 298 of the 300 zones LandSandBoat lists gave a dump, at about 10 s
-each; 0 has no map and 286 gave none. Some share one map: the Dynamis
+each; 0 has no map and 286 gave none.
+
+`tools/zonedump3ds.py --windows N --hidden` runs N copies of the game at
+once, with no window shown (`FFXI_HIDDEN`). Each copy has its own static
+server on its own loopback address. A hidden copy took about 350 MB of
+memory and a fifth of a core, and its packs matched a shown copy's byte
+for byte, apart from the starting camera in their headers. Four copies
+dumped 12 towns in 98 s, start-up included, against about 15 s a zone
+for one. The setup's window app sets the number of copies, by default
+what the PC's memory allows, up to four. Some share one map: the Dynamis
 cities and their [D] versions, the ships, the airships, the Spires.
 
 A model with no far version had been in both of a cell's lists.
@@ -781,6 +790,34 @@ list is still a run of them and the viewer is unchanged. Zone 118 went
 from 33.5 MB to 20 MB, all 298 from 5.3 GB to 3.2 GB. A pack is read
 whole into the 48 MB of linear memory, which the largest (zone 35,
 93 MB) does not fit.
+
+## The Mog House
+
+The Mog House is the town's zone with the zone-in's login state 1
+(+0x80). The room is a model of its own, named at +0xAA
+(`MyroomMapNumber`). It depends on the town and our nation, or is one
+of four upstairs styles. LandSandBoat uses 16 rooms
+(`GetMogHouseModelID`): 0x100 to 0x102, 0x120 to 0x124, 199, 214, 219,
+745 and 0x267 to 0x26A.
+
+- **Drawing:** `tools/zonedump3ds.py` dumps each room from the PC client
+  with the static server's `!mog <room> <town>`, into `mh<room>.xz3`.
+  The rooms are 0.2 to 2 MB each. In the Mog House, the viewer reads
+  the room's pack in place of the town's, and reads the town's again on
+  leaving.
+- **Collision:** a room's collision is not in the file the zone rule
+  gives. Rooms 199 to 292 use file 100 + the room, the upstairs rooms
+  83806 to 83809, and room 745 file 83936. Each was found by matching a
+  file's mesh with the room's dumped pack. `tools/collision3ds.py` writes
+  `mh<room>.col`.
+- **The Moogle:** LandSandBoat sends it only to the player inside, after
+  0x01A action 0x14 (SendResRdy), which the client sends on each Mog
+  House zone-in. Talking to it sends 0x02E, the game's own Moogle menu.
+  The viewer opens the bags page for it.
+- **The door:** each room's file has one area, `_720`.
+  `tools/lines3ds.py` writes its place to `mhdoors.bin`, and the viewer
+  puts a "Door" there to target. A on it opens the menu, which starts
+  with "Leave Mog House" (0x05E "zmrq").
 
 ## Zone changes
 
@@ -1092,6 +1129,16 @@ change. Without the ask our job and level stayed unknown, so no gear
 was listed to wear, and HP, MP and TP read 0 until a hit or a spell.
 `0x0DF` also has our jobs and levels at +0x20, which fill them too.
 
+The bags page lists all thirteen bags we have, the Wardrobes and the
+second Mog Safe too. Y goes from bag to bag. In another bag, A moves the
+stack to the Inventory. In the Inventory, A opens "Move to", a list of
+the bags that take the stack here, each with its free slots and with the
+cursor on the bag used last. A moves the stack there, and B goes back.
+The Mog Safes, the Storage and the Mog Locker take items only in our Mog
+House, so outside it they are not listed. A Wardrobe takes only gear,
+and the server refuses anything else. A touch on a row moves the cursor
+there, and a second touch chooses it.
+
 Not yet checked on the console.
 
 ## Cross hotbar
@@ -1100,7 +1147,7 @@ ZL and ZR hold a cross hotbar, as console MMOs have it: hold ZL or ZR
 and press a D-pad or face button to use that slot's action on the
 target. Tapping a trigger and holding it again within 250 ms takes a
 second layer, so there are four layers of eight slots: ZL, ZR, ZLx2 and
-ZRx2. While a layer is held, the D-pad and face buttons are the
+ZRx2, and R's two below. While a layer is held, the D-pad and face buttons are the
 hotbar's alone. ZL and ZR keep their debug uses when not signed in.
 
 The bar is in the middle of the top screen. The HP and target windows
@@ -1112,6 +1159,16 @@ name. A slot darkens while it cannot be used (on recast, short of MP,
 under 1000 TP for a weapon skill, none of the item left), with its
 recast's seconds. The layer held lights up, and its slots are listed by
 name in the other pair's place, to keep the world above clear.
+
+The Main tab's Bar button, left of Pin, turns the crossbar off: it then
+shows only while ZL or ZR is held. The setting is kept in `xizone.cfg`.
+
+R holds two more layers, R and Rx2 (R tapped, then held). They show only
+while R is held, at the right of the top screen above the crossbar, by
+the R button, with their slots' names above them, over the status icons. R counts only when
+no menu, list or keyboard is open, since those page with L and R. So
+R's slots are set on the Hotbar page's Bars, where L and R reach all six
+layers.
 
 To set a slot, open a list (Magic, Abilities, Weapon Skills, Items, or
 the Hotbar page's Macros), put the cursor on an entry, hold a layer and
@@ -1651,6 +1708,14 @@ way there.
 A way.bin of an older version (`XW3W0001` to `XW3W0003`) still reads,
 without what it lacks.
 
+**Made by the setup.** The setup window's Wayfinder option
+(`tools/setup_3ds.py --wayfinder`) downloads LandSandBoat's archive
+once, keeps only the zone and script files `wayfinder3ds.py` reads
+(about 4,000 files, 12 MB, in `build/3ds/lsb/server`), and makes
+`way.bin` and `places.bin`. Without the quest guides, `way.bin` has the
+routes but no step's place. The walk grids below are not made by the
+setup: they need LandSandBoat's navmeshes, 360 MB.
+
 **Along the ground.** The first leg, the one walked now, follows the
 ground. `tools/walkgrid3ds.py` reads LandSandBoat's navmeshes
 (xiNavmeshes, Detour's polygons of where a character can walk) and fills
@@ -1675,3 +1740,275 @@ Selbina to Mhaura took the ferry with 500 gil and walked with none.
 Bastok Mines to La Theine Plateau and to Xarcabard took one Teleport
 with the spell and the gate crystal; with neither, or without the
 crystal, it went by zone lines and the airship.
+
+## What the viewer lacks as a full client
+
+An audit of 2026-12-06, at 2f57a85 with that day's uncommitted work.
+It compares the messages `net/xinet_zone.c` reads and sends with
+LandSandBoat's `src/map/packets/s2c/` and `c2s/` and atom0s's XiPackets,
+and the viewer's menus with the PC client's.
+
+### Measuring a session
+
+Each message type the server sends is counted from the sign-in
+(`counts[]` in `struct xi_zone`). The log writes the counts at each zone
+change, at a lost connection and at the end, a line of them at a time:
+`counts: 00D:812 00E:3410 053:2* ...`. A star marks a type no reader
+took. The first of each such type in a zone is also logged as before,
+with "not read".
+
+Fourteen logs from 2026-12-02 to 12-06 (towns, fights, the Mog House,
+zone changes, on CatsEyeXI) already show these types arriving unread:
+0x008, 0x038, 0x041, 0x053, 0x057, 0x058, 0x067, 0x076, 0x08C, 0x0AE,
+0x0B4, 0x0C8, 0x0D3, 0x0E0 and CatsEyeXI's 0x1A2. The "Seen" column
+below is from them. A session with the counts will say how often each
+comes.
+
+### Messages read only in part
+
+| Message | What the viewer skips | Cost |
+|---|---|---|
+| 0x00A login | the weather, the sub-map | cosmetic |
+| 0x00D player | Flags1 to Flags6: anonymous, away, LFG, bazaar, GM, linkshell colour, mount, costume, the target fought (BtTargetID), the pet's index | information lost: no bazaar or LFG marks, no mounts or costumes, no target-of-target |
+| 0x00E NPC, monster | the TargetOffFlag and name flags, the target fought, SubKind 2 (doors) and 5 to 7 | cosmetic: untargetable NPCs can be targeted, some objects are not drawn |
+| 0x01F, 0x020 item | the item's state (worn, in a bazaar, locked) and its extra data (augments, charges, a signature) | information lost |
+| 0x028 action | all but the first target's first result | information lost: a second hit of a round, an area spell on others, spikes and counters |
+| 0x037 our status | the effects' end times | information lost: no time left on a buff |
+| 0x063 misc | kinds 3, 4 (Monstrosity), 6 (home points), 7 (Unity) and 9 (status icons with times) | information lost |
+| 0x0DD party | the jobs and levels, the alliance party and its leader | information lost |
+| 0x0DF HP, MP, TP | every member's but ours | information lost: party cards keep the HP of the last 0x0DD, which comes only when the party changes |
+
+0x063 kinds 2 (merits) and 5 (job points) were taken from the type's
+high byte, always 0, so the Status page showed none. They are read from
+the 16-bit type at +4.
+
+### Messages not read
+
+"Can't" is something the player cannot do. "Lost" is information the
+player does not get.
+
+| Message | What it is | Seen | Cost |
+|---|---|---|---|
+| 0x005 | the client's packet rate | | none |
+| 0x006 | a request for the client's collision | | none |
+| 0x008 | the zones we have been to | yes | none |
+| 0x009 | a standard message by number ("Too far away.", "/random" results) | | lost: about 80 server paths |
+| 0x012, 0x013 | GM | | none |
+| 0x026 | an item's sub-container | | none |
+| 0x027 | an NPC's line with a name and numbers (`messageName`) | | lost |
+| 0x02F | chocobo digging | | can't, with 0x01A 0x11 |
+| 0x031 | a recipe's skills, for guild support | | lost |
+| 0x033, 0x05D | an event, and its update, with strings | | can't: those events never start |
+| 0x038 | an entity's animation (a monster fading out, NPC motions) | yes | cosmetic |
+| 0x039, 0x03A | a zone's or a spell's animation | | cosmetic |
+| 0x03B | a formatted message from the DAT files | | lost |
+| 0x041, 0x042 | the blacklist | yes | can't |
+| 0x043 | (LandSandBoat never sends it) | | none |
+| 0x044 | BLU spells set, the automaton, Monstrosity | | can't set them |
+| 0x047, 0x049 | /translate and /itemsearch answers | | can't |
+| 0x048 | linkshell concierge | | can't |
+| 0x04B | the delivery box | | can't |
+| 0x04D | the server's message of the day, fishing rankings | | lost |
+| 0x053 | a system message by number | yes | lost: 31 server paths, more from scripts |
+| 0x057 | the weather | yes | cosmetic, and weather-bound content is not shown |
+| 0x058 | /assist's answer | yes | none: the viewer finds the target |
+| 0x059 | world pass | | can't |
+| 0x05B | our place, set by the server: a script's `setPos` in the zone, a monster's draw-in | | can't: we stay put, and the next 0x015 undoes it on the server |
+| 0x060 | the music's volume | | cosmetic |
+| 0x067, 0x068 | a character's and a pet's extra data (level sync, mount, the pet's HP and owner) | yes (067) | lost: no pet HP |
+| 0x069, 0x073, 0x074 | chocobo racing | | can't |
+| 0x071 | Campaign and Colonization | | lost |
+| 0x075 | a battlefield's time and state | | lost: no BCNM timer |
+| 0x076 | the party's status effects | yes | lost |
+| 0x077 | which NPCs a script shows to us | | cosmetic: such NPCs show wrongly |
+| 0x078, 0x079 | alliance votes | | can't |
+| 0x082 to 0x086 | guild shops | | can't |
+| 0x08C, 0x08D | merit categories, job points per job | yes (08C) | lost, and can't spend them |
+| 0x08E, 0x08F | trust ascension | | can't |
+| 0x096, 0x097 | another's Mog House | | can't |
+| 0x0A0 | the party's places on the map | | lost |
+| 0x0AB | (unknown) | | none |
+| 0x0AD | Moblin Maze Mongers | | can't |
+| 0x0AE | mounts owned | yes | can't mount |
+| 0x0B4 | the client's settings | yes | none |
+| 0x0B5 to 0x0B7 | GM calls | | none |
+| 0x0BF | battlefield registration (Dynamis and others) | | can't |
+| 0x0C8 | the alliance | yes | lost: no alliance |
+| 0x0C9 | a player's gear when checked | | lost: /check of a player says nothing |
+| 0x0CC | the linkshell's message | | lost |
+| 0x0D3 | the treasure pool's lots and winners | yes | can't lot, with 0x041 and 0x042 |
+| 0x0DE | an invite turned down | | lost |
+| 0x0E0 | the linkshell worn | yes | lost: no linkshell name or colour |
+| 0x0E1, 0x0E2 | the party's id, another party list | | none |
+| 0x0E6 | Ballista | | none |
+| 0x0F4 to 0x0F6 | widescan and tracking | | can't |
+| 0x0F9 | the home point menu's Raise and Tractor | | can't: a dead player can only go home |
+| 0x0FA | furniture placed | | can't |
+| 0x105 to 0x10A | bazaars | | can't |
+| 0x10E | the sub-map we are in | | none |
+| 0x115 | a fish on the line | | can't fish |
+| 0x116, 0x117 | equipment sets | | can't |
+| 0x11A | job emotes and chairs owned | | lost |
+| 0x11C | a lockstyle refused | | can't lockstyle |
+| 0x11D | a request to join a party | | can't |
+| 0x11E | another player's /jump | | cosmetic |
+| 0x1A2 | CatsEyeXI's own, 8 bytes | yes | unknown |
+
+### Requests the viewer does not make
+
+The viewer sends 0x00A, 0x00C, 0x015, 0x01A, 0x029, 0x032 to 0x034,
+0x036, 0x037, 0x03A, 0x04E, 0x050, 0x059, 0x05A, 0x05B, 0x05D, 0x05E,
+0x061, 0x06E, 0x06F, 0x071, 0x074, 0x077, 0x083 to 0x085, 0x096,
+0x0B5, 0x0B6, 0x0DC, 0x0DD, 0x0E7, 0x0E8, 0x10C, 0x10D, 0x10F and
+0x115. Of 0x01A's actions it sends Talk, Attack, Magic, Disengage,
+Weapon skill, Job ability, the home point and SendResRdy.
+
+None of the others is one the server waits for, as it waited for
+SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
+and 0x011 do nothing, 0x0F2 only saves the sub-map, and 0x112 is not
+written yet. These are the ones a player misses:
+
+| Request | What it does | Cost |
+|---|---|---|
+| 0x01A 0x0D, 0x13 | take a Raise or a Tractor | can't be raised |
+| 0x01A 0x10 | a ranged attack | can't |
+| 0x01A 0x0E, 0x066, 0x110 | fish | can't |
+| 0x01A 0x11 | chocobo digging | can't |
+| 0x01A 0x1A, 0x12 | mount and dismount | can't |
+| 0x01A 0x05, 0x0F | call for help, change target in a fight | can't |
+| 0x016 | ask again for an entity we lack | an NPC missed at its spawn stays unnamed or undrawn |
+| 0x028 | drop an item | can't |
+| 0x03B | a sub-container | none |
+| 0x03C, 0x03D | the blacklist | can't |
+| 0x041, 0x042 | lot or pass in the treasure pool | can't: drops go to others or are lost |
+| 0x04D | the delivery box | can't |
+| 0x051 to 0x053 | equipment sets, lockstyle | can't |
+| 0x058 | ask a recipe's skills | can't |
+| 0x05C | answer an event with our place | some events that move us |
+| 0x060 | answer an event with typed text | can't: those events stall |
+| 0x063 | dig | can't |
+| 0x064 | mark key items seen | none |
+| 0x070, 0x076, 0x078 | break up the party, ask for its list | can't break up |
+| 0x0A0, 0x0A1 | alliance votes | can't |
+| 0x0A2 | /random | can't |
+| 0x0AA to 0x0AD | guild shops | can't |
+| 0x0B7 | the assist channel | can't |
+| 0x0BE to 0x0C0 | spend merits and job points | can't |
+| 0x0C1, 0x0C5, 0x0C6 | trust ascension | can't |
+| 0x0C3, 0x0C4 | make and wear a linkshell | can't |
+| 0x0CB | open the Mog House to others, the 2F | can't |
+| 0x0D2 | ask for the party's places | can't show them |
+| 0x0DD with a player | check a player's gear (0x0C9) | the answer is not read |
+| 0x0DE, 0x0E0 | set our bazaar and search messages | can't |
+| 0x0E1, 0x0E2, 0x0E4 | the linkshell message and rights | can't |
+| 0x0EA, 0x113 | /sit, /sitchair | can't (emotes still play) |
+| 0x0F1 | cancel a buff | can't |
+| 0x0F4 to 0x0F6 | widescan and tracking | can't |
+| 0x0FA to 0x0FF | furniture and gardening | can't |
+| 0x100 | change jobs at the Moogle | can't |
+| 0x102 | set BLU spells, the automaton | can't |
+| 0x104 to 0x10B | bazaars | can't |
+| 0x10E | claim a Records of Eminence reward | can't |
+| 0x116 to 0x118 | Unity | can't |
+| 0x11C | ask to join a party | can't |
+| 0x11D | /jump | can't |
+
+### Features
+
+**Done** means it works as on the PC. **Partial** means part of it does.
+How much it matters: **high** for something most players do every
+session, **medium** for something regular, **low** for something rare.
+
+| Area | State | Matters | Notes |
+|---|---|---|---|
+| Melee | partial | high | attack and disengage; only the first hit of a round shows |
+| Weapon skills, job abilities | done | high | |
+| Magic | done | high | |
+| Ranged attacks | missing | high | |
+| Pets | partial | medium | commands from the hotbar; no pet HP |
+| Trusts | done | high | |
+| Status effects, recasts | partial | high | our icons and ability recasts; no times left, no party icons |
+| Death | partial | high | home point only; no Raise or Tractor |
+| Party | partial | high | invite, leave, kick, leader, seek; cards' HP out of date; no jobs |
+| Alliance | missing | medium | |
+| Linkshells | partial | medium | chat; can't make, wear or set its message |
+| Tells, say, shout, party chat | done | high | |
+| Blacklist | missing | low | |
+| Search (/sea) | missing | medium | the search server is used only for the AH |
+| Trade with players and NPCs | done | high | |
+| Bazaar | missing | medium | |
+| Auction house | done | medium | |
+| Delivery box | missing | medium | |
+| Shops | done | high | |
+| Guild shops | missing | medium | |
+| Synthesis | done | medium | no guild support or recipe skills |
+| Fishing | missing | medium | others' fishing is drawn |
+| Digging | missing | low | |
+| Gardening, furniture | missing | low | |
+| Mog House storage | done | high | Safe, Storage, Locker, wardrobes |
+| Mog House 2F, another's Mog House | missing | low | |
+| Job change | missing | high | needs 0x100 |
+| Equipment | done | high | |
+| Equipment sets, lockstyle | missing | medium | macros' `/equip` stands in |
+| Merits | partial | medium | the points show; can't spend |
+| Job points | partial | low | they show; can't spend |
+| Records of Eminence | partial | medium | set and drop objectives; can't claim |
+| Unity | partial | low | which Unity we are in shows; no Unity menu |
+| Currencies | done | low | read only, as on the PC |
+| Mounts, chocobos | missing | medium | |
+| Home points | done | high | travel and setting; Raise missing |
+| Survival guides | done | medium | |
+| Waypoints | done | medium | |
+| Airships, ferries | partial | medium | the Wayfinder routes by them; riding not checked |
+| Treasure pool | missing | high | "You find" is said; no lots |
+| Missions, quests | done | high | logs and walkthroughs |
+| Key items | done | medium | |
+| Events | partial | high | talk and choices; events with strings or typed text stall; no camera or motions |
+| Cutscenes | partial | medium | fades and marks only |
+| Weather | missing | low | |
+| Time, day | done | low | |
+| Music | done | low | |
+| Maps | done | high | no party places |
+| Emotes | done | low | no job emotes owned list |
+| Widescan, tracking | missing | medium | |
+| /check | partial | medium | a monster's strength shows; a player's gear does not |
+| System messages | partial | high | 0x029 and 0x02D read; 0x009, 0x053 and 0x027 not |
+| Battlefields (BCNM) | partial | medium | no timer; entering not checked |
+| Logout | done | high | |
+
+### Next to build
+
+In order of what a player gains for the effort.
+
+1. **Party HP from 0x0DF.** Keep each member's HP, MP and TP, and
+   their jobs, from 0x0DF and 0x0DD. Small. Party cards are wrong in
+   every fight today.
+2. **0x05B, our place set by the server.** Move us as 0x065 does.
+   Small. Same-zone `setPos` and draw-ins leave us out of step with
+   the server.
+3. **System messages, 0x009 and 0x053.** Needs the game's standard
+   message table on the card, from a DAT file. Medium. Most refusals
+   ("too far", "can't use that now") say nothing today.
+4. **Every result of 0x028.** Read all targets and their results, and
+   the added effects and reactions. Medium. Area spells, multi-hits and
+   spikes show only in part.
+5. **Raise and Tractor (0x0F9, 0x01A 0x0D and 0x13).** Ask on death,
+   answer A or B. Small. A dead player can now only go home.
+6. **The treasure pool (0x0D2, 0x0D3, 0x041, 0x042).** A page of the
+   pool with lot and pass. Medium. Drops in a party are lost.
+7. **Job change at the Moogle (0x100).** A job list on the Moogle's
+   menu. Small. Without it a player stays on one job.
+8. **Ranged attacks (0x01A 0x10).** A command and a hotbar action.
+   Small. Every ranged job needs it.
+9. **Effects' time left and the party's (0x063 kind 9, 0x076).** Small
+   to medium. Players time buffs and see a member's debuffs.
+10. **Events with strings (0x033, 0x05D, 0x060).** Read them into the
+    event interpreter, and send typed text. Medium. Some quests stall.
+11. **Ask for missed entities (0x016).** Ask when an update comes for
+    an entity with no name or model. Small. Fixes unnamed NPCs after a
+    lost packet.
+12. **Alliance (0x0C8).** Cards for the other parties. Medium.
+13. **Checking players (0x0C9).** Show their gear and title. Small.
+14. **Bazaar, to browse and buy (0x105, 0x106).** Medium.
+15. **Fishing (0x01A 0x0E, 0x066, 0x110, 0x115).** Large: the fight
+    needs its own screen.

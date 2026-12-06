@@ -8,7 +8,7 @@ the window's answers.
                               [--version <client version>]
                               [--loader <x.y.z>] [--zones <which>]
                               [--no-cia] [--redo-data] [--guides] [--macros]
-                              [--check]
+                              [--wayfinder] [--check]
 
 The steps:
   1. Checks this PC: Python's packages, devkitPro's 3DS packages, and
@@ -21,9 +21,17 @@ The steps:
      converter runs again only when the game or the converter changed.
      --guides adds the quest and mission guides, from a download of
      github.com/jintawk/ffxi-chronicle (its text is BG-wiki's).
+     --wayfinder adds the Wayfinder's routes and Find's places
+     (tools/wayfinder3ds.py), from LandSandBoat's zone and script files,
+     and its walking paths (tools/walkgrid3ds.py), from LandSandBoat's
+     navmeshes: each archive is downloaded once and only those files
+     kept (about 12 MB and 360 MB).
   6. Makes the zone packs: builds the PC client, then
      tools/zonedump3ds.py. --zones is "missing" (default), "all",
-     "towns", "none", or numbers and ranges ("230-246,118").
+     "towns", "mog" (the Mog House rooms), "none", or numbers and ranges
+     ("230-246,118"). The first four take the Mog House rooms too.
+     --dump-windows runs that many copies of the game at once (the
+     default fits this PC's memory), --dump-hidden shows none of them.
   7. Copies what changed to the card.
 
 Each step skips what is already done, so run it again after a game
@@ -35,12 +43,14 @@ and console. Never share it.
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import shutil
 import string
 import subprocess
 import sys
+import tarfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -77,6 +87,27 @@ LLVM_MINGW_API = ('https://api.github.com/repos/mstorsjo/llvm-mingw/'
                   'releases/latest')
 COMPRESS_URL = ('https://raw.githubusercontent.com/LandSandBoat/server/base/'
                 'res/compress.dat')
+# zone dumping: at most this many copies of the game, each taking about
+# DUMP_WINDOW_GB of memory, with DUMP_PC_GB kept for the rest of the PC
+DUMP_WINDOWS_MOST = 4
+DUMP_WINDOW_GB = 1
+DUMP_PC_GB = 6
+LSB_URL = ('https://codeload.github.com/LandSandBoat/server/tar.gz/'
+           'refs/heads/base')
+NAVMESH_URL = ('https://codeload.github.com/LandSandBoat/xiNavmeshes/tar.gz/'
+               'refs/heads/master')
+# LandSandBoat's files that tools/wayfinder3ds.py reads, in its archive
+LSB_WAYFINDER = [
+    'sql/zone_settings.sql',
+    'data/zones/*/zone.yaml',
+    'data/zones/*/npcs.yaml',
+    'scripts/globals/homepoint.lua',
+    'scripts/globals/waypoint.lua',
+    'scripts/globals/teleports.lua',
+    'scripts/globals/rental_chocobo.lua',
+    'scripts/globals/teleports/survival_guide_map.lua',
+    'scripts/zones/*/npcs/*.lua',
+]
 # The zone the viewer shows before sign-in: the first of these with a pack.
 START_ZONES = [235, 234, 230, 238, 241, 118]
 
@@ -153,6 +184,31 @@ def run(cmd, env=None, show=False):
                       '(everything is in %s)'
                       % (' '.join(Path(c).name for c in cmd[1:3]),
                          '\n'.join('    ' + t for t in tail), LOG))
+
+
+def ram_gb():
+    """This PC's memory in GB, or 0 when it can't be told."""
+    if sys.platform != 'win32':
+        return 0
+    import ctypes  # pylint: disable=import-outside-toplevel
+
+    class Status(ctypes.Structure):  # pylint: disable=too-few-public-methods
+        _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong),
+                    ('total', ctypes.c_ulonglong),
+                    ('free', ctypes.c_ulonglong)] + [
+                        (f'x{k}', ctypes.c_ulonglong) for k in range(5)]
+    st = Status()
+    st.length = ctypes.sizeof(Status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        return 0
+    return st.total // (1 << 30)
+
+
+def dump_windows_default():
+    """Copies of the game to dump with at once: what memory allows, up to
+    DUMP_WINDOWS_MOST, a copy each DUMP_WINDOW_GB past the PC's own."""
+    return max(1, min(DUMP_WINDOWS_MOST,
+                      (ram_gb() - DUMP_PC_GB) // DUMP_WINDOW_GB))
 
 
 def load_saved():
@@ -427,6 +483,11 @@ def converter_stamp(name, label):
     return {'game': label, 'tool': int(src.stat().st_mtime)}
 
 
+def wayfinder_label(label, a):
+    """way.bin is made again when the guides come or go: its steps."""
+    return label + (' with guides' if a.guides else '')
+
+
 def converted(name, marker, label, made):
     return (made.get(name) == converter_stamp(name, label) and
             any(DATA.glob(marker)))
@@ -444,8 +505,19 @@ def convert_data(game, label, a):
     if a.macros:
         jobs.append(('macros3ds', 'macrolib.txt',
                      'the macro library (from slashmacros.com)'))
+    # last: it reads the zones, spells, key items, maps and guides
+    if a.wayfinder:
+        jobs.append(('walkgrid3ds', 'walk/*.wg',
+                     "walking paths (LandSandBoat's navmeshes, a 360 MB "
+                     'download once)'))
+        jobs.append(('wayfinder3ds', 'places.bin',
+                     "the Wayfinder's routes and Find's places (from "
+                     'LandSandBoat)'))
+
+    def label_of(name):
+        return wayfinder_label(label, a) if name == 'wayfinder3ds' else label
     todo = [j for j in jobs if a.redo_data or
-            not converted(j[0], j[1], label, made)]
+            not converted(j[0], j[1], label_of(j[0]), made)]
     if not todo:
         note('all made already')
         return
@@ -453,11 +525,18 @@ def convert_data(game, label, a):
         progress(n, len(todo), what)
         out = DATA / 'zones' if name == 'lines3ds' else DATA
         out.mkdir(parents=True, exist_ok=True)
-        source = {'macros3ds': [],
-                  'chronicle3ds': [chronicle(a.redo_data)]}.get(name, [game])
-        args = source + ['--out', out]
+        if name == 'wayfinder3ds':
+            args = [lsb_files(a.redo_data), '--data', DATA]
+        elif name == 'walkgrid3ds':
+            args = [navmeshes(a.redo_data), lsb_files(a.redo_data), '--out',
+                    DATA]
+        else:
+            source = {'macros3ds': [],
+                      'chronicle3ds': [chronicle(a.redo_data)]}.get(
+                          name, [game])
+            args = source + ['--out', out]
         run([sys.executable, HERE / f'{name}.py'] + args)
-        made[name] = converter_stamp(name, label)
+        made[name] = converter_stamp(name, label_of(name))
         MADE.write_text(json.dumps(made, indent=1), encoding='utf-8')
     progress(len(todo), len(todo), 'done')
 
@@ -473,6 +552,51 @@ def chronicle(fresh):
         with zipfile.ZipFile(zip_path) as z:
             z.extractall(folder)
     return next(folder.iterdir())
+
+
+def lsb_files(fresh):
+    """LandSandBoat's files the Wayfinder reads (LSB_WAYFINDER)."""
+    return kept_files(LSB_URL, OUT / 'lsb' / 'server', LSB_WAYFINDER, fresh)
+
+
+def navmeshes(fresh):
+    """LandSandBoat's navmeshes, a .nav file a zone."""
+    return kept_files(NAVMESH_URL, OUT / 'lsb' / 'navmeshes', ['*.nav'],
+                      fresh)
+
+
+def kept_files(url, folder, patterns, fresh):
+    """The files of a GitHub archive (url) that match patterns, kept
+    in folder: the archive is streamed once, and the rest not kept."""
+    done = folder / '.complete'
+    if fresh:
+        shutil.rmtree(folder, ignore_errors=True)
+    if done.exists():
+        return folder
+    shutil.rmtree(folder, ignore_errors=True)
+    note(f'downloading {url} (only the files needed are kept)')
+    req = urllib.request.Request(url,
+                                 headers={'User-Agent': 'xi-on-anything'})
+    kept = 0
+    with urllib.request.urlopen(req, timeout=60) as r, \
+            tarfile.open(fileobj=r, mode='r|gz') as tar:
+        for member in tar:
+            # the archive's first folder is the branch's, as server-base
+            name = member.name.split('/', 1)[-1]
+            parts = Path(name).parts
+            if (not member.isfile() or '..' in parts or
+                    not any(fnmatch.fnmatch(name, p) for p in patterns)):
+                continue
+            dest = folder.joinpath(*parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as src, open(dest, 'wb') as out:
+                shutil.copyfileobj(src, out)
+            kept += 1
+            if kept % 2000 == 0:
+                note(f'{kept} files kept')
+    note(f'{kept} files kept')
+    done.write_text('', encoding='utf-8')
+    return folder
 
 
 def build_pc_client():
@@ -510,11 +634,17 @@ def zone_packs(game, a):
     note('The PC client is built first. The first build takes a long time '
          '(an hour or more on some PCs).')
     client = build_pc_client()
-    note('A game window opens and moves through the zones by itself. '
-         'Leave it be until this step ends.')
+    if a.dump_hidden:
+        note(f'{a.dump_windows} copies of the game move through the zones '
+             'by themselves, with no window.')
+    else:
+        note(f'{a.dump_windows} game windows open and move through the '
+             'zones by themselves. Leave them be until this step ends.')
     run([sys.executable, '-u', HERE / 'zonedump3ds.py', '--game', game,
          '--client', client, '--huffman', compress_dat().parent,
-         '--zones', a.zones, '--out', DATA / 'zones'], show=True)
+         '--zones', a.zones, '--out', DATA / 'zones',
+         '--windows', str(a.dump_windows)] +
+        (['--hidden'] if a.dump_hidden else []), show=True)
 
 
 # ---- the whole ------------------------------------------------------------
@@ -528,8 +658,13 @@ def main():
                     '(default 30251227_0)')
     ap.add_argument('--loader', help='the loader version the server wants '
                     '(default 2.0.0)')
-    ap.add_argument('--zones', help='missing (default), all, towns, none, '
-                    'or numbers and ranges')
+    ap.add_argument('--zones', help='missing (default), all, towns, mog, '
+                    'none, or numbers and ranges')
+    ap.add_argument('--dump-windows', type=int,
+                    help='copies of the game dumping zones at once (default '
+                    "from this PC's memory)")
+    ap.add_argument('--dump-hidden', action='store_true',
+                    help='show no game window while dumping')
     ap.add_argument('--no-cia', action='store_true', help='only the .3dsx')
     ap.add_argument('--redo-data', action='store_true',
                     help='run every converter again')
@@ -537,6 +672,9 @@ def main():
                     help='quest and mission guides from ffxi-chronicle')
     ap.add_argument('--macros', action='store_true',
                     help='fetch the macro library from slashmacros.com')
+    ap.add_argument('--wayfinder', action='store_true',
+                    help="the Wayfinder's routes and Find's places, from "
+                    "LandSandBoat's files")
     ap.add_argument('--install', action='store_true',
                     help='install what this PC is missing, then go on')
     ap.add_argument('--check', action='store_true',
@@ -546,6 +684,8 @@ def main():
     a.zones = (a.zones or saved.get('zones') or 'missing').strip()
     a.version = a.version or saved.get('version') or '30251227_0'
     a.loader = a.loader or saved.get('loader') or '2.0.0'
+    a.dump_windows = max(1, a.dump_windows or saved.get('dump_windows') or
+                         dump_windows_default())
     log('=== setup_3ds.py ' + ' '.join(sys.argv[1:]))
 
     step(0)
@@ -581,7 +721,8 @@ def main():
                       'the PC).')
     a.server = a.server if a.server is not None else saved.get('server', '')
     save({'game': game, 'sd': card, 'server': a.server, 'zones': a.zones,
-          'version': a.version, 'loader': a.loader})
+          'version': a.version, 'loader': a.loader,
+          'dump_windows': a.dump_windows, 'dump_hidden': a.dump_hidden})
 
     step(2)
     if ss.prepared(label, game):

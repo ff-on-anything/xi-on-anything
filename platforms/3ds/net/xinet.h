@@ -341,6 +341,11 @@ struct xi_zone {
 	uint16_t music[8];
 	/* in our Mog House: the zone-in's login state (+0x80) is 1 */
 	int in_mog_house;
+	/*
+	 * the room's model there (MyroomMapNumber, +0xAA), by the town and
+	 * our nation, or upstairs; not a zone's number
+	 */
+	uint16_t mog_room;
 	/* where we are */
 	uint16_t zone;
 	float pos[3];
@@ -469,6 +474,11 @@ struct xi_zone {
 	struct xi_shop_item shop[XI_SHOP_ITEMS];
 	uint16_t nshop;
 	uint32_t shop_opens;
+	/*
+	 * one more each time the Moogle's menu opens (0x02E, empty: the
+	 * game's own Mog House menu, of the bags and the room)
+	 */
+	uint32_t mog_menus;
 	uint32_t appraisals, appraise_price;
 	uint8_t appraise_slot;
 	uint32_t bought, bought_count;
@@ -509,6 +519,12 @@ struct xi_zone {
 		uint16_t type, size;
 	} unhandled[XI_UNHANDLED];
 	uint32_t nunhandled;
+	/*
+	 * How many messages of each type came since the sign-in, and a bit
+	 * for each type no reader took
+	 */
+	uint32_t counts[512];
+	uint8_t unread[512 / 8];
 	/*
 	 * Things to tell the player that need no answer (notice.c says
 	 * them): the last XI_NOTICES of nnotices
@@ -647,6 +663,12 @@ enum {
 	XI_WEAPON_SKILL = 7,
 	XI_JOB_ABILITY = 9,
 	XI_HOME_POINT = 11,
+	/*
+	 * ready for what the zone holds for us (SendResRdy): in the Mog
+	 * House, the server answers with its Moogle (LandSandBoat's
+	 * SpawnConditionalNPCs)
+	 */
+	XI_RES_READY = 0x14,
 };
 /* Acts on the entity id at index: to disengage, on our own */
 void xi_zone_act(struct xi_zone *z, uint32_t id, uint16_t index, int action);

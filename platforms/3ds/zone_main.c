@@ -22,8 +22,8 @@
  *
  * Signed in, walking our character, the buttons are the game's (pad()):
  * the circle pad runs, the C-stick looks, A confirms, B cancels, the
- * D-pad goes from target to target, L autoruns, R opens the keyboard
- * to say a line, SELECT hides the numbers, START logs out.
+ * D-pad goes from target to target, L autoruns, R held is two more
+ * hotbar layers, SELECT hides the numbers, START logs out.
  */
 #include <3ds.h>
 #include <citro2d.h>
@@ -764,6 +764,18 @@ static float g_flat;
  */
 static int shut_door(float x, float y, float z);
 
+/*
+ * The Mog House room asked for (g_zone.mog_room, 0 out of it), and the
+ * one whose pack is read (0: the town's pack)
+ */
+static int g_pack_room, g_room_in;
+
+/* in the Mog House with no pack of its room: the town's is not drawn */
+static int town_hidden(void)
+{
+	return g_zone.in_mog_house && !g_room_in;
+}
+
 /* where a step was stopped, once a place: to find what stops us */
 static void block_log(const char *why, float x, float z, int k, float rise)
 {
@@ -806,7 +818,7 @@ static int blocked(float x, float y, float z, float dx, float dz)
 	float a[3] = { g_me[0], g_me[1] + CHEST * g_up, g_me[2] };
 	float b[3] = { x + dx * BODY, y + CHEST * g_up, z + dz * BODY };
 
-	if (g_zone.in_mog_house)
+	if (town_hidden())
 		return 0;
 	/*
 	 * the game's collision mesh: no floor within a step up is a wall
@@ -4083,9 +4095,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		set_pass(pass);
 		tint(g_light.world);
 		fog(1);
-		/* the Mog House's room is not in the town's pack: not drawn */
-		for (u32 i = 0; !g_zone.in_mog_house && i < g_head->ncell;
-		     ++i) {
+		for (u32 i = 0; !town_hidden() && i < g_head->ncell; ++i) {
 			const struct pack_cell *c = &g_cells[i];
 			float d = g_geo[i].d;
 			u32 first = d > lod ? c->far_first : c->near_first;
@@ -5920,6 +5930,31 @@ void log_line(const char *fmt, ...)
 	if (!g_log_writer || osGetTime() - g_log_opened < LOG_AT_ONCE_MS)
 		log_write();
 }
+
+/*
+ * How many of each message type the server sent since the sign-in. A
+ * star marks a type no reader took. Logged at each zone change and at
+ * the end, so a log cut short still has the counts.
+ */
+static void log_counts(const struct xi_zone *z)
+{
+	char line[200];
+	int n = 0;
+
+	for (int t = 0; t < 512; ++t) {
+		if (!z->counts[t])
+			continue;
+		n += snprintf(line + n, sizeof(line) - n, " %03X:%lu%s", t,
+			      z->counts[t],
+			      z->unread[t >> 3] & 1 << (t & 7) ? "*" : "");
+		if (n > (int)sizeof(line) - 24) {
+			log_line("counts:%s\n", line);
+			n = 0;
+		}
+	}
+	if (n)
+		log_line("counts:%s\n", line);
+}
 /* characters drawn, and of the NPCs those in player gear and the others */
 static u32 g_players, g_dressed, g_modelled, g_models_drawn;
 static int g_net, g_placed;
@@ -5927,7 +5962,6 @@ static u32 g_changes; /* the zone changes taken */
 static u64 g_waited; /* when the wait for a zone was last logged */
 static u32 g_moved; /* the times the server put us somewhere (0x065) */
 static int g_pack_zone = -1; /* the zone the pack is for */
-
 /* where each entity was told to stand, and the height it is drawn at */
 /*
  * Where each other entity is drawn: between the places the server last
@@ -6135,8 +6169,8 @@ static float ground(float x, float y, float z)
 	float best = y, gap = 1e30f;
 
 	g_flat = 1.0f;
-	/* the Mog House's room is not in the town's pack: flat ground */
-	if (g_zone.in_mog_house)
+	/* the Mog House with no pack of its room: flat ground */
+	if (town_hidden())
 		return y;
 	if (lift_floor(x, y, z, &best))
 		return best;
@@ -6313,6 +6347,7 @@ static void lost(const char *why)
 	g_lost = 1;
 	snprintf(g_lost_why, sizeof(g_lost_why), "%.159s", why);
 	log_line("disconnected: %s\n", why);
+	log_counts(&g_zone);
 }
 
 /* the sockets and the zone's code, once; then a sign-in */
@@ -6369,7 +6404,10 @@ static int net_start(void)
 /*
  * The zone's pack, sdmc:/3ds/xinet/zones/z<zone>.xz3 (tools/zone3ds.py),
  * read when the server puts us in a zone. The pack the viewer started
- * with stays for the first zone when there is none for it.
+ * with stays for the first zone when there is none for it. In the Mog
+ * House, its room's pack, mh<room>.xz3 (tools/zonedump3ds.py), with the
+ * town's collision, sky and flocks left as they are: the room is walked
+ * on flat ground.
  */
 /*
  * The zone lines (tools/lines3ds.py's lines.bin): walking into one asks
@@ -6474,19 +6512,97 @@ static void loading_screen(u16 zone)
 	C3D_FrameEnd(0);
 }
 
-static void zone_pack(u16 zone)
+/*
+ * The Mog House room's door (tools/lines3ds.py's mhdoors.bin), an entity
+ * of ours at MH_DOOR to target, as the server sends none: A on it opens
+ * the menu, "Leave Mog House" first. A zone change clears it.
+ */
+#define MH_DOOR (XI_ENTITIES - 1)
+
+static void mog_door(u16 room)
+{
+	FILE *f = fopen("sdmc:/3ds/xinet/zones/mhdoors.bin", "rb");
+	struct xi_entity *e = &g_zone.entity[MH_DOOR];
+	u8 head[12], d[20];
+	u32 n = 0;
+	u16 at;
+
+	if (!f)
+		return;
+	if (fread(head, sizeof(head), 1, f) == 1 &&
+	    !memcmp(head, "XD3M0001", 8))
+		memcpy(&n, head + 8, 4);
+	while (n-- && fread(d, sizeof(d), 1, f) == 1) {
+		memcpy(&at, d, 2);
+		if (at != room)
+			continue;
+		memset(e, 0, sizeof(*e));
+		e->seen = 1;
+		e->kind = XI_OTHER;
+		memcpy(e->pos, d + 4, sizeof(e->pos));
+		memcpy(&e->yaw, d + 16, sizeof(e->yaw));
+		snprintf(e->name, sizeof(e->name), "Door");
+		break;
+	}
+	fclose(f);
+}
+
+static void zone_pack(u16 zone, u16 room)
 {
 	char path[64];
 	FILE *f;
 
-	lines_for(zone);
-	load_npc_names(zone);
-	g_gmap_pick = -1;
-	g_gmap_zone = -1;
-	g_gmap_follow = 1;
-	g_gmap_list = 0;
-	log_line("zone %u: %s\n", zone,
-		 ev_zone("sdmc:/3ds/xinet", zone) ? "events" : "no events");
+	/* out of the Mog House, the town's pack still read */
+	if (!room && !g_room_in && g_pack_zone == zone) {
+		g_pack_room = 0;
+		return;
+	}
+	/* the zone's own, also when we sign in inside its Mog House */
+	if (zone != g_pack_zone) {
+		lines_for(zone);
+		load_npc_names(zone);
+		g_gmap_pick = -1;
+		g_gmap_zone = -1;
+		g_gmap_follow = 1;
+		g_gmap_list = 0;
+		log_line("zone %u: %s\n", zone,
+			 ev_zone("sdmc:/3ds/xinet", zone) ? "events" :
+							    "no events");
+	}
+	g_pack_room = room;
+	if (room) {
+		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/mh%u.xz3",
+			 room);
+		f = fopen(path, "rb");
+		if (f)
+			fclose(f);
+		else
+			log_line("mog house room %u: no pack\n", room);
+		/* no pack: the town's, read once, is not drawn */
+		if (!f && !g_room_in && g_pack_zone == zone)
+			return;
+		if (f) {
+			loading_screen(zone);
+			gear_clear();
+			memset(g_player, 0, sizeof(g_player));
+			g_room_in = load_pack(path) ? room : 0;
+			log_line("mog house room %u: %s\n", room,
+				 g_room_in ? "read" : "not read");
+		}
+		if (g_room_in) {
+			read_near(g_zone.pos[0], g_zone.pos[2]);
+			snprintf(path, sizeof(path),
+				 "sdmc:/3ds/xinet/zones/mh%u.col", room);
+			log_line("mog house room %u: %s\n", room,
+				 col_file(path, g_up) ? "collision" :
+							"no collision");
+			mog_door(room);
+			g_pack_zone = zone;
+			return;
+		}
+		/* the town's pack is gone, or never read: read, not drawn */
+	}
+	g_room_in = 0;
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/z%u.xz3", zone);
 	f = fopen(path, "rb");
 	if (f)
@@ -8202,6 +8318,7 @@ static void said_keep(void)
 		g_said_first = g_said_end - SAID_LINES;
 }
 static void shops(void);
+static void mog_menu(void);
 
 /*
  * The zone's music for what goes on: dead, fighting (with a party or
@@ -8447,6 +8564,8 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 #define CAST_KEY 0x43000000u
 #define SKILL_KEY 0x53000000u
 static int g_log_compact = 1;
+/* the Main tab's Bar button: off, the crossbar shows only with ZL or ZR */
+static int g_xb_shown = 1;
 
 static const char *who(u32 id)
 {
@@ -9295,6 +9414,7 @@ static void net_frame(float dt)
 		log_line("zone change %lu: to %lu.%lu.%lu.%lu:%u\n",
 			 g_zone.changes, ip >> 24, (ip >> 16) & 255,
 			 (ip >> 8) & 255, ip & 255, g_zone.port);
+		log_counts(&g_zone);
 		g_changes = g_zone.changes;
 		g_placed = 0;
 		g_walking = 0;
@@ -9313,8 +9433,9 @@ static void net_frame(float dt)
 		log_line("waiting: %lu packets, %lu unreadable, %lu not sent\n",
 			 g_zone.received, g_zone.unreadable, g_zone.not_sent);
 	}
-	if (g_zone.logged_in && (int)g_zone.zone != g_pack_zone)
-		zone_pack(g_zone.zone);
+	if (g_zone.logged_in &&
+	    ((int)g_zone.zone != g_pack_zone || g_zone.mog_room != g_pack_room))
+		zone_pack(g_zone.zone, g_zone.mog_room);
 	/* the camera to our character once, when the server first says where */
 	if (!g_placed && g_zone.logged_in) {
 		/*
@@ -9550,6 +9671,7 @@ static void net_frame(float dt)
 	talks();
 	chr_watch();
 	shops();
+	mog_menu();
 	music();
 	chats();
 	trades();
@@ -10425,7 +10547,7 @@ static void config_save(void)
 		g_log_compact);
 	if (g_time_speed > 1)
 		fprintf(f, "time_speed=%d\n", g_time_speed);
-	fprintf(f, "fps=%d\n", g_fps);
+	fprintf(f, "fps=%d\ncrossbar=%d\n", g_fps, g_xb_shown);
 	logchan_save(f);
 	tabslots_save(f);
 	way_save(f);
@@ -10477,6 +10599,8 @@ static void config_load(void)
 				g_battle_cam = !!v;
 			else if (!strcmp(line, "log_compact"))
 				g_log_compact = !!v;
+			else if (!strcmp(line, "crossbar"))
+				g_xb_shown = !!v;
 		}
 		fclose(f);
 	}
@@ -14620,8 +14744,9 @@ static struct hb_slot menu_slot(void)
 
 /*
  * The cross hotbar (hotbar.c): ZL or ZR held and a D-pad or face button
- * uses a slot, or, over a list of what can go in one, sets it. The
- * slots show over the world (crossbar()) and are kept in HOTBAR_FILE.
+ * uses a slot, or, over a list of what can go in one, sets it. R held
+ * uses R's two layers, set on the Hotbar page only. The slots show over
+ * the world (crossbar(), rbar()) and are kept in HOTBAR_FILE.
  */
 #define HOTBAR_FILE "sdmc:/3ds/xinet/hotbar.cfg"
 #define BAD_COLOUR 0xFF6E5AFFu
@@ -16825,20 +16950,52 @@ static void shop_pad(u32 down)
 }
 
 /*
- * Our bags: Y goes from bag to bag (those we have), A moves the stack
- * under the cursor out to the inventory, or from the inventory into the
- * bag shown last. The server says where we may: the Mog Safe and the
- * Storage in our Mog House, the others anywhere.
+ * Our bags: Y goes from bag to bag (those we have). In another bag, A
+ * moves the stack under the cursor to the inventory. In the inventory,
+ * A asks where it goes ("Move to", g_bag_to): the bags that take it
+ * here, each with its free slots, the one used last first; A moves it,
+ * B keeps it. The Mog Safes, the Storage and the Mog Locker take items
+ * only in our Mog House, so out of it they are not offered. The
+ * Wardrobes take only gear, which the server checks.
  */
 static const char *const g_bag_name[] = {
-	"Inventory",  "Mog Safe",    "Storage",	 "",
-	"Mog Locker", "Mog Satchel", "Mog Sack", "Mog Case",
+	"Inventory",	  "Mog Safe",	 "Storage",	   "",
+	"Mog Locker",	  "Mog Satchel", "Mog Sack",	   "Mog Case",
+	"Mog Wardrobe",	  "Mog Safe 2",	 "Mog Wardrobe 2", "Mog Wardrobe 3",
+	"Mog Wardrobe 4",
 };
-#define BAGS_SHOWN 8
-static int g_bag, g_bag_other = 1, g_bag_at, g_bag_top;
+#define BAGS_SHOWN XI_BAGS
+static int g_bag, g_bag_at, g_bag_top;
 static u8 g_bag_slots[XI_BAG_SLOTS];
 static int g_nbag;
 static u32 g_bag_seen;
+static int g_bag_to, g_to_at, g_to_top, g_nto, g_to_last = 1;
+static u8 g_to[BAGS_SHOWN];
+
+/* whether the inventory's stacks may go into bag b here */
+static int bag_takes_here(int b)
+{
+	static const u8 at_home[] = { 1, 2, 4, 9 };
+
+	if (b <= 0 || b >= BAGS_SHOWN || !g_bag_name[b][0] ||
+	    !g_zone.bag_size[b])
+		return 0;
+	for (size_t k = 0; k < sizeof(at_home); ++k)
+		if (b == at_home[k])
+			return g_zone.in_mog_house;
+	return 1;
+}
+
+/* bag b's empty slots (its size counts one more than its slots) */
+static int bag_free(int b)
+{
+	int n = g_zone.bag_size[b] ? g_zone.bag_size[b] - 1 : 0;
+
+	for (int i = 1; i < XI_BAG_SLOTS; ++i)
+		if (g_zone.bag[b][i].id && g_zone.bag[b][i].count)
+			--n;
+	return n < 0 ? 0 : n;
+}
 
 static void bag_list(void)
 {
@@ -16861,20 +17018,51 @@ static void bag_row(int k, struct row *r)
 			 (unsigned long)it->count);
 }
 
+/* "Move to": the bags that take the inventory's stacks here */
+static void to_open(void)
+{
+	g_nto = 0;
+	g_to_at = g_to_top = 0;
+	for (int b = 1; b < BAGS_SHOWN; ++b)
+		if (bag_takes_here(b)) {
+			if (b == g_to_last)
+				g_to_at = g_nto;
+			g_to[g_nto++] = (u8)b;
+		}
+	if (g_to_at >= PAGE_ROWS)
+		g_to_top = g_to_at - PAGE_ROWS + 1;
+	g_bag_to = 1;
+}
+
+static void to_row(int k, struct row *r)
+{
+	int empty = bag_free(g_to[k]);
+
+	snprintf(r->left, sizeof(r->left), "%s", g_bag_name[g_to[k]]);
+	snprintf(r->right, sizeof(r->right), "%d free", empty);
+	if (!empty)
+		r->colour = UI_GREY;
+}
+
 static void show_bags(void)
 {
-	char corner[16], keys[64];
+	char corner[16];
 
 	if (!g_ui || !g_bags) {
 		page_closed();
 		return;
 	}
+	if (g_bag_to) {
+		page_list("Move to", "", g_nto, g_to_at, g_to_top, to_row,
+			  "No bag takes items here.", "A: move  B: back");
+		return;
+	}
 	snprintf(corner, sizeof(corner), "%d/%u", g_nbag,
 		 g_zone.bag_size[g_bag] ? g_zone.bag_size[g_bag] - 1u : 0u);
-	snprintf(keys, sizeof(keys), "A: to %s  Y: next bag  SELECT: sort",
-		 g_bag ? "Inventory" : g_bag_name[g_bag_other]);
 	page_list(g_bag_name[g_bag], corner, g_nbag, g_bag_at, g_bag_top,
-		  bag_row, "Empty.", keys);
+		  bag_row, "Empty.",
+		  g_bag ? "A: to Inventory  Y: next bag  SELECT: sort" :
+			  "A: move to...  Y: next bag  SELECT: sort");
 }
 
 /* the next bag we have after g_bag, round to the inventory */
@@ -16893,10 +17081,20 @@ static void bags_open(void)
 {
 	g_bags = 1;
 	g_bag = 0;
+	g_bag_to = 0;
 	g_bag_at = g_bag_top = 0;
 	g_bag_seen = g_zone.bag_changes;
 	bag_list();
 	show_bags();
+}
+
+static void bag_move(int to)
+{
+	u8 slot = g_bag_slots[g_bag_at];
+
+	xi_zone_move(&g_zone, g_zone.bag[g_bag][slot].count, (u8)g_bag, slot,
+		     (u8)to, XI_ANY_SLOT);
+	log_line("move bag %d slot %u to bag %d\n", g_bag, slot, to);
 }
 
 static void bags_pad(u32 down)
@@ -16908,21 +17106,28 @@ static void bags_pad(u32 down)
 	}
 	if (!down)
 		return;
+	if (g_bag_to) {
+		list_move(down, g_nto, PAGE_ROWS, &g_to_at, &g_to_top);
+		if (down & KEY_A && g_nto && g_bag_at < g_nbag) {
+			g_to_last = g_to[g_to_at];
+			bag_move(g_to_last);
+		}
+		if (down & (KEY_A | KEY_B))
+			g_bag_to = 0;
+		show_bags();
+		return;
+	}
 	list_move(down, g_nbag, PAGE_ROWS, &g_bag_at, &g_bag_top);
 	if (down & KEY_A && g_nbag) {
-		u8 slot = g_bag_slots[g_bag_at];
-		int to = g_bag ? 0 : g_bag_other;
-
-		xi_zone_move(&g_zone, g_zone.bag[g_bag][slot].count, (u8)g_bag,
-			     slot, (u8)to, XI_ANY_SLOT);
-		log_line("move bag %d slot %u to bag %d\n", g_bag, slot, to);
+		if (g_bag)
+			bag_move(0);
+		else
+			to_open();
 	}
 	if (down & KEY_SELECT)
 		xi_zone_sort(&g_zone, g_bag);
 	if (down & KEY_Y) {
 		g_bag = next_bag(g_bag);
-		if (g_bag)
-			g_bag_other = g_bag;
 		g_bag_at = g_bag_top = 0;
 		bag_list();
 	}
@@ -16931,6 +17136,43 @@ static void bags_pad(u32 down)
 		page_closed();
 		return;
 	}
+	show_bags();
+}
+
+/*
+ * The Moogle's menu (0x02E): the game's is its own, of the bags and the
+ * room. Ours is the bags page, whose "Move to" has the Mog Safe and the
+ * Storage here.
+ */
+static void mog_menu(void)
+{
+	static u32 seen;
+
+	if (g_zone.mog_menus == seen)
+		return;
+	seen = g_zone.mog_menus;
+	if (!g_ui)
+		return;
+	forget_said();
+	g_menu = 0;
+	say_long("Moogle: Kupo! Your bags, kupo.");
+	bags_open();
+}
+
+/* a row touched: the cursor's, and touched again, chosen as A */
+static void bags_touch(int px, int py)
+{
+	int *at = g_bag_to ? &g_to_at : &g_bag_at;
+	int k = page_row_at(px, py, g_bag_to ? g_nto : g_nbag,
+			    g_bag_to ? g_to_top : g_bag_top);
+
+	if (k < 0)
+		return;
+	if (k == *at) {
+		bags_pad(KEY_A);
+		return;
+	}
+	*at = k;
 	show_bags();
 }
 
@@ -17574,7 +17816,8 @@ static void typed_line(float x, float y, float w)
 
 /*
  * A row over Main's log (stick_buttons): L3 at its left, R3 at its
- * right but while the flick keys cover it, and between them, while
+ * right but while the flick keys cover it, and between them Bar (the
+ * crossbar always shown, or only with ZL or ZR held), then, while
  * something is pinned, Pin (the pins on the top screen shown or hidden)
  * and Guide (the first pin's walkthrough)
  */
@@ -17582,6 +17825,8 @@ static void typed_line(float x, float y, float w)
 #define STICK_H 16
 #define PIN_BUTTON_X (UI_W / 2 - STICK_W - 3)
 #define GUIDE_BUTTON_X (UI_W / 2 + 3)
+#define BAR_W 40
+#define BAR_BUTTON_X (PIN_BUTTON_X - 3 - BAR_W)
 
 /* R3's button, but where the flick keys cover it */
 static int r3_shown(void)
@@ -17593,6 +17838,8 @@ static int stick_at(int px, int py)
 {
 	if (g_tab != TAB_MAIN || py < CARDS_H || py >= CARDS_H + STICK_H + 4)
 		return 0;
+	if (px >= BAR_BUTTON_X && px < BAR_BUTTON_X + BAR_W)
+		return 7;
 	if (g_chr_npins && px >= PIN_BUTTON_X && px < PIN_BUTTON_X + STICK_W)
 		return 5;
 	if (g_chr_npins && px >= GUIDE_BUTTON_X &&
@@ -17603,17 +17850,23 @@ static int stick_at(int px, int py)
 	return px < 6 + STICK_W ? 3 : 0;
 }
 
+static void stick_button_w(float x, float w, const char *label, int lit)
+{
+	ui_fill(x, CARDS_H + 2, x + w, CARDS_H + 2 + STICK_H,
+		lit ? 0x806020D0u : 0x00000090u);
+	ui_print_small(x + (w - ui_small_width(label)) / 2, CARDS_H + 3, label,
+		       lit ? UI_GOLD : UI_WHITE);
+}
+
 static void stick_button(float x, const char *label, int lit)
 {
-	ui_fill(x, CARDS_H + 2, x + STICK_W, CARDS_H + 2 + STICK_H,
-		lit ? 0x806020D0u : 0x00000090u);
-	ui_print_small(x + (STICK_W - ui_small_width(label)) / 2, CARDS_H + 3,
-		       label, lit ? UI_GOLD : UI_WHITE);
+	stick_button_w(x, STICK_W, label, lit);
 }
 
 static void stick_buttons(void)
 {
 	stick_button(6, g_target >= 0 ? "L3 Lock" : "L3 Heal", g_lock);
+	stick_button_w(BAR_BUTTON_X, BAR_W, "Bar", g_xb_shown);
 	if (r3_shown())
 		stick_button(UI_W - 6 - STICK_W, "R3 View", g_first);
 	if (g_chr_npins) {
@@ -17704,7 +17957,10 @@ static void stick_press(int which)
 		pin_guide();
 		return;
 	}
-	if (which == 5) {
+	if (which == 7) {
+		g_xb_shown = !g_xb_shown;
+		config_save();
+	} else if (which == 5) {
 		g_chr_pins_off = !g_chr_pins_off;
 	} else if (which == 4) {
 		g_first = !g_first;
@@ -17979,12 +18235,13 @@ static void reconnect(void)
 	struct {
 		u32 changes, nactions, shop_opens, appraisals, bought;
 		u32 bag_changes, nchats, events, event_nums, event_answers;
-		u32 ntalks, moved;
+		u32 ntalks, moved, mog_menus;
 	} c = {
 		g_zone.changes,	      g_zone.nactions, g_zone.shop_opens,
 		g_zone.appraisals,    g_zone.bought,   g_zone.bag_changes,
 		g_zone.nchats,	      g_zone.events,   g_zone.event_nums,
 		g_zone.event_answers, g_zone.ntalks,   g_zone.moved,
+		g_zone.mog_menus,
 	};
 
 	escape();
@@ -18007,6 +18264,7 @@ static void reconnect(void)
 	g_zone.event_answers = c.event_answers;
 	g_zone.ntalks = c.ntalks;
 	g_zone.moved = c.moved;
+	g_zone.mog_menus = c.mog_menus;
 	g_net = 1;
 	g_placed = 0;
 	g_logout_ms = 0;
@@ -18138,7 +18396,9 @@ static void pad(u32 down)
 
 		if (!had)
 			step_target(1);
-		if (had && npc(g_target))
+		if (had && g_target == MH_DOOR)
+			open_menu();
+		else if (had && npc(g_target))
 			talk_to(g_target);
 		else if (had || g_target < 0)
 			open_menu();
@@ -18293,6 +18553,8 @@ static void ui_touch(int px, int py)
 			g_hp_at = k;
 			show_hp();
 		}
+	} else if (g_bags) {
+		bags_touch(px, py);
 	} else if (g_menu) {
 		k = page_row_at(px, py, g_menu_list ? g_menu_n : menu_top(top),
 				g_menu_top);
@@ -18382,8 +18644,13 @@ static int kb_touches(u32 down)
 static void keys(u32 down)
 {
 	int hotbar = g_net && g_walking;
+	/* menus and lists page with R */
+	int r_ok = !g_hp_page && !g_main && !g_menu && !g_ev_page && !g_shop &&
+		   !g_bags && ev_state() != EV_ASK && !kb_is_open() &&
+		   !g_gmap_list && !g_wf && !g_st_open;
 
-	g_hb_layer = hotbar ? hb_layer(hidKeysHeld(), down, osGetTime()) : -1;
+	g_hb_layer = hotbar ? hb_layer(hidKeysHeld(), down, osGetTime(), r_ok) :
+			      -1;
 	if (hotbar)
 		pad(down);
 	if (g_touch_held && !(hidKeysHeld() & KEY_TOUCH))
@@ -18480,6 +18747,8 @@ static void hud_window(float x, float y, float h, int lit)
  * face buttons'. The layer held is lit, and its slots' names show in the
  * other pair's place, to keep the world above clear. A spell shows its
  * element, an item its icon, anything else its name's first letters.
+ * R's layers show only while held, at the right over the crossbar, by
+ * the R button (rbar()).
  */
 #define XB_SLOT 15.0f
 #define XB_DIAMOND (3 * XB_SLOT)
@@ -18552,13 +18821,14 @@ static void xb_mark(float x, float y, int k)
 }
 
 /*
- * The held layer's eight slots by name, in the pair's place at x: the
- * D-pad's in the left column, the face buttons' in the right
+ * The held layer's eight slots by name, in the place of a pair whose
+ * diamonds' top left is x, top: the D-pad's in the left column, the
+ * face buttons' in the right
  */
-static void xb_names(int layer, float x)
+static void xb_names(int layer, float x, float top)
 {
 	static const char *const face[4] = { "X", "A", "B", "Y" };
-	float y = XB_Y - 14, col = (XB_PAIR - 8) / 2;
+	float y = top - 14, col = (XB_PAIR - 8) / 2;
 	char text[24];
 
 	hud_box(x, y, XB_PAIR, XB_DIAMOND + 14, 1);
@@ -18583,8 +18853,10 @@ static void xb_names(int layer, float x)
 
 static void crossbar(void)
 {
-	int held = g_hb_layer;
+	int held = g_hb_layer < 4 ? g_hb_layer : -1;
 
+	if (!g_xb_shown && held < 0)
+		return;
 	for (int side = 0; side < 2; ++side) {
 		int layer = held == side + 2 ? held : side;
 		int lit = held == layer;
@@ -18592,7 +18864,7 @@ static void crossbar(void)
 		const char *name = hb_layer_name(layer);
 
 		if (held >= 0 && !lit) {
-			xb_names(held, x);
+			xb_names(held, x, XB_Y);
 			continue;
 		}
 		ui_print_small(x + (XB_PAIR - ui_small_width(name)) / 2,
@@ -18605,6 +18877,29 @@ static void crossbar(void)
 				hb_slot(&g_hb, layer, k), lit);
 		}
 	}
+}
+
+/*
+ * R's layer held: its pair at the right, its names above it, over the
+ * status icons while it shows
+ */
+static void rbar(void)
+{
+	float x = UI_TOP_W - 4 - XB_PAIR, y = XB_Y - 17 - XB_DIAMOND;
+	const char *name = hb_layer_name(g_hb_layer);
+
+	if (g_hb_layer < 4)
+		return;
+	ui_print_small(x + (XB_PAIR - ui_small_width(name)) / 2, y - 14, name,
+		       UI_GOLD);
+	for (int k = 0; k < HB_SLOTS; ++k) {
+		float dx = x + (k / 4) * (XB_DIAMOND + 4);
+
+		xb_slot(dx + xb_place[k % 4][0] * XB_SLOT,
+			y + xb_place[k % 4][1] * XB_SLOT,
+			hb_slot(&g_hb, g_hb_layer, k), 1);
+	}
+	xb_names(g_hb_layer, x, y - 16 - XB_DIAMOND);
 }
 
 static u32 name_colour(int i)
@@ -19451,6 +19746,7 @@ static void hud(void)
 	compass();
 	cast_bar(effect_icons());
 	crossbar();
+	rbar();
 	if (g_st_open)
 		subtarget_draw();
 	hud_window(x, y, HUD_H, 0);
@@ -20091,8 +20387,10 @@ int main(void)
 			memset(part, 0, sizeof(part));
 		}
 	}
-	if (g_net)
+	if (g_net) {
+		log_counts(&g_zone);
 		xi_zone_stop(&g_zone);
+	}
 out:
 	free_pack();
 	stop_reader();

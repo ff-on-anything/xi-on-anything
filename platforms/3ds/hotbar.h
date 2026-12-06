@@ -11,7 +11,8 @@
 
 #include <stdint.h>
 
-#define HB_LAYERS 4 /* ZL, ZR, ZL tapped twice, ZR tapped twice */
+/* ZL, ZR, ZL tapped twice, ZR tapped twice, R, R tapped twice */
+#define HB_LAYERS 6
 /* D-pad up, right, down, left, then X, A, B, Y: each diamond clockwise */
 #define HB_SLOTS 8
 #define HB_PRESETS 16
@@ -91,10 +92,11 @@ int hb_macro_has_lib(const struct hotbar *h, const struct hb_lib *l);
 /*
  * The layer held (0 to HB_LAYERS - 1), or -1, from the buttons held and
  * pressed this frame and the time in milliseconds. A trigger pressed
- * within HB_TWICE_MS of letting it go is the doubled layer.
+ * within HB_TWICE_MS of letting it go is the doubled layer. R counts
+ * only with r_ok, as menus page with it.
  */
 #define HB_TWICE_MS 250
-int hb_layer(uint32_t held, uint32_t down, uint64_t now);
+int hb_layer(uint32_t held, uint32_t down, uint64_t now, int r_ok);
 /* The slot of a D-pad or face button pressed, or -1. */
 int hb_button_slot(uint32_t down);
 /* The slot's button and the layer's name, for the screen */

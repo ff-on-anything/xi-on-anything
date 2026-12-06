@@ -40,6 +40,11 @@ Written for the 3DS, in cells CELL units square:
 
 A triangle goes in each cell its box covers.
 
+  <out>/zones/mh<room>.col, the same, for each Mog House room (the model
+  the zone-in names, as tools/zonedump3ds.py dumps it). Its file is not
+  the zone rule's. ROOM_FILES is each room's, found by matching each
+  file's mesh with the room's dumped pack.
+
 Made from your own game files. Keep them on your own console.
 """
 import argparse
@@ -58,6 +63,11 @@ CELL = 16.0
 UNIT = 32.0
 MAGIC = b'XC3C0001'
 ZONES = 300
+# The Mog House rooms' files: 100 + the room for the towns' rooms
+ROOM_FILES = {room: 100 + room for room in
+              (199, 214, 219, 256, 257, 258, 288, 289, 290, 291, 292)}
+ROOM_FILES.update({615: 83806, 616: 83807, 617: 83808, 618: 83809,
+                   745: 83936})
 CAMERA_SEES_THROUGH = 1
 MAP_SHIFT = 8
 
@@ -206,8 +216,12 @@ def main():
     out = os.path.join(args.out, 'zones')
     os.makedirs(out, exist_ok=True)
     total = 0
-    for zone in args.zones or range(ZONES):
-        path = zone_file(files, zone)
+    todo = [(f'zone {z}', zone_file(files, z), f'{z}.col')
+            for z in args.zones or range(ZONES)]
+    if not args.zones:
+        todo += [(f'Mog House room {r}', files.path(f), f'mh{r}.col')
+                 for r, f in sorted(ROOM_FILES.items())]
+    for name, path, dst in todo:
         if not path or not os.path.exists(path):
             continue
         with open(path, 'rb') as f:
@@ -218,10 +232,10 @@ def main():
                 tris += triangles(unscramble(data[at + 16:at + size], keys))
         if not tris:
             continue
-        dst = os.path.join(out, f'{zone}.col')
+        dst = os.path.join(out, dst)
         write(dst, tris)
         total += os.path.getsize(dst)
-        print(f'zone {zone}: {len(tris)} triangles, '
+        print(f'{name}: {len(tris)} triangles, '
               f'{os.path.getsize(dst) / 1e6:.1f} MB')
     print(f'{total / 1e6:.1f} MB in {out}')
 

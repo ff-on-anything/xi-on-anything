@@ -258,8 +258,8 @@ const char *hb_button_name(int slot)
 
 const char *hb_layer_name(int layer)
 {
-	static const char *const name[HB_LAYERS] = { "ZL", "ZR", "ZLx2",
-						     "ZRx2" };
+	static const char *const name[HB_LAYERS] = { "ZL",   "ZR", "ZLx2",
+						     "ZRx2", "R",  "Rx2" };
 
 	return layer >= 0 && layer < HB_LAYERS ? name[layer] : "";
 }
@@ -268,15 +268,19 @@ const char *hb_layer_name(int layer)
  * A trigger let go after a button was used with it was not a tap, so a
  * quick ZL+A, ZL+B does not take the doubled layer.
  */
-int hb_layer(uint32_t held, uint32_t down, uint64_t now)
+int hb_layer(uint32_t held, uint32_t down, uint64_t now, int r_ok)
 {
-	static const uint32_t key[2] = { KEY_ZL, KEY_ZR };
-	static uint64_t let_go[2];
-	static int twice[2], used[2], last = -1;
+	static const uint32_t key[3] = { KEY_ZL, KEY_ZR, KEY_R };
+	static uint64_t let_go[3];
+	static int twice[3], used[3], last = -1;
 	static uint32_t was;
 	int t;
 
-	for (t = 0; t < 2; ++t) {
+	if (!r_ok) {
+		held &= ~(uint32_t)KEY_R;
+		down &= ~(uint32_t)KEY_R;
+	}
+	for (t = 0; t < 3; ++t) {
 		if (down & key[t]) {
 			twice[t] = let_go[t] && now - let_go[t] < HB_TWICE_MS;
 			used[t] = 0;
@@ -291,7 +295,10 @@ int hb_layer(uint32_t held, uint32_t down, uint64_t now)
 	t = last >= 0 && held & key[last] ? last :
 	    held & KEY_ZL		  ? 0 :
 	    held & KEY_ZR		  ? 1 :
+	    held & KEY_R		  ? 2 :
 					    -1;
+	if (t == 2)
+		return twice[t] ? 5 : 4;
 	return t < 0 ? -1 : t + (twice[t] ? 2 : 0);
 }
 

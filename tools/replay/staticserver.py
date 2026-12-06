@@ -18,6 +18,8 @@ Ports (a LandSandBoat server's): 54231 auth (TLS, needs the openssl command for 
 
 In the zone, chat commands (say them, e.g. "!zone 245"):
   !zone <id> [x y z [rot]]   change zone (to a known position for the zone, or the one given)
+  !mog <room> [zone]         into a Mog House room, by its model (0x121 a
+                             San d'Oria native's, 0x267 to 0x26A upstairs)
   !pos <x> <y> <z> [rot]     move within the zone (re-enters the zone at that position)
   !where                     print the zone and position
   !buffs [id ...]            show these status effects' icons (none: clear them)
@@ -659,6 +661,7 @@ class ZoneSession:
         self.addr = addr
         self.zone = 0
         self.pos = [0.0, 0.0, 0.0, 0]
+        self.mog = 0  # the Mog House room's model; 0 out of it
         self.server_id = 0
         self.client_id = 0
         self.cipher = self.prev_cipher = None
@@ -871,7 +874,12 @@ class ZoneSession:
             if words and words[0] == 'zone' and len(words) >= 2:
                 zone = int(words[1], 0)
                 pos = [float(v) for v in words[2:5]] + [int(words[5]) if len(words) > 5 else 0] if len(words) >= 5 else None
+                self.mog = 0
                 self.change_zone(zone, pos)
+            elif words and words[0] == 'mog' and len(words) >= 2:
+                self.mog = int(words[1], 0)
+                zone = int(words[2], 0) if len(words) > 2 else self.zone
+                self.change_zone(zone, [0.0, 0.0, 0.0, 0])
             elif words and words[0] == 'pos' and len(words) >= 4:
                 self.change_zone(self.zone, [float(v) for v in words[1:4]] + [int(words[4]) if len(words) > 4 else self.pos[3]])
             elif words and words[0] == 'invite':
@@ -920,6 +928,7 @@ class ZoneSession:
                 self.change_zone(self.zone, list(self.pos))
             else:
                 self.say('commands: !zone <id> [x y z [rot]], '
+                         '!mog <room> [zone], '
                          '!pos <x> <y> <z> [rot], !where, !time <hour>, '
                          '!buffs [id ...], !cast <spell> [animation], '
                          '!roe <record> <count>, !menu <kind>|all, '
@@ -1481,10 +1490,13 @@ class ZoneSession:
         struct.pack_into('<HH9H', b, 0x3C, 0, self.zone, *self.looks())
         music = self.srv.zones.music.get(self.zone, (0, 0, 0, 0))
         struct.pack_into('<5H', b, 0x52, *music, 0xD4)
-        struct.pack_into('<I', b, 0x7C, 2)  # login state: in the game, not the Mog House
+        # login state: 1 in the Mog House, 2 in the game
+        struct.pack_into('<I', b, 0x7C, 1 if self.mog else 2)
         b[0x80:0x90] = cstr(c['name'], 16)
         struct.pack_into('<II', b, 0x9C, 3600, 60 * 360)  # play time, death counter
-        struct.pack_into('<H', b, 0xA6, 0x01FF)  # no Mog House
+        # the room's model (0x01FF none); upstairs, sub map 2 (LandSandBoat)
+        b[0xA4] = 2 if 0x267 <= self.mog <= 0x26A else 0
+        struct.pack_into('<H', b, 0xA6, self.mog or 0x01FF)
         b[0xAC:0xF0] = self.dancer()
         struct.pack_into('<I', b, 0xFC, 1)
         return sub(0x00A, b)

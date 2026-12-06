@@ -149,10 +149,27 @@ class App:  # pylint: disable=too-many-instance-attributes
                           foreground='gray').pack(side='left')
         row += 1
         ttk.Label(frm, text='Zone packs are made by the PC client, which is '
-                  'built first. A game window opens and walks through the '
-                  'zones by itself.', foreground='gray', wraplength=520,
+                  'built first. Copies of the game walk through the zones '
+                  'by themselves, several at once to go faster.',
+                  foreground='gray', wraplength=520,
                   justify='left').grid(row=row, column=1, columnspan=2,
                                        sticky='w', padx=10)
+        row += 1
+        line = ttk.Frame(frm)
+        line.grid(row=row, column=1, columnspan=2, sticky='w', padx=10)
+        self.windows = tk.IntVar(value=self.saved.get('dump_windows') or
+                                 s3.dump_windows_default())
+        ttk.Label(line, text='Copies of the game at once:').pack(side='left')
+        ttk.Spinbox(line, from_=1, to=s3.DUMP_WINDOWS_MOST, width=3,
+                    textvariable=self.windows).pack(side='left', padx=4)
+        ttk.Label(line, text=f'(about {s3.DUMP_WINDOW_GB} GB of memory '
+                  'each)', foreground='gray').pack(side='left')
+        row += 1
+        self.hidden = tk.BooleanVar(value=self.saved.get('dump_hidden', True))
+        ttk.Checkbutton(frm, text='Hide their windows (they work in the '
+                        'background)', variable=self.hidden).grid(
+                            row=row, column=1, columnspan=2, sticky='w',
+                            padx=10)
         row += 1
 
         self.cia = tk.BooleanVar(value=True)
@@ -178,6 +195,14 @@ class App:  # pylint: disable=too-many-instance-attributes
         self.macros = tk.BooleanVar(value=False)
         ttk.Checkbutton(frm, text='Fetch the macro library from '
                         'slashmacros.com', variable=self.macros).grid(
+                            row=row, column=1, columnspan=2, sticky='w',
+                            padx=10)
+        row += 1
+        self.wayfinder = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frm, text="The Wayfinder's routes, walking "
+                        "paths and Find (LandSandBoat's files, about 370 MB "
+                        'once)',
+                        variable=self.wayfinder).grid(
                             row=row, column=1, columnspan=2, sticky='w',
                             padx=10)
         row += 1
@@ -382,6 +407,15 @@ class App:  # pylint: disable=too-many-instance-attributes
             cmd.append('--guides')
         if self.macros.get():
             cmd.append('--macros')
+        if self.wayfinder.get():
+            cmd.append('--wayfinder')
+        try:
+            windows = max(1, int(self.windows.get()))
+        except (tk.TclError, ValueError):
+            windows = 1
+        cmd += ['--dump-windows', str(windows)]
+        if self.hidden.get():
+            cmd.append('--dump-hidden')
         self.busy = True
         self.go.configure(state='disabled',
                           text='Working... (the first time takes a while)')

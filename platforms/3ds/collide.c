@@ -59,12 +59,18 @@ static void forget(void)
 int col_zone(const char *dir, int zone, float up)
 {
 	char path[160];
+
+	snprintf(path, sizeof(path), "%s/zones/%d.col", dir, zone);
+	return col_file(path, up);
+}
+
+int col_file(const char *path, float up)
+{
 	unsigned char head[28];
 	unsigned int cells;
 
 	forget();
 	g_up = up;
-	snprintf(path, sizeof(path), "%s/zones/%d.col", dir, zone);
 	g_file = fopen(path, "rb");
 	if (!g_file)
 		return 0;

@@ -31,6 +31,7 @@
 #include "../discord.h"
 #include "../ui/uidraw.h"
 #include "vfs.h"
+#include "../../runtime/portable/winapi/user32.h"
 
 /* ---- what is remembered ---- */
 
@@ -2320,9 +2321,12 @@ int signin_run(const SigninSetup *setup, SigninResult *out)
 	full = 1; /* an Android app fills its screen: SDL hides the system bars only for a full-screen window */
 #endif
 	/* a macOS Space is only for a window with a frame (full screen hides it) */
+	if (user32_hidden())
+		full = 0;
 	SDL_Window *win = SDL_CreateWindow(
 		"FINAL FANTASY XI", ww, wh,
 		(mode >= 2 && !(full && c->space) ? SDL_WINDOW_BORDERLESS : 0) |
+			(user32_hidden() ? SDL_WINDOW_HIDDEN : 0) |
 			(SDL_WindowFlags)gfx_window_flags());
 	if (win && full) {
 		SDL_SetWindowFullscreenMode(win, NULL);

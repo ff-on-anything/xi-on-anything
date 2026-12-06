@@ -19,6 +19,11 @@ zone may have its areas in more than one.
                     first line and its lines (3 words), then each line:
                     its name, its centre (3 floats), its turn about the
                     vertical, and half its size (3 floats)
+  <out>/mhdoors.bin "XD3M0001", how many, then each Mog House room's
+                    door: the room (16 bits, 2 more of nothing), the
+                    foot of its middle (3 floats) and its turn. A room's
+                    file (tools/collision3ds.py's ROOM_FILES) has one
+                    area, "_720", the door the game walks out through.
 
 Made from your own game files. Keep them on your own console.
 """
@@ -29,6 +34,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import collision3ds  # noqa: E402  pylint: disable=wrong-import-position
 import xidat  # noqa: E402  pylint: disable=wrong-import-position
 import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
@@ -56,6 +62,37 @@ def lines_of(data, own):
                 zone = own
             out.append((zone, name, v[0:3], v[4], v[6:9], (v[3], v[5])))
     return out
+
+
+def room_door(data):
+    """A Mog House room's door ("_720"): the foot of its middle and its
+    turn, or None."""
+    for at, _, typ, size in xidat.chunks(data):
+        if typ != 0x36 or data[at + 16:at + 20] != b'RID\0':
+            continue
+        for o in range(at + 16 + 64, at + size - 63, 64):
+            if data[o + 36:o + 40] == b'_720':
+                v = struct.unpack_from('<9f', data, o)
+                # the game's y is down: the foot is half the height below
+                return (v[0], v[1] + v[7] / 2, v[2]), v[4]
+    return None
+
+
+def write_doors(files, out):
+    doors = bytearray()
+    n = 0
+    for room, number in sorted(collision3ds.ROOM_FILES.items()):
+        path = files.path(number)
+        if not path or not os.path.exists(path):
+            continue
+        with open(path, 'rb') as f:
+            door = room_door(f.read())
+        if door:
+            doors += struct.pack('<H2x4f', room, *door[0], door[1])
+            n += 1
+    with open(os.path.join(out, 'mhdoors.bin'), 'wb') as f:
+        f.write(b'XD3M0001' + struct.pack('<I', n) + doors)
+    return n
 
 
 def main():
@@ -99,6 +136,7 @@ def main():
         f.write(out + body)
     print(f'{first} zone lines in {len(zones)} zones; {odd} not turned by '
           f'a quarter, {tilted} tilted')
+    print(f'{write_doors(files, args.out)} Mog House doors')
 
 
 if __name__ == '__main__':
