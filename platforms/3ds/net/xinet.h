@@ -998,6 +998,18 @@ void xi_zone_dbox_take(struct xi_zone *z, int slot);
  */
 void xi_zone_bazaar_setting(struct xi_zone *z, int setting);
 void xi_zone_bazaar_price(struct xi_zone *z, int slot, uint32_t price);
+/* a piece of an equipment set: where it is, its equipment slot, item */
+struct xi_set_piece {
+	uint8_t slot, bag, kind;
+	uint16_t item;
+};
+/* Wears a set's pieces at once (0x051) */
+void xi_zone_equip_set(struct xi_zone *z, const struct xi_set_piece *p, int n);
+/*
+ * Locks how we look to a set's pieces (0x053, mode 3), or with none
+ * lets it go (mode 0)
+ */
+void xi_zone_lockstyle(struct xi_zone *z, const struct xi_set_piece *p, int n);
 /* Asks what the guild shop sells (0x0AB), or buys (0x0AD) */
 void xi_zone_guild_list(struct xi_zone *z, int selling);
 /*

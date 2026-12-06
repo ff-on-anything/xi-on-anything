@@ -1051,6 +1051,15 @@ class ZoneSession:
                 self.queue.append(sub(0x08C, struct.pack('<HH', 1, 0)
                                       + self.merit_entry(mid) + bytes(4)))
             self.queue.append(self.merit_info())
+        elif t in (0x050, 0x051):  # one piece worn, or a set of them
+            pieces = [p[4:7]] if t == 0x050 else [
+                p[8 + 4 * k:11 + 4 * k] for k in range(p[4])]
+            for inv, slot, bag in pieces:
+                self.queue.append(sub(0x050, struct.pack(
+                    '<BBBB', inv, slot, bag, 0)))
+            log('zone', f'{t:#05x}: {len(pieces)} pieces worn')
+        elif t == 0x053:  # lockstyle
+            log('zone', f'lockstyle mode {p[5]}, {p[4]} pieces')
         elif t in (0x109, 0x10B):  # our bazaar opened, or being priced
             log('zone', 'bazaar ' + ('open' if t == 0x109 else 'pricing'))
         elif t == 0x10A:  # a price in our bazaar

@@ -2603,6 +2603,48 @@ void xi_zone_roe_claim(struct xi_zone *z, uint16_t id)
 	queue(m, sizeof(m));
 }
 
+/*
+ * 0x051: how many +4, then from +8 each piece's inventory slot, its
+ * equipment slot and its bag, 4 bytes a piece
+ */
+void xi_zone_equip_set(struct xi_zone *z, const struct xi_set_piece *p, int n)
+{
+	uint8_t m[8 + 4 * 16];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x051, sizeof(m), 0);
+	m[4] = (uint8_t)n;
+	for (int k = 0; k < n && k < 16; ++k) {
+		m[8 + 4 * k] = p[k].slot;
+		m[9 + 4 * k] = p[k].kind;
+		m[10 + 4 * k] = p[k].bag;
+	}
+	queue(m, sizeof(m));
+}
+
+/*
+ * 0x053: how many +4, the mode +5 (0 off, 3 set), then from +8 each
+ * piece as 0x051's and its item, 8 bytes a piece
+ */
+void xi_zone_lockstyle(struct xi_zone *z, const struct xi_set_piece *p, int n)
+{
+	uint8_t m[8 + 8 * 16];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x053, sizeof(m), 0);
+	m[4] = (uint8_t)n;
+	m[5] = n ? 3 : 0;
+	for (int k = 0; k < n && k < 16; ++k) {
+		m[8 + 8 * k] = p[k].slot;
+		m[9 + 8 * k] = p[k].kind;
+		m[10 + 8 * k] = p[k].bag;
+		wr16(m + 12 + 8 * k, p[k].item);
+	}
+	queue(m, sizeof(m));
+}
+
 void xi_zone_bazaar_setting(struct xi_zone *z, int setting)
 {
 	uint8_t m[8];

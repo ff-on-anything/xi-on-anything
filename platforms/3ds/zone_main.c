@@ -9482,6 +9482,9 @@ static void scan_pad(u32 down);
 static void page_bazaar(void);
 static void bazaar_pad(u32 down);
 static int bazaar_rows(void);
+#define SETS 20
+static void page_sets(void);
+static void sets_pad(u32 down);
 
 #define SLOW_MS 30
 /* net_frame's last: the poll, the entities, battle(), the rest */
@@ -10015,6 +10018,7 @@ enum {
 	MAIN_LINE, /* a macro's line made from lists */
 	MAIN_SCAN, /* Widescan: what is around us; A tracks one */
 	MAIN_BAZAAR, /* our bazaar's prices, set item by item */
+	MAIN_SETS, /* equipment sets: wear one, keep what we wear, lockstyle */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -10447,7 +10451,7 @@ static void page_worn(void)
 		 (unsigned long)g_zone.bag[0][0].count);
 	ui_print_small(EQ_X + 4 * EQ_W - ui_small_width(v), EQ_Y + 4 * EQ_H + 6,
 		       v, UI_WHITE);
-	ui_print(12, 218, "A: change  B: back  X: close", UI_GREY);
+	ui_print(12, 218, "A: change  Y: sets  B: back  X: close", UI_GREY);
 	ui_show(1);
 }
 
@@ -12053,6 +12057,7 @@ static int log_page_rows(void)
 {
 	return g_main == MAIN_SCAN	  ? g_zone.nscan :
 	       g_main == MAIN_BAZAAR	  ? bazaar_rows() :
+	       g_main == MAIN_SETS	  ? SETS + 1 :
 	       g_main == MAIN_QUESTS	  ? QUEST_AREAS :
 	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
 	       g_main == MAIN_LOG	  ? g_nlog_rows :
@@ -14167,6 +14172,8 @@ static void show_main(void)
 			page_scan();
 		else if (g_main == MAIN_BAZAAR)
 			page_bazaar();
+		else if (g_main == MAIN_SETS)
+			page_sets();
 		else if (hotbar_page(g_main))
 			page_hotbar();
 		else if (g_main >= MAIN_CHR_HOME)
@@ -14444,6 +14451,11 @@ static void main_pad(u32 down)
 		scan_pad(down);
 	} else if (g_main == MAIN_BAZAAR) {
 		bazaar_pad(down);
+	} else if (g_main == MAIN_SETS) {
+		sets_pad(down);
+	} else if (down & KEY_Y && g_main == MAIN_WORN && g_ui) {
+		page_leave();
+		page_enter(MAIN_SETS);
 	} else if (g_main == MAIN_PARTY) {
 		party_pad(down);
 	} else if (g_main == MAIN_SYNTH) {
@@ -18285,6 +18297,166 @@ static void track_draw(void)
 	w = ui_small_width(s) + 12;
 	hud_box((UI_TOP_W - w) / 2, 26, w, 20, 0);
 	ui_print_small((UI_TOP_W - w) / 2 + 6, 29, s, UI_GOLD);
+}
+
+/*
+ * Equipment sets, as the game's (kept by the client, not the server):
+ * each the item in each of the 16 slots, kept for each character in
+ * NOTES_DIR/<its id>.eqs. A wears a set from the inventory and the
+ * wardrobes, Y keeps what we wear as the set, SELECT locks how we look
+ * to it; the last row lets the lockstyle go.
+ */
+static u16 g_sets[SETS][16];
+static u32 g_sets_of = 0xFFFFFFFFu;
+
+static void sets_path(char *path, size_t size)
+{
+	snprintf(path, size, NOTES_DIR "/%lu.eqs",
+		 (unsigned long)(g_zone.login ? g_zone.login->character : 0));
+}
+
+static void sets_load(void)
+{
+	u32 who = g_zone.login ? g_zone.login->character : 0;
+	char path[64];
+	size_t size = 0;
+	u8 *f;
+
+	if (who == g_sets_of)
+		return;
+	g_sets_of = who;
+	memset(g_sets, 0, sizeof(g_sets));
+	sets_path(path, sizeof(path));
+	f = read_all(path, &size, 0);
+	if (f && size == sizeof(g_sets))
+		memcpy(g_sets, f, sizeof(g_sets));
+	free(f);
+}
+
+static void sets_save(void)
+{
+	char path[64];
+	FILE *f;
+
+	mkdir(NOTES_DIR, 0777);
+	sets_path(path, sizeof(path));
+	f = fopen(path, "wb");
+	if (!f)
+		return;
+	fwrite(g_sets, sizeof(g_sets), 1, f);
+	fclose(f);
+}
+
+static int set_size(int s)
+{
+	int n = 0;
+
+	for (int k = 0; k < 16; ++k)
+		n += g_sets[s][k] != 0;
+	return n;
+}
+
+/* a set's pieces where we hold them, each found once; how many */
+static int set_pieces(int s, struct xi_set_piece *out)
+{
+	u8 taken[ARRAY_SIZE(g_gear_bags)][XI_BAG_SLOTS] = { { 0 } };
+	int n = 0;
+
+	for (int k = 0; k < 16; ++k) {
+		int found = 0;
+
+		for (size_t b = 0;
+		     g_sets[s][k] && !found && b < ARRAY_SIZE(g_gear_bags); ++b)
+			for (int i = 1; i < XI_BAG_SLOTS && !found; ++i) {
+				u8 bag = g_gear_bags[b];
+
+				if (g_zone.bag[bag][i].id != g_sets[s][k] ||
+				    taken[b][i])
+					continue;
+				taken[b][i] = 1;
+				out[n].slot = (u8)i;
+				out[n].bag = bag;
+				out[n].kind = (u8)k;
+				out[n++].item = g_sets[s][k];
+				found = 1;
+			}
+	}
+	return n;
+}
+
+static void set_row(int k, struct row *r)
+{
+	if (k == SETS) {
+		snprintf(r->left, sizeof(r->left), "Lockstyle off");
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "Set %d%s%s", k + 1,
+		 g_sets[k][0] ? ": " : "",
+		 g_sets[k][0] ? item_name(g_sets[k][0]) : "");
+	if (!set_size(k)) {
+		snprintf(r->right, sizeof(r->right), "-");
+		r->colour = UI_GREY;
+		return;
+	}
+	snprintf(r->right, sizeof(r->right), "%d pieces", set_size(k));
+}
+
+static void page_sets(void)
+{
+	sets_load();
+	page_list("Equipment Sets", "", SETS + 1, g_main_at, g_main_top,
+		  set_row, "",
+		  g_main_at == SETS ?
+			  "A: let the lockstyle go  B: back" :
+			  "A: wear  Y: keep worn  SELECT: lockstyle");
+}
+
+static void sets_pad(u32 down)
+{
+	struct xi_set_piece p[16];
+	int s = g_main_at, n;
+	char line[64];
+
+	sets_load();
+	if (down & KEY_B) {
+		page_leave();
+		page_enter(MAIN_WORN);
+		return;
+	}
+	if (s == SETS) {
+		if (down & KEY_A) {
+			xi_zone_lockstyle(&g_zone, NULL, 0);
+			say_long("Your lockstyle is off.");
+		}
+		return;
+	}
+	if (down & KEY_Y) {
+		for (int k = 0; k < 16; ++k) {
+			const struct xi_worn *w = &g_zone.worn[k];
+
+			g_sets[s][k] = w->slot && w->bag < XI_BAGS ?
+					       g_zone.bag[w->bag][w->slot].id :
+					       0;
+		}
+		sets_save();
+		snprintf(line, sizeof(line), "Set %d keeps what you wear.",
+			 s + 1);
+		say_long(line);
+		return;
+	}
+	if (!(down & (KEY_A | KEY_SELECT)) || !set_size(s))
+		return;
+	n = set_pieces(s, p);
+	if (down & KEY_A) {
+		xi_zone_equip_set(&g_zone, p, n);
+		snprintf(line, sizeof(line), "You wear set %d.", s + 1);
+	} else {
+		xi_zone_lockstyle(&g_zone, p, n);
+		snprintf(line, sizeof(line), "Your lockstyle is set %d.",
+			 s + 1);
+	}
+	say_long(line);
+	log_line("set %d: %d of %d pieces\n", s + 1, n, set_size(s));
 }
 
 /*
