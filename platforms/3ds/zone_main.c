@@ -17735,10 +17735,47 @@ enum {
 	DOOR_TOWN,
 	CHECK_GEAR, /* a player checked (0x0C9): their jobs and gear */
 	BAZAAR_LIST, /* a player's bazaar (0x105): A buys one */
-	DBOX_LIST, /* the delivery box (0x04B): A takes an item */
+	DBOX_LIST, /* the delivery box (0x04B): A takes or sends an item */
+	DBOX_PICK, /* what to send from the inventory */
 };
 static void check_row(int k, struct row *r);
 static u32 g_bazaar_of; /* whose bazaar the page shows */
+/* the send box's slot an item goes in, and the inventory's slots */
+static int g_dbox_slot;
+static u8 g_dbox_inv[XI_BAG_SLOTS];
+
+/*
+ * An inventory slot's item sent from the send box's chosen slot: how
+ * many from the number pad when there are more than one, and to whom
+ * from the keyboard
+ */
+static void dbox_send(int slot)
+{
+	SwkbdState kb;
+	char text[16] = "", to[16] = "";
+	u32 count = g_zone.bag[0][slot].count;
+
+	if (count > 1) {
+		swkbdInit(&kb, SWKBD_TYPE_NUMPAD, 2, 9);
+		swkbdSetHintText(&kb, "how many");
+		g_touch_held = 1;
+		if (swkbdInputText(&kb, text, sizeof(text)) !=
+			    SWKBD_BUTTON_CONFIRM ||
+		    !text[0])
+			return;
+		if (strtoul(text, NULL, 10) < count)
+			count = (u32)strtoul(text, NULL, 10);
+	}
+	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, 15);
+	swkbdSetHintText(&kb, "send to");
+	g_touch_held = 1;
+	if (swkbdInputText(&kb, to, sizeof(to)) != SWKBD_BUTTON_CONFIRM ||
+	    !to[0] || !count)
+		return;
+	xi_zone_dbox_send(&g_zone, g_dbox_slot, slot, count, to);
+	log_line("delivery box: %lu of slot %d to %s\n", (unsigned long)count,
+		 slot, to);
+}
 enum { MOG_ROW_STORAGE, MOG_ROW_DBOX, MOG_ROW_JOBS, MOG_ROWS = 7 };
 static const char *const g_mog_rows[MOG_ROWS] = {
 	"Storage", "Delivery Box", "Change Jobs", "Gardening",
@@ -17834,6 +17871,8 @@ static int mog_count(void)
 		return g_zone.nbazaar;
 	case DBOX_LIST:
 		return XI_DBOX;
+	case DBOX_PICK:
+		return inventory(g_dbox_inv);
 	}
 	return 0;
 }
@@ -17938,8 +17977,22 @@ static void mog_row(int k, struct row *r)
 		else
 			snprintf(r->left, sizeof(r->left), "%s",
 				 item_name(d->item));
-		snprintf(r->right, sizeof(r->right), "%s", d->from);
+		if (g_zone.dbox_open == XI_DBOX_OUT)
+			snprintf(r->right, sizeof(r->right), "%s%s", d->who,
+				 d->sent ? " (sent)" : "");
+		else
+			snprintf(r->right, sizeof(r->right), "%s", d->who);
 		r->icon = d->item;
+		break;
+	}
+	case DBOX_PICK: {
+		const struct xi_item *it = &g_zone.bag[0][g_dbox_inv[k]];
+
+		snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+		if (it->count > 1)
+			snprintf(r->right, sizeof(r->right), "x%lu",
+				 (unsigned long)it->count);
+		r->icon = it->id;
 		break;
 	}
 	}
@@ -17979,10 +18032,21 @@ static void show_mog(void)
 			  "A: buy one  B: back");
 		return;
 	}
+	if (g_mog == DBOX_LIST && g_zone.dbox_open == XI_DBOX_OUT) {
+		page_list("Delivery Box: Send", "", mog_count(), g_mog_at,
+			  g_mog_top, mog_row, "",
+			  "A: send, or take back  Y: received  B: back");
+		return;
+	}
 	if (g_mog == DBOX_LIST) {
 		page_list("Delivery Box", g_zone.dbox_open ? "" : "Opening",
 			  mog_count(), g_mog_at, g_mog_top, mog_row, "",
-			  "A: take  B: back");
+			  "A: take  SELECT: return  Y: send  B: back");
+		return;
+	}
+	if (g_mog == DBOX_PICK) {
+		page_list("Send what?", "", mog_count(), g_mog_at, g_mog_top,
+			  mog_row, "Nothing to send.", "A: send  B: back");
 		return;
 	}
 	page_list(title[g_mog], "", mog_count(), g_mog_at, g_mog_top, mog_row,
@@ -18000,7 +18064,7 @@ static void mog_go(int page, int at)
 
 static void mog_close(void)
 {
-	if (g_mog == DBOX_LIST)
+	if (g_mog == DBOX_LIST || g_mog == DBOX_PICK)
 		xi_zone_dbox_open(&g_zone, 0);
 	g_mog = 0;
 	page_closed();
@@ -18040,7 +18104,7 @@ static void mog_choose(void)
 		if (k == MOG_ROW_STORAGE) {
 			mog_go(MOG_STORAGE, 0);
 		} else if (k == MOG_ROW_DBOX) {
-			xi_zone_dbox_open(&g_zone, 1);
+			xi_zone_dbox_open(&g_zone, XI_DBOX_IN);
 			mog_go(DBOX_LIST, 0);
 		} else {
 			mog_go(MOG_JOBS, 0);
@@ -18094,8 +18158,17 @@ static void mog_choose(void)
 		}
 		break;
 	case DBOX_LIST:
+		if (g_zone.dbox_open == XI_DBOX_OUT && !g_zone.dbox[k].item) {
+			g_dbox_slot = k;
+			mog_go(DBOX_PICK, 0);
+			break;
+		}
 		xi_zone_dbox_take(&g_zone, k);
 		log_line("delivery box take slot %d\n", k);
+		break;
+	case DBOX_PICK:
+		dbox_send(g_dbox_inv[k]);
+		mog_go(DBOX_LIST, g_dbox_slot);
 		break;
 	}
 }
@@ -18105,12 +18178,22 @@ static void mog_pad(u32 down)
 	if (!down)
 		return;
 	list_move(down, mog_count(), PAGE_ROWS, &g_mog_at, &g_mog_top);
-	if (down & KEY_A) {
+	if (down & KEY_Y && g_mog == DBOX_LIST) {
+		/* the other box: the server opens one at a time */
+		xi_zone_dbox_open(&g_zone, g_zone.dbox_open == XI_DBOX_OUT ?
+						   XI_DBOX_IN :
+						   XI_DBOX_OUT);
+		g_mog_at = g_mog_top = 0;
+	} else if (down & KEY_SELECT && g_mog == DBOX_LIST) {
+		xi_zone_dbox_return(&g_zone, g_mog_at);
+	} else if (down & KEY_A) {
 		mog_choose();
 	} else if (down & KEY_B) {
 		if (g_mog == DBOX_LIST) {
 			xi_zone_dbox_open(&g_zone, 0);
 			mog_go(MOG_TOP, MOG_ROW_DBOX);
+		} else if (g_mog == DBOX_PICK) {
+			mog_go(DBOX_LIST, g_dbox_slot);
 		} else if (g_mog == MOG_STORAGE || g_mog == MOG_JOBS) {
 			mog_go(MOG_TOP, g_mog == MOG_JOBS ? MOG_ROW_JOBS : 0);
 		} else if (g_mog == MOG_JOB_LIST) {
@@ -18736,10 +18819,15 @@ static void ls_news(void)
 	chat_line(5, line);
 }
 
-/* the delivery box's page made again as its slots come, and what we took */
+/*
+ * the delivery box's page made again as its slots come, and what was
+ * done in it said
+ */
 static void dbox_news(void)
 {
-	static u32 seen, gets;
+	static u32 seen, dones;
+	const char *item = item_name(g_zone.dbox_item);
+	int ok = g_zone.dbox_result == 1;
 	char line[96];
 
 	if (g_zone.dbox_changes != seen) {
@@ -18747,17 +18835,40 @@ static void dbox_news(void)
 		if (g_mog == DBOX_LIST)
 			show_mog();
 	}
-	if (g_zone.dbox_gets == gets)
+	if (g_zone.dbox_dones == dones)
 		return;
-	gets = g_zone.dbox_gets;
-	if (g_zone.dbox_result == 1)
-		snprintf(line, sizeof(line), "Obtained: %s.",
-			 item_name(g_zone.dbox_got));
-	else
-		snprintf(line, sizeof(line), "%s",
-			 g_zone.dbox_result == 0xB9 ?
-				 "Your inventory is full." :
-				 "You could not take it.");
+	dones = g_zone.dbox_dones;
+	switch (g_zone.dbox_done) {
+	case XI_DBOX_TAKEN:
+		if (ok)
+			snprintf(line, sizeof(line), "Obtained: %s.", item);
+		else
+			snprintf(line, sizeof(line), "%s",
+				 g_zone.dbox_result == 0xB9 ?
+					 "Your inventory is full." :
+					 "You could not take it.");
+		break;
+	case XI_DBOX_RETURNED:
+		snprintf(line, sizeof(line),
+			 ok ? "You return the %s to its sender." :
+			      "You could not return it.",
+			 item);
+		break;
+	case XI_DBOX_SENT:
+		snprintf(line, sizeof(line),
+			 ok ? "You send the %s." :
+			 g_zone.dbox_result == 0xFE ?
+			      "Their delivery box is full." :
+			      "You could not send it.",
+			 item);
+		break;
+	default:
+		snprintf(line, sizeof(line),
+			 ok ? "You call back the %s." :
+			      "It could not be called back.",
+			 item);
+		break;
+	}
 	say_long(line);
 }
 

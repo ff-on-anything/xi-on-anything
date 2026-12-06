@@ -694,20 +694,25 @@ struct xi_zone {
 	} merit[XI_MERITS];
 	uint16_t merit_count;
 	/*
-	 * The delivery box we receive in (0x04B): its 8 slots, each its
-	 * item, how many and who sent it. dbox_open is set while the server
-	 * has it open; dbox_changes counts what came, dbox_result the last
-	 * Get's or Accept's answer (1 done, 0xB9 no room, else not done).
+	 * The delivery box (0x04B): which one is open (XI_DBOX_IN to receive
+	 * in, XI_DBOX_OUT to send from; 0 none), its 8 slots, each its item,
+	 * how many, who sent it or who it goes to, and whether it is on its
+	 * way. dbox_changes counts what came. Each thing done ends in
+	 * dbox_done (what, XI_DBOX_TAKEN...), its item and its result (1
+	 * done, 0xB9 no room, else refused); dbox_dones counts them.
 	 */
 #define XI_DBOX 8
+#define XI_DBOX_IN 1
+#define XI_DBOX_OUT 2
 	struct xi_dbox_slot {
 		uint16_t item;
 		uint32_t count;
-		char from[17];
+		char who[17];
+		uint8_t sent;
 	} dbox[XI_DBOX];
-	uint8_t dbox_open, dbox_new, dbox_result;
-	uint16_t dbox_got; /* the item the last Get took */
-	uint32_t dbox_changes, dbox_gets;
+	uint8_t dbox_open, dbox_new, dbox_done, dbox_result;
+	uint16_t dbox_item;
+	uint32_t dbox_changes, dbox_dones;
 	/*
 	 * Widescan (0x0F4 to 0x0F6): what the last scan found, each its
 	 * index, level (monsters only), kind (0 a player, 1 an NPC, 2 a
@@ -988,13 +993,29 @@ void xi_zone_roe(struct xi_zone *z, uint16_t id, int set);
 void xi_zone_roe_claim(struct xi_zone *z, uint16_t id);
 /* Raises a merit by one upgrade, or lowers it (0x0BE), in a Mog House */
 void xi_zone_merit(struct xi_zone *z, uint16_t id, int raise);
+/* what was done in the delivery box, for dbox_done */
+enum {
+	XI_DBOX_TAKEN = 1, /* received, or an unsent one taken back */
+	XI_DBOX_RETURNED, /* sent back to who sent it */
+	XI_DBOX_SENT,
+	XI_DBOX_CANCELLED, /* a sent one called back */
+};
 /*
- * The delivery box we receive in: opens it, after which the server
- * lists its slots and brings its new items in; closes it.
+ * Opens a delivery box (XI_DBOX_IN or XI_DBOX_OUT), after which the
+ * server lists its slots, brings new items in and clears delivered ones
+ * out; 0 closes it.
  */
-void xi_zone_dbox_open(struct xi_zone *z, int open);
-/* Takes the item in a slot of the delivery box into our inventory */
+void xi_zone_dbox_open(struct xi_zone *z, int box);
+/*
+ * A slot of the open box: takes its item into our inventory, or calls
+ * a sent one back
+ */
 void xi_zone_dbox_take(struct xi_zone *z, int slot);
+/* Sends a received item back to who sent it */
+void xi_zone_dbox_return(struct xi_zone *z, int slot);
+/* Sends count of an inventory slot's item to a player, from a slot */
+void xi_zone_dbox_send(struct xi_zone *z, int slot, int inventory,
+		       uint32_t count, const char *to);
 /*
  * Our bazaar: setting its prices begins (0x10B, it shuts to buyers) and
  * ends (0x109, it opens to them); one item's price, 0 to take it off

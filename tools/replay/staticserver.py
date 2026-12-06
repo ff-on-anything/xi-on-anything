@@ -1921,57 +1921,88 @@ class ZoneSession:
     @staticmethod
     def pbx(command, slot, result, item=None, count=-1, box=1):
         """0x04B: what was asked, the box, a slot, the result, a count
-        (Check's at +0xE), then the item: Stat, who sent it, its number
-        and how many"""
+        (Check's at +0xE for the box we receive in, +0xF for the other),
+        then the item: Stat (7 received, 1 set, 3 sent, 5 not sent), who
+        sent it or who it goes to, its number and how many"""
         b = bytearray(0x54)
+        check = command == 5
         struct.pack_into('<BbbbiBbbb', b, 0, command, box, slot, -1, -1,
-                         result, count if command != 5 else -1,
-                         count if command == 5 else -1, -1)
+                         result, -1 if check else count,
+                         count if check and box == 1 else -1,
+                         count if check and box == 2 else -1)
         if item:
-            iid, many, sender = item
-            struct.pack_into('<I16s', b, 0x0C, 7, sender.encode()[:16])
+            iid, many, who = item[:3]
+            stat = 7 if box == 1 else 3 if item[3] else 5
+            struct.pack_into('<I16s', b, 0x0C, stat, who.encode()[:16])
             struct.pack_into('<H', b, 0x2C, iid)
             struct.pack_into('<I', b, 0x34, many)
         return sub(0x04B, b)
 
+    def give(self, iid, many):
+        """An item into the inventory's first empty slot"""
+        for i in self.items:
+            if not i[0]:
+                i[:] = [iid, many]
+                return
+        self.items.append([iid, many])
+
     def dbox(self, p):
-        """Answers a delivery box message (0x04D) as LandSandBoat does,
-        for the box we receive in: the char's 'dbox' [item, count,
-        sender] items wait to be brought in"""
-        command, _, slot = struct.unpack_from('<BBb', p, 4)
+        """Answers a delivery box message (0x04D) as LandSandBoat does.
+        In the box we receive in the char's 'dbox' [item, count, sender]
+        items wait to be brought in; the box we send from takes stacks of
+        the inventory, each [item, count, to, sent]."""
+        command, _, slot, inv, stack = struct.unpack_from('<BBbbi', p, 4)
         waiting = self.srv.char.setdefault('dbox', [])
-        if not hasattr(self, 'dbox_slots'):
-            self.dbox_slots = [None] * 8
-        slots = self.dbox_slots
-        log('zone', f'delivery box {command:#x} slot {slot}')
-        if command in (0x0E, 0x0F):
-            return [self.pbx(command, -1, 1, box=1 if command == 0x0E
-                             else -1)]
+        if not hasattr(self, 'dbox_boxes'):
+            self.dbox_boxes = {1: [None] * 8, 2: [None] * 8}
+            self.dbox_box = 1
+        if command in (0x0D, 0x0E):
+            self.dbox_box = 1 if command == 0x0E else 2
+        box = self.dbox_box
+        slots = self.dbox_boxes[box]
+        here = 0 <= slot < 8 and slots[slot]
+        log('zone', f'delivery box {box}: {command:#x} slot {slot}')
+        if command in (0x0D, 0x0E, 0x0F):
+            return [self.pbx(command, -1, 1,
+                             box=-1 if command == 0x0F else box)]
         if command == 0x01:
             return [self.pbx(1, i, 1, slots[i],
-                             sum(1 for s in slots if s))
+                             sum(1 for s in slots if s), box)
                     for i in range(8)]
         if command == 0x05:
             free = sum(1 for s in slots if not s)
-            return [self.pbx(5, -1, 2, count=-1),
-                    self.pbx(5, -1, 1, count=min(free, len(waiting)))]
+            new = min(free, len(waiting)) if box == 1 else 0
+            return [self.pbx(5, -1, 2, count=-1, box=box),
+                    self.pbx(5, -1, 1, count=new, box=box)]
         if command == 0x06 and waiting and 0 <= slot < 8 and \
                 not slots[slot]:
-            iid, many, sender = waiting.pop(0)
-            slots[slot] = (iid, many, sender)
+            slots[slot] = tuple(waiting.pop(0)) + (False,)
             return [self.pbx(6, slot, 2), self.pbx(6, slot, 1, slots[slot])]
-        if command == 0x08 and 0 <= slot < 8 and slots[slot]:
+        if command == 0x08 and here:
             return [self.pbx(8, slot, 1, slots[slot])]
-        if command == 0x0A and 0 <= slot < 8 and slots[slot]:
-            iid, many, _ = slots[slot]
-            for i in self.items:
-                if not i[0]:
-                    i[:] = [iid, many]
-                    break
-            else:
-                self.items.append([iid, many])
+        if command == 0x0A and here and not (box == 2 and here[3]):
             got, slots[slot] = slots[slot], None
-            return [self.pbx(0x0A, slot, 1, got)] + self.bag_packets()
+            self.give(got[0], got[1])
+            return [self.pbx(0x0A, slot, 1, got, box=box)] + \
+                self.bag_packets()
+        if command == 0x09 and here:  # sent back to who sent it
+            got, slots[slot] = slots[slot], None
+            return [self.pbx(9, slot, 2, got), self.pbx(9, slot, 1, got)]
+        if command == 0x02 and 0 <= slot < 8 and not here and \
+                1 <= inv <= len(self.items) and self.items[inv - 1][0]:
+            iid, have = self.items[inv - 1]
+            many = min(stack, have)
+            to = bytes(p[0x10:0x20]).split(b'\0')[0].decode('latin-1')
+            self.items[inv - 1][1] -= many
+            if self.items[inv - 1][1] <= 0:
+                self.items[inv - 1] = [0, 0]
+            slots[slot] = (iid, many, to, False)
+            return [self.pbx(2, slot, 1, slots[slot], box=2)] + \
+                self.bag_packets()
+        if command in (0x03, 0x04) and here:  # sent, or called back
+            slots[slot] = here[:3] + (command == 0x03,)
+            return [self.pbx(command, slot, 2, slots[slot], box=2),
+                    self.pbx(command, slot, 1, slots[slot], box=2)]
         return []
 
     def bag_packets(self):

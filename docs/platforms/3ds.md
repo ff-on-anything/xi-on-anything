@@ -1723,7 +1723,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x082 to 0x086 | a guild shop: open, closed or a holiday (0x086), what it sells (0x083) and buys (0x085), and a purchase's or sale's answer (0x082, 0x084) | the shop page as the guild's; "You bought 3 Fire Crystal." |
 | 0x0CC | the linkshell's message: its text, who set it, and whether it was loaded or newly set; or a refusal | to the log in the linkshell's colour; "You cannot change the linkshell message." |
 | 0x0F4 to 0x0F6 | widescan: each find's index, level, kind and place from us (0x0F4) between a start and an end (0x0F6); the tracked one's place (0x0F5) | the Widescan page and the tracking line |
-| 0x04B | the delivery box's answers: opened, its slots (Work), new items waiting (Check), one brought in (Recv), taken (Accept, Get), closed | the box we receive in, from the Moogle's menu; sending skipped |
+| 0x04B | the delivery box's answers: opened, its slots (Work), what is new (Check), one brought in (Recv) or a delivered one cleared (Confirm), taken (Accept, Get), returned (Reject), set and sent (Set, Send), called back (Cancel), closed | both boxes, from the Moogle's menu |
 | 0x0F9 | a Raise (1) or a Tractor (2) offered while we are dead | "Accept revival?" or "Accept Tractor?" (the game's own words, file 54); A sends 0x01A 0x0D or 0x13 with 0, B with 1 |
 | 0x05B | an entity put somewhere by the server: a script's `setPos`, a monster's draw-in | we or the entity moved there, as 0x065 moves us; modes 2, 8 and 9 move nothing, 10 only turns |
 | 0x0CA | a checked player's bazaar message | the message, and if they have a bazaar |
@@ -1914,7 +1914,7 @@ player does not get.
 | 0x044 | BLU spells set, the automaton, Monstrosity | | can't set them |
 | 0x047, 0x049 | /translate and /itemsearch answers | | can't |
 | 0x048 | linkshell concierge | | can't |
-| 0x04B | the delivery box | | receive only |
+| 0x04B | the delivery box | | yes |
 | 0x04D | the server's message of the day, fishing rankings | | lost |
 | 0x057 | the weather | yes | cosmetic, and weather-bound content is not shown |
 | 0x058 | /assist's answer | yes | none: the viewer finds the target |
@@ -1976,7 +1976,6 @@ written yet. These are the ones a player misses:
 | 0x028 | drop an item | can't |
 | 0x03B | a sub-container | none |
 | 0x03C, 0x03D | the blacklist | can't |
-| 0x04D | send from the delivery box, return an item | can't send |
 | 0x052 | ask the server to check a set's items | none |
 | 0x058 | ask a recipe's skills | can't |
 | 0x05C | answer an event with our place | some events that move us |
@@ -2027,7 +2026,7 @@ session, **medium** for something regular, **low** for something rare.
 | Trade with players and NPCs | done | high | |
 | Bazaar | done | medium | a player's bazaar from the target menu: its items, A buys one. Main → Bazaar prices our own items (A a price, Y off), and B opens it; a sale is said in the log |
 | Auction house | done | medium | |
-| Delivery box | partial | medium | the Moogle's menu opens it; A takes an item. No sending, returning, or the towns' post NPCs |
+| Delivery box | done | medium | the Moogle's menu opens it: A takes an item, SELECT returns it, Y goes to the send box, where A on an empty slot sends an item (how many, to whom) and A on one sent calls it back or takes it. The towns' post NPCs not checked |
 | Shops | done | high | |
 | Guild shops | done | medium | the shop page in the guild's way: Buy lists its stock and prices, Sell what it buys, how many more it takes and its price; closed and holiday said |
 | Synthesis | done | medium | no guild support or recipe skills |

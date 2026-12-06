@@ -776,20 +776,27 @@ static void read_merits(struct xi_zone *z, const uint8_t *m, size_t n)
 
 enum {
 	PBX_WORK = 1,
-	PBX_CHECK = 5,
+	PBX_SET,
+	PBX_SEND,
+	PBX_CANCEL,
+	PBX_CHECK,
 	PBX_RECV,
-	PBX_ACCEPT = 8,
-	PBX_GET = 0x0A,
-	PBX_OPEN = 0x0E,
+	PBX_CONFIRM,
+	PBX_ACCEPT,
+	PBX_REJECT,
+	PBX_GET,
+	PBX_DELI_OPEN = 0x0D,
+	PBX_OPEN,
 	PBX_CLOSE,
 };
-#define PBX_IN 1 /* the box we receive in */
 
 /*
- * A delivery box message (0x04D): what, which box, a slot and an item
- * number the server checks (-1 for none, 1 for a Recv)
+ * A delivery box message (0x04D): what +4, which box +5, a slot +6, an
+ * inventory slot +7 (-1 for none, 1 for a Recv), how many +8 (-1 for
+ * none) and the player sent to +0x10
  */
-static void pbx(int command, int box, int slot, int work)
+static void pbx_to(int command, int box, int slot, int work, int32_t stack,
+		   const char *to)
 {
 	uint8_t m[0x20];
 
@@ -799,8 +806,24 @@ static void pbx(int command, int box, int slot, int work)
 	m[5] = (uint8_t)box;
 	m[6] = (uint8_t)slot;
 	m[7] = (uint8_t)work;
-	wr32(m + 8, 0xFFFFFFFFu);
+	wr32(m + 8, (uint32_t)stack);
+	if (to)
+		strncpy((char *)m + 0x10, to, 15);
 	queue(m, sizeof(m));
+}
+
+static void pbx(int command, int box, int slot, int work)
+{
+	pbx_to(command, box, slot, work, -1, NULL);
+}
+
+/* something done in the box, and its answer, for the viewer to say */
+static void dbox_did(struct xi_zone *z, int what, uint16_t item, int result)
+{
+	z->dbox_done = (uint8_t)what;
+	z->dbox_item = item;
+	z->dbox_result = (uint8_t)result;
+	++z->dbox_dones;
 }
 
 /* the first empty slot of the box, or -1 */
@@ -812,28 +835,46 @@ static int dbox_free(const struct xi_zone *z)
 	return -1;
 }
 
+/* a slot as a long answer has it: its item, how many, who, if sent */
+static void dbox_slot(struct xi_dbox_slot *d, const uint8_t *m, size_t n)
+{
+	memset(d, 0, sizeof(*d));
+	if (n < 0x3C)
+		return;
+	d->item = rd16(m + 0x30);
+	d->count = rd32(m + 0x38);
+	memcpy(d->who, m + 0x14, 16);
+	d->sent = m[0x10] == 3;
+}
+
 /*
  * The delivery box's answers (0x04B, LandSandBoat's PBX_RESULT): what
- * was asked +4, the box +5, the slot +6, the result +0xC (1 done), a
- * count +0xD to +0xF, then in a long one who sent the item +0x14, the
- * item +0x30 and how many +0x38. Once open we ask for its slots (Work),
- * then for its new items (Check), and pull them one at a time into its
- * empty slots (Recv). Taking one is an Accept, then a Get.
+ * was asked +4, the box +5, the slot +6, the result +0xC (1 done, 2 a
+ * step on the way), a count +0xD to +0xF, then in a long one the slot's
+ * state +0x10 (3 sent), who sent it or who it goes to +0x14, the item
+ * +0x30 and how many +0x38. Once open we ask for its slots (Work), then
+ * what is new (Check): in the box we receive in, its new items, pulled
+ * one at a time into empty slots (Recv); in the box we send from, those
+ * delivered, cleared out one at a time (Confirm). Taking a received
+ * item is an Accept, then a Get; sending is a Set, then a Send.
  */
 static void read_dbox(struct xi_zone *z, const uint8_t *m, size_t n)
 {
 	int command = m[4], slot = (int8_t)m[6], result = m[0x0C];
+	int box = z->dbox_open;
 	struct xi_dbox_slot *d = slot >= 0 && slot < XI_DBOX ? &z->dbox[slot] :
 							       NULL;
+	uint16_t item = d ? d->item : 0;
 
-	if (m[5] != PBX_IN && command != PBX_CLOSE)
-		return;
 	switch (command) {
 	case PBX_OPEN:
+	case PBX_DELI_OPEN:
 		memset(z->dbox, 0, sizeof(z->dbox));
-		z->dbox_open = result == 1;
+		z->dbox_open = result != 1	   ? 0 :
+			       command == PBX_OPEN ? XI_DBOX_IN :
+						     XI_DBOX_OUT;
 		if (z->dbox_open)
-			pbx(PBX_WORK, PBX_IN, -1, -1);
+			pbx(PBX_WORK, z->dbox_open, -1, -1);
 		break;
 	case PBX_CLOSE:
 		z->dbox_open = 0;
@@ -842,56 +883,100 @@ static void read_dbox(struct xi_zone *z, const uint8_t *m, size_t n)
 	case PBX_RECV:
 		if (!d || result != 1)
 			break;
-		memset(d, 0, sizeof(*d));
-		if (n >= 0x3C) {
-			d->item = rd16(m + 0x30);
-			d->count = rd32(m + 0x38);
-			memcpy(d->from, m + 0x14, 16);
-		}
+		dbox_slot(d, m, n);
 		if (command == PBX_WORK && slot == XI_DBOX - 1)
-			pbx(PBX_CHECK, PBX_IN, -1, -1);
+			pbx(PBX_CHECK, box, -1, -1);
 		if (command == PBX_RECV && z->dbox_new && --z->dbox_new &&
 		    dbox_free(z) >= 0)
-			pbx(PBX_RECV, PBX_IN, dbox_free(z), 1);
+			pbx(PBX_RECV, box, dbox_free(z), 1);
 		break;
 	case PBX_CHECK:
 		if (result != 1)
 			break;
-		z->dbox_new = m[0x0E];
-		if (z->dbox_new && dbox_free(z) >= 0)
-			pbx(PBX_RECV, PBX_IN, dbox_free(z), 1);
+		z->dbox_new = box == XI_DBOX_IN ? m[0x0E] : m[0x0F];
+		if (z->dbox_new && box == XI_DBOX_OUT)
+			pbx(PBX_CONFIRM, -1, -1, -1);
+		else if (z->dbox_new && dbox_free(z) >= 0)
+			pbx(PBX_RECV, box, dbox_free(z), 1);
+		break;
+	case PBX_CONFIRM:
+		if (!d || result != 1)
+			break;
+		memset(d, 0, sizeof(*d));
+		if (z->dbox_new && --z->dbox_new)
+			pbx(PBX_CONFIRM, -1, -1, -1);
 		break;
 	case PBX_ACCEPT:
 		if (d && result == 1)
-			pbx(PBX_GET, PBX_IN, slot, -1);
-		else {
-			z->dbox_result = (uint8_t)result;
-			++z->dbox_gets;
-		}
+			pbx(PBX_GET, box, slot, -1);
+		else
+			dbox_did(z, XI_DBOX_TAKEN, item, result);
 		break;
-	case PBX_GET:
-		z->dbox_result = (uint8_t)result;
-		if (d && result == 1) {
-			z->dbox_got = d->item;
-			memset(d, 0, sizeof(*d));
+	case PBX_SET:
+		if (!d || result != 1) {
+			dbox_did(z, XI_DBOX_SENT, 0, result);
+			break;
 		}
-		++z->dbox_gets;
+		dbox_slot(d, m, n);
+		pbx(PBX_SEND, box, slot, -1);
+		break;
+	case PBX_SEND:
+	case PBX_CANCEL:
+	case PBX_GET:
+	case PBX_REJECT:
+		if (result == 2)
+			break;
+		if (d && result == 1 &&
+		    (command == PBX_SEND || command == PBX_CANCEL))
+			d->sent = command == PBX_SEND;
+		else if (d && result == 1)
+			memset(d, 0, sizeof(*d));
+		dbox_did(z,
+			 command == PBX_SEND   ? XI_DBOX_SENT :
+			 command == PBX_CANCEL ? XI_DBOX_CANCELLED :
+			 command == PBX_REJECT ? XI_DBOX_RETURNED :
+						 XI_DBOX_TAKEN,
+			 item, result);
 		break;
 	}
 	++z->dbox_changes;
 }
 
-void xi_zone_dbox_open(struct xi_zone *z, int open)
+void xi_zone_dbox_open(struct xi_zone *z, int box)
 {
-	if (!open)
+	if (!box)
 		z->dbox_open = 0;
-	pbx(open ? PBX_OPEN : PBX_CLOSE, -1, -1, -1);
+	pbx(box == XI_DBOX_IN  ? PBX_OPEN :
+	    box == XI_DBOX_OUT ? PBX_DELI_OPEN :
+				 PBX_CLOSE,
+	    -1, -1, -1);
 }
 
 void xi_zone_dbox_take(struct xi_zone *z, int slot)
 {
-	if (z->dbox_open && slot >= 0 && slot < XI_DBOX && z->dbox[slot].item)
-		pbx(PBX_ACCEPT, PBX_IN, slot, -1);
+	int box = z->dbox_open;
+
+	if (!box || slot < 0 || slot >= XI_DBOX || !z->dbox[slot].item)
+		return;
+	if (box == XI_DBOX_IN)
+		pbx(PBX_ACCEPT, box, slot, -1);
+	else
+		pbx(z->dbox[slot].sent ? PBX_CANCEL : PBX_GET, box, slot, -1);
+}
+
+void xi_zone_dbox_return(struct xi_zone *z, int slot)
+{
+	if (z->dbox_open == XI_DBOX_IN && slot >= 0 && slot < XI_DBOX &&
+	    z->dbox[slot].item)
+		pbx(PBX_REJECT, XI_DBOX_IN, slot, -1);
+}
+
+void xi_zone_dbox_send(struct xi_zone *z, int slot, int inventory,
+		       uint32_t count, const char *to)
+{
+	if (z->dbox_open == XI_DBOX_OUT && slot >= 0 && slot < XI_DBOX)
+		pbx_to(PBX_SET, XI_DBOX_OUT, slot, inventory, (int32_t)count,
+		       to);
 }
 
 /*
