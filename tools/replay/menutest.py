@@ -221,6 +221,78 @@ def _ah_sold(item, stack):
     return p
 
 
+# /sea's players: name, zone, main job and level, sub job and level,
+# race, nation, rank; anonymous ones (the last) show none of it
+SEA_PLAYERS = (('Zorba', 236, 1, 75, 13, 37, 1, 1, 6, False),
+               ('Aria', 236, 3, 60, 5, 30, 2, 0, 4, False),
+               ('Kestrel', 230, 12, 99, 13, 49, 5, 2, 10, False),
+               ('Shade', 236, 0, 0, 0, 0, 0, 0, 0, True))
+
+
+def _put_bits(p, at, value, n):
+    """value's n bits into bytearray p from bit at, the lowest first
+    (LandSandBoat's packBitsLE); the bit after them"""
+    for i in range(n):
+        if value >> i & 1:
+            p[(at + i) // 8] |= 1 << (at + i) % 8
+    return at + n
+
+
+def _sea_name(p):
+    """The name a /sea request (type 3) asks for, or '' for any"""
+    at, end = 0x11 * 8, (0x11 + p[0x10]) * 8
+    while at + 7 <= end:
+        kind = sum((p[(at + i) // 8] >> (at + i) % 8 & 1) << i
+                   for i in range(5))
+        if kind != 0:
+            return ''
+        at += 7
+        n = sum((p[(at + i) // 8] >> (at + i) % 8 & 1) << i for i in range(5))
+        at += 5
+        return ''.join(chr(sum((p[(at + 7 * c + i) // 8] >>
+                                (at + 7 * c + i) % 8 & 1) << i
+                               for i in range(7))) for c in range(n))
+    return ''
+
+
+def _players(name):
+    """0x80: the players, each a byte of its size and its fields packed
+    as LandSandBoat's CSearchListPacket packs them"""
+    found = [s for s in SEA_PLAYERS if s[0].lower().startswith(name.lower())]
+    p = bytearray(1024)
+    at = 0x18 * 8
+    for (who, zone, job, level, sub, slevel, race, nation, rank,
+         anon) in found:
+        size_at = at // 8
+        at += 8
+        at = _put_bits(p, at, 0, 5)
+        at = _put_bits(p, at, len(who), 4)
+        for c in who:
+            at = _put_bits(p, at, ord(c), 7)
+        at = _put_bits(p, _put_bits(p, at, 1, 5), zone, 10)
+        if not anon:
+            at = _put_bits(p, _put_bits(p, at, 2, 5), nation, 2)
+            at = _put_bits(p, _put_bits(p, at, 3, 5), job, 5)
+            at = _put_bits(p, at, sub, 5)
+            at = _put_bits(p, _put_bits(p, at, 4, 5), level, 8)
+            at = _put_bits(p, at, slevel, 8)
+            at = _put_bits(p, _put_bits(p, at, 5, 5), race, 4)
+            at = _put_bits(p, _put_bits(p, at, 0x10, 5), rank, 8)
+        at = _put_bits(p, _put_bits(p, at, 6, 5), 0x4000 if anon else 0, 16)
+        at = _put_bits(p, _put_bits(p, at, 8, 5), 0x100 + len(who), 20)
+        at = _put_bits(p, _put_bits(p, at, 0x0E, 5), 0, 32)
+        at = _put_bits(p, _put_bits(p, at, 0x16, 5), 0, 32)
+        at = _put_bits(p, _put_bits(p, at, 0x17, 5), 0, 16)
+        at = (at + 7) // 8 * 8
+        p[size_at] = at // 8 - size_at - 1
+    end = at // 8
+    p = p[:end]
+    p[0x0A], p[0x0B] = 0x80, 0x80
+    struct.pack_into('<H', p, 0x08, end)
+    struct.pack_into('<H', p, 0x0E, len(found))
+    return p
+
+
 def search_server(bind, port, blowfish, md5, log):
     """Serves the auction house's search requests on port, on a thread"""
 
@@ -243,6 +315,10 @@ def search_server(bind, port, blowfish, md5, log):
             if kind == 0x15:
                 log('search', f'auction category {p[0x16]}')
                 conn.sendall(_answer(blowfish, md5, key, _ah_items()))
+            elif kind in (0x00, 0x03):
+                name = _sea_name(p)
+                log('search', f'/sea {name!r}')
+                conn.sendall(_answer(blowfish, md5, key, _players(name)))
             elif kind in (0x05, 0x06):
                 item = struct.unpack_from('<H', p, 0x12)[0]
                 which = 'stack' if kind == 6 else 'single'

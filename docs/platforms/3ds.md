@@ -1570,6 +1570,14 @@ from the search server (LandSandBoat's xi_search, TCP port 54002).
   a part stack or seven sales already up.
 - **Our sales.** The sales window (0x05) lists the seven slots; A takes
   one back (0x0C).
+- **/sea.** A type 3 request: a byte count at 0x10, then bit-packed
+  fields from 0x11, each a 5-bit kind, a sort bit, a bit that it is set
+  and its value (a name in 7-bit letters, a zone in 10 bits). The answer
+  (0x80) has each player as a size byte and bit-packed fields: name,
+  zone, nation, jobs, levels, race, rank, flags (0x4000 anonymous), id,
+  comment and languages. The zero bits that pad a player to a byte read
+  as another name field, so a name that would run past its player ends
+  it.
 
 `tools/replay/menutest.py` serves all of this on the static server
 (`!menu auction`), search server included, with made-up items. Fed the
@@ -2016,7 +2024,7 @@ session, **medium** for something regular, **low** for something rare.
 | Linkshells | partial | medium | chat; A on a linkshell or pearl in Items wears it or takes it off; its message shows at the start and with `/lsmes`, and `/lsmes text` sets it. Can't make one, or wear a second |
 | Tells, say, shout, party chat | done | high | |
 | Blacklist | missing | low | |
-| Search (/sea) | missing | medium | the search server is used only for the AH |
+| Search (/sea) | done | medium | `/sea` lists who is in our zone, `/sea all` everyone, `/sea name` by a name's start, with zone and jobs; A begins a tell. No job, level or area filters |
 | Trade with players and NPCs | done | high | |
 | Bazaar | done | medium | a player's bazaar from the target menu: its items, A buys one. Main → Bazaar prices our own items (A a price, Y off), and B opens it; a sale is said in the log |
 | Auction house | done | medium | |

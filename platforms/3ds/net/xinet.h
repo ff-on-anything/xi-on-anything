@@ -1078,6 +1078,24 @@ int xi_search_ah_items(const struct xi_login *l, int category,
 int xi_search_ah_sold(const struct xi_login *l, uint16_t item, int stack,
 		      struct xi_ah_sold *out, int max, char *err, size_t errn);
 
+/* a player /sea found: anonymous ones have no jobs, levels or nation */
+struct xi_seek {
+	char name[16];
+	uint16_t zone;
+	uint8_t job, sub_job, level, sub_level, race, nation, rank;
+	uint16_t flags; /* 0x4000 anonymous */
+	uint32_t id;
+};
+
+/*
+ * The players /sea finds: by a name's start (NULL for any), in a zone
+ * (-1 for any), at most max into out; how many, or -1 with err. *total
+ * is how many the server found, which may be more.
+ */
+int xi_search_players(const struct xi_login *l, const char *name, int zone,
+		      struct xi_seek *out, int max, int *total, char *err,
+		      size_t errn);
+
 /* --- the platform (xinet_sock.c) --- */
 
 uint64_t xi_ms(void);

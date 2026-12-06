@@ -24,7 +24,25 @@ static const uint8_t base_key[16] = { 0x30, 0x73, 0x3D, 0x6D, 0x3C, 0x31,
 				      0x63, 0x38, 0x7B, 0x7E };
 
 /* the server's answer types */
-enum { AH_ITEMS = 0x95, AH_SOLD = 0x85 };
+enum { AH_ITEMS = 0x95, AH_SOLD = 0x85, PLAYERS = 0x80 };
+/* /sea's fields, each led by its 5-bit kind (LandSandBoat's SearchType) */
+enum {
+	SEA_NAME,
+	SEA_AREA,
+	SEA_NATION,
+	SEA_JOB,
+	SEA_LEVEL,
+	SEA_RACE,
+	SEA_FLAGS1,
+	SEA_MASTER,
+	SEA_ID,
+	SEA_RANKS = 0x0D,
+	SEA_UNKNOWN,
+	SEA_RANK = 0x10,
+	SEA_COMMENT,
+	SEA_FLAGS2 = 0x16,
+	SEA_LANGUAGE,
+};
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -121,6 +139,152 @@ bad:
 	xi_conn_close(&c);
 	snprintf(err, errn, "the search server's answer did not read");
 	return 0;
+}
+
+/* bits, the lowest first, from bit *at of p, which moves on past them */
+static uint32_t bits(const uint8_t *p, size_t *at, int n)
+{
+	uint32_t v = 0;
+
+	for (int i = 0; i < n; ++i, ++*at)
+		v |= (uint32_t)(p[*at / 8] >> (*at % 8) & 1) << i;
+	return v;
+}
+
+static void put_bits(uint8_t *p, size_t *at, uint32_t v, int n)
+{
+	for (int i = 0; i < n; ++i, ++*at)
+		if (v >> i & 1)
+			p[*at / 8] |= (uint8_t)(1 << (*at % 8));
+}
+
+struct seek_to {
+	struct xi_seek *out;
+	int max, n, total;
+};
+
+/* one player's fields, from bit at to bit end of p */
+static void take_player(const uint8_t *p, size_t at, size_t end,
+			struct xi_seek *s)
+{
+	static const uint8_t width[32] = {
+		[SEA_AREA] = 10,     [SEA_NATION] = 2,	 [SEA_JOB] = 10,
+		[SEA_LEVEL] = 16,    [SEA_RACE] = 4,	 [SEA_FLAGS1] = 16,
+		[SEA_MASTER] = 16,   [SEA_ID] = 20,	 [SEA_UNKNOWN] = 32,
+		[SEA_RANK] = 8,	     [SEA_COMMENT] = 32, [SEA_FLAGS2] = 32,
+		[SEA_LANGUAGE] = 16,
+	};
+
+	memset(s, 0, sizeof(*s));
+	while (at + 5 <= end) {
+		int kind = (int)bits(p, &at, 5), n;
+		size_t was = at;
+
+		/* the zero bits that pad an entry to a byte read as a name */
+		if (kind == SEA_NAME) {
+			if (at + 4 > end)
+				return;
+			n = (int)bits(p, &at, 4);
+			if (at + 7 * (size_t)n > end)
+				return;
+			for (int i = 0; i < n && i < 15; ++i)
+				s->name[i] = (char)bits(p, &at, 7);
+			continue;
+		}
+		if (kind == SEA_RANKS) {
+			at += 3 * 8 + 3 * 32;
+			continue;
+		}
+		if (!width[kind])
+			return;
+		if (at + width[kind] > end)
+			return;
+		switch (kind) {
+		case SEA_AREA:
+			s->zone = (uint16_t)bits(p, &at, 10);
+			break;
+		case SEA_NATION:
+			s->nation = (uint8_t)bits(p, &at, 2);
+			break;
+		case SEA_JOB:
+			s->job = (uint8_t)bits(p, &at, 5);
+			s->sub_job = (uint8_t)bits(p, &at, 5);
+			break;
+		case SEA_LEVEL:
+			s->level = (uint8_t)bits(p, &at, 8);
+			s->sub_level = (uint8_t)bits(p, &at, 8);
+			break;
+		case SEA_RACE:
+			s->race = (uint8_t)bits(p, &at, 4);
+			break;
+		case SEA_RANK:
+			s->rank = (uint8_t)bits(p, &at, 8);
+			break;
+		case SEA_FLAGS1:
+			s->flags = (uint16_t)bits(p, &at, 16);
+			break;
+		case SEA_ID:
+			s->id = bits(p, &at, 20);
+			break;
+		}
+		at = was + width[kind];
+	}
+}
+
+/*
+ * 0x80: how many the server found +0x0E, where the players end +8, the
+ * last packet's 0x80 at +0x0A; from 0x18 each player is a byte of its
+ * size, then its fields
+ */
+static int take_players(const uint8_t *p, size_t n, void *to)
+{
+	struct seek_to *t = to;
+	size_t end = rd16(p + 8);
+
+	if (p[0x0B] != PLAYERS || end > n - TRAILER)
+		return -1;
+	t->total = rd16(p + 0x0E);
+	for (size_t at = 0x18; at < end && t->n < t->max; at += 1 + p[at])
+		take_player(p, 8 * (at + 1), 8 * (at + 1 + p[at]),
+			    &t->out[t->n++]);
+	return !!(p[0x0A] & 0x80);
+}
+
+/*
+ * /sea (type 3): how many bytes of fields +0x10, then the fields from
+ * +0x11: each its kind, a sort bit and a bit that it is set, then its
+ * value
+ */
+int xi_search_players(const struct xi_login *l, const char *name, int zone,
+		      struct xi_seek *out, int max, int *total, char *err,
+		      size_t errn)
+{
+	uint8_t p[0x40 + TRAILER] = { 0 };
+	struct seek_to t = { out, max, 0, 0 };
+	size_t at = 0, n = name ? strlen(name) : 0;
+
+	if (n > 15)
+		n = 15;
+	p[0x0B] = 3;
+	if (n) {
+		put_bits(p + 0x11, &at, SEA_NAME, 5);
+		put_bits(p + 0x11, &at, 0, 1);
+		put_bits(p + 0x11, &at, 1, 1);
+		put_bits(p + 0x11, &at, (uint32_t)n, 5);
+		for (size_t i = 0; i < n; ++i)
+			put_bits(p + 0x11, &at, (uint8_t)name[i] & 0x7F, 7);
+	}
+	if (zone >= 0) {
+		put_bits(p + 0x11, &at, SEA_AREA, 5);
+		put_bits(p + 0x11, &at, 0, 1);
+		put_bits(p + 0x11, &at, 1, 1);
+		put_bits(p + 0x11, &at, (uint32_t)zone, 10);
+	}
+	p[0x10] = (uint8_t)((at + 7) / 8);
+	if (!ask(l, p, sizeof(p), take_players, &t, err, errn))
+		return -1;
+	*total = t.total;
+	return t.n;
 }
 
 struct items_to {

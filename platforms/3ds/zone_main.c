@@ -9483,6 +9483,12 @@ static void page_bazaar(void);
 static void bazaar_pad(u32 down);
 static int bazaar_rows(void);
 #define SETS 20
+#define SEA_MOST 64
+static struct xi_seek g_sea[SEA_MOST];
+static int g_nsea, g_sea_total;
+static void page_sea(void);
+static void sea_tell(void);
+static void search_players(const char *what);
 static void page_sets(void);
 static void sets_pad(u32 down);
 
@@ -10019,6 +10025,7 @@ enum {
 	MAIN_SCAN, /* Widescan: what is around us; A tracks one */
 	MAIN_BAZAAR, /* our bazaar's prices, set item by item */
 	MAIN_SETS, /* equipment sets: wear one, keep what we wear, lockstyle */
+	MAIN_SEA, /* the players /sea found; A tells one */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -12058,6 +12065,7 @@ static int log_page_rows(void)
 	return g_main == MAIN_SCAN	  ? g_zone.nscan :
 	       g_main == MAIN_BAZAAR	  ? bazaar_rows() :
 	       g_main == MAIN_SETS	  ? SETS + 1 :
+	       g_main == MAIN_SEA	  ? g_nsea :
 	       g_main == MAIN_QUESTS	  ? QUEST_AREAS :
 	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
 	       g_main == MAIN_LOG	  ? g_nlog_rows :
@@ -14174,6 +14182,8 @@ static void show_main(void)
 			page_bazaar();
 		else if (g_main == MAIN_SETS)
 			page_sets();
+		else if (g_main == MAIN_SEA)
+			page_sea();
 		else if (hotbar_page(g_main))
 			page_hotbar();
 		else if (g_main >= MAIN_CHR_HOME)
@@ -14453,6 +14463,9 @@ static void main_pad(u32 down)
 		bazaar_pad(down);
 	} else if (g_main == MAIN_SETS) {
 		sets_pad(down);
+	} else if (g_main == MAIN_SEA && down & KEY_A) {
+		sea_tell();
+		return;
 	} else if (down & KEY_Y && g_main == MAIN_WORN && g_ui) {
 		page_leave();
 		page_enter(MAIN_SETS);
@@ -15880,6 +15893,9 @@ static u32 macro_line(const char *text)
 		break;
 	case HB_RANGED:
 		shoot(t >= 0 ? t : g_target);
+		break;
+	case HB_SEARCH:
+		search_players(c.what);
 		break;
 	case HB_LSMES:
 		if (c.what[0])
@@ -18297,6 +18313,71 @@ static void track_draw(void)
 	w = ui_small_width(s) + 12;
 	hud_box((UI_TOP_W - w) / 2, 26, w, 20, 0);
 	ui_print_small((UI_TOP_W - w) / 2 + 6, 29, s, UI_GOLD);
+}
+
+/*
+ * /sea, from the search server: with nothing more, the players in our
+ * zone; "all", anywhere; else those whose names start so. The page lists
+ * each with their zone and jobs (none for the anonymous), and A begins a
+ * tell to one.
+ */
+static void search_players(const char *what)
+{
+	char err[96];
+	int all = !strcmp(what, "all");
+
+	g_nsea = xi_search_players(&g_login, all || !what[0] ? NULL : what,
+				   all || what[0] ? -1 : g_zone.zone, g_sea,
+				   SEA_MOST, &g_sea_total, err, sizeof(err));
+	log_line("sea %s: %d of %d\n", what, g_nsea, g_sea_total);
+	if (g_nsea < 0) {
+		g_nsea = 0;
+		say_long(err);
+		return;
+	}
+	if (!g_main)
+		open_main();
+	page_leave();
+	page_enter(MAIN_SEA);
+	g_main_at = g_main_top = 0;
+	show_main();
+}
+
+static void sea_row(int k, struct row *r)
+{
+	const struct xi_seek *s = &g_sea[k];
+
+	snprintf(r->left, sizeof(r->left), "%s  %s", s->name,
+		 map_zone_name(s->zone));
+	if (s->flags & 0x4000) {
+		r->colour = UI_GREY;
+		return;
+	}
+	if (s->sub_level)
+		snprintf(r->right, sizeof(r->right), "%s%u/%s%u",
+			 job_name(s->job), s->level, job_name(s->sub_job),
+			 s->sub_level);
+	else
+		snprintf(r->right, sizeof(r->right), "%s%u", job_name(s->job),
+			 s->level);
+}
+
+static void page_sea(void)
+{
+	char corner[24];
+
+	snprintf(corner, sizeof(corner), "%d found", g_sea_total);
+	page_list("Search", corner, g_nsea, g_main_at, g_main_top, sea_row,
+		  "No one found.", "A: tell  B: back  X: close");
+}
+
+static void sea_tell(void)
+{
+	if (g_main_at >= g_nsea)
+		return;
+	snprintf(g_tell_to, sizeof(g_tell_to), "%s", g_sea[g_main_at].name);
+	shut_main();
+	say_line();
 }
 
 /*

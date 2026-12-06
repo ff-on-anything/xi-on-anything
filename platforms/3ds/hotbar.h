@@ -131,6 +131,7 @@ enum hb_verb {
 	HB_RANGED, /* /ra <t>: a ranged attack */
 	HB_FISH, /* /fish: cast a line */
 	HB_LSMES, /* /lsmes [text]: the linkshell's message, or set it */
+	HB_SEARCH, /* /sea [all|name]: players here, anywhere, or by name */
 	HB_BAD
 };
 
