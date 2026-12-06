@@ -1050,6 +1050,9 @@ class ZoneSession:
                 self.queue.append(sub(0x08C, struct.pack('<HH', 1, 0)
                                       + self.merit_entry(mid) + bytes(4)))
             self.queue.append(self.merit_info())
+        elif t in (0x06E, 0x06F):  # an invite, or leaving: party or alliance
+            kind = p[0x0A] if t == 0x06E else p[4]
+            log('zone', f'{t:#05x} kind {kind}')
         elif t in (0x0AB, 0x0AD):  # a guild shop's lists
             self.queue.append(self.guild_list(t == 0x0AD))
         elif t in (0x0AA, 0x0AC):  # a guild purchase or sale

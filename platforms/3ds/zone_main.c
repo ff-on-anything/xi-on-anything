@@ -14491,6 +14491,7 @@ enum {
 	DO_INVITE,
 	DO_KICK,
 	DO_LEADER,
+	DO_ALLIANCE,
 	DOS
 };
 #define MENU_ROWS 6
@@ -14622,6 +14623,9 @@ static int menu_top(u8 *what)
 		what[n++] = DO_CHECK;
 	if (other_player(g_target) && we_lead())
 		what[n++] = DO_INVITE;
+	/* a party's leader may ask another party's to join an alliance */
+	if (other_player(g_target) && we_lead() && g_zone.nmembers > 1)
+		what[n++] = DO_ALLIANCE;
 	/* a member of ours, not us, when we lead */
 	if (g_target >= 0 && g_target != g_zone.self_index &&
 	    g_zone.entity[g_target].is_player && in_party(g_target) &&
@@ -14653,6 +14657,7 @@ static const char *do_name(int what)
 		"Invite to party",
 		"Kick from party",
 		"Make leader",
+		"Invite to alliance",
 	};
 
 	return name[what];
@@ -18445,7 +18450,7 @@ static void menu_pad(u32 down)
 			g_menu = 0;
 			tell(g_target);
 		} else if (what == DO_INVITE || what == DO_KICK ||
-			   what == DO_LEADER) {
+			   what == DO_LEADER || what == DO_ALLIANCE) {
 			party_command(what, g_target);
 			g_menu = 0;
 		} else if (what == DO_TRADE && other_player(g_target)) {
@@ -18548,10 +18553,11 @@ static void party_command(int what, int i)
 	const char *name = name_of(g_zone.entity[i].id);
 	char line[64];
 
-	if (what == DO_INVITE) {
-		xi_zone_invite(&g_zone, g_zone.entity[i].id, (u16)i);
-		snprintf(line, sizeof(line), "You invite %s to your party.",
-			 name);
+	if (what == DO_INVITE || what == DO_ALLIANCE) {
+		xi_zone_invite(&g_zone, g_zone.entity[i].id, (u16)i,
+			       what == DO_ALLIANCE);
+		snprintf(line, sizeof(line), "You invite %s to your %s.", name,
+			 what == DO_ALLIANCE ? "alliance" : "party");
 	} else if (what == DO_KICK) {
 		xi_zone_kick(&g_zone, name);
 		snprintf(line, sizeof(line), "You remove %s from the party.",
@@ -18595,7 +18601,25 @@ static int pool_slots(u8 *slots)
 	return n;
 }
 
-/* what row k is: 0 Seek, 1 Leave, 2 a pool item, 3 a member; and which */
+/* whether our party is in an alliance: a member in another party */
+static int in_alliance(void)
+{
+	for (int i = 0; i < g_zone.nmembers; ++i)
+		if (g_zone.member[i].party != our_party())
+			return 1;
+	return 0;
+}
+
+/* the Party page's Leave Alliance row: its leader may take it out */
+static int leave_alliance_row(void)
+{
+	return in_alliance() && we_lead();
+}
+
+/*
+ * what row k is: 0 Seek, 1 Leave, 2 a pool item, 3 a member, 4 Leave
+ * Alliance; and which
+ */
 static int party_kind(int k, int *which)
 {
 	u8 slots[XI_POOL];
@@ -18607,6 +18631,8 @@ static int party_kind(int k, int *which)
 	if (in_party && k == 1)
 		return 1;
 	k -= 1 + in_party;
+	if (leave_alliance_row() && k-- == 0)
+		return 4;
 	if (k < npool) {
 		*which = slots[k];
 		return 2;
@@ -18620,7 +18646,7 @@ static int party_rows(void)
 	u8 slots[XI_POOL];
 	int in_party = g_zone.nmembers > 1;
 
-	return 1 + in_party + pool_slots(slots) +
+	return 1 + in_party + leave_alliance_row() + pool_slots(slots) +
 	       (in_party ? g_zone.nmembers : 0);
 }
 
@@ -18656,6 +18682,8 @@ static void party_row(int k, struct row *r)
 			 g_seeking ? "On" : "Off");
 	} else if (kind == 1) {
 		snprintf(r->left, sizeof(r->left), "Leave Party");
+	} else if (kind == 4) {
+		snprintf(r->left, sizeof(r->left), "Leave Alliance");
 	} else if (kind == 2) {
 		pool_row(which, r);
 	} else {
@@ -18703,9 +18731,10 @@ static void party_pad(u32 down)
 		xi_zone_seek_party(&g_zone, g_seeking);
 		say_long(g_seeking ? "You are seeking a party." :
 				     "You are no longer seeking a party.");
-	} else if (down & KEY_A && kind == 1) {
-		xi_zone_leave_party(&g_zone);
-		say_long("You leave the party.");
+	} else if (down & KEY_A && (kind == 1 || kind == 4)) {
+		xi_zone_leave_party(&g_zone, kind == 4);
+		say_long(kind == 4 ? "Your party leaves the alliance." :
+				     "You leave the party.");
 		shut_main();
 	} else if (down & (KEY_A | KEY_Y) && kind == 2 &&
 		   !g_zone.pool[which].my_lot) {

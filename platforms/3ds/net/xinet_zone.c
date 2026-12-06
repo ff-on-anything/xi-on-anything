@@ -2250,9 +2250,12 @@ void xi_zone_auction(struct xi_zone *z, int command, int slot, uint32_t price,
 
 /*
  * The party's commands (XiPackets world/client/0x006E, 0x006F, 0x0071,
- * 0x0074, 0x0077, 0x00DC): kind 0 is the party, not the alliance
+ * 0x0074, 0x0077, 0x00DC): kind 0 is the party, 5 the alliance
  */
-void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index)
+#define ALLIANCE_KIND 5
+
+void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index,
+		    int alliance)
 {
 	uint8_t m[12];
 
@@ -2261,6 +2264,7 @@ void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index)
 	message(m, 0x06E, sizeof(m), 0);
 	wr32(m + 4, id);
 	wr16(m + 8, index);
+	m[0x0A] = alliance ? ALLIANCE_KIND : 0;
 	queue(m, sizeof(m));
 }
 
@@ -2275,13 +2279,14 @@ void xi_zone_invite_answer(struct xi_zone *z, int join)
 	queue(m, sizeof(m));
 }
 
-void xi_zone_leave_party(struct xi_zone *z)
+void xi_zone_leave_party(struct xi_zone *z, int alliance)
 {
 	uint8_t m[8];
 
 	(void)z;
 	memset(m, 0, sizeof(m));
 	message(m, 0x06F, sizeof(m), 0);
+	m[4] = alliance ? ALLIANCE_KIND : 0;
 	queue(m, sizeof(m));
 }
 

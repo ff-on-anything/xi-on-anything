@@ -813,12 +813,16 @@ enum {
  */
 void xi_zone_auction(struct xi_zone *z, int command, int slot, uint32_t price,
 		     uint16_t item, uint8_t inventory, int stack);
-/* Invites the player id at index to our party (0x06E) */
-void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index);
+/*
+ * Invites the player id at index to our party (0x06E), or a party's
+ * leader and their party to our alliance
+ */
+void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index,
+		    int alliance);
 /* Joins the party we were invited to, or declines it (0x074) */
 void xi_zone_invite_answer(struct xi_zone *z, int join);
-/* Leaves our party (0x06F) */
-void xi_zone_leave_party(struct xi_zone *z);
+/* Leaves our party (0x06F), or takes our party out of the alliance */
+void xi_zone_leave_party(struct xi_zone *z, int alliance);
 /*
  * Our party's leader: kicks a member by name (0x071), or makes one the
  * leader (0x077)

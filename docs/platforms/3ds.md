@@ -2009,7 +2009,7 @@ session, **medium** for something regular, **low** for something rare.
 | Status effects, recasts | done | high | our icons, their last minute, ability recasts; a targeted member's icons |
 | Death | done | high | home point, Raise and Tractor |
 | Party | done | high | invite, leave, kick, leader, seek; cards' HP from 0x0DF; jobs on the Party page |
-| Alliance | partial | medium | the cards show our party; the others' members are on the Party page with their party and HP; no alliance invite or leaving |
+| Alliance | partial | medium | the cards show our party; the others' members are on the Party page with their party and HP; a party's leader invites another party's from its target menu, and takes the party out with Leave Alliance. No alliance cards on the top screen, no breaking it up |
 | Linkshells | partial | medium | chat; A on a linkshell or pearl in Items wears it or takes it off; its message shows at the start and with `/lsmes`, and `/lsmes text` sets it. Can't make one, or wear a second |
 | Tells, say, shout, party chat | done | high | |
 | Blacklist | missing | low | |
