@@ -1664,6 +1664,13 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 		} else if (type == 0x04F) {
 			/* all taken off; what is worn comes again (0x050) */
 			memset(z->worn, 0, sizeof(z->worn));
+		} else if (type == 0x115 && size >= 0x18) {
+			/* a fish hooked: seven words from +4, then two more */
+			for (int i = 0; i < 7; ++i)
+				z->fish[i] = rd16(body + o + 4 + 2 * i);
+			z->fish_sense = body[o + 0x12];
+			z->fish_intuition = rd32(body + o + 0x14);
+			++z->bites;
 		} else if (type == 0x105 && size >= 0x14) {
 			read_bazaar_item(z, body + o);
 		} else if (type == 0x106 && size >= 0x08) {
@@ -2290,6 +2297,20 @@ void xi_zone_bazaar_buy(struct xi_zone *z, uint8_t slot, uint32_t count)
 	message(m, 0x106, sizeof(m), 0);
 	m[4] = slot;
 	wr32(m + 8, count);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_fishing(struct xi_zone *z, int mode, int32_t para, int32_t para2)
+{
+	uint8_t m[20];
+
+	memset(m, 0, sizeof(m));
+	message(m, 0x110, sizeof(m), 0);
+	wr32(m + 4, z->login->character);
+	wr32(m + 8, (uint32_t)para);
+	wr16(m + 12, z->self_index);
+	m[14] = (uint8_t)mode;
+	wr32(m + 16, (uint32_t)para2);
 	queue(m, sizeof(m));
 }
 

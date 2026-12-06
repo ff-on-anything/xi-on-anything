@@ -129,6 +129,7 @@ enum hb_verb {
 	HB_MAP, /* /map */
 	HB_NEAREST, /* /targetnpc (number 0), /targetpc (1) */
 	HB_RANGED, /* /ra <t>: a ranged attack */
+	HB_FISH, /* /fish: cast a line */
 	HB_BAD
 };
 

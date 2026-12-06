@@ -416,6 +416,7 @@ static const struct {
 	{ "range", HB_RANGED, 0 },
 	{ "shoot", HB_RANGED, 0 },
 	{ "throw", HB_RANGED, 0 },
+	{ "fish", HB_FISH, 0 },
 	{ "map", HB_MAP, 0 },
 	{ "targetnpc", HB_NEAREST, 0 },
 	{ "targetbnpc", HB_NEAREST, 0 },

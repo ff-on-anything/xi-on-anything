@@ -1372,6 +1372,34 @@ mode 2 waits for the server's answer (0x052). Lower Jeuno's event 199
 asks this way. `tools/replay/staticserver.py`'s `!cs <event>` starts
 one and answers the text with a 0x05D.
 
+## Fishing
+
+`/fish` (a macro's line, or typed) casts: 0x01A action 0x0E, and our
+status goes to 56. As the PC client does, the viewer waits 13 seconds,
+LandSandBoat's longest wait for a bite, then asks whether anything bit
+(0x110 mode 2). A fish comes as 0x115, and the fight is `fish.c`'s, with
+the numbers XiPackets gives for the PC's game:
+
+- the fish's stamina changes by 0x115's regen less 128 a frame (60 a
+  second), up to where it began;
+- an arrow comes every 5 to 10 seconds, and must be met with the D-pad's
+  left or right within 10 times 2 to 2 x arrow delay + 1 frames. A hit
+  takes off the arrow's damage, a miss or a wrong press gives back its
+  regen. A golden arrow, by the fish's intuition, doubles the one and
+  quarters the other;
+- the time limit is 0x115's in seconds; 10 seconds before it ends,
+  mode 5 says so.
+
+A reels in: mode 3 with the stamina left in percent, which LandSandBoat
+takes as a catch at 4 or less. B lets go (200), and the time running out
+fails (300). The outcome is our status, 58 to 62, which plays its motion;
+4 seconds later mode 4 lets us go. The fight shows over the top screen:
+the stamina, the time left, the arrow (gold when golden), and "A: reel
+in" once it can be.
+
+The static server casts, hooks a fish of 2000 stamina for 60 seconds,
+and answers the reel-in as LandSandBoat does.
+
 ## The Palborough Mines lift
 
 The pack's lifts rest at their node's height in the zone file, and go as
@@ -1666,6 +1694,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x070 | another player's synthesis result | "X synthesized a Y." |
 | 0x0D2 | an item found, into the treasure pool | "You find a Y on Z.", and the item in the pool's slot |
 | 0x0D3 | the pool's lots and its outcome | the game's standard messages 17 (a lot), 18 (obtains), 164 (lost) and 208 (no room); a pass, which has none, "X passes on the Y." |
+| 0x115 | a fish on the line: its stamina, regen, how often it moves, an arrow's damage, delay and regen, the time limit, sense and intuition | the fight (`fish.c`) |
 | 0x105, 0x106 | a bazaar's items, one a message (slot, item, count, price), and a purchase's answer (0 bought, 1 not, 2 sold out) | the bazaar page; "You buy it." and the like |
 | 0x0C9 | a player checked: mode 1 their jobs and linkshell, mode 3 their gear, 8 items a message | a page of their jobs, linkshell and each slot's item |
 | 0x033, 0x05D | an event begun with four strings and eight numbers (0x033), and an update with nine numbers and four strings (0x05D) | the strings named by a line's code 0x1C k; the event goes on as 0x032's |
@@ -1892,7 +1921,6 @@ player does not get.
 | 0x0FA | furniture placed | | can't |
 | 0x107 to 0x10A | our own bazaar: shoppers, sales | | can't sell |
 | 0x10E | the sub-map we are in | | none |
-| 0x115 | a fish on the line | | can't fish |
 | 0x116, 0x117 | equipment sets | | can't |
 | 0x11A | job emotes and chairs owned | | lost |
 | 0x11C | a lockstyle refused | | can't lockstyle |
@@ -1906,9 +1934,9 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x034, 0x036, 0x037, 0x03A, 0x041, 0x042, 0x04E, 0x050, 0x059, 0x05A,
 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E, 0x06F, 0x071, 0x074, 0x077,
 0x083 to 0x085, 0x096, 0x0B5, 0x0B6, 0x0DC, 0x0DD, 0x0E7, 0x0E8, 0x100,
-0x105, 0x106, 0x10C, 0x10D, 0x10F and 0x115. Of 0x01A's actions it sends
-Talk, Attack, Magic, Disengage, Weapon skill, Job ability, Ranged
-attack, the home point, Raise, Tractor and SendResRdy.
+0x105, 0x106, 0x10C, 0x10D, 0x10F, 0x110 and 0x115. Of 0x01A's actions
+it sends Talk, Attack, Magic, Disengage, Weapon skill, Job ability,
+Ranged attack, the home point, Raise, Tractor and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -1917,7 +1945,6 @@ written yet. These are the ones a player misses:
 
 | Request | What it does | Cost |
 |---|---|---|
-| 0x01A 0x0E, 0x066, 0x110 | fish | can't |
 | 0x01A 0x11 | chocobo digging | can't |
 | 0x01A 0x1A, 0x12 | mount and dismount | can't |
 | 0x01A 0x05, 0x0F | call for help, change target in a fight | can't |
@@ -1982,7 +2009,7 @@ session, **medium** for something regular, **low** for something rare.
 | Shops | done | high | |
 | Guild shops | missing | medium | |
 | Synthesis | done | medium | no guild support or recipe skills |
-| Fishing | missing | medium | others' fishing is drawn |
+| Fishing | done | medium | `/fish`, and the fight on the top screen; others' fishing is drawn |
 | Digging | missing | low | |
 | Gardening, furniture | missing | low | |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |
@@ -2018,7 +2045,4 @@ session, **medium** for something regular, **low** for something rare.
 
 ### Next to build
 
-In order of what a player gains for the effort.
-
-1. **Fishing (0x01A 0x0E, 0x066, 0x110, 0x115).** Large: the fight
-   needs its own screen.
+Every item on it is now done; see the tables above.

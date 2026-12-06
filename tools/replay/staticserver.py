@@ -936,6 +936,27 @@ class ZoneSession:
                 action_packet(me, 2, 0, target, 0, 352, 75)))
             later.daemon = True
             later.start()
+        # fishing, as LandSandBoat's fishingutils answers: the cast
+        # (status 56), a fish on the hook check (0x115, status 57), the
+        # outcome (58 caught, 62 not) and the let-go (0)
+        elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] == 0x0E:
+            self.set_status(56)
+        elif t == 0x110:
+            para, mode = struct.unpack_from('<i', p, 8)[0], p[14]
+            log('zone', f'fishing mode {mode} para {para}')
+            if mode == 2:
+                self.queue.append(sub(0x115, struct.pack(
+                    '<7HBBI', 2000, 5, 128, 5, 400, 200, 60, 0, 0, 0)))
+                self.set_status(57)
+                self.say('Something caught the hook!')
+            elif mode == 3:
+                caught = 0 <= para <= 4
+                self.set_status(58 if caught else 62)
+                self.say('You caught a fish!' if caught else
+                         'You give up and reel in your line.' if para == 200
+                         else 'You lost your catch.')
+            elif mode == 4:
+                self.set_status(0)
         # a lot or a pass on the treasure pool: said, then the item won
         # 5 s after a lot, lost at once after a pass
         elif t in (0x041, 0x042) and p[4] in getattr(self, 'pool', {}):

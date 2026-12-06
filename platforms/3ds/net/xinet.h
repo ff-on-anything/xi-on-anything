@@ -634,6 +634,14 @@ struct xi_zone {
 	int nbazaar;
 	uint32_t bazaar_changes, bazaar_buys, bazaar_result;
 	/*
+	 * A fish hooked (0x115), as fish.h's fish_params takes it: stamina,
+	 * arrow delay, regen, how often it moves, an arrow's damage and
+	 * regen, the time limit, sense and intuition; one more in bites
+	 */
+	uint16_t fish[7];
+	uint8_t fish_sense;
+	uint32_t fish_intuition, bites;
+	/*
 	 * A server script's own menu (LandSandBoat's customMenu): chat kind
 	 * 12 from "_CUSTOM_MENU" with the title and each option in quotes.
 	 * menus counts those that came. xi_zone_menu_answer() answers it.
@@ -753,6 +761,13 @@ void xi_zone_mog_exit(struct xi_zone *z, uint8_t mode);
  */
 void xi_zone_bazaar_view(struct xi_zone *z, uint32_t id, uint16_t index);
 void xi_zone_bazaar_buy(struct xi_zone *z, uint8_t slot, uint32_t count);
+/*
+ * The fishing game's word to the server (0x110): mode 2 asks whether
+ * anything bit, 3 ends the fight (para the stamina left in percent, or
+ * 200 let go, 300 failed; para2 the fish's intuition), 4 lets us go
+ * after the last motion, 5 says the time is nearly out (para seconds)
+ */
+void xi_zone_fishing(struct xi_zone *z, int mode, int32_t para, int32_t para2);
 /* Lots on the treasure pool's slot (0x041), or passes on it (0x042) */
 void xi_zone_lot(struct xi_zone *z, uint8_t slot);
 void xi_zone_pass(struct xi_zone *z, uint8_t slot);
@@ -774,6 +789,7 @@ enum {
 	XI_WEAPON_SKILL = 7,
 	XI_JOB_ABILITY = 9,
 	XI_RANGED = 0x10, /* a ranged attack: shoot or throw */
+	XI_FISH = 0x0E, /* cast a line: /fish */
 	XI_HOME_POINT = 11,
 	/* a Raise or a Tractor offered (0x0F9) answered: 0 yes, 1 no */
 	XI_RAISE = 0x0D,

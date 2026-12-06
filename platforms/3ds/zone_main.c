@@ -59,6 +59,7 @@
 #include "menus.h"
 #include "walk.h"
 #include "emote.h"
+#include "fish.h"
 #include "logchan.h"
 #include "tabslots.h"
 #include "strip.h"
@@ -9450,6 +9451,7 @@ static void trades(void);
 static void invites(void);
 static void res_offers(void);
 static void pool_news(void);
+static void fish_game(void);
 static void inspects(void);
 static void bazaar_news(void);
 
@@ -9773,6 +9775,7 @@ static void net_frame(float dt)
 	invites();
 	res_offers();
 	pool_news();
+	fish_game();
 	inspects();
 	bazaar_news();
 	g_net_part[3] = svcGetSystemTick() - tick;
@@ -15594,6 +15597,11 @@ static u32 macro_line(const char *text)
 	case HB_RANGED:
 		shoot(t >= 0 ? t : g_target);
 		break;
+	case HB_FISH:
+		xi_zone_act(&g_zone, g_login.character, g_zone.self_index,
+			    XI_FISH);
+		log_line("fishing: cast\n");
+		break;
 	case HB_MAP:
 		set_tab(TAB_MAP);
 		break;
@@ -18134,6 +18142,125 @@ static void res_offers(void)
 	show_menu();
 }
 
+/*
+ * Fishing (LandSandBoat's fishingutils, XiPackets 0x0110 and 0x0115).
+ * /fish casts (0x01A 0x0E) and our status goes to 56 (50 for the old
+ * game). The PC client waits HOOK_MS, then asks whether anything bit
+ * (0x110 mode 2): the server sends the fish (0x115) and the fight is
+ * fish.c's, D-pad left and right to meet its arrows, A to reel in and B
+ * to let go. The outcome is a status of 58 to 62 (39 to 43); its motion
+ * played, we ask to be let go (mode 4).
+ */
+#define HOOK_MS 13000 /* LandSandBoat's longest wait for a bite */
+#define RELEASE_MS 4000
+#define FISH_W 200
+
+static int fish_cast(int status)
+{
+	return status == 56 || status == 50;
+}
+
+static int fish_outcome(int status)
+{
+	return (status >= 58 && status <= 62) || (status >= 39 && status <= 43);
+}
+
+static int fish_fighting(void)
+{
+	struct fish_view v;
+
+	fish_state(&v);
+	return v.on;
+}
+
+static void fish_game(void)
+{
+	static int was, asked, release;
+	static u32 bites;
+	static u64 cast_at, done_at;
+	int st = g_zone.status;
+	u64 now = osGetTime();
+	int32_t para, para2;
+	int ask;
+
+	if (fish_cast(st) && !fish_cast(was)) {
+		cast_at = now;
+		asked = 0;
+	}
+	if (fish_cast(st) && !asked && now - cast_at >= HOOK_MS) {
+		xi_zone_fishing(&g_zone, 2, 0, 0);
+		asked = 1;
+		log_line("fishing: anything biting?\n");
+	}
+	if (g_zone.bites != bites) {
+		struct fish_params p = {
+			g_zone.fish[0], g_zone.fish[1],	   g_zone.fish[2],
+			g_zone.fish[3], g_zone.fish[4],	   g_zone.fish[5],
+			g_zone.fish[6], g_zone.fish_sense, g_zone.fish_intuition
+		};
+
+		bites = g_zone.bites;
+		fish_start(&p, (u32)now);
+		g_menu = 0;
+		log_line("fishing: a fish, stamina %u, %u s\n", p.stamina,
+			 p.time);
+	}
+	if (fish_fighting()) {
+		u32 down = hidKeysDown();
+
+		ask = fish_step(!!(down & KEY_DLEFT), !!(down & KEY_DRIGHT),
+				!!(down & KEY_A), !!(down & KEY_B), &para,
+				&para2);
+		if (ask == FISH_END) {
+			xi_zone_fishing(&g_zone, 3, para, para2);
+			log_line("fishing: the end, %ld\n", (long)para);
+		} else if (ask == FISH_WARN) {
+			xi_zone_fishing(&g_zone, 5, para, 0);
+		}
+	}
+	if (fish_outcome(st) && !fish_outcome(was)) {
+		fish_stop();
+		done_at = now;
+		release = 1;
+	}
+	if (release && now - done_at >= RELEASE_MS) {
+		xi_zone_fishing(&g_zone, 4, 0, 0);
+		release = 0;
+		log_line("fishing: let go\n");
+	}
+	was = st;
+}
+
+/*
+ * The fight on the top screen: the fish's stamina, the time left, the
+ * arrow to press (gold for a golden one), and when to reel in
+ */
+static void fish_draw(void)
+{
+	struct fish_view v;
+	float x = (UI_TOP_W - FISH_W) / 2, y = 52;
+	char s[24];
+
+	fish_state(&v);
+	if (!v.on)
+		return;
+	hud_box(x, y, FISH_W, 44, v.reel);
+	ui_print_small(x + 6, y + 4, "Fish", UI_WHITE);
+	snprintf(s, sizeof(s), "%d s", v.seconds);
+	ui_print_small(x + FISH_W - 6 - ui_small_width(s), y + 4, s,
+		       v.seconds <= 10 ? HURT_COLOUR : UI_WHITE);
+	gauge(x + 6, y + 18, FISH_W - 12, 4, v.percent, 100, HP_COLOUR);
+	if (v.arrow != FISH_NO_ARROW) {
+		const char *a = v.arrow == FISH_LEFT ? "<<<" : ">>>";
+
+		ui_print(x + (FISH_W - ui_print_width(a)) / 2, y + 24, a,
+			 v.golden ? UI_GOLD : UI_WHITE);
+	} else if (v.reel) {
+		ui_print_small(x + (FISH_W - ui_small_width("A: reel in")) / 2,
+			       y + 26, "A: reel in", UI_GOLD);
+	}
+}
+
 /* an invite come: a prompt, A joins and B declines */
 static void invites(void)
 {
@@ -19020,6 +19147,9 @@ static void reconnect(void)
 
 static void pad(u32 down)
 {
+	/* a fish on the line takes the buttons (fishing()) */
+	if (fish_fighting())
+		return;
 	int paged = g_hp_page || g_main || g_menu || g_ev_page || g_shop ||
 		    g_bags || g_mog || ev_state() == EV_ASK;
 
@@ -20581,6 +20711,7 @@ static void hud(void)
 	cast_bar(effect_icons());
 	crossbar();
 	rbar();
+	fish_draw();
 	if (g_st_open)
 		subtarget_draw();
 	hud_window(x, y, HUD_H, 0);
