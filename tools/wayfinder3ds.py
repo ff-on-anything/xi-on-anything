@@ -46,6 +46,12 @@ of the same entry named, else where the entry starts.
     2 a square, 3 the zone alone), x, z (floats) and the name of what is
     there (a string); then the strings.
 
+  <folder>/places.bin  "XW3P0001", how many places (32 bits) and where
+    the names start, then each place (PLACE_*): its kind and tags
+    (TAG_*, a byte each), its zone (16 bits), x, z (floats) and its
+    name's offset (32 bits); then the names. The Wayfinder's search finds
+    a place by its name, and goes there as it goes to a step's.
+
 Made from LandSandBoat's data and your own card's files. Keep it on your
 own card.
 """
@@ -60,6 +66,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chronicle3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 MAGIC = b'XW3W0005'
+PLACES_MAGIC = b'XW3P0001'
+# the kinds of place the search finds (platforms/3ds/way.h's)
+(PLACE_NPC, PLACE_HOME_POINT, PLACE_GUIDE, PLACE_WAYPOINT, PLACE_DOCK,
+ PLACE_STABLE, PLACE_ZONE) = range(1, 8)
+# what an NPC does, from its script and name
+TAG_SHOP, TAG_GUILD, TAG_MOOGLE, TAG_AUCTION = 1, 2, 4, 8
+WP_RUNE = 20  # a warp rune's waypoint group (platforms/3ds/way.c)
 MOUNT_ZONES = 320
 FOUND_NPC, FOUND_SQUARE, FOUND_ZONE = 1, 2, 3
 SQUARE = re.compile(r'\(?\b([A-O])-?(\d{1,2})\b')
@@ -398,6 +411,83 @@ def mount_zones(lsb, ids):
     return bytes(bits)
 
 
+def npc_rows(lsb):
+    """(zone, name, x, z, tags) for each named NPC, one of a name a zone.
+    Its script's folder is found by its folded name, as the data's
+    folders are spelled otherwise (abyssea_altepa, Abyssea-Altepa)."""
+    scripts = {fold(d): os.path.join(lsb, 'scripts', 'zones', d)
+               for d in os.listdir(os.path.join(lsb, 'scripts', 'zones'))}
+    out, seen = [], set()
+    for path in sorted(glob.glob(os.path.join(lsb, 'data', 'zones', '*',
+                                              'npcs.yaml'))):
+        folder = scripts.get(fold(os.path.basename(os.path.dirname(path))))
+        parts = re.split(r'\n  (\d+):[ \t]*\n',
+                         open(path, encoding='utf-8').read())
+        for npcid, body in zip(parts[1::2], parts[2::2]):
+            name = re.search(r'display_name:\s*(.+)', body)
+            at = re.search(r'\bat:\s*\[([^\]]*)\]', body)
+            script = re.search(r'script:\s*(\S+)', body)
+            if not name or not at:
+                continue
+            name = name.group(1).strip().strip('"\'')
+            pos = floats(at.group(1))
+            zone = int(npcid) >> 12 & 0xFFF
+            # home points and guides come from their own lists; doors
+            # are not places to go to
+            if (len(fold(name)) < 3 or len(pos) < 3 or not any(pos[:3]) or
+                    (zone, fold(name)) in seen or
+                    fold(name).startswith(('homepoint', 'survivalguide',
+                                           'door'))):
+                continue
+            seen.add((zone, fold(name)))
+            tags = (TAG_MOOGLE if 'moogle' in fold(name) else 0) | (
+                TAG_AUCTION if 'auction' in fold(name) else 0)
+            lua = (os.path.join(folder, 'npcs', script.group(1) + '.lua')
+                   if folder and script else None)
+            if lua and os.path.exists(lua):
+                text = open(lua, encoding='utf-8', errors='replace').read()
+                tags |= TAG_SHOP if 'xi.shop' in text else 0
+                tags |= TAG_GUILD if 'generalGuild' in text else 0
+            out.append((zone, name, pos[0], pos[2], tags))
+    return out
+
+
+def places_bin(lsb, parts):
+    """places.bin: every named NPC, home point, guide, waypoint, dock,
+    stable and zone, with how many of each kind."""
+    zone_name = parts['zone_names']
+    rows = [(PLACE_NPC, tags, zone, x, z, name)
+            for zone, name, x, z, tags in npc_rows(lsb)]
+    per_zone = {}
+    for _, zone, x, z in sorted(parts['hps']):
+        per_zone[zone] = per_zone.get(zone, 0) + 1
+        rows.append((PLACE_HOME_POINT, 0, zone, x, z,
+                     f'Home Point #{per_zone[zone]}'))
+    rows += [(PLACE_GUIDE, 0, zone, x, z, 'Survival Guide')
+             for _, zone, x, z in parts['sgs']]
+    rows += [(PLACE_WAYPOINT, 0, zone, x, z,
+              'Warp rune' if group == WP_RUNE else 'Waypoint')
+             for _, zone, group, _, x, z in parts['stops']]
+    for zone, to, x, z, _, _, _, key, _ in parts['rides']:
+        how = 'Ferry' if key == 0xFFFF else 'Airship'
+        dest = zone_name.get(to, '?')
+        rows.append((PLACE_DOCK, 0, zone, x, z, f'{how} to {dest}'))
+    rows += [(PLACE_STABLE, 0, rent[0], rent[5], rent[6], 'Chocobo stable')
+             for rent in parts['rents']]
+    rows += [(PLACE_ZONE, 0, zone, 0.0, 0.0, name)
+             for zone, name in sorted(zone_name.items())
+             if zone < 1024 and name and name != '?']
+    names = chronicle3ds.Strings()
+    body = bytearray()
+    for kind, tags, zone, x, z, name in rows:
+        body += struct.pack('<BBH2fI', kind, tags, zone, x, z, names(name))
+    head = PLACES_MAGIC + struct.pack('<2I', len(rows), 16 + len(body))
+    counts = {}
+    for row in rows:
+        counts[row[0]] = counts.get(row[0], 0) + 1
+    return bytes(head + body + names.blob), counts
+
+
 def npc_place(lsb, zone, script):
     """x, z of the NPC with this script name in a zone's npcs.yaml."""
     text = open(os.path.join(lsb, 'data', 'zones', zone, 'npcs.yaml'),
@@ -520,9 +610,12 @@ def build(lsb, data, spells_bin):
     head = MAGIC + struct.pack('<9I', len(lines), len(hps), len(sgs),
                                len(rides), len(stops), len(casts),
                                len(rents), len(steps), 8 + 36 + len(out))
+    parts = {'zone_names': game_names, 'hps': hps, 'sgs': sgs,
+             'rides': rides, 'stops': stops, 'rents': rents}
     return (bytes(head + out + strings.blob), how,
             (len(lines), len(hps), len(sgs), len(rides), len(stops),
-             len(casts), len(rents), sum(bin(b).count('1') for b in mounts)))
+             len(casts), len(rents), sum(bin(b).count('1') for b in mounts)),
+            parts)
 
 
 def main():
@@ -532,8 +625,8 @@ def main():
     ap.add_argument('--data', required=True)
     ap.add_argument('--spells')
     args = ap.parse_args()
-    blob, how, counts = build(args.lsb, args.data, args.spells or
-                              os.path.join(args.data, 'spells.bin'))
+    blob, how, counts, parts = build(args.lsb, args.data, args.spells or
+                                     os.path.join(args.data, 'spells.bin'))
     nlines, nhps, nsgs, nrides, nstops, ncasts, nrents, nmounts = counts
     path = os.path.join(args.data, 'way.bin')
     with open(path, 'wb') as f:
@@ -546,6 +639,13 @@ def main():
     print(f'{total} steps: {how[FOUND_NPC]} at an NPC, {how[FOUND_SQUARE]} '
           f'at a map square, {how[FOUND_ZONE]} at a zone only, {how[0]} '
           f'with no place; {len(blob) // 1024} KB in {path}')
+    blob, kinds = places_bin(args.lsb, parts)
+    path = os.path.join(args.data, 'places.bin')
+    with open(path, 'wb') as f:
+        f.write(blob)
+    print(f'{sum(kinds.values())} places ({kinds.get(PLACE_NPC, 0)} NPCs, '
+          f'{kinds.get(PLACE_ZONE, 0)} zones); {len(blob) // 1024} KB in '
+          f'{path}')
 
 
 if __name__ == '__main__':

@@ -95,3 +95,51 @@ int way_target(int kind, int area, int entry, const char *text,
  */
 int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
 	      struct way_leg *legs, int most);
+
+/*
+ * The search's places (places.bin, tools/wayfinder3ds.py): every named
+ * NPC, home point, guide, waypoint, dock, stable and zone
+ */
+enum {
+	PLACE_NPC = 1,
+	PLACE_HOME_POINT,
+	PLACE_GUIDE,
+	PLACE_WAYPOINT,
+	PLACE_DOCK,
+	PLACE_STABLE,
+	PLACE_ZONE,
+	PLACE_KINDS
+};
+/* what an NPC does, from its script and name */
+enum { TAG_SHOP = 1, TAG_GUILD = 2, TAG_MOOGLE = 4, TAG_AUCTION = 8 };
+
+struct way_place {
+	u8 kind, tags;
+	u16 zone;
+	float x, z;
+	const char *name;
+};
+
+int way_places_load(const char *path);
+/*
+ * The places whose names hold query (case, spaces and marks aside), of
+ * kind (0 any) and with any of tags (0 any): up to most rows, best
+ * first; how many. Names starting with it come first, then those
+ * nearest from (zone, x, z) by zone lines, then in our zone the nearest.
+ */
+int way_search(const char *query, int kind, int tags, u16 zone, float x,
+	       float z, int *rows, int most);
+/* row's place; 0 when there is none */
+int way_place(int row, struct way_place *p);
+/* the Wayfinder's target for row: its place, or a zone's whole */
+void way_place_target(int row, struct way_target *t);
+
+/*
+ * The place a search picked (a row, -1 for none), and whether the
+ * Wayfinder goes there rather than to the pinned step. Picking one goes
+ * there; way_toggle_found() switches between it and the step.
+ */
+int way_found(void);
+int way_to_found(void);
+void way_set_found(int row);
+void way_toggle_found(void);

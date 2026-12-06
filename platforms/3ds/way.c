@@ -126,6 +126,7 @@ static u32 g_at_strings, g_head;
 static int (*g_has_key_item)(u16 id);
 static int (*g_may_cast)(u16 spell);
 static int g_mode = WAY_FASTEST;
+static int g_found = -1, g_to_found;
 static u32 g_character;
 static s32 g_hp_known[WORDS], g_sg_known[WORDS];
 static s32 g_wp_known[WAYPOINT_WORDS];
@@ -149,6 +150,20 @@ static u8 *g_done;
 static int g_nheap;
 static int g_zone_first[ZONES + 1];
 static int g_hp_first, g_sg_first, g_wp_first, g_cast_first;
+
+/*
+ * places.bin: the head, each place's PLACE_BYTES, then its names.
+ * g_folded holds each name folded (way_fold), one after another, and
+ * g_fold_at where each starts.
+ */
+#define PLACES_HEAD 16
+#define PLACE_BYTES 16
+#define HOPS_FAR 8 /* zone lines past which a place counts as far */
+static u8 *g_places;
+static size_t g_places_size;
+static u32 g_nplaces, g_names_at;
+static char *g_folded;
+static u32 *g_fold_at;
 
 static u16 rd16(const u8 *p)
 {
@@ -380,15 +395,43 @@ const char *way_mode_name(int mode)
 
 void way_save(FILE *f)
 {
-	fprintf(f, "wayfinder=%d\n", g_mode);
+	fprintf(f, "wayfinder=%d\nway_found=%d\nway_to_found=%d\n", g_mode,
+		g_found, g_to_found);
 }
 
 int way_load_setting(const char *name, int value)
 {
-	if (strcmp(name, "wayfinder"))
+	if (!strcmp(name, "wayfinder"))
+		way_set_mode(value);
+	else if (!strcmp(name, "way_found"))
+		g_found = value;
+	else if (!strcmp(name, "way_to_found"))
+		g_to_found = value;
+	else
 		return 0;
-	way_set_mode(value);
 	return 1;
+}
+
+int way_found(void)
+{
+	return g_found;
+}
+
+int way_to_found(void)
+{
+	return g_found >= 0 && g_to_found;
+}
+
+void way_set_found(int row)
+{
+	g_found = row;
+	g_to_found = row >= 0;
+}
+
+void way_toggle_found(void)
+{
+	if (g_found >= 0)
+		g_to_found = !g_to_found;
 }
 
 static void known_path(char *out, size_t n)
@@ -941,4 +984,211 @@ int way_route(u16 zone, float x, float z, const struct way_target *t, u32 gil,
 	if (at > 1 && t->found == WAY_ZONE && legs[at - 1].how == WAY_WALK)
 		--at;
 	return at;
+}
+
+/* s's letters and digits, in lower case, into out (n bytes) */
+static void way_fold(const char *s, char *out, size_t n)
+{
+	size_t k = 0;
+
+	for (; *s && k + 1 < n; ++s) {
+		unsigned char ch = (unsigned char)*s;
+
+		if (ch >= 'A' && ch <= 'Z')
+			out[k++] = (char)(ch - 'A' + 'a');
+		else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+			out[k++] = (char)ch;
+	}
+	out[k] = 0;
+}
+
+static const char *place_name(u32 row)
+{
+	u32 at = g_names_at +
+		 rd32(g_places + PLACES_HEAD + row * PLACE_BYTES + 12);
+
+	return at < g_places_size ? (const char *)g_places + at : "";
+}
+
+int way_places_load(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	long size;
+	size_t folded = 0;
+
+	free(g_places);
+	free(g_folded);
+	free(g_fold_at);
+	g_places = NULL;
+	g_folded = NULL;
+	g_fold_at = NULL;
+	g_nplaces = 0;
+	if (!f)
+		return 0;
+	fseek(f, 0, SEEK_END);
+	size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	g_places = size > PLACES_HEAD ? malloc(size) : NULL;
+	if (!g_places || fread(g_places, 1, size, f) != (size_t)size ||
+	    memcmp(g_places, "XW3P0001", 8)) {
+		fclose(f);
+		free(g_places);
+		g_places = NULL;
+		return 0;
+	}
+	fclose(f);
+	g_places_size = (size_t)size;
+	g_nplaces = rd32(g_places + 8);
+	g_names_at = rd32(g_places + 12);
+	if (PLACES_HEAD + (size_t)g_nplaces * PLACE_BYTES > g_names_at ||
+	    g_names_at > g_places_size) {
+		free(g_places);
+		g_places = NULL;
+		g_nplaces = 0;
+		return 0;
+	}
+	/* names are shared between places, so each is counted for each */
+	for (u32 i = 0; i < g_nplaces; ++i)
+		folded += strlen(place_name(i)) + 1;
+	g_fold_at = malloc(g_nplaces * sizeof(*g_fold_at));
+	g_folded = malloc(folded);
+	folded = 0;
+	if (!g_fold_at || !g_folded) {
+		free(g_places);
+		g_places = NULL;
+		g_nplaces = 0;
+		return 0;
+	}
+	for (u32 i = 0; i < g_nplaces; ++i) {
+		g_fold_at[i] = (u32)folded;
+		way_fold(place_name(i), g_folded + folded, 96);
+		folded += strlen(g_folded + folded) + 1;
+	}
+	return 1;
+}
+
+int way_place(int row, struct way_place *p)
+{
+	const u8 *r;
+
+	if (!g_places || row < 0 || (u32)row >= g_nplaces)
+		return 0;
+	r = g_places + PLACES_HEAD + row * PLACE_BYTES;
+	p->kind = r[0];
+	p->tags = r[1];
+	p->zone = rd16(r + 2);
+	p->x = rdf(r + 4);
+	p->z = rdf(r + 8);
+	p->name = place_name((u32)row);
+	return 1;
+}
+
+void way_place_target(int row, struct way_target *t)
+{
+	struct way_place p;
+
+	memset(t, 0, sizeof(*t));
+	if (!way_place(row, &p))
+		return;
+	t->zone = p.zone;
+	t->found = p.kind == PLACE_ZONE ? WAY_ZONE : WAY_NPC;
+	t->x = p.x;
+	t->z = p.z;
+	t->name = p.name;
+}
+
+/*
+ * The zone lines from zone to each zone, into hops (ZONES of them),
+ * HOPS_FAR for those farther: a search's order by how near a place is
+ */
+static void zone_hops(u16 zone, u8 *hops)
+{
+	u16 queue[ZONES];
+	int head = 0, tail = 0;
+
+	memset(hops, HOPS_FAR, ZONES);
+	if (zone >= ZONES)
+		return;
+	hops[zone] = 0;
+	queue[tail++] = zone;
+	while (head < tail) {
+		u16 z = queue[head++];
+
+		if (hops[z] + 1 >= HOPS_FAR)
+			continue;
+		for (u32 i = 0; g_file && i < g_nlines; ++i) {
+			const u8 *l = lines() + i * LINE_BYTES;
+			u16 to = rd16(l + 2);
+
+			if (rd16(l) == z && to < ZONES &&
+			    hops[to] == HOPS_FAR) {
+				hops[to] = hops[z] + 1;
+				queue[tail++] = to;
+			}
+		}
+	}
+}
+
+/* a word for each tag, which a query may name for its places */
+static const char *const g_tag_word[] = { "shop", "guild", "moogle",
+					  "auction" };
+
+static int tags_named(const char *folded)
+{
+	int tags = 0;
+
+	for (int k = 0; folded[0] && k < 4; ++k)
+		if (!strncmp(g_tag_word[k], folded, strlen(folded)))
+			tags |= 1 << k;
+	return tags;
+}
+
+int way_search(const char *query, int kind, int tags, u16 zone, float x,
+	       float z, int *rows, int most)
+{
+	static u8 hops[ZONES];
+	char want[64];
+	float key[64];
+	int n = 0, named;
+
+	if (!g_places || most <= 0)
+		return 0;
+	if (most > 64)
+		most = 64;
+	way_fold(query ? query : "", want, sizeof(want));
+	named = tags_named(want);
+	zone_hops(zone, hops);
+	for (u32 i = 0; i < g_nplaces; ++i) {
+		const u8 *r = g_places + PLACES_HEAD + i * PLACE_BYTES;
+		const char *name = g_folded + g_fold_at[i];
+		const char *at = want[0] ? strstr(name, want) : name;
+		u16 pz = rd16(r + 2);
+		float k, dx, dz;
+		int j;
+
+		if ((kind && r[0] != kind) || (tags && !(r[1] & tags)))
+			continue;
+		if (!at && !(r[1] & named))
+			continue;
+		if (!want[0] && !kind && !tags)
+			continue;
+		/* by: the name's start, the zone lines, the distance here */
+		dx = rdf(r + 4) - x;
+		dz = rdf(r + 8) - z;
+		k = (at == name ? 0.0f : 100000.0f) +
+		    (pz < ZONES ? hops[pz] : HOPS_FAR) * 10000.0f +
+		    (pz == zone ? fminf(sqrtf(dx * dx + dz * dz), 9999.0f) :
+				  0.0f);
+		if (n == most && k >= key[n - 1])
+			continue;
+		j = n < most ? n++ : n - 1;
+		while (j > 0 && key[j - 1] > k) {
+			key[j] = key[j - 1];
+			rows[j] = rows[j - 1];
+			--j;
+		}
+		key[j] = k;
+		rows[j] = (int)i;
+	}
+	return n;
 }
