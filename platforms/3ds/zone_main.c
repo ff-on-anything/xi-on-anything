@@ -14249,6 +14249,7 @@ enum {
 	DO_DISENGAGE,
 	DO_RANGED,
 	DO_BAZAAR,
+	DO_FISH,
 	DO_TALK,
 	DO_MAGIC,
 	DO_ABILITY,
@@ -14338,6 +14339,19 @@ static int trust_permit(void)
 	       have_key_item(2501);
 }
 
+/* a fishing rod in the ranged slot: its skill (equip.bin's +14) 48 */
+#define SKILL_FISHING 48
+static int rod_worn(void)
+{
+	const struct xi_worn *w = &g_zone.worn[2];
+	const u8 *row;
+
+	if (!w->slot || w->bag >= XI_BAGS || w->slot >= XI_BAG_SLOTS)
+		return 0;
+	row = gear_row(g_zone.bag[w->bag][w->slot].id);
+	return row && g_gear_row >= 16 && row[14] == SKILL_FISHING;
+}
+
 static int menu_top(u8 *what)
 {
 	int n = 0;
@@ -14365,6 +14379,12 @@ static int menu_top(u8 *what)
 	what[n++] = DO_BAGS;
 	if (other_player(g_target))
 		what[n++] = DO_TRADE;
+	/*
+	 * ourselves targeted with a fishing rod worn, as the game offers
+	 * Fish; the server says whether there is water to fish in
+	 */
+	if (g_target == g_zone.self_index && rod_worn())
+		what[n++] = DO_FISH;
 	/* a player who sells (0x00D's BazaarFlag), in a party or not */
 	if (g_target >= 0 && g_target != g_zone.self_index &&
 	    g_zone.entity[g_target].is_player && g_zone.entity[g_target].bazaar)
@@ -14391,6 +14411,7 @@ static const char *do_name(int what)
 		"Disengage",
 		"Ranged Attack",
 		"Bazaar",
+		"Fish",
 		"Talk",
 		"Magic",
 		"Abilities",
@@ -17814,6 +17835,11 @@ static void menu_pad(u32 down)
 			g_menu = 0;
 		} else if (what == DO_BAZAAR) {
 			bazaar_open(g_target);
+		} else if (what == DO_FISH) {
+			xi_zone_act(&g_zone, g_login.character,
+				    g_zone.self_index, XI_FISH);
+			log_line("fishing: cast\n");
+			g_menu = 0;
 		} else if (what == DO_BAGS) {
 			g_menu = 0;
 			bags_open();

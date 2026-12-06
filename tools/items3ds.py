@@ -28,8 +28,9 @@ neck, waist, two ears, two rings, back), the races (16 bits at +0x12,
 bit n race n, 0 for any) and the jobs (32 bits at +0x14, bit n job n).
 Checked against LandSandBoat's item_equipment table: 15,359 of its
 15,528 items agree, and its jobs are these shifted down a bit. Every
-item has its flags at +0x04 (0x8000 Rare, 0x4000 Ex), and a weapon its
-skill at +0x22 (3,813 of LandSandBoat's 3,899 weapons agree).
+item has its flags at +0x04 (0x8000 Rare, 0x4000 Ex), and a weapon,
+ranged weapon or ammunition its skill at +0x22 (3,813 of LandSandBoat's
+3,899 weapons agree; fishing rods and bait are 48).
 
   <out>/equip.bin   "XE3E0002", the items, then each item by number:
                     its number, slots (0 for an item that is not gear),
@@ -153,8 +154,10 @@ def items(files):
             flags = struct.unpack_from('<H', item, FLAGS)[0]
             if not slots or level > MOST_LEVEL:
                 slots, races, level, jobs = 0, 0, 0, 0
+            # a weapon's skill, and a ranged one's, ammunition's and a
+            # fishing rod's and bait's (48)
             gear[key] = (slots, races, level, jobs, flags,
-                         item[SKILL] if slots & 3 else 0)
+                         item[SKILL] if slots & 0x0F else 0)
     return found, gear, descs
 
 

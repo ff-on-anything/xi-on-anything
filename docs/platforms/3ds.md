@@ -1374,8 +1374,11 @@ one and answers the text with a 0x05D.
 
 ## Fishing
 
-`/fish` (a macro's line, or typed) casts: 0x01A action 0x0E, and our
-status goes to 56. As the PC client does, the viewer waits 13 seconds,
+Fish, in the command menu when we target ourselves with a fishing rod
+worn (its skill, 48, from `equip.bin`), casts, as `/fish` does in a
+macro's line or typed: 0x01A action 0x0E, and our status goes to 56.
+The PC offers it near water only; the viewer does not know where water
+is, and the server refuses a cast where there is none. As the PC client does, the viewer waits 13 seconds,
 LandSandBoat's longest wait for a bite, then asks whether anything bit
 (0x110 mode 2). A fish comes as 0x115, and the fight is `fish.c`'s, with
 the numbers XiPackets gives for the PC's game:
@@ -2009,7 +2012,7 @@ session, **medium** for something regular, **low** for something rare.
 | Shops | done | high | |
 | Guild shops | missing | medium | |
 | Synthesis | done | medium | no guild support or recipe skills |
-| Fishing | done | medium | `/fish`, and the fight on the top screen; others' fishing is drawn |
+| Fishing | done | medium | Fish on ourselves with a rod, `/fish`, and the fight on the top screen; others' fishing is drawn |
 | Digging | missing | low | |
 | Gardening, furniture | missing | low | |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |

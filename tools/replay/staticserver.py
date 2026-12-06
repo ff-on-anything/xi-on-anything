@@ -125,6 +125,8 @@ DEFAULT_CHAR = {
     'conquest': {},
     # True: made-up levels, skills, merits, job points and currencies
     'status_demo': False,
+    # what is worn: [[equip slot, inventory slot], ...] (2 ranged, 3 ammo)
+    'worn': [],
     # the inventory: [item id, count] for slots 1 on. Sorting and
     # synthesis change it (a synthesis makes one of its first ingredient)
     'items': [],
@@ -1315,6 +1317,9 @@ class ZoneSession:
         if self.items is None:
             self.items = [list(i) for i in c.get('items') or []]
         q += self.bag_packets()
+        # what is worn: the config's [equip slot, inventory slot] (0x050)
+        q += [sub(0x050, struct.pack('<BBBB', inv, slot, 0, 0))
+              for slot, inv in c.get('worn') or []]
         q += self.other_players()
         q += self.trust_packets()
         self.start_autocast()
