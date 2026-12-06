@@ -68,18 +68,83 @@ import thirdparty  # noqa: E402
 ROOT = build.ROOT
 GEN_FFXI_IMAGE = build.FFXI_IMAGE
 CC, CXX = thirdparty.CC, thirdparty.CXX
-CFLAGS = ['-O2', '-std=c11', '-g', '-DRT_GUEST_WINDOW', '-fno-strict-aliasing', '-I', 'runtime', '-I', 'runtime/portable',
-          '-I', 'generated', '-I', 'third_party/stb']
+
+
+def _cc_info(cc):
+    """Returns (is_zig, is_x86_64_linux) for the configured C compiler."""
+    if sys.platform != 'linux' or platform.machine() not in ('x86_64', 'AMD64'):
+        return False, False
+    cmd0 = cc[0]
+    base = os.path.basename(cmd0)
+    if any(k in cmd0 for k in ('emcc', 'eabi', 'none-elf', 'android')):
+        return False, False
+    cross_prefixes = (
+        'aarch64', 'arm', 'riscv', 'ppc', 'powerpc', 's390', 'mips',
+        'loongarch', 'i386', 'i686',
+    )
+    if '-' in base and any(base.startswith(p) for p in cross_prefixes):
+        return False, False
+    text = ' '.join(cc)
+    is_zig = 'zig' in base or base in ('zcc', 'zcxx')
+    if os.path.isfile(cmd0) and os.path.getsize(cmd0) < 4096:
+        try:
+            with open(cmd0, 'rb') as f:
+                head = f.read(4096)
+            if head.startswith(b'#!'):
+                script = head.decode('utf-8', 'replace')
+                text = script + ' ' + text
+                if 'zig ' in script or 'zig\t' in script:
+                    is_zig = True
+        except OSError:
+            pass
+    tokens = text.split()
+    for i, tok in enumerate(tokens):
+        if tok == '-target' and i + 1 < len(tokens):
+            if not tokens[i + 1].startswith('x86_64'):
+                return is_zig, False
+        elif tok.startswith('--target='):
+            if not tok[len('--target='):].startswith('x86_64'):
+                return is_zig, False
+    return is_zig, True
+
+
+def _march_flags(cc):
+    """Optional x86-64 ISA target flags for native Linux builds (XI_MARCH)."""
+    is_zig, is_x64 = _cc_info(cc)
+    if not is_x64:
+        return []
+    arch = os.environ.get('XI_MARCH', '').strip()
+    if not arch or arch.lower() in ('none', '0', 'off', 'false'):
+        return []
+    # zig cc treats '-' in -march= as feature removal; clang/gcc expect hyphens.
+    if arch.startswith(('x86-64', 'x86_64')):
+        arch = arch.replace('-', '_') if is_zig else arch.replace('_', '-')
+    return ['-march=' + arch]
+
+
+CFLAGS = [
+    '-O3', '-std=c11', '-g', '-ffp-contract=off', '-fno-math-errno',
+    '-DRT_GUEST_WINDOW', '-DRT_LOCAL_BASE', '-fno-strict-aliasing',
+    '-I', 'runtime', '-I', 'runtime/portable', '-I', 'generated',
+    '-I', 'third_party/stb',
+]
 if sys.platform != 'darwin':
     CFLAGS.append('-D_GNU_SOURCE')  # glibc hides POSIX (strdup, getaddrinfo, sigaction) under -std=c11
     # Keep frame pointers so FFXI_SAMPLE can unwind stacks on Linux.
     CFLAGS.append('-fno-omit-frame-pointer')
+CFLAGS += _march_flags(CC)
 CFLAGS += shlex.split(os.environ.get('XI_CFLAGS', ''))  # e.g. -DRT_WATERMARK
 CFLAGS += thirdparty.PIE
 PIE_LINK = ['-pie'] if thirdparty.PIE else []  # host64 above 4 GB (thirdparty.PIE)
 # the generated C: every label and local is emitted whether used or not
-GEN_WARNINGS = ['-Wno-unused-label', '-Wno-unused-variable', '-Wno-unused-but-set-variable', '-Wno-unused-function',
-                '-Wno-parentheses-equality', '-Wno-unreachable-code']
+GEN_WARNINGS = [
+    '-Wno-unused-label', '-Wno-unused-variable', '-Wno-unused-but-set-variable',
+    '-Wno-unused-function', '-Wno-unused-value', '-Wno-parentheses-equality',
+    '-Wno-unreachable-code',
+]
+# Keep generated f_* functions out of .dynsym (-rdynamic) so intra-binary
+# calls avoid PLT indirection while host/runtime FFI exports stay visible.
+GEN_CFLAGS = ['-fvisibility=hidden', '-DRT_FAST_INDIRECT']
 # POSIX sampling profiler (desktop Linux and macOS only).
 SAMPLER_SOURCES = ['runtime/portable/sampler_posix.c']
 # the graphics back end: Metal on macOS (R3.2), Vulkan elsewhere.
@@ -88,10 +153,15 @@ SAMPLER_SOURCES = ['runtime/portable/sampler_posix.c']
 VK_ON_MAC = (sys.platform == 'darwin' and
              os.environ.get('XI_GFX') == 'vulkan')
 HOST64 = 'build/host64-vk' if VK_ON_MAC else 'build/host64'
+GFX_QUEUE = (sys.platform != 'darwin' and
+             os.environ.get('XI_GFX_QUEUE', '1').lower()
+             not in ('0', 'off', 'false'))
 # the back end's own flags, for the host's sources only: the game's objects
 # serve both builds
 GFX_CFLAGS = (['-DXI_GFX_METAL'] if sys.platform == 'darwin' and
               not VK_ON_MAC else ['-DXI_GFX_VULKAN'])
+if GFX_QUEUE:
+    GFX_CFLAGS.append('-DGFX_QUEUE')
 if sys.platform == 'darwin' and not VK_ON_MAC:
     GFX_SOURCES = ['runtime/portable/gfx/gfx_fx.c', 'runtime/portable/gfx/gfx_scene.c', 'runtime/portable/gfx/gfx_msl.c', 'runtime/portable/gfx/gfx_msl_shaders.c',
                    'runtime/portable/gfx/gfx_upscale.c',
@@ -106,6 +176,8 @@ else:
     # Vulkan 1.3 (gfx_vulkan.c), its shaders compiled with glslang, memory through VMA (third_party/vma)
     GFX_SOURCES = ['runtime/portable/gfx/gfx_fx.c', 'runtime/portable/gfx/gfx_scene.c', 'runtime/portable/gfx/gfx_msl.c', 'runtime/portable/gfx/gfx_msl_shaders.c',
                    'runtime/portable/gfx/gfx_vulkan.c', 'runtime/portable/gfx/gfx_vma.cpp', 'third_party/volk/volk.c']
+    if GFX_QUEUE:
+        GFX_SOURCES.append('runtime/portable/gfx/gfx_queue.c')
     GLSLANG = ['-lglslang-default-resource-limits', '-lglslang', '-lSPIRV',
                '-lMachineIndependent', '-lGenericCodeGen', '-lOSDependent',
                '-lSPIRV-Tools-opt', '-lSPIRV-Tools']
@@ -148,7 +220,11 @@ HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d
                 'runtime/portable/winapi/input.c', 'runtime/portable/winapi/dinput.c', 'runtime/portable/winapi/ws2.c', 'host/host64.c',
                 'host/signin/lsb_login.c', 'host/ui/datui.c', 'host/ui/uidraw.c', 'host/modern.c', 'host/padmap.c', 'host/cexi.c', 'host/discord.c', 'host/frame.c', 'host/scene.c', 'host/ps2fix.c', 'host/texload.c', 'host/texcache.c', 'host/signin/signin.c', 'host/sewave.c', 'host/ui/ui_art.c', 'host/ui/vicons.c', 'host/signin/keychain.c', 'host/appdefaults.c',
                 'runtime/portable/geometry/geometry_hooks.c',
-                'host/frametrace.c', 'host/pace.c'] + GFX_SOURCES
+                'host/frametrace.c', 'host/pace.c',
+                'host/kzpose.c', 'host/kzpose_core.c', 'host/kzpose_fast.c',
+                'host/kzpose_trace.c', 'host/calclight.c', 'host/envfast.c',
+                'host/mathfast.c', 'host/ftol.c', 'host/uifast.c',
+                'host/uipkt.c', 'host/kzdraw.c'] + GFX_SOURCES
 # the addon host (host/addons/, docs/addons.md): C, C++ (ImGui) and its embedded Lua
 ADDON_SOURCES = sorted('host/addons/' + f for f in os.listdir(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'host', 'addons'))
                        if f.endswith('.c') or f.endswith('.cpp')) + ['generated/addons_lua.c']
@@ -319,7 +395,12 @@ def prepare(game):
 
 def translate():
     if build.BUILD is None:
-        raise SystemExit('run: python3 tools/build_posix.py prepare --game <folder>')
+        raise SystemExit(
+            'run: python3 tools/build_posix.py prepare --game <folder>')
+    os.environ.setdefault('XI_TRANSLATE_FAST', '1')
+    os.environ.setdefault('XI_RECOMP_X87CMP', '1')
+    if sys.platform == 'linux':
+        os.environ.setdefault('XI_TRANSLATE_PORTABLE_WII', '1')
     build.write_build_h()
     build.recomp('generated/all', ['--all'])
 
@@ -328,7 +409,8 @@ def boot64(game):
     translate()
     # objects live apart from the binaries (build/boot64 is the program); the translation's are
     # shared with host64
-    objs = compile_stale(generated('all'), 'build/all64', ['-I', 'generated/all'])
+    objs = compile_stale(generated('all'), 'build/all64',
+                         ['-I', 'generated/all'] + GEN_CFLAGS)
     objs += compile_stale(PORTABLE + ['tests/runtime/boot64.c'], 'build/obj/boot64', [])
     run(CC + ['-o', 'build/boot64'] + objs + ['-lm', '-lpthread'])
     run(['build/boot64', build.RETAIL, game])
@@ -376,7 +458,7 @@ def kit(out):
     ]
     objs = compile_stale(
         [s for s in every if s not in device], 'build/kit-obj',
-        sdl_cflags + tls_cflags + addon_cflags)
+        sdl_cflags + tls_cflags + addon_cflags + GFX_CFLAGS)
     lib = os.path.join(out, 'lib', 'libxi.a')
     if os.path.exists(lib):
         os.remove(lib)
@@ -411,6 +493,8 @@ def kit(out):
         'device_sources': device,
         'sampler': True,
         'pie': bool(thirdparty.PIE),  # its archives position-independent: host64 --kit links -pie
+        'gfx_queue': GFX_QUEUE,
+        'fast_indirect': True,
     }
     with open(os.path.join(out, 'kit.json'), 'w') as f:
         json.dump(manifest, f, indent=1)
@@ -430,12 +514,20 @@ def host64_kit(game, kitdir):
     run([sys.executable, 'recomp/recomp.py', '--meta', build.FFXI_META, '--image', GEN_FFXI_IMAGE, '--retail',
          build.FFXI_RETAIL, '--module', 'ffxi', '--out', 'generated/ffxi', '--all'])
     phase('compile')
-    objs = compile_stale(generated('all'), 'build/all64', ['-I', 'generated/all'])
-    objs += compile_stale(generated('ffxi'), 'build/ffxi64', ['-I', 'generated/ffxi'])
+    gen_flags = [
+        f for f in GEN_CFLAGS
+        if f != '-DRT_FAST_INDIRECT' or k.get('fast_indirect')
+    ]
+    objs = compile_stale(generated('all'), 'build/all64',
+                         ['-I', 'generated/all'] + gen_flags)
+    objs += compile_stale(generated('ffxi'), 'build/ffxi64',
+                          ['-I', 'generated/ffxi'] + gen_flags)
     # the headers: SDL3's public ones are the same on every platform (third_party/sdl3/include)
     addon_cflags, _ = addons(make=False)
+    kit_gfx = ['-DXI_GFX_VULKAN'] + (['-DGFX_QUEUE']
+                                     if k.get('gfx_queue') else [])
     inc = (['-I', 'third_party/sdl3/include'] + thirdparty.flags('mbedtls') +
-           addon_cflags)
+           addon_cflags + kit_gfx)
     if k.get('sampler'):
         inc.append('-DXI_SAMPLER_POSIX')
     # and host/kit_mem.c: compiler_rt's memcpy, memcmp and the rest local to host64, so its libraries use
@@ -458,8 +550,10 @@ def host64(game):
     sdl_cflags, sdl_libs = sdl()
     tls_cflags, tls_libs = tls()
     phase('compile')
-    objs = compile_stale(generated('all'), 'build/all64', ['-I', 'generated/all'])
-    objs += compile_stale(generated('ffxi'), 'build/ffxi64', ['-I', 'generated/ffxi'])
+    objs = compile_stale(generated('all'), 'build/all64',
+                         ['-I', 'generated/all'] + GEN_CFLAGS)
+    objs += compile_stale(generated('ffxi'), 'build/ffxi64',
+                          ['-I', 'generated/ffxi'] + GEN_CFLAGS)
     addon_cflags, addon_libs = addons()
     objdir = 'build/obj/host64-vk' if VK_ON_MAC else 'build/obj/host64'
     objs += compile_stale(
@@ -484,11 +578,23 @@ def host64(game):
 def gfxtest():
     """The back end alone (gfx_test), then the D3D8 front end on it through its COM thunks (d3d8_test)."""
     sdl_cflags, sdl_libs = sdl()
-    objs = compile_stale(GFX_SOURCES + ['tests/gfx/gfx_test.c'], 'build/gfxtest', sdl_cflags)
+    # gfx_test and d3d8_test include raw gfx.h and test the back end directly
+    # without the render queue.
+    gfx = [s for s in GFX_SOURCES if not s.endswith('/gfx_queue.c')]
+    objs = compile_stale(gfx + ['tests/gfx/gfx_test.c'], 'build/gfxtest',
+                         sdl_cflags)
     run(CC + ['-o', 'build/gfx_test'] + objs + sdl_libs + GFX_LIBS)
     run(['build/gfx_test'])
-    objs = compile_stale(PORTABLE + GFX_SOURCES + ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/input.c',
-                                                   'runtime/portable/winapi/d3d8.c', 'tests/gfx/d3d8_test.c'], 'build/d3d8test', sdl_cflags)
+    objs = compile_stale(
+        PORTABLE + gfx + [
+            'runtime/portable/winapi/user32.c',
+            'runtime/portable/winapi/input.c',
+            'runtime/portable/winapi/d3d8.c',
+            'tests/gfx/d3d8_test.c',
+        ],
+        'build/d3d8test',
+        sdl_cflags,
+    )
     run(CC + ['-o', 'build/d3d8_test'] + objs + sdl_libs + GFX_LIBS + ['-lm', '-lpthread'])
     run(['build/d3d8_test'])
 
