@@ -1195,9 +1195,13 @@ static void read_item(struct xi_zone *z, const uint8_t *m, size_t n, int attr)
 	if (n < at + 5 || m[at + 2] >= XI_BAGS || m[at + 3] >= XI_BAG_SLOTS)
 		return;
 	it = &z->bag[m[at + 2]][m[at + 3]];
+	if (it->id != rd16(m + at))
+		it->price = 0;
 	it->id = rd16(m + at);
 	it->count = rd32(m + 4);
 	it->lock = m[at + 4];
+	if (attr)
+		it->price = rd32(m + 8);
 	++z->bag_changes;
 }
 
@@ -1216,6 +1220,7 @@ static void read_count(struct xi_zone *z, const uint8_t *m, size_t n)
 	if (!it->count) {
 		it->id = 0;
 		it->lock = 0;
+		it->price = 0;
 	}
 	++z->bag_changes;
 }
@@ -1929,7 +1934,14 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_guild_list(z, body + o, type == 0x085);
 		else if ((type == 0x082 || type == 0x084) && size >= 8)
 			read_guild_trade(z, body + o, type == 0x084);
-		else if (type == 0x086 && size >= 5) {
+		else if (type == 0x10A && size >= 0x1A) {
+			/* a sale: how many +4, the item +8, who bought +0xA */
+			z->sold_count = rd32(body + o + 4);
+			z->sold_item = rd16(body + o + 8);
+			memcpy(z->sold_to, body + o + 0x0A, 16);
+			z->sold_to[16] = 0;
+			++z->bazaar_sales;
+		} else if (type == 0x086 && size >= 5) {
 			z->guild_state = body[o + 4];
 			++z->guild_opens;
 		} else if (type == 0x0CC && size >= 0xA0)
@@ -2588,6 +2600,29 @@ void xi_zone_roe_claim(struct xi_zone *z, uint16_t id)
 	memset(m, 0, sizeof(m));
 	message(m, 0x10E, sizeof(m), 0);
 	wr16(m + 4, id);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_bazaar_setting(struct xi_zone *z, int setting)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, setting ? 0x10B : 0x109, setting ? 8 : 4, 0);
+	queue(m, setting ? 8 : 4);
+}
+
+/* 0x10A: the inventory slot +4, the price +8 */
+void xi_zone_bazaar_price(struct xi_zone *z, int slot, uint32_t price)
+{
+	uint8_t m[12];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x10A, sizeof(m), 0);
+	m[4] = (uint8_t)slot;
+	wr32(m + 8, price);
 	queue(m, sizeof(m));
 }
 

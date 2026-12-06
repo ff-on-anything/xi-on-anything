@@ -253,6 +253,7 @@ struct xi_item {
 	uint16_t id; /* 0 for none; 65535, in the inventory's first, gil */
 	uint32_t count;
 	uint8_t lock; /* XI_LOCK_LINKSHELL: a linkshell worn */
+	uint32_t price; /* in our bazaar (0x020), 0 for none */
 };
 #define XI_LOCK_LINKSHELL 0x13
 
@@ -551,6 +552,13 @@ struct xi_zone {
 	uint16_t guild_item;
 	int8_t guild_traded;
 	uint32_t guild_opens, guild_lists, guild_trades;
+	/*
+	 * Our bazaar's last sale (0x10A): who bought, the item and how
+	 * many; one more in bazaar_sales each
+	 */
+	char sold_to[17];
+	uint16_t sold_item;
+	uint32_t sold_count, bazaar_sales;
 	/*
 	 * one more each time the Moogle's menu opens (0x02E, empty: the
 	 * game's own Mog House menu, of the bags and the room)
@@ -983,6 +991,13 @@ void xi_zone_merit(struct xi_zone *z, uint16_t id, int raise);
 void xi_zone_dbox_open(struct xi_zone *z, int open);
 /* Takes the item in a slot of the delivery box into our inventory */
 void xi_zone_dbox_take(struct xi_zone *z, int slot);
+/*
+ * Our bazaar: setting its prices begins (0x10B, it shuts to buyers) and
+ * ends (0x109, it opens to them); one item's price, 0 to take it off
+ * (0x10A)
+ */
+void xi_zone_bazaar_setting(struct xi_zone *z, int setting);
+void xi_zone_bazaar_price(struct xi_zone *z, int slot, uint32_t price);
 /* Asks what the guild shop sells (0x0AB), or buys (0x0AD) */
 void xi_zone_guild_list(struct xi_zone *z, int selling);
 /*

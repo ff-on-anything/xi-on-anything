@@ -9476,8 +9476,12 @@ static void bazaar_news(void);
 static void dbox_news(void);
 static void scan_news(void);
 static void ls_news(void);
+static void bazaar_sales(void);
 static void page_scan(void);
 static void scan_pad(u32 down);
+static void page_bazaar(void);
+static void bazaar_pad(u32 down);
+static int bazaar_rows(void);
 
 #define SLOW_MS 30
 /* net_frame's last: the poll, the entities, battle(), the rest */
@@ -9805,6 +9809,7 @@ static void net_frame(float dt)
 	dbox_news();
 	scan_news();
 	ls_news();
+	bazaar_sales();
 	g_net_part[3] = svcGetSystemTick() - tick;
 }
 
@@ -10009,6 +10014,7 @@ enum {
 	MAIN_LIB_TYPES, /* the library's Commands: their types */
 	MAIN_LINE, /* a macro's line made from lists */
 	MAIN_SCAN, /* Widescan: what is around us; A tracks one */
+	MAIN_BAZAAR, /* our bazaar's prices, set item by item */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -10046,14 +10052,15 @@ enum {
 	CMD_EMOTES,
 	CMD_TRADE,
 	CMD_CONFIG,
-	CMD_WIDESCAN, /* last, as the tabs keep the buttons' numbers */
+	CMD_WIDESCAN, /* the last ones, as the tabs keep buttons' numbers */
+	CMD_BAZAAR,
 	CMDS
 };
 static const char *const g_cmd_name[CMDS] = {
 	"Status",   "Equipment", "Items",	"Magic",	"Abilities",
 	"Hotbar",   "Party",	 "Linkshell",	"Map",		"Quests",
 	"Missions", "Key Items", "Region Info", "Current Time", "Synthesis",
-	"Emotes",   "Trade",	 "Config",	"Widescan",
+	"Emotes",   "Trade",	 "Config",	"Widescan",	"Bazaar",
 };
 #define CMD_COLS 2
 #define CMD_ROWS ((CMDS + CMD_COLS - 1) / CMD_COLS)
@@ -12045,6 +12052,7 @@ static void time_text(void)
 static int log_page_rows(void)
 {
 	return g_main == MAIN_SCAN	  ? g_zone.nscan :
+	       g_main == MAIN_BAZAAR	  ? bazaar_rows() :
 	       g_main == MAIN_QUESTS	  ? QUEST_AREAS :
 	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
 	       g_main == MAIN_LOG	  ? g_nlog_rows :
@@ -14157,6 +14165,8 @@ static void show_main(void)
 			page_party();
 		else if (g_main == MAIN_SCAN)
 			page_scan();
+		else if (g_main == MAIN_BAZAAR)
+			page_bazaar();
 		else if (hotbar_page(g_main))
 			page_hotbar();
 		else if (g_main >= MAIN_CHR_HOME)
@@ -14279,6 +14289,11 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_PARTY) {
 		page_leave();
 		page_enter(MAIN_PARTY);
+	} else if (g_cmd == CMD_BAZAAR) {
+		xi_zone_bazaar_setting(&g_zone, 1);
+		page_leave();
+		page_enter(MAIN_BAZAAR);
+		g_main_at = g_main_top = 0;
 	} else if (g_cmd == CMD_WIDESCAN) {
 		xi_zone_widescan(&g_zone);
 		page_leave();
@@ -14427,6 +14442,8 @@ static void main_pad(u32 down)
 		config_pad(down);
 	} else if (g_main == MAIN_SCAN && down & (KEY_A | KEY_Y)) {
 		scan_pad(down);
+	} else if (g_main == MAIN_BAZAAR) {
+		bazaar_pad(down);
 	} else if (g_main == MAIN_PARTY) {
 		party_pad(down);
 	} else if (g_main == MAIN_SYNTH) {
@@ -18268,6 +18285,98 @@ static void track_draw(void)
 	w = ui_small_width(s) + 12;
 	hud_box((UI_TOP_W - w) / 2, 26, w, 20, 0);
 	ui_print_small((UI_TOP_W - w) / 2 + 6, 29, s, UI_GOLD);
+}
+
+/*
+ * Our bazaar's page: the inventory's items, each with its price in the
+ * bazaar. Opening it begins setting the prices, which shuts the bazaar
+ * to buyers; A sets an item's price, Y takes it off, and B leaves,
+ * which opens the bazaar again with the prices set.
+ */
+static int bazaar_rows(void)
+{
+	u8 slots[XI_BAG_SLOTS];
+
+	return inventory(slots);
+}
+
+static void bazaar_row(int k, struct row *r)
+{
+	u8 slots[XI_BAG_SLOTS];
+	const struct xi_item *it;
+
+	if (k >= inventory(slots))
+		return;
+	it = &g_zone.bag[0][slots[k]];
+	snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+	r->icon = it->id;
+	if (it->price)
+		snprintf(r->right, sizeof(r->right), "%lu gil",
+			 (unsigned long)it->price);
+	else
+		r->colour = UI_GREY;
+}
+
+static void page_bazaar(void)
+{
+	page_list("Bazaar", "", bazaar_rows(), g_main_at, g_main_top,
+		  bazaar_row, "Nothing to sell.",
+		  "A: price  Y: take off  B: open the bazaar");
+}
+
+static void bazaar_pad(u32 down)
+{
+	u8 slots[XI_BAG_SLOTS];
+	int n = inventory(slots), priced = 0;
+	SwkbdState kb;
+	char text[16] = "";
+
+	if (down & KEY_B) {
+		for (int k = 0; k < n; ++k)
+			priced |= g_zone.bag[0][slots[k]].price != 0;
+		xi_zone_bazaar_setting(&g_zone, 0);
+		if (priced)
+			say_long("Your bazaar is open.");
+		page_leave();
+		page_enter(MAIN_TOP);
+		return;
+	}
+	if (g_main_at >= n || !(down & (KEY_A | KEY_Y)))
+		return;
+	if (down & KEY_Y) {
+		xi_zone_bazaar_price(&g_zone, slots[g_main_at], 0);
+		return;
+	}
+	swkbdInit(&kb, SWKBD_TYPE_NUMPAD, 2, 9);
+	swkbdSetHintText(&kb, "price in gil");
+	g_touch_held = 1;
+	if (swkbdInputText(&kb, text, sizeof(text)) == SWKBD_BUTTON_CONFIRM &&
+	    text[0])
+		xi_zone_bazaar_price(&g_zone, slots[g_main_at],
+				     (u32)strtoul(text, NULL, 10));
+	log_line("bazaar price slot %u: %s\n", slots[g_main_at], text);
+}
+
+/*
+ * a sale from our bazaar (0x10A), said as the game says it; the page
+ * made again as the prices come back
+ */
+static void bazaar_sales(void)
+{
+	static u32 seen, bag;
+	char line[96];
+
+	if (g_zone.bag_changes != bag) {
+		bag = g_zone.bag_changes;
+		if (g_main == MAIN_BAZAAR)
+			show_main();
+	}
+	if (g_zone.bazaar_sales == seen)
+		return;
+	seen = g_zone.bazaar_sales;
+	snprintf(line, sizeof(line), "%s bought %s x%lu.", g_zone.sold_to,
+		 item_name(g_zone.sold_item), (unsigned long)g_zone.sold_count);
+	chat_line(0, line);
 }
 
 /*

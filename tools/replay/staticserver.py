@@ -752,6 +752,7 @@ class ZoneSession:
         self.zoning = False
         self.seen = set()  # message types the client has sent
         self.items = None  # the inventory, [id, count] from slot 1
+        self.prices = {}  # our bazaar's, by inventory slot
         self.synth = None  # the slots a synthesis under way uses
         self.checks = 0
         self.recasts = {}  # each ability recast timer's end
@@ -1050,6 +1051,13 @@ class ZoneSession:
                 self.queue.append(sub(0x08C, struct.pack('<HH', 1, 0)
                                       + self.merit_entry(mid) + bytes(4)))
             self.queue.append(self.merit_info())
+        elif t in (0x109, 0x10B):  # our bazaar opened, or being priced
+            log('zone', 'bazaar ' + ('open' if t == 0x109 else 'pricing'))
+        elif t == 0x10A:  # a price in our bazaar
+            slot, price = p[4], struct.unpack_from('<I', p, 8)[0]
+            self.prices[slot] = price
+            log('zone', f'bazaar slot {slot} at {price}')
+            self.queue += self.bag_packets()
         elif t in (0x06E, 0x06F):  # an invite, or leaving: party or alliance
             kind = p[0x0A] if t == 0x06E else p[4]
             log('zone', f'{t:#05x} kind {kind}')
@@ -1193,6 +1201,13 @@ class ZoneSession:
                 self.queue.append(sub(0x075, b))
             elif words == ['mogmenu']:
                 self.queue.append(sub(0x02E, b''))
+            elif words and words[0] == 'sold' and len(words) >= 2:
+                # someone bought from our bazaar: an inventory slot
+                slot = int(words[1])
+                iid = self.items[slot - 1][0] if slot <= len(self.items) \
+                    else 0
+                self.queue.append(sub(0x10A, struct.pack(
+                    '<IH16s2x', 1, iid, b'Zorba')))
             elif words and words[0] == 'guild':
                 # a guild shop opened (0), closed (1) or on holiday (2)
                 state = int(words[1]) if len(words) > 1 else 0
@@ -1948,8 +1963,9 @@ class ZoneSession:
         for slot in range(1, 81):
             iid, count = (self.items[slot - 1] if slot <= len(self.items)
                           else (0, 0))
+            price = self.prices.get(slot, 0) if iid else 0
             out.append(sub(0x020, struct.pack(
-                '<IIHBB', count if iid else 0, 0, iid, 0, slot)
+                '<IIHBB', count if iid else 0, price, iid, 0, slot)
                 + bytes(0x18)))
         return out
 

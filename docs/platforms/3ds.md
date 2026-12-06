@@ -1710,6 +1710,8 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x027 | a line of the zone's dialogue naming someone: speaker, line (top bit: no speaker), four numbers, the name at +0x20 | said as 0x036's, the name for the line's name codes |
 | 0x075 | a battlefield's extra: with the countdown flag (+0x24), its start on Vana'diel's clock (+8), length (+0x0C) and warning (+0x10) | the time left at the top, red after the warning; progress bars and fences skipped |
 | 0x068 | our pet: its index, HP and MP percent, TP and name | a window left of ours |
+| 0x10A | a sale from our bazaar: how many, the item, who bought it | "Zorba bought Fire Crystal x1." |
+| 0x020's price | an inventory item's price in our bazaar | the Bazaar page |
 | 0x082 to 0x086 | a guild shop: open, closed or a holiday (0x086), what it sells (0x083) and buys (0x085), and a purchase's or sale's answer (0x082, 0x084) | the shop page as the guild's; "You bought 3 Fire Crystal." |
 | 0x0CC | the linkshell's message: its text, who set it, and whether it was loaded or newly set; or a refusal | to the log in the linkshell's colour; "You cannot change the linkshell message." |
 | 0x0F4 to 0x0F6 | widescan: each find's index, level, kind and place from us (0x0F4) between a start and an end (0x0F6); the tracked one's place (0x0F5) | the Widescan page and the tracking line |
@@ -1933,7 +1935,7 @@ player does not get.
 | 0x0E6 | Ballista | | none |
 | 0x0F4 to 0x0F6 | widescan and tracking | | yes |
 | 0x0FA | furniture placed | | can't |
-| 0x107 to 0x10A | our own bazaar: shoppers, sales | | can't sell |
+| 0x107 to 0x10A | our own bazaar: shoppers, sales | | sales said; shoppers coming and going lost |
 | 0x10E | the sub-map we are in | | none |
 | 0x116, 0x117 | equipment sets | | can't |
 | 0x11A | job emotes and chairs owned | | lost |
@@ -1949,9 +1951,10 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x05A, 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E, 0x06F, 0x071, 0x074,
 0x077, 0x083 to 0x085, 0x096, 0x0AA to 0x0AD, 0x0B5, 0x0B6, 0x0BE,
 0x0C4, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7, 0x0E8, 0x0F4 to 0x0F6, 0x100,
-0x105, 0x106, 0x10C, 0x10D, 0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's
-actions it sends Talk, Attack, Magic, Disengage, Weapon skill, Job
-ability, Ranged attack, the home point, Raise, Tractor and SendResRdy.
+0x105, 0x106, 0x109 to 0x10B, 0x10C, 0x10D, 0x10E, 0x10F, 0x110 and
+0x115. Of 0x01A's actions it sends Talk, Attack, Magic, Disengage,
+Weapon skill, Job ability, Ranged attack, the home point, Raise, Tractor
+and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -1987,7 +1990,7 @@ written yet. These are the ones a player misses:
 | 0x0F1 | cancel a buff | can't |
 | 0x0FA to 0x0FF | furniture and gardening | can't |
 | 0x102 | set BLU spells, the automaton | can't |
-| 0x104, 0x107 to 0x10B | set up our own bazaar | can't sell |
+| 0x104 | leave another's bazaar | none |
 | 0x116 to 0x118 | Unity | can't |
 | 0x11C | ask to join a party | can't |
 | 0x11D | /jump | can't |
@@ -2015,7 +2018,7 @@ session, **medium** for something regular, **low** for something rare.
 | Blacklist | missing | low | |
 | Search (/sea) | missing | medium | the search server is used only for the AH |
 | Trade with players and NPCs | done | high | |
-| Bazaar | partial | medium | a player's bazaar from the target menu: its items, A buys one; no bazaar of our own |
+| Bazaar | done | medium | a player's bazaar from the target menu: its items, A buys one. Main → Bazaar prices our own items (A a price, Y off), and B opens it; a sale is said in the log |
 | Auction house | done | medium | |
 | Delivery box | partial | medium | the Moogle's menu opens it; A takes an item. No sending, returning, or the towns' post NPCs |
 | Shops | done | high | |
