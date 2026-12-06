@@ -3386,10 +3386,27 @@ static void camera(C3D_Mtx *proj, C3D_Mtx *view)
 #define EYES_APART 0.3f /* units between the eyes with the slider full up */
 #define FOCUS_LEAST 1.5f
 static C3D_RenderTarget *g_right;
+static int g_3d_on;
+static aptHookCookie g_apt_hook;
+
+/*
+ * HOME suspends us: the HOME Menu crashed taking the screens in 3D, so
+ * a 2D frame goes up first. eyes() turns 3D on again after.
+ */
+static void on_apt(APT_HookType hook, void *param)
+{
+	(void)param;
+	if (hook != APTHOOK_ONSUSPEND || !g_3d_on)
+		return;
+	gfxSet3D(false);
+	C3D_RenderTargetSetOutput(NULL, GFX_TOP, GFX_RIGHT, 0);
+	gfxScreenSwapBuffers(GFX_TOP, false);
+	g_3d_on = 0;
+	log_line("3d off for the HOME Menu\n");
+}
 
 static int eyes(C3D_Mtx *left, C3D_Mtx *right)
 {
-	static int on;
 	static float logged;
 	float slider = osGet3DSliderState(), d = 0.0f, focus;
 
@@ -3401,24 +3418,25 @@ static int eyes(C3D_Mtx *left, C3D_Mtx *right)
 	 * on. The HOME Menu crashed on HOME with it linked and 3D off.
 	 */
 	if (slider <= 0.0f || !g_right) {
-		if (on) {
+		if (g_3d_on) {
 			gfxSet3D(false);
 			C3D_RenderTargetSetOutput(NULL, GFX_TOP, GFX_RIGHT, 0);
 			log_line("3d off\n");
 		}
-		on = 0;
+		g_3d_on = 0;
 		return 0;
 	}
-	if (!on || fabsf(slider - logged) >= 0.1f) {
-		log_line("3d %s, slider %.2f\n", on ? "slider" : "on", slider);
+	if (!g_3d_on || fabsf(slider - logged) >= 0.1f) {
+		log_line("3d %s, slider %.2f\n", g_3d_on ? "slider" : "on",
+			 slider);
 		logged = slider;
 	}
-	if (!on) {
+	if (!g_3d_on) {
 		C3D_RenderTargetSetOutput(g_right, GFX_TOP, GFX_RIGHT,
 					  DISPLAY_TRANSFER_FLAGS);
 		gfxSet3D(true);
 	}
-	on = 1;
+	g_3d_on = 1;
 	focus = fmaxf(FOCUS_LEAST, sqrtf(d));
 	Mtx_PerspStereoTilt(left, C3D_AngleFromDegrees(55.0f),
 			    C3D_AspectRatioTop, 0.5f, g_far,
@@ -12792,11 +12810,9 @@ static void page_chr(void)
 }
 
 /*
- * The pinned entries on the top screen, at its top left (the status
- * icons are at its right): each its name, then its next step (the
- * walkthrough's first, till steps are tracked)
+ * The pinned entries' names on the top screen, at its top left (the
+ * status icons are at its right). Their next steps are on the Main tab.
  */
-#define PIN_W 244.0f
 #define PIN_X 2.0f
 #define PIN_TEXT_W 236.0f
 
@@ -12954,7 +12970,10 @@ static void way_line(char *out, size_t size)
  */
 #define PIN_ROWS 6
 #define PIN_ROW_H 13
-#define PIN_ROWS_W (UI_W - 24)
+/* the lines' window, its frame's width and the text's room inside */
+#define PIN_FRAME_X 8
+#define PIN_FRAME_IN 6
+#define PIN_ROWS_W (UI_W - 2 * (PIN_FRAME_X + PIN_FRAME_IN))
 #define PIN_ROWS_EVERY_MS 250
 #define PIN_CHARS 256
 #define WAY_COLOUR_TEXT 0x88D8FFFFu
@@ -13048,8 +13067,8 @@ static void chr_pins_draw(void)
 			fit_small(name, sizeof(name), PIN_TEXT_W);
 			fit_small(rest, sizeof(next) - (size_t)(rest - next),
 				  PIN_ROWS_W);
-			ui_fill(PIN_X, y - 1, PIN_X + PIN_W, y + 14,
-				0x00000070u);
+			ui_fill(PIN_X, y - 1, PIN_X + 4 + ui_small_width(name),
+				y + 14, 0x00000070u);
 			ui_print_small(PIN_X + 2, y, name, UI_GOLD);
 			y += 17.0f;
 			pin_row(rows, colour, &nrows, first, UI_WHITE);
@@ -17356,10 +17375,15 @@ static void show_tab_page(void)
 	 */
 	log_y = top + 5 + (g_tab == TAB_MAIN ? STICK_H + 2 : 0);
 	if (g_tab == TAB_MAIN && !kb_is_open() && g_npin_rows) {
+		float h = g_npin_rows * PIN_ROW_H + 2 * PIN_FRAME_IN;
+
+		ui_frame(PIN_FRAME_X, log_y, UI_W - 2 * PIN_FRAME_X, h, 1.0f,
+			 0);
 		for (int r = 0; r < g_npin_rows; ++r)
-			ui_print_small(12, log_y + r * PIN_ROW_H, g_pin_row[r],
-				       g_pin_colour[r]);
-		log_y += g_npin_rows * PIN_ROW_H + 3;
+			ui_print_small(PIN_FRAME_X + PIN_FRAME_IN,
+				       log_y + PIN_FRAME_IN + r * PIN_ROW_H,
+				       g_pin_row[r], g_pin_colour[r]);
+		log_y += h + 3;
 	}
 	rows = (int)((TABS_Y - 7 - log_y) / LOG_ROW_H);
 	which = g_tab == TAB_MAIN ? 0 : 1 + g_tab - TAB_CHAT;
@@ -19251,6 +19275,7 @@ int main(void)
 	 * about 1.4 KB of commands each, past citro3d's default buffer.
 	 */
 	C3D_Init(4u << 20);
+	aptHook(&g_apt_hook, on_apt, NULL);
 	perf_init();
 	C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
 	target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8,
