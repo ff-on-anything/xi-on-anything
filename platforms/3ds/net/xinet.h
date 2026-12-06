@@ -113,11 +113,19 @@ enum {
 
 struct xi_entity {
 	uint32_t id;
+	/*
+	 * when it was last asked for again (0x016), in xi_ms(); how often,
+	 * and for which id
+	 */
+	uint64_t asked;
+	uint32_t asked_id;
+	uint8_t asks;
 	uint8_t seen; /* 1 while the server keeps sending it */
 	uint8_t race;
 	uint8_t is_player;
 	uint8_t kind;
 	uint8_t hidden; /* Flags1's HideFlag: not to be drawn */
+	uint8_t bazaar; /* a player's Flags1 BazaarFlag: they sell */
 	uint8_t monster; /* Flags1's MonsterFlag: one to fight */
 	uint16_t model; /* XI_MODEL's */
 	uint16_t look[9];
@@ -146,8 +154,10 @@ struct xi_entity {
 
 /*
  * What an entity did (0x028): its category (1 an attack, 4 a spell, 6
- * a job ability, 11 a monster's skill...), and for its first target the
- * first result's message (1 a hit, 15 a miss...) and value (the damage)
+ * a job ability, 11 a monster's skill...), and one target's result: its
+ * message (1 a hit, 15 a miss...) and value (the damage). An action
+ * with more targets or results (an area spell, a multi-hit round) comes
+ * as one of these each, all but the first marked later.
  */
 struct xi_action {
 	uint32_t actor, target;
@@ -161,9 +171,14 @@ struct xi_action {
 	uint8_t added;
 	uint16_t added_message;
 	uint32_t added_value;
+	/* the target's reaction (spikes, a counter): 0 none */
+	uint8_t react;
+	uint16_t react_message;
+	uint32_t react_value;
+	uint8_t later; /* not the action's first result */
 };
 
-#define XI_ACTIONS 16
+#define XI_ACTIONS 64
 
 /* a trade window's slots, gil's among them */
 #define XI_TRADE_WINDOW 10
@@ -180,14 +195,23 @@ enum {
  * A basic message (0x029): one line of the game's battle messages, its
  * two numbers filled in (a check's: the level, then what it says of
  * defence and evasion). An action's added effect words its value as a
- * third number.
+ * third number. A standard message (0x009, 0x053) is one of the game's
+ * system messages instead, with up to four numbers and two strings.
  */
 struct xi_basic {
-	uint32_t actor, target, number[3];
+	uint32_t actor, target, number[4];
 	uint16_t message;
+	uint8_t standard;
+	char string[2][25]; /* the message's string2 and string3 */
 };
 
 #define XI_BASICS 16
+/*
+ * A pass on a treasure pool item: the game has no standard message for
+ * it, so this one is the viewer's to word (the passer string[1], the
+ * item number[0])
+ */
+#define XI_STD_PASS 0xFFFF
 
 /*
  * An emote (0x05A): who, at whom (0 or the actor for no one), which
@@ -260,6 +284,7 @@ struct xi_event {
 	uint32_t npc;
 	uint16_t index, zone, id;
 	int32_t num[8];
+	char strings[4][16]; /* 0x033's; empty for the others */
 };
 
 /*
@@ -282,7 +307,13 @@ struct xi_member {
 	uint16_t index, zone;
 	uint8_t hpp, mpp;
 	uint8_t leader; /* the party's leader (0x0DD's GAttr bit 2) */
+	uint8_t party; /* in an alliance, which party: 0 to 2 (GAttr) */
+	/* 0 while the server hasn't said, as for a member in another zone */
+	uint8_t job, level, sub_job, sub_level;
 	char name[17];
+	/* their status effects (0x076), 0x0FF none; ours are xi_zone's */
+#define XI_MEMBER_EFFECTS 32
+	uint16_t effects[XI_MEMBER_EFFECTS];
 };
 
 #define XI_MEMBERS 18
@@ -346,6 +377,13 @@ struct xi_zone {
 	 * our nation, or upstairs; not a zone's number
 	 */
 	uint16_t mog_room;
+	/*
+	 * its door's choices: upstairs (MyroomSubMapNumber 2, +0xA8), and
+	 * the town whose other areas it opens on (MyRoomExitBit, +0xAE: 1
+	 * San d'Oria, 2 Bastok, 3 Windurst, 4 Jeuno, 5 Aht Urhgan, 9
+	 * Adoulin; 0 none)
+	 */
+	uint8_t mog_upstairs, mog_exit;
 	/* where we are */
 	uint16_t zone;
 	float pos[3];
@@ -359,6 +397,12 @@ struct xi_zone {
 	/* our status effects (0x037), in the server's order; 0x00FF: none */
 #define XI_EFFECTS 32
 	uint16_t effects[XI_EFFECTS];
+	/*
+	 * our effects' icons and when each ends (0x063 kind 9): an icon by
+	 * the effect's number, its end in xi_ms(), 0 for no end
+	 */
+	uint16_t effect_icon[XI_EFFECTS];
+	uint64_t effect_end[XI_EFFECTS];
 	/* the last actions, action i (from 0) at i % XI_ACTIONS, of nactions */
 	struct xi_action actions[XI_ACTIONS];
 	uint32_t nactions;
@@ -398,6 +442,12 @@ struct xi_zone {
 	uint32_t invite_from;
 	char invite_name[17];
 	uint32_t invites;
+	/*
+	 * a revival offered while we are dead (0x0F9): 1 a Raise, 2 a
+	 * Tractor; one more in res_offers each time
+	 */
+	uint16_t res_type;
+	uint32_t res_offers;
 	/*
 	 * The quest and mission logs (0x056): a bit a quest or mission, by
 	 * the log's type over 8 (XI_LOG_*), and the missions we are on (the
@@ -500,6 +550,9 @@ struct xi_zone {
 	 * times the server took an update of ours (0x052)
 	 */
 	int32_t event_num[8];
+	/* the event's new strings (0x05D, with its numbers), and the times */
+	char event_strings[4][16];
+	uint32_t event_string_changes;
 	uint32_t event_nums, event_answers;
 	/* the last NPC lines, line i (from 0) at i % XI_TALKS, of ntalks */
 	struct xi_talk talk[XI_TALKS];
@@ -541,6 +594,45 @@ struct xi_zone {
 		char text[124];
 	} notices[XI_NOTICES];
 	uint32_t nnotices;
+	/*
+	 * The treasure pool (0x0D2 fills a slot, 0x0D3 tells of lots and
+	 * ends one): each slot's item (0 none), how many, our lot (0 none,
+	 * XI_PASSED passed) and the best lot and whose. One more in
+	 * pool_changes each time.
+	 */
+#define XI_POOL 10
+#define XI_PASSED 0xFFFF
+	struct xi_trophy {
+		uint16_t item, my_lot, best_lot;
+		uint32_t count;
+		char best_name[17];
+	} pool[XI_POOL];
+	uint32_t pool_changes;
+	/*
+	 * A player we checked (0x0C9): mode 1 their jobs and linkshell, mode
+	 * 3 their gear (item numbers by slot, as worn's). One more in
+	 * inspects each time.
+	 */
+	struct xi_inspect {
+		uint32_t id;
+		uint8_t job, level, sub_job, sub_level;
+		char linkshell[17];
+		uint16_t gear[16];
+	} inspect;
+	uint32_t inspects;
+	/*
+	 * A player's bazaar we look at (0x105, an item each): its slot, the
+	 * item, how many and the price; one more in bazaar_changes each
+	 * time. A purchase's answer (0x106): 0 bought, 1 not, 2 sold out.
+	 */
+#define XI_BAZAAR 80
+	struct xi_bazaar_item {
+		uint8_t slot;
+		uint16_t item;
+		uint32_t count, price;
+	} bazaar[XI_BAZAAR];
+	int nbazaar;
+	uint32_t bazaar_changes, bazaar_buys, bazaar_result;
 	/*
 	 * A server script's own menu (LandSandBoat's customMenu): chat kind
 	 * 12 from "_CUSTOM_MENU" with the title and each option in quotes.
@@ -650,10 +742,29 @@ void xi_zone_trade_put(struct xi_zone *z, int slot, uint16_t item,
  */
 void xi_zone_line(struct xi_zone *z, const char name[4]);
 /*
+ * Leaves the Mog House by its door (0x05E "zmrq"): mode 0 to the area we
+ * came from, 1 to 4 to the town's other areas, 125 upstairs, 126
+ * downstairs, 127 to the Mog Garden
+ */
+void xi_zone_mog_exit(struct xi_zone *z, uint8_t mode);
+/*
+ * Looks at a player's bazaar (0x105): its items come one by one. Buys
+ * count of bazaar slot (0x106).
+ */
+void xi_zone_bazaar_view(struct xi_zone *z, uint32_t id, uint16_t index);
+void xi_zone_bazaar_buy(struct xi_zone *z, uint8_t slot, uint32_t count);
+/* Lots on the treasure pool's slot (0x041), or passes on it (0x042) */
+void xi_zone_lot(struct xi_zone *z, uint8_t slot);
+void xi_zone_pass(struct xi_zone *z, uint8_t slot);
+/* Changes jobs at the Moogle (0x100): main or support, 0 to keep it */
+void xi_zone_job(struct xi_zone *z, uint8_t main, uint8_t sub);
+/*
  * Answers the event (0x05B): its update (an option chosen, the event
  * going on) when update is 1, else its end
  */
 void xi_zone_event_reply(struct xi_zone *z, uint32_t option, int update);
+/* Answers the event with text the player typed (0x060): 15 at most */
+void xi_zone_event_text(struct xi_zone *z, const char text[16]);
 /* actions on an entity (0x01A) */
 enum {
 	XI_TALK = 0,
@@ -662,7 +773,11 @@ enum {
 	XI_DISENGAGE = 4,
 	XI_WEAPON_SKILL = 7,
 	XI_JOB_ABILITY = 9,
+	XI_RANGED = 0x10, /* a ranged attack: shoot or throw */
 	XI_HOME_POINT = 11,
+	/* a Raise or a Tractor offered (0x0F9) answered: 0 yes, 1 no */
+	XI_RAISE = 0x0D,
+	XI_TRACTOR = 0x13,
 	/*
 	 * ready for what the zone holds for us (SendResRdy): in the Mog
 	 * House, the server answers with its Moogle (LandSandBoat's

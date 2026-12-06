@@ -1,4 +1,4 @@
-"""The game's battle messages, for the 3DS client's chat log.
+"""The game's battle and system messages, for the 3DS client's chat log.
 
   py -3.12 tools/messages3ds.py <game folder> --out <folder>
 
@@ -25,6 +25,18 @@ word). A message ends at the code 0x7F 0x31. The codes the game uses:
   0x07                      a new line
   0x1F c                    a colour
 
+File 7031, the standard messages that 0x009 and 0x053 name, is a table
+of the same kind. It also has:
+
+  0x1C k                    string k: 0 and 1 the actor's and the
+                            target's names, 2 and 3 strings the message
+                            carries
+  0x0A k                    value k
+  0x01 0x09 0x2A 0x82 a 0x80 0x80 0x82 b 0x80 0x80
+                            an item by value b, counted by value a
+  0x7F 0xFC, 0x7F 0xFB      a name's colour on and off
+  0x17 c                    the Moogle's face: left out
+
 File 7021 is a table of the same kind with the words. The status
 effects' names are in the d_msg table 55725 (tools/skills3ds.py).
 
@@ -40,8 +52,10 @@ simple for the client (each k is one more than the value's number):
   0x0A            a new line
   0x0B k, 0x0C k  a Records of Eminence objective or a key item, by
                   value k
+  0x0D k          string k
 
-  <out>/messages.bin, <out>/words.bin, <out>/statuses.bin
+  <out>/messages.bin, <out>/sysmes.bin, <out>/words.bin,
+  <out>/statuses.bin
 
 Made from your own game files. Keep them on your own console.
 """
@@ -55,11 +69,13 @@ import items3ds  # noqa: E402  pylint: disable=wrong-import-position
 import skills3ds  # noqa: E402  pylint: disable=wrong-import-position
 import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
-MESSAGES, WORDS, STATUSES = 7027, 7021, 55725
+MESSAGES, SYSTEM, WORDS, STATUSES = 7027, 7031, 7021, 55725
 # what a name table's code (0x01 0x05 t) names, as the client's codes
-TABLES = {0x13: 9, 0x14: 9, 0x27: 6, 0x41: 0x0B, 0x45: 0x0C}
+TABLES = {0x04: 3, 0x13: 9, 0x14: 9, 0x26: 6, 0x27: 6, 0x41: 0x0B,
+          0x45: 0x0C}
 # value codes: the client's code for each game code
-VALUES = {0x12: 3, 0x05: 5, 0x10: 7, 0x16: 8, 0x13: 9, 0x14: 9}
+VALUES = {0x12: 3, 0x0A: 3, 0x05: 5, 0x10: 7, 0x16: 8, 0x13: 9, 0x14: 9,
+          0x1C: 0x0D}
 LONG_VALUES = {0x97: 3, 0xB4: 6, 0x8F: 8}
 
 
@@ -88,6 +104,9 @@ def simple(s):
             kind = s[at + 1]
             if kind == 0x31:
                 break
+            if kind in (0xFB, 0xFC):  # a name's colour: two bytes
+                at += 2
+                continue
             if s[at + 2:at + 3] == b'[':  # his/her: no entity number
                 out += b'their'
                 at = choice(s, at + 2)[2]
@@ -112,12 +131,15 @@ def simple(s):
             if s[at + 2] in TABLES:
                 out += bytes((TABLES[s[at + 2]], (s[at + 4] & 0x7F) + 1))
             at += 7
+        elif s[at:at + 3] == b'\x01\x09\x2a' and at + 11 <= len(s):
+            out += bytes((6, (s[at + 8] & 0x7F) + 1))
+            at += 11
         elif s[at:at + 3] == b'\x01\x01\x01':  # "a" or "an": left out
             at += 4 if s[at + 3:at + 4] == b' ' else 3
         elif c in VALUES and at + 1 < len(s):
             out += bytes((VALUES[c], s[at + 1] + 1))
             at += 2
-        elif c == 0x1F:
+        elif c in (0x1F, 0x17):
             at += 2
         elif c == 0x87 and s[at + 1:at + 2] in (b'\xb2', b'\xb3'):
             out += b'"'
@@ -149,16 +171,19 @@ def main():
 
     messages = {i: simple(s).decode('latin-1')
                 for i, s in enumerate(table(read(MESSAGES)))}
+    system = {i: simple(s).decode('latin-1')
+              for i, s in enumerate(table(read(SYSTEM)))}
     words = {i: simple(s).decode('latin-1')
              for i, s in enumerate(table(read(WORDS)))}
     statuses = skills3ds.zone_names(read(STATUSES))
     os.makedirs(args.out, exist_ok=True)
-    for name, found in (('messages', messages), ('words', words),
-                        ('statuses', statuses)):
+    for name, found in (('messages', messages), ('sysmes', system),
+                        ('words', words), ('statuses', statuses)):
         items3ds.write_names(os.path.join(args.out, f'{name}.bin'),
                              {k: v for k, v in found.items() if v})
-    print(f'{len(messages)} messages, {len(words)} words, '
-          f'{len(statuses)} status effects in {args.out}')
+    print(f'{len(messages)} messages, {len(system)} system messages, '
+          f'{len(words)} words, {len(statuses)} status effects in '
+          f'{args.out}')
 
 
 if __name__ == '__main__':

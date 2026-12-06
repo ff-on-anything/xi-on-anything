@@ -118,7 +118,7 @@ CONVERTERS = [
     ('skills3ds', 'spells.bin', 'spells, abilities and key items'),
     ('spells3ds', 'spells/*.sfx', 'spell sounds'),
     ('status3ds', 'status_icons.bin', 'status icons'),
-    ('messages3ds', 'messages.bin', 'messages'),
+    ('messages3ds', 'sysmes.bin', 'messages'),
     ('quests3ds', 'titles.bin', 'quest logs and titles'),
     ('maps3ds', 'maps/maps.bin', 'maps'),
     ('lines3ds', 'zones/lines.bin', 'zone lines'),

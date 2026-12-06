@@ -18,11 +18,31 @@ Ports (a LandSandBoat server's): 54231 auth (TLS, needs the openssl command for 
 
 In the zone, chat commands (say them, e.g. "!zone 245"):
   !zone <id> [x y z [rot]]   change zone (to a known position for the zone, or the one given)
-  !mog <room> [zone]         into a Mog House room, by its model (0x121 a
-                             San d'Oria native's, 0x267 to 0x26A upstairs)
+  !mog <room> [zone [exit]]  into a Mog House room, by its model (0x121 a
+                             San d'Oria native's, 0x267 to 0x26A upstairs);
+                             exit is the door's MyRoomExitBit (0 none)
+  !mogmenu                   the Moogle's menu (0x02E)
+  !ghost                     an NPC's update without its spawn; sent whole
+                             when the client asks for it (0x016)
+  !cs <event> [s0 ...]       an event of the zone's, with strings (0x033)
+  !drop <item> [count]       an item into the treasure pool (0x0D2); a lot
+                             (0x041) wins it 5 s later, a pass (0x042) loses
+                             it (0x0D3)
+  !die [raise|tractor]       we die; and 8 s later a Raise or a Tractor is
+                             offered (0x0F9), as !raise and !tractor do
+  !multi                     an action of two hits with spikes, then a spell
+                             on three targets (0x028)
+  !std <n> [v ...]           standard message n (0x009): numbers are its
+                             Para0 on, words its string2 and string3
+  !sys <n> [a [b]]           standard message n with two numbers (0x053)
+  !hp <k> <hp> [mp tp]       party member k's HP line (0x0DF)
+  !leave <k>                 party member k leaves (0x0C8 without them)
   !pos <x> <y> <z> [rot]     move within the zone (re-enters the zone at that position)
+  !wpos <x> <y> <z> [mode]   move within the zone as setPos does (0x05B)
   !where                     print the zone and position
-  !buffs [id ...]            show these status effects' icons (none: clear them)
+  !buffs [id ...]            show these effects' icons (none: clear them),
+                             the first ending in 45 s, the rest in 5 minutes
+  !pbuffs <k> [id ...]       party member k's effects (0x076)
   !menu <kind>|all           open a menu of each kind (tools/replay/menutest.py)
 FFXI_STATIC_DEBUG=1 logs every zone packet the client sends.
 Zone lines work when --sql points at a LandSandBoat sql/ folder (zonelines.sql); its
@@ -111,8 +131,14 @@ DEFAULT_CHAR = {
     # other players beside the character, to see them drawn: each
     # {"name", "race", "face", "dx", "dz"} in the character's gear, its
     # own main hand model if "main", and "party": {"hp", "mp", "tp",
-    # "hpp", "mpp"} for one in the party
+    # "hpp", "mpp", "hp_max", "jobs": [main, level, sub, level],
+    # "party_no": its party in an alliance, 0 ours} for one in the party,
+    # and "bazaar": [[item, count, price], ...] for one who sells
     'others': [],
+    # in a Mog House from the first zone-in: its room's model, as !mog
+    # takes it, and the town whose areas its door offers (0 none)
+    'mog': 0,
+    'mog_exit': 0,
     # trusts in our party, sent as LandSandBoat sends them (a dynamic
     # entity, its first 0x00E the long one with flags 0x57): each
     # {"name", "race", "face", "dx", "dz", "index"} in the character's gear
@@ -531,6 +557,8 @@ HDR = 28  # the zone protocol's packet header
 TARGID = 0x400  # the character's index among the zone's entities
 RESTING = 33  # the status while /heal (or a logout) rests the character
 ENGAGED = 1  # the status while it fights
+DEAD = 3
+GHOST_INDEX = 0x320  # !ghost's NPC, whose spawn is sent only when asked
 CAST_START = 0x6163  # a spell's start's argument ("ca")
 LOGOUT_SECONDS = 30
 VANA_EPOCH = 1009810800  # the game clock counts Earth seconds from here
@@ -619,6 +647,48 @@ def action_packet(actor, category, arg, target, anim, message, value,
     return sub(0x028, bytes(buf[4:]))
 
 
+def multi_action_packet(actor, category, arg, targets):
+    """An action (0x028) with several targets and results, laid out as
+    action_packet's: targets is [(id, [result, ...]), ...], each result
+    (animation, message, value, added, react), added and react each None
+    or (kind, info, value, message). A reaction's value is 14 bits."""
+    bits = []
+
+    def put(n, v):
+        bits.append((n, v))
+    put(32, actor)
+    put(6, len(targets))
+    put(4, 0)
+    put(4, category)
+    put(32, arg or (ATTACK_FOURCC if category == 1 else 0))
+    put(32, 0)
+    for target, results in targets:
+        put(32, target)
+        put(4, len(results))
+        for anim, message, value, added, react in results:
+            put(3, 0)
+            put(2, RESULT_KIND.get(category, 0))
+            put(12, anim)
+            put(5, 2 if message in CRITICALS else 0)
+            put(2, HITS.get(message, 0) if category in (1, 2) else 0)
+            put(3, 0)
+            put(17, value)
+            put(10, message)
+            put(31, 0)
+            for extra, widths in ((added, (6, 4, 17, 10)),
+                                  (react, (6, 4, 14, 10))):
+                put(1, 1 if extra else 0)
+                for w, v in zip(widths, extra or ()):
+                    put(w, v)
+    at, end = 40, 40 + sum(n for n, _ in bits)
+    buf = bytearray((end + 7) // 8)
+    for n, v in bits:
+        put_bits(buf, at, n, v)
+        at += n
+    buf[4] = len(buf) - 5
+    return sub(0x028, bytes(buf[4:]))
+
+
 def basic_message(actor, target, actor_index, target_index, message,
                   number1, number2):
     """0x029: a line of the game's battle messages and its numbers (a
@@ -661,7 +731,10 @@ class ZoneSession:
         self.addr = addr
         self.zone = 0
         self.pos = [0.0, 0.0, 0.0, 0]
-        self.mog = 0  # the Mog House room's model; 0 out of it
+        # the Mog House room's model, 0 out of it; and the town whose
+        # other areas its door offers (MyRoomExitBit)
+        self.mog = srv.char.get('mog', 0)
+        self.mog_exit = srv.char.get('mog_exit', 0)
         self.server_id = 0
         self.client_id = 0
         self.cipher = self.prev_cipher = None
@@ -781,6 +854,46 @@ class ZoneSession:
         elif t == 0x015 and not self.zoning:  # position (the old zone's, while changing zones)
             x, y, z = struct.unpack_from('<fff', p, 4)
             self.pos = [x, y, z, struct.unpack_from('<b', p, 20)[0] & 255]
+        # an event: text typed (0x060), answered with it as the event's
+        # string 0 (0x05D) and its update taken (0x052); its end (0x05B
+        # with update 0) released
+        elif t == 0x060:
+            text = bytes(p[12:28]).split(b'\0')[0]
+            log('zone', f'event text {text!r}')
+            self.queue.append(sub(0x05D, bytes(36) + cstr(
+                text.decode('ascii', 'replace'), 16) + bytes(48)))
+            self.queue.append(sub(0x052, bytes(4)))
+        elif t == 0x05B and not struct.unpack_from('<H', p, 14)[0]:
+            option = struct.unpack_from('<I', p, 8)[0]
+            log('zone', f'event ended, option {option}')
+            self.queue.append(sub(0x052, bytes(4)))
+        # a look at another player's bazaar, and a purchase from it
+        elif t == 0x105:
+            k = struct.unpack_from('<I', p, 4)[0] - 0x00100001
+            others = self.srv.char.get('others') or []
+            self.bazaar_of = k
+            if 0 <= k < len(others):
+                for slot, (item, count, price) in enumerate(
+                        others[k].get('bazaar') or []):
+                    self.queue.append(self.bazaar_item(slot, item, count,
+                                                       price))
+        elif t == 0x106 and getattr(self, 'bazaar_of', None) is not None:
+            other = (self.srv.char.get('others') or [])[self.bazaar_of]
+            slot, count = p[4], struct.unpack_from('<I', p, 8)[0]
+            goods = other.get('bazaar') or []
+            ok = slot < len(goods) and 0 < count <= goods[slot][1]
+            if ok:
+                goods[slot][1] -= count
+                self.queue.append(self.bazaar_item(slot, *goods[slot]))
+            self.queue.append(sub(0x106, struct.pack('<I', 0 if ok else 1)
+                                  + cstr(other.get('name', 'Other'), 16)))
+        elif t == 0x016:  # an entity asked for again: its whole spawn
+            index = struct.unpack_from('<H', p, 4)[0]
+            log('zone', f'entity {index:#x} asked for')
+            if index == GHOST_INDEX:
+                x, y, z, _ = self.pos
+                self.queue.append(npc_packet(GHOST_INDEX, 82, (x + 3, y, z),
+                                             name='Ghost'))
         elif t == 0x05E:  # a zone line
             rect = struct.unpack_from('<I', p, 4)[0]
             line = self.srv.zones.lines.get(rect)
@@ -813,6 +926,36 @@ class ZoneSession:
             spell = struct.unpack_from('<H', p, 0x0C)[0]
             self.cast(spell, self.srv.zones.animations.get(spell, spell),
                       struct.unpack_from('<I', p, 4)[0])
+        # a ranged attack: the shot begun (category 12), then a hit (2,
+        # message 352) a second later
+        elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] == 0x10:
+            target = struct.unpack_from('<I', p, 4)[0]
+            me = self.srv.char['char_id']
+            self.queue.append(action_packet(me, 12, 0, target, 0, 0, 0))
+            later = threading.Timer(1.0, lambda: self.queue.append(
+                action_packet(me, 2, 0, target, 0, 352, 75)))
+            later.daemon = True
+            later.start()
+        # a lot or a pass on the treasure pool: said, then the item won
+        # 5 s after a lot, lost at once after a pass
+        elif t in (0x041, 0x042) and p[4] in getattr(self, 'pool', {}):
+            slot = p[4]
+            lot = random.randint(1, 999) if t == 0x041 else 0xFFFF
+            self.trophy(slot, 0, lot)
+            def end():
+                self.trophy(slot, 1 if lot != 0xFFFF else 3)
+                self.pool.pop(slot, None)
+            later = threading.Timer(5.0 if lot != 0xFFFF else 0.5, end)
+            later.daemon = True
+            later.start()
+        # the home point, Raise or Tractor menu answered: 0 yes, 1 no
+        elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] in (
+                0x0B, 0x0D, 0x13):
+            what = struct.unpack_from('<H', p, 0x0A)[0]
+            answer = struct.unpack_from('<I', p, 0x0C)[0]
+            log('zone', f'menu {what:#x} answered {answer}')
+            if what == 0x0D and answer == 0:
+                self.set_status(0)
         elif t == 0x0B5:  # chat
             text = bytes(p[6:]).split(b'\0')[0].decode('ascii', 'replace')
             if text.startswith('!'):
@@ -839,6 +982,23 @@ class ZoneSession:
                 '<IHHBB2x', self.srv.char['char_id'], TARGID, 0, 0, 0)))
         elif t == 0x059 and self.synth:  # its animation is over
             self.queue += self.synth_result()
+        # a check of another player: their jobs and linkshell (0x0C9 mode
+        # 1), then their gear (mode 3), as LandSandBoat answers
+        elif t == 0x0DD and struct.unpack_from(
+                '<I', p, 4)[0] & 0xFFF00000 == 0x00100000:
+            target, index = struct.unpack_from('<IH', p, 4)
+            b = bytearray(0x5C)
+            struct.pack_into('<IHB', b, 0, target, index, 1)
+            b[0x0C:0x1C] = cstr('Testshell', 16)
+            b[0x1E:0x22] = bytes((1, 13, 75, 37))
+            self.queue.append(sub(0x0C9, b))
+            gear = [(16640, 0), (12416, 4), (12544, 5), (12672, 6),
+                    (12800, 7), (12928, 8)]
+            b = bytearray(8 + 28 * 8)
+            struct.pack_into('<IHBB', b, 0, target, index, 3, len(gear))
+            for k, (item, slot) in enumerate(gear):
+                struct.pack_into('<HB', b, 8 + 28 * k, item, slot)
+            self.queue.append(sub(0x0C9, b))
         elif t == 0x0DD:  # a check: each one another of the answers
             target, index = struct.unpack_from('<IH', p, 4)
             self.checks += 1
@@ -879,7 +1039,67 @@ class ZoneSession:
             elif words and words[0] == 'mog' and len(words) >= 2:
                 self.mog = int(words[1], 0)
                 zone = int(words[2], 0) if len(words) > 2 else self.zone
+                self.mog_exit = int(words[3], 0) if len(words) > 3 else 0
                 self.change_zone(zone, [0.0, 0.0, 0.0, 0])
+            elif words and words[0] == 'wpos' and len(words) >= 4:
+                x, y, z = (float(v) for v in words[1:4])
+                mode = int(words[4], 0) if len(words) > 4 else 0
+                self.pos = [x, y, z, self.pos[3]]
+                self.queue.append(sub(0x05B, struct.pack(
+                    '<fffIHBbI', x, y, z, self.srv.char['char_id'], TARGID,
+                    mode, (int(self.pos[3]) + 128) % 256 - 128, 0)))
+            elif words and words[0] == 'std' and len(words) >= 2:
+                nums = [w for w in words[2:] if w.isdigit()]
+                strs = [w for w in words[2:] if not w.isdigit()]
+                text = ' '.join(f'Para{k} {v}' for k, v in enumerate(nums))
+                for k, v in enumerate(strs[:2]):
+                    text += f' string{k + 2} {v}'
+                data = text.strip().encode('ascii', 'replace')[:120]
+                body = struct.pack('<IHHB', 0, 0, int(words[1], 0), 0)
+                self.queue.append(sub(0x009, body + data + b'\0'))
+            elif words and words[0] == 'sys' and len(words) >= 2:
+                a, b = (int(w, 0) for w in (words[2:4] + ['0', '0'])[:2])
+                self.queue.append(sub(0x053, struct.pack(
+                    '<IIHH', a, b, int(words[1], 0), 0)))
+            elif words and words[0] == 'die':
+                self.set_status(DEAD)
+                if words[1:] in (['raise'], ['tractor']):
+                    later = threading.Timer(8.0, self.offer, (words[1],))
+                    later.daemon = True
+                    later.start()
+            elif words in (['raise'], ['tractor']):
+                self.offer(words[0])
+            elif words and words[0] == 'drop' and len(words) >= 2:
+                self.drop(int(words[1], 0),
+                          int(words[2], 0) if len(words) > 2 else 1)
+            elif words and words[0] == 'cs' and len(words) >= 2:
+                # an event of ours in this zone, with strings (0x033)
+                strings = b''.join(cstr(w, 16) for w in
+                                   (words[2:6] + [''] * 4)[:4])
+                self.queue.append(sub(0x033, struct.pack(
+                    '<IHHHH', self.srv.char['char_id'], TARGID, self.zone,
+                    int(words[1], 0), 8) + strings + bytes(32)))
+            elif words == ['ghost']:
+                # an NPC's position alone, its spawn never sent: the
+                # client should ask for it (0x016)
+                x, y, z, _ = self.pos
+                self.queue.append(npc_packet(GHOST_INDEX, 0, (x + 3, y, z),
+                                             flags=0x01, name=''))
+            elif words == ['mogmenu']:
+                self.queue.append(sub(0x02E, b''))
+            elif words and words[0] == 'hp' and len(words) >= 3:
+                k = int(words[1], 0)
+                other = self.srv.char['others'][k]
+                p = other['party']
+                p['hp'] = int(words[2], 0)
+                for key, w in zip(('mp', 'tp'), words[3:5]):
+                    p[key] = int(w, 0)
+                most = max(p.get('hp_max', 1000), 1)
+                p['hpp'] = min(100, p['hp'] * 100 // most)
+                self.queue.append(self.party_attr(k, other))
+            elif words and words[0] == 'leave' and len(words) >= 2:
+                self.srv.char['others'][int(words[1], 0)]['party'] = None
+                self.queue.append(self.group_table())
             elif words and words[0] == 'pos' and len(words) >= 4:
                 self.change_zone(self.zone, [float(v) for v in words[1:4]] + [int(words[4]) if len(words) > 4 else self.pos[3]])
             elif words and words[0] == 'invite':
@@ -909,7 +1129,21 @@ class ZoneSession:
                          f'{self.pos[2]:.2f} rot {self.pos[3]}')
             elif words and words[0] == 'buffs':
                 self.buffs = [int(w, 0) for w in words[1:]][:32]  # status effect ids, shown as icons
-                self.queue.append(self.char_status())
+                self.queue += [self.char_status(), self.effect_times()]
+            elif words and words[0] == 'pbuffs' and len(words) >= 2:
+                self.queue.append(self.party_effects(
+                    int(words[1], 0), [int(w, 0) for w in words[2:]]))
+            elif words == ['multi']:
+                # Bron's two hits on us, our spikes answering the second;
+                # then our spell on us and the party (Cure II)
+                me = self.srv.char['char_id']
+                bron, aria = 0x00100002, 0x00100001
+                self.queue.append(multi_action_packet(bron, 1, 0, [
+                    (me, [(0, 1, 30, None, None),
+                          (0, 1, 40, None, (1, 0, 12, 44))])]))
+                self.queue.append(multi_action_packet(me, 4, 2, [
+                    (t, [(2, 7, 90 + 5 * k, None, None)])
+                    for k, t in enumerate((me, aria, bron))]))
             elif words and words[0] == 'cast' and len(words) >= 2:
                 spell = int(words[1], 0)
                 anim = int(words[2], 0) if len(words) > 2 else \
@@ -928,7 +1162,10 @@ class ZoneSession:
                 self.change_zone(self.zone, list(self.pos))
             else:
                 self.say('commands: !zone <id> [x y z [rot]], '
-                         '!mog <room> [zone], '
+                         '!wpos <x> <y> <z> [mode], '
+                         '!mog <room> [zone [exit]], !mogmenu, '
+                         '!std <n> [v ...], !sys <n> [a [b]], '
+                         '!hp <k> <hp> [mp tp], !leave <k>, '
                          '!pos <x> <y> <z> [rot], !where, !time <hour>, '
                          '!buffs [id ...], !cast <spell> [animation], '
                          '!roe <record> <count>, !menu <kind>|all, '
@@ -1392,6 +1629,47 @@ class ZoneSession:
 
     MOTION_SECONDS = 4.0
 
+    def drop(self, item, count):
+        """0x0D2: item into the pool's first free slot."""
+        if not hasattr(self, 'pool'):
+            self.pool = {}
+        slot = next((k for k in range(10) if k not in self.pool), None)
+        if slot is None:
+            return
+        self.pool[slot] = item
+        b = bytearray(0x3C)
+        struct.pack_into('<IIHHHHBB', b, 0, count, ACTOR_ID, 0, 0, item,
+                         ACTOR_INDEX, slot, 0)
+        struct.pack_into('<I', b, 0x14, int(time.time()))
+        self.queue.append(sub(0x0D2, b))
+
+    def trophy(self, slot, judge, lot=0):
+        """0x0D3: our lot (judge 0, 0xFFFF a pass), or the slot won
+        (1) or lost (3)."""
+        c = self.srv.char
+        b = bytearray(0x34)
+        name = cstr(c['name'], 16)
+        struct.pack_into('<IIHhHh', b, 0, c['char_id'] if judge != 3 else 0,
+                         c['char_id'] if judge == 0 else 0, TARGID,
+                         lot if lot != 0xFFFF else 0, TARGID,
+                         -1 if lot == 0xFFFF else lot)
+        b[0x10], b[0x11] = slot, judge
+        b[0x12:0x22] = name if lot != 0xFFFF else bytes(16)
+        b[0x22:0x32] = name
+        self.queue.append(sub(0x0D3, b))
+
+    @staticmethod
+    def bazaar_item(slot, item, count, price):
+        """0x105: one item of a bazaar: price, count, tax, item, slot."""
+        return sub(0x105, struct.pack('<IIHHB', price, count, 0, item, slot)
+                   + bytes(27))
+
+    def offer(self, what):
+        """0x0F9: a Raise or a Tractor offered to us, dead."""
+        self.queue.append(sub(0x0F9, struct.pack(
+            '<IHH', self.srv.char['char_id'], TARGID,
+            1 if what == 'raise' else 2)))
+
     def set_status(self, status):
         self.status = status
         self.queue += [self.char_update(), self.char_status()]
@@ -1497,6 +1775,7 @@ class ZoneSession:
         # the room's model (0x01FF none); upstairs, sub map 2 (LandSandBoat)
         b[0xA4] = 2 if 0x267 <= self.mog <= 0x26A else 0
         struct.pack_into('<H', b, 0xA6, self.mog or 0x01FF)
+        b[0xAA] = self.mog_exit if self.mog else 0
         b[0xAC:0xF0] = self.dancer()
         struct.pack_into('<I', b, 0xFC, 1)
         return sub(0x00A, b)
@@ -1518,7 +1797,12 @@ class ZoneSession:
 
         With status_demo, each job's level from +0x49 (from the head).
         """
+        c = self.srv.char
         b = bytearray(self.dancer() + bytes(0x68 - 0x44))
+        # job_lev2: every job's level, by job, as LandSandBoat fills it
+        b[0x44 + c['main_job']] = c['main_level']
+        if c['sub_job']:
+            b[0x44 + c['sub_job']] = c['sub_level']
         if self.srv.char.get('status_demo'):
             for job in range(22):
                 b[0x45 + job] = (job * 7) % 99 + 1
@@ -1576,6 +1860,35 @@ class ZoneSession:
         struct.pack_into('<I', b, 0x68, 2500)
         return sub(0x061, b)
 
+    def effect_times(self):
+        """0x063 kind 9: our effects' icons and ends, the first 45 s
+        away and the rest 5 minutes, in Vana'diel's timestamp times 60
+        (kept to 32 bits), as LandSandBoat sends them."""
+        clock = int(time.time()) - VANA_EPOCH + self.srv.clock
+        b = bytearray(0xC4)
+        struct.pack_into('<HH', b, 0, 9, 0xC4)
+        buffs = getattr(self, 'buffs', None) or []
+        for i in range(32):
+            icon = buffs[i] if i < len(buffs) else 0xFF
+            left = 45 if i == 0 else 300
+            struct.pack_into('<H', b, 4 + 2 * i, icon)
+            struct.pack_into('<I', b, 0x44 + 4 * i,
+                             ((clock + left) * 60) & 0xFFFFFFFF
+                             if i < len(buffs) else 0x7FFFFFFF)
+        return sub(0x063, b)
+
+    def party_effects(self, k, effects):
+        """0x076: other player k's effects, as their party slot's."""
+        b = bytearray(5 * 48)
+        struct.pack_into('<IH', b, 0, 0x00100001 + k, TARGID + 1 + k)
+        high = 0
+        for i in range(32):
+            e = effects[i] if i < len(effects) else 0xFF
+            b[16 + i] = e & 0xFF
+            high |= ((e >> 8) & 3) << (2 * i)
+        struct.pack_into('<Q', b, 8, high)
+        return sub(0x076, b)
+
     def char_status(self):
         """0x037: status icons, flags, speed"""
         c = self.srv.char
@@ -1627,6 +1940,8 @@ class ZoneSession:
             b[0x3F] = 10
             struct.pack_into('<9H', b, 0x44, *looks)
             b[0x56:0x66] = cstr(o.get('name', f'Other{k}'), 16)
+            if o.get('bazaar'):
+                b[0x1F] |= 0x80  # Flags1's BazaarFlag
             out.append(sub(0x00D, b))
             if o.get('party'):
                 out.append(self.party_line(k, o))
@@ -1717,13 +2032,38 @@ class ZoneSession:
         """0x0DD: other player k in the party, its HP, MP and TP."""
         p = o['party']
         b = bytearray(0x3C)
-        struct.pack_into('<4I', b, 0, 0x00100001 + k, p.get('hp', 1000),
-                         p.get('mp', 500), p.get('tp', 0))
+        struct.pack_into('<5I', b, 0, 0x00100001 + k, p.get('hp', 1000),
+                         p.get('mp', 500), p.get('tp', 0),
+                         p.get('party_no', 0) & 3)
         struct.pack_into('<H', b, 0x14, TARGID + 1 + k)
         b[0x19], b[0x1A] = p.get('hpp', 100), p.get('mpp', 100)
         struct.pack_into('<H', b, 0x1C, self.zone)
+        b[0x1E:0x22] = bytes(p.get('jobs', (1, 75, 13, 37)))
         b[0x24:0x34] = cstr(o.get('name', f'Other{k}'), 16)
         return sub(0x0DD, b)
+
+    def party_attr(self, k, o):
+        """0x0DF: other player k's HP, MP and TP, and jobs."""
+        p = o['party']
+        b = bytearray(0x24)
+        struct.pack_into('<4IH', b, 0, 0x00100001 + k, p.get('hp', 1000),
+                         p.get('mp', 500), p.get('tp', 0), TARGID + 1 + k)
+        b[0x12], b[0x13] = p.get('hpp', 100), p.get('mpp', 100)
+        struct.pack_into('<H', b, 0x16, self.zone)
+        b[0x1C:0x20] = bytes(p.get('jobs', (1, 75, 13, 37)))
+        return sub(0x0DF, b)
+
+    def group_table(self):
+        """0x0C8: who is in the party, us first; none when we're alone."""
+        others = self.srv.char.get('others') or []
+        ids = [k for k, o in enumerate(others) if o.get('party')]
+        rows = [(self.srv.char['char_id'], TARGID)] if ids else []
+        rows += [(0x00100001 + k, TARGID + 1 + k) for k in ids]
+        b = bytearray(4 + 20 * 12)
+        for i, (uid, index) in enumerate(rows):
+            struct.pack_into('<IH', b, 4 + 12 * i, uid, index)
+            struct.pack_into('<H', b, 4 + 12 * i + 8, self.zone)
+        return sub(0x0C8, b)
 
     def char_sync(self):
         """0x067 kind 2: the character's own entry"""

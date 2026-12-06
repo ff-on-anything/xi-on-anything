@@ -17,6 +17,7 @@ enum ev_state {
 	EV_TEXT, /* a line shows until the player goes on */
 	EV_ASK, /* choices show until the player picks one */
 	EV_NUMBER, /* a number is asked for, as how many to buy */
+	EV_STRING, /* text is asked for: a password, a partner's name */
 };
 
 /* The zone's files, from dir: 1 when its scripts are there. */
@@ -77,6 +78,12 @@ int ev_waiting(void);
 
 /* The server's new numbers, and its answer to an update of ours. */
 void ev_numbers(const int32_t num[8]);
+/*
+ * The event's four strings (0x033 begins an event with them, 0x05D
+ * changes them): a line's code 0x1C k names string k. Empty ones name
+ * us instead, as events without strings do.
+ */
+void ev_strings(const char strings[4][16]);
 void ev_answered(void);
 
 /* The line that shows: its text, lines split by '\n', and who says it */
@@ -102,6 +109,14 @@ void ev_pick(int k);
  */
 int ev_number_digits(void);
 void ev_give_number(long number);
+/*
+ * While EV_STRING: the text the player gives (NULL or "" when they give
+ * none). The script then sends it (ev_string_reply) and waits for the
+ * server's answer.
+ */
+void ev_give_string(const char *text);
+/* The text to send the server now (0x060), if any: 1 with it */
+int ev_string_reply(char text[16]);
 
 /*
  * What to send the server now (0x05B), if anything: the option, and 1

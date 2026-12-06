@@ -6515,7 +6515,7 @@ static void loading_screen(u16 zone)
 /*
  * The Mog House room's door (tools/lines3ds.py's mhdoors.bin), an entity
  * of ours at MH_DOOR to target, as the server sends none: A on it opens
- * the menu, "Leave Mog House" first. A zone change clears it.
+ * the door's page (door_open). A zone change clears it.
  */
 #define MH_DOOR (XI_ENTITIES - 1)
 
@@ -6541,7 +6541,7 @@ static void mog_door(u16 room)
 		e->kind = XI_OTHER;
 		memcpy(e->pos, d + 4, sizeof(e->pos));
 		memcpy(&e->yaw, d + 16, sizeof(e->yaw));
-		snprintf(e->name, sizeof(e->name), "Door");
+		snprintf(e->name, sizeof(e->name), "Back to Town");
 		break;
 	}
 	fclose(f);
@@ -6597,6 +6597,8 @@ static void zone_pack(u16 zone, u16 room)
 				 col_file(path, g_up) ? "collision" :
 							"no collision");
 			mog_door(room);
+			log_line("mog house room %u: exits %u, upstairs %u\n",
+				 room, g_zone.mog_exit, g_zone.mog_upstairs);
 			g_pack_zone = zone;
 			return;
 		}
@@ -6657,7 +6659,7 @@ static struct names g_item_names, g_spell_names, g_ability_names;
 static struct names g_key_item_names, g_zone_names, g_item_descs;
 static struct names g_spell_descs, g_ability_descs, g_title_names;
 /* the battle messages, their words and status effects (messages3ds.py) */
-static struct names g_messages, g_words, g_statuses;
+static struct names g_messages, g_sysmes, g_words, g_statuses;
 
 static void load_names(struct names *t, const char *path)
 {
@@ -6874,11 +6876,19 @@ static struct log_mark g_mark;
 /* lines back a key's line is looked for, to take its place */
 #define KEY_REACH 8
 
+/*
+ * an action's second result on: a line of its own, not the one its
+ * first result took over (its "casting..." line)
+ */
+static int g_later_line;
+
 static void hist_add(int which, const char *line, u32 colour)
 {
 	struct log_mark mark = which ? (struct log_mark){ 0 } : g_mark;
 	u32 n = g_nhist[which], k;
 
+	if (g_later_line)
+		mark.key = 0;
 	if (!which)
 		memset(&g_mark, 0, sizeof(g_mark));
 	g_tab_dirty = 1;
@@ -7141,6 +7151,20 @@ static void step_party(int dir)
 static int we_are_dead(void)
 {
 	return g_zone.status == 2 || g_zone.status == 3;
+}
+
+/*
+ * A ranged attack (0x01A 0x10) on monster i: the server answers with the
+ * shot's start (category 12) and its result (2)
+ */
+static void shoot(int i)
+{
+	if (i < 0 || i >= XI_ENTITIES || !monster(i)) {
+		say_long("Ranged attack: no monster targeted.");
+		return;
+	}
+	xi_zone_act(&g_zone, g_zone.entity[i].id, (u16)i, XI_RANGED);
+	log_line("ranged attack on %d\n", i);
 }
 
 /* the target attacked (0x01A), or let go of */
@@ -7524,6 +7548,8 @@ static int g_shop;
 #define SHOP_MENUS 3
 /* our bags' page: 0 shut, else 1 and the bag shown in g_bag */
 static int g_bags;
+/* the Moogle's or the door's page (MOG_TOP...): 0 shut */
+static int g_mog;
 static int g_hp_at, g_hp_top, g_hp_n;
 static u8 g_hp_list[128];
 static u32 g_events_seen;
@@ -7605,7 +7631,7 @@ static void hp_row(int k, struct row *r)
 static void page_closed(void)
 {
 	if (g_ui && !g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
-	    !g_bags)
+	    !g_bags && !g_mog)
 		set_tab(g_tab);
 }
 
@@ -7900,7 +7926,7 @@ const char *ev_name_in(int table, long number)
 	return "";
 }
 
-static u32 g_ev_nums, g_ev_answers;
+static u32 g_ev_nums, g_ev_answers, g_ev_strs;
 static int g_ev_shown = EV_OFF;
 static char g_ev_logged[1024];
 
@@ -7992,6 +8018,7 @@ static void run_event(void)
 {
 	u32 option;
 	int update;
+	char typed[16];
 
 	if (ev_state() == EV_OFF && g_ev_shown == EV_OFF)
 		return;
@@ -8003,6 +8030,10 @@ static void run_event(void)
 		log_line("event numbers %ld %ld %ld %ld %ld %ld %ld %ld\n",
 			 (long)n[0], (long)n[1], (long)n[2], (long)n[3],
 			 (long)n[4], (long)n[5], (long)n[6], (long)n[7]);
+	}
+	if (g_zone.event_string_changes != g_ev_strs) {
+		g_ev_strs = g_zone.event_string_changes;
+		ev_strings((const char (*)[16])g_zone.event_strings);
 	}
 	if (g_zone.event_answers != g_ev_answers) {
 		g_ev_answers = g_zone.event_answers;
@@ -8023,6 +8054,10 @@ static void run_event(void)
 				*c = ' ';
 		chat_line(0, line);
 		log_line("event text: %.300s\n", line);
+	}
+	if (ev_string_reply(typed)) {
+		xi_zone_event_text(&g_zone, typed);
+		log_line("event text sent: %.16s\n", typed);
 	}
 	while (ev_reply(&option, &update)) {
 		xi_zone_event_reply(&g_zone, option, update);
@@ -8078,6 +8113,8 @@ static int start_event(const struct xi_event *ev)
 	g_ev_answers = g_zone.event_answers;
 	g_talk_page = 0;
 	g_ev_logged[0] = 0;
+	g_ev_strs = g_zone.event_string_changes;
+	ev_strings(ev->strings);
 	if (!ev_start(ev->npc, ev->index, ev->id, ev->num))
 		return 0;
 	run_event();
@@ -8474,15 +8511,26 @@ static const char *roe_name(u32 id);
 
 /*
  * A basic message's text, its codes (tools/messages3ds.py) filled in
- * from it: entity 1 the actor, 2 the target; values 1 to 3 its numbers
+ * from it: entity 1 the actor, 2 the target; values 1 to 4 its numbers;
+ * strings 1 and 2 the actor's and the target's names, 3 and 4 its own.
+ * A standard message's text is from sysmes.bin, a battle message's from
+ * messages.bin.
  */
 static void basic_text(const struct xi_basic *b, char *out, size_t size)
 {
-	const char *t = name_in(&g_messages, b->message);
+	const char *t =
+		name_in(b->standard ? &g_sysmes : &g_messages, b->message);
 	size_t n = 0;
 
+	if (b->standard && b->message == XI_STD_PASS) {
+		snprintf(out, size, "%s passes on the %s.", b->string[1],
+			 item_name((u16)b->number[0]));
+		return;
+	}
+
 	if (!strcmp(t, "?")) {
-		snprintf(out, size, "(message %u: %lu, %lu)", b->message,
+		snprintf(out, size, "(%s %u: %lu, %lu)",
+			 b->standard ? "system message" : "message", b->message,
 			 (unsigned long)b->number[0],
 			 (unsigned long)b->number[1]);
 		return;
@@ -8493,11 +8541,15 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 		const char *put = NULL;
 		char num[12];
 
-		if (((c >= 1 && c <= 9) || c == 0x0B || c == 0x0C) && *t) {
+		if (((c >= 1 && c <= 9) || (c >= 0x0B && c <= 0x0D)) && *t) {
 			u8 k = (u8)*t++;
 
 			who = k == 1 ? b->actor : b->target;
-			value = k >= 1 && k <= 3 ? b->number[k - 1] : 0;
+			value = k >= 1 && k <= 4 ? b->number[k - 1] : 0;
+			if (c == 0x0D && k >= 3 && k <= 4)
+				put = b->string[k - 3];
+			else if (c == 0x0D)
+				put = name_of(who);
 		}
 		if (c == 1) {
 			/* "The " but for a player */
@@ -8544,7 +8596,7 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 			put = roe_name(value);
 		} else if (c == 0x0C) {
 			put = name_in(&g_key_item_names, (u16)value);
-		} else {
+		} else if (c != 0x0D) {
 			out[n++] = (char)c;
 		}
 		for (; put && *put && n + 1 < size; ++put)
@@ -8778,7 +8830,8 @@ static void say_message(const struct xi_basic *b, char *game)
 	char line[160];
 	u32 colour;
 
-	if (g_log_compact && compact_line(b, line, sizeof(line), &colour)) {
+	if (!b->standard && g_log_compact &&
+	    compact_line(b, line, sizeof(line), &colour)) {
 		steps_hear(game);
 		say_coloured(line, colour);
 		return;
@@ -8868,7 +8921,8 @@ static void basic_messages(void)
 		 * the server refused our attack, so we never engaged: B and
 		 * the D-pad change the target again
 		 */
-		if (b->message == MSG_CANNOT_ATTACK && g_engaged) {
+		if (!b->standard && b->message == MSG_CANNOT_ATTACK &&
+		    g_engaged) {
 			g_engaged = 0;
 			g_fought = 0;
 		}
@@ -8971,6 +9025,25 @@ static void added_text(const struct xi_action *a)
 
 	if (!a->added_message ||
 	    !strcmp(name_in(&g_messages, a->added_message), "?"))
+		return;
+	basic_text(&b, line, sizeof(line));
+	say_message(&b, line);
+}
+
+/*
+ * The target's reaction (spikes, a counter): the attacker the actor, the
+ * damage the message's fourth value
+ */
+static void react_text(const struct xi_action *a)
+{
+	struct xi_basic b = { a->actor,
+			      a->target,
+			      { 0, 0, 0, a->react_value },
+			      a->react_message };
+	char line[200];
+
+	if (!a->react_message ||
+	    !strcmp(name_in(&g_messages, a->react_message), "?"))
 		return;
 	basic_text(&b, line, sizeof(line));
 	say_message(&b, line);
@@ -9144,6 +9217,39 @@ static void cast_begun(const struct xi_action *a)
 	}
 }
 
+/*
+ * The actor's part of an action, once on its first result: a melee
+ * round (1) or a monster's skill (11) swung; a spell begun (8, "starts
+ * casting" 3 on itself or 327 on another, else stopped) and finished
+ * (4). The motion played, or -1.
+ */
+static int actor_part(const struct xi_action *a, u32 me)
+{
+	int played = -1;
+
+	if (a->category == 1)
+		played = gear_play(a->actor, GEAR_ATTACK + g_actions_seen % 3);
+	else if (a->category == 11)
+		played = gear_play(a->actor, GEAR_ATTACK3);
+	/* a weapon skill: an attack until its own motion is drawn */
+	else if (a->category == 3 && is_player(a->actor))
+		played = gear_play(a->actor, GEAR_ATTACK3);
+	else if (a->category == 8)
+		played =
+			casting(a->actor, a->message == 3 || a->message == 327);
+	if (a->category == 8 && a->actor == me)
+		cast_begun(a);
+	else if (a->category == 4 && a->actor == me)
+		g_cast_from = 0;
+	if (a->category == 4 && a->actor == me && a->arg < SPELLS_KNOWN &&
+	    spell_row((u16)a->arg))
+		g_spell_ready[a->arg] =
+			osGetTime() + spell_row((u16)a->arg)[5] * 250u;
+	else if (a->category == 4 && casting(a->actor, 0) >= 0)
+		played = gear_play(a->actor, GEAR_CAST_END);
+	return played;
+}
+
 static void battle(void)
 {
 	static int was_dead;
@@ -9182,32 +9288,8 @@ static void battle(void)
 		u32 lead = 0;
 		u64 from = svcGetSystemTick();
 
-		/*
-		 * a melee round (1) or a monster's skill (11); a spell begun
-		 * (8, "starts casting" 3 on itself or 327 on another, else
-		 * stopped) and finished (4)
-		 */
-		if (a->category == 1)
-			played = gear_play(a->actor,
-					   GEAR_ATTACK + g_actions_seen % 3);
-		else if (a->category == 11)
-			played = gear_play(a->actor, GEAR_ATTACK3);
-		/* a weapon skill: an attack until its own motion is drawn */
-		else if (a->category == 3 && is_player(a->actor))
-			played = gear_play(a->actor, GEAR_ATTACK3);
-		else if (a->category == 8)
-			played = casting(a->actor,
-					 a->message == 3 || a->message == 327);
-		if (a->category == 8 && a->actor == me)
-			cast_begun(a);
-		else if (a->category == 4 && a->actor == me)
-			g_cast_from = 0;
-		if (a->category == 4 && a->actor == me &&
-		    a->arg < SPELLS_KNOWN && spell_row((u16)a->arg))
-			g_spell_ready[a->arg] =
-				osGetTime() + spell_row((u16)a->arg)[5] * 250u;
-		else if (a->category == 4 && casting(a->actor, 0) >= 0)
-			played = gear_play(a->actor, GEAR_CAST_END);
+		if (!a->later)
+			played = actor_part(a, me);
 		/*
 		 * a player's melee hit: the PC's spark on what it hits, by its
 		 * weapon's battle kind (MELEE_RFX + kind * 2, + 1 critical)
@@ -9218,9 +9300,9 @@ static void battle(void)
 		lead = rfx_lead(spark);
 		if (spark)
 			spell_sounds(spark);
-		else if (a->category == 1 && is_player(a->actor))
+		else if (a->category == 1 && is_player(a->actor) && !a->later)
 			sound_later(SWING_SOUND, SWING_MS);
-		if (a->category == 1 || a->category == 11)
+		if ((a->category == 1 || a->category == 11) && !a->later)
 			monster_heard(a->actor, MONSTER_ATTACKS);
 		if (a->target && (hit || deals_damage(a->message)) && !lead)
 			monster_heard(a->target, MONSTER_IS_HIT);
@@ -9302,7 +9384,9 @@ static void battle(void)
 			snprintf(line, sizeof(line), "%s: %u/%u on %s: %lu",
 				 name_of(a->actor), a->category, a->message,
 				 name_of(a->target), a->value);
-		if (action_text(a, line, sizeof(line))) {
+		if (a->category == 12 && !a->message) {
+			/* a shot begun says nothing: its result (2) does */
+		} else if (action_text(a, line, sizeof(line))) {
 			struct xi_basic b = { a->actor,
 					      a->target,
 					      { a->arg, a->value },
@@ -9311,12 +9395,16 @@ static void battle(void)
 			/* job abilities' names follow the weapon skills' */
 			if (a->category == 6)
 				b.number[0] += 512;
+			g_later_line = a->later;
 			say_message(&b, line);
+			g_later_line = 0;
 		} else {
 			say_long(line);
 		}
 		if (a->added)
 			added_text(a);
+		if (a->react)
+			react_text(a);
 	}
 }
 
@@ -9360,6 +9448,10 @@ static void show_health(void)
  */
 static void trades(void);
 static void invites(void);
+static void res_offers(void);
+static void pool_news(void);
+static void inspects(void);
+static void bazaar_news(void);
 
 #define SLOW_MS 30
 /* net_frame's last: the poll, the entities, battle(), the rest */
@@ -9455,11 +9547,14 @@ static void net_frame(float dt)
 		g_placed = 1;
 		log_line("we are %u, status %u, hp %u%%\n", g_zone.self_index,
 			 g_zone.status, g_zone.hpp);
+		/* once a zone, not when the server moves us (0x05B, 0x065) */
 		{
+			static u32 said = ~0u;
 			const char *area = name_in(&g_zone_names, g_zone.zone);
 			char line[64];
 
-			if (strcmp(area, "?")) {
+			if (strcmp(area, "?") && said != g_zone.changes) {
+				said = g_zone.changes;
 				snprintf(line, sizeof(line), "Entering %s.",
 					 area);
 				chat_line(0, line);
@@ -9676,6 +9771,10 @@ static void net_frame(float dt)
 	chats();
 	trades();
 	invites();
+	res_offers();
+	pool_news();
+	inspects();
+	bazaar_news();
 	g_net_part[3] = svcGetSystemTick() - tick;
 }
 
@@ -9782,9 +9881,17 @@ static const char *say_name(int kind)
 			    "say";
 }
 
+static u32 macro_line(const char *text);
+
 static void say_to(int kind, const char *text)
 {
 	char line[160];
+
+	/* a command typed, as the game takes one: done as a macro's line */
+	if (text[0] == '/') {
+		macro_line(text);
+		return;
+	}
 
 	/* a tell as the game shows ours: ">>Name : text" */
 	if (kind == 3) {
@@ -14137,12 +14244,13 @@ enum {
 	DO_HOME,
 	DO_ATTACK,
 	DO_DISENGAGE,
+	DO_RANGED,
+	DO_BAZAAR,
 	DO_TALK,
 	DO_MAGIC,
 	DO_ABILITY,
 	DO_SKILL,
 	DO_TRADE,
-	DO_LEAVE,
 	DO_CHECK,
 	DO_BAGS,
 	DO_TRUST,
@@ -14188,6 +14296,8 @@ static int g_noffer;
 static int g_ptrade, g_trade_prompt, g_we_ok, g_they_ok;
 /* a party invite come and not yet answered */
 static int g_invite_prompt;
+/* a Raise (1) or a Tractor (2) offered and not yet answered (0x0F9) */
+static int g_res_prompt;
 static u32 g_trade_with;
 
 /* a list of the first page's, its cursor where it was */
@@ -14233,9 +14343,6 @@ static int menu_top(u8 *what)
 		what[n++] = DO_HOME;
 		return n;
 	}
-	/* out of the Mog House the way we came in ("zmrq", 0x05E) */
-	if (g_zone.in_mog_house)
-		what[n++] = DO_LEAVE;
 	/*
 	 * as the game's: a monster is fought, another player told and
 	 * traded with, both checked; a party member (a trust too) and we
@@ -14243,6 +14350,9 @@ static int menu_top(u8 *what)
 	 */
 	if (monster(g_target))
 		what[n++] = g_engaged ? DO_DISENGAGE : DO_ATTACK;
+	/* with a ranged weapon or ammunition worn (slots 2 and 3) */
+	if (monster(g_target) && (g_zone.worn[2].slot || g_zone.worn[3].slot))
+		what[n++] = DO_RANGED;
 	else if (other_player(g_target))
 		what[n++] = DO_CHAT;
 	what[n++] = DO_MAGIC;
@@ -14252,6 +14362,10 @@ static int menu_top(u8 *what)
 	what[n++] = DO_BAGS;
 	if (other_player(g_target))
 		what[n++] = DO_TRADE;
+	/* a player who sells (0x00D's BazaarFlag), in a party or not */
+	if (g_target >= 0 && g_target != g_zone.self_index &&
+	    g_zone.entity[g_target].is_player && g_zone.entity[g_target].bazaar)
+		what[n++] = DO_BAZAAR;
 	if (monster(g_target) || other_player(g_target))
 		what[n++] = DO_CHECK;
 	if (other_player(g_target) && we_lead())
@@ -14272,12 +14386,13 @@ static const char *do_name(int what)
 		"Return to home point",
 		"Attack",
 		"Disengage",
+		"Ranged Attack",
+		"Bazaar",
 		"Talk",
 		"Magic",
 		"Abilities",
 		"Weapon skills",
 		"Trade",
-		"Leave Mog House",
 		"Check",
 		"Items",
 		"Trust",
@@ -14617,6 +14732,14 @@ static void show_menu(void)
 	u8 top[DOS];
 	int n = menu_top(top);
 
+	if (g_ui && g_res_prompt && !g_menu) {
+		page_list(g_res_prompt == 1 ? "Raise" : "Tractor", "", 0, 0, 0,
+			  menu_row,
+			  g_res_prompt == 1 ? "Accept revival?" :
+					      "Accept Tractor?",
+			  "A: yes  B: no");
+		return;
+	}
 	if (g_ui && g_invite_prompt && !g_menu) {
 		char line[48];
 
@@ -15468,6 +15591,9 @@ static u32 macro_line(const char *text)
 		if (g_engaged)
 			fight(0);
 		break;
+	case HB_RANGED:
+		shoot(t >= 0 ? t : g_target);
+		break;
 	case HB_MAP:
 		set_tab(TAB_MAP);
 		break;
@@ -15528,13 +15654,14 @@ static void hotbar_job(void)
 
 static void show_shop(void);
 static void show_bags(void);
+static void show_mog(void);
 
 static int page_is_open(void)
 {
 	/* Find's keyboard is over the map, not a page over it */
 	return g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags ||
-	       (kb_is_open() && !g_wf) || ev_state() != EV_OFF ||
-	       g_trade_prompt || g_invite_prompt;
+	       g_mog || (kb_is_open() && !g_wf) || ev_state() != EV_OFF ||
+	       g_trade_prompt || g_invite_prompt || g_res_prompt;
 }
 
 /*
@@ -15558,6 +15685,8 @@ static void leave_map_for_page(void)
 		show_shop();
 	else if (g_bags)
 		show_bags();
+	else if (g_mog)
+		show_mog();
 	else
 		g_tab_dirty = 1;
 }
@@ -17140,10 +17269,456 @@ static void bags_pad(u32 down)
 }
 
 /*
- * The Moogle's menu (0x02E): the game's is its own, of the bags and the
- * room. Ours is the bags page, whose "Move to" has the Mog Safe and the
- * Storage here.
+ * The Mog House's pages, as the game's: the Moogle's menu (0x02E) and
+ * the room's door. Storage opens the bags page on a bag; Change Jobs
+ * asks the server (0x100). The rest are the game's names, not yet ours.
  */
+enum {
+	MOG_TOP = 1,
+	MOG_STORAGE,
+	MOG_JOBS,
+	MOG_JOB_LIST,
+	DOOR_ASK,
+	DOOR_AREA,
+	DOOR_TOWN,
+	CHECK_GEAR, /* a player checked (0x0C9): their jobs and gear */
+	BAZAAR_LIST, /* a player's bazaar (0x105): A buys one */
+};
+static void check_row(int k, struct row *r);
+static u32 g_bazaar_of; /* whose bazaar the page shows */
+enum { MOG_ROW_STORAGE, MOG_ROW_JOBS = 2, MOG_ROWS = 7 };
+static const char *const g_mog_rows[MOG_ROWS] = {
+	"Storage", "Delivery Box", "Change Jobs", "Gardening",
+	"Layout",  "Open Mog",	   "Remodel",
+};
+static const char *const g_job_long[] = {
+	"",	    "Warrior",	 "Monk",	"White Mage",	"Black Mage",
+	"Red Mage", "Thief",	 "Paladin",	"Dark Knight",	"Beastmaster",
+	"Bard",	    "Ranger",	 "Samurai",	"Ninja",	"Dragoon",
+	"Summoner", "Blue Mage", "Corsair",	"Puppetmaster", "Dancer",
+	"Scholar",  "Geomancer", "Rune Fencer",
+};
+#define JOBS_LONG ((int)ARRAY_SIZE(g_job_long) - 1)
+
+static const char *job_long(u8 job)
+{
+	return job && job <= JOBS_LONG ? g_job_long[job] : "None";
+}
+/*
+ * a town's other areas, by MyRoomExitBit (LandSandBoat's
+ * moghouseCityExit): the door's mode is the row plus 1
+ */
+static const struct {
+	u8 bit;
+	const char *areas[4];
+} g_mog_towns[] = {
+	{ 1,
+	  { "Southern San d'Oria.", "Northern San d'Oria.",
+	    "Port San d'Oria." } },
+	{ 2, { "Bastok Mines.", "Bastok Markets.", "Port Bastok." } },
+	{ 3,
+	  { "Windurst Waters.", "Windurst Walls.", "Port Windurst.",
+	    "Windurst Woods." } },
+	{ 4,
+	  { "Ru'Lude Gardens.", "Upper Jeuno.", "Lower Jeuno.",
+	    "Port Jeuno." } },
+	{ 5, { "Al Zahbi.", "Aht Urhgan Whitegate." } },
+	{ 9, { "Western Adoulin.", "Eastern Adoulin." } },
+};
+#define MOG_GARDEN_MODE 127
+#define DOWNSTAIRS_MODE 126
+/* the game's tint for the Mog Garden, which the server may turn away */
+#define MOG_GARDEN_COLOUR 0xE8A0B0FFu
+static int g_mog_at, g_mog_top, g_mog_main;
+static u8 g_mog_bags[XI_BAGS];
+
+static const char *const *mog_town(int *n)
+{
+	for (size_t k = 0; k < ARRAY_SIZE(g_mog_towns); ++k) {
+		if (g_mog_towns[k].bit != g_zone.mog_exit)
+			continue;
+		*n = 0;
+		while (*n < 4 && g_mog_towns[k].areas[*n])
+			++*n;
+		return g_mog_towns[k].areas;
+	}
+	*n = 0;
+	return NULL;
+}
+
+/* a job's level (0x01B), 0 for one not had */
+static u8 job_level(int job)
+{
+	return g_zone.job_info[0x49 + job - 1];
+}
+
+static int mog_count(void)
+{
+	int n = 0;
+
+	switch (g_mog) {
+	case MOG_TOP:
+		return MOG_ROWS;
+	case MOG_STORAGE:
+		for (int b = 1; b < XI_BAGS; ++b)
+			if (g_bag_name[b][0] && g_zone.bag_size[b])
+				g_mog_bags[n++] = (u8)b;
+		return n;
+	case MOG_JOBS:
+	case DOOR_ASK:
+		return 2;
+	case MOG_JOB_LIST:
+		return JOBS_LONG;
+	case DOOR_AREA:
+		return 4;
+	case DOOR_TOWN:
+		mog_town(&n);
+		return n + 1;
+	case CHECK_GEAR:
+		return 17;
+	case BAZAAR_LIST:
+		return g_zone.nbazaar;
+	}
+	return 0;
+}
+
+static int mog_row_open(int k)
+{
+	int n;
+
+	switch (g_mog) {
+	case MOG_TOP:
+		return k == MOG_ROW_STORAGE || k == MOG_ROW_JOBS;
+	case MOG_JOB_LIST:
+		return job_level(k + 1) > 0;
+	case DOOR_AREA:
+		return k < 2 || (k == 2 && g_zone.mog_upstairs) ||
+		       (k == 3 && mog_town(&n));
+	}
+	return 1;
+}
+
+static void mog_row(int k, struct row *r)
+{
+	static const char *const area[] = {
+		"Stay in your room.",
+		"Area you entered from.",
+		"Change floors.",
+		"Select an area to exit to.",
+	};
+	const struct xi_stats *st = &g_zone.stats;
+	const char *const *town;
+	int n;
+
+	switch (g_mog) {
+	case MOG_TOP:
+		snprintf(r->left, sizeof(r->left), "%s", g_mog_rows[k]);
+		break;
+	case MOG_STORAGE:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 g_bag_name[g_mog_bags[k]]);
+		snprintf(r->right, sizeof(r->right), "%d/%d",
+			 g_zone.bag_size[g_mog_bags[k]] - 1 -
+				 bag_free(g_mog_bags[k]),
+			 g_zone.bag_size[g_mog_bags[k]] - 1);
+		break;
+	case MOG_JOBS:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 k ? "Support Job" : "Main Job");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 job_long(k ? st->sub_job : st->job));
+		break;
+	case MOG_JOB_LIST:
+		snprintf(r->left, sizeof(r->left), "%s", g_job_long[k + 1]);
+		snprintf(r->right, sizeof(r->right), "L.%u", job_level(k + 1));
+		if (k + 1 == (g_mog_main ? st->job : st->sub_job))
+			r->colour = UI_GOLD;
+		break;
+	case DOOR_ASK:
+		snprintf(r->left, sizeof(r->left), "%s", k ? "No" : "Yes");
+		break;
+	case DOOR_AREA:
+		snprintf(r->left, sizeof(r->left), "%s", area[k]);
+		break;
+	case DOOR_TOWN:
+		town = mog_town(&n);
+		snprintf(r->left, sizeof(r->left), "%s",
+			 k < n ? town[k] : "Mog Garden.");
+		if (k == n)
+			r->colour = MOG_GARDEN_COLOUR;
+		break;
+	case CHECK_GEAR:
+		check_row(k, r);
+		break;
+	case BAZAAR_LIST: {
+		const struct xi_bazaar_item *b = &g_zone.bazaar[k];
+
+		if (b->count > 1)
+			snprintf(r->left, sizeof(r->left), "%s x%lu",
+				 item_name(b->item), (unsigned long)b->count);
+		else
+			snprintf(r->left, sizeof(r->left), "%s",
+				 item_name(b->item));
+		snprintf(r->right, sizeof(r->right), "%lu gil",
+			 (unsigned long)b->price);
+		r->icon = b->item;
+		if (!b->count)
+			r->colour = UI_GREY;
+		break;
+	}
+	}
+	if (!mog_row_open(k))
+		r->colour = UI_GREY;
+}
+
+static void show_mog(void)
+{
+	static const char *const title[] = {
+		[MOG_TOP] = "Moogle",
+		[MOG_STORAGE] = "Storage",
+		[MOG_JOBS] = "Change Jobs",
+		[MOG_JOB_LIST] = "Select the job you want to change to.",
+		[DOOR_ASK] = "Exit your Mog House?",
+		[DOOR_AREA] = "Which area do you want to exit to?",
+		[DOOR_TOWN] = "Which area do you want to exit to?",
+	};
+
+	if (!g_ui || !g_mog) {
+		page_closed();
+		return;
+	}
+	if (g_mog == CHECK_GEAR) {
+		page_list(name_of(g_zone.inspect.id), g_zone.inspect.linkshell,
+			  mog_count(), g_mog_at, g_mog_top, mog_row, "",
+			  "B: back");
+		return;
+	}
+	if (g_mog == BAZAAR_LIST) {
+		char corner[24];
+
+		snprintf(corner, sizeof(corner), "%lu gil",
+			 (unsigned long)g_zone.bag[0][0].count);
+		page_list(name_of(g_bazaar_of), corner, mog_count(), g_mog_at,
+			  g_mog_top, mog_row, "Nothing for sale.",
+			  "A: buy one  B: back");
+		return;
+	}
+	page_list(title[g_mog], "", mog_count(), g_mog_at, g_mog_top, mog_row,
+		  "", "A: choose  B: back");
+}
+
+static void mog_go(int page, int at)
+{
+	g_mog = page;
+	g_mog_at = at;
+	g_mog_top = 0;
+	list_move(0, mog_count(), PAGE_ROWS, &g_mog_at, &g_mog_top);
+	show_mog();
+}
+
+static void mog_close(void)
+{
+	g_mog = 0;
+	page_closed();
+}
+
+/* the door's first page: a question when it opens on one place only */
+static void door_open(void)
+{
+	int n;
+
+	g_menu = 0;
+	if (g_zone.mog_upstairs || mog_town(&n))
+		mog_go(DOOR_AREA, 0);
+	else
+		mog_go(DOOR_ASK, 1);
+}
+
+static void mog_leave(int mode)
+{
+	xi_zone_mog_exit(&g_zone, (u8)mode);
+	log_line("leave the Mog House: %d\n", mode);
+	mog_close();
+}
+
+static void mog_choose(void)
+{
+	int k = g_mog_at, n;
+
+	if (!mog_row_open(k)) {
+		/* a job not had, or a choice not open, does nothing */
+		if (g_mog == MOG_TOP)
+			say_long("Not on the 3DS yet.");
+		return;
+	}
+	switch (g_mog) {
+	case MOG_TOP:
+		if (k == MOG_ROW_STORAGE)
+			mog_go(MOG_STORAGE, 0);
+		else
+			mog_go(MOG_JOBS, 0);
+		break;
+	case MOG_STORAGE:
+		g_mog = 0;
+		bags_open();
+		g_bag = g_mog_bags[k];
+		bag_list();
+		show_bags();
+		break;
+	case MOG_JOBS:
+		g_mog_main = !k;
+		mog_go(MOG_JOB_LIST,
+		       (g_mog_main ? g_zone.stats.job : g_zone.stats.sub_job) -
+			       1);
+		break;
+	case MOG_JOB_LIST:
+		xi_zone_job(&g_zone, g_mog_main ? (u8)(k + 1) : 0,
+			    g_mog_main ? 0 : (u8)(k + 1));
+		log_line("change %s job to %d\n", g_mog_main ? "main" : "sub",
+			 k + 1);
+		mog_close();
+		break;
+	case DOOR_ASK:
+		if (k == 0)
+			mog_leave(0);
+		else
+			mog_close();
+		break;
+	case DOOR_AREA:
+		if (k == 0)
+			mog_close();
+		else if (k == 1)
+			mog_leave(0);
+		else if (k == 2)
+			mog_leave(DOWNSTAIRS_MODE);
+		else
+			mog_go(DOOR_TOWN, 0);
+		break;
+	case DOOR_TOWN:
+		mog_town(&n);
+		mog_leave(k < n ? k + 1 : MOG_GARDEN_MODE);
+		break;
+	case BAZAAR_LIST:
+		if (k < g_zone.nbazaar && g_zone.bazaar[k].count) {
+			xi_zone_bazaar_buy(&g_zone, g_zone.bazaar[k].slot, 1);
+			log_line("bazaar buy slot %u\n", g_zone.bazaar[k].slot);
+		}
+		break;
+	}
+}
+
+static void mog_pad(u32 down)
+{
+	if (!down)
+		return;
+	list_move(down, mog_count(), PAGE_ROWS, &g_mog_at, &g_mog_top);
+	if (down & KEY_A) {
+		mog_choose();
+	} else if (down & KEY_B) {
+		if (g_mog == MOG_STORAGE || g_mog == MOG_JOBS)
+			mog_go(MOG_TOP, g_mog == MOG_JOBS ? MOG_ROW_JOBS : 0);
+		else if (g_mog == MOG_JOB_LIST)
+			mog_go(MOG_JOBS, !g_mog_main);
+		else if (g_mog == DOOR_TOWN)
+			mog_go(DOOR_AREA, 3);
+		else
+			mog_close();
+		return;
+	}
+	if (g_mog)
+		show_mog();
+}
+
+static void mog_touch(int px, int py)
+{
+	int k = page_row_at(px, py, mog_count(), g_mog_top);
+
+	if (k < 0)
+		return;
+	if (k == g_mog_at) {
+		mog_pad(KEY_A);
+		return;
+	}
+	g_mog_at = k;
+	show_mog();
+}
+
+/*
+ * A checked player's page (0x0C9): their jobs, then what they wear in
+ * each slot, with the game's slot names
+ */
+static void check_row(int k, struct row *r)
+{
+	const struct xi_inspect *t = &g_zone.inspect;
+	u16 item;
+
+	if (k == 0) {
+		snprintf(r->left, sizeof(r->left), "Jobs");
+		if (t->level && t->sub_level)
+			snprintf(r->right, sizeof(r->right), "%s%u/%s%u",
+				 job_name(t->job), t->level,
+				 job_name(t->sub_job), t->sub_level);
+		else if (t->level)
+			snprintf(r->right, sizeof(r->right), "%s%u",
+				 job_name(t->job), t->level);
+		return;
+	}
+	item = t->gear[k - 1];
+	snprintf(r->left, sizeof(r->left), "%s", item ? item_name(item) : "-");
+	snprintf(r->right, sizeof(r->right), "%s", g_slot_name[k - 1]);
+	r->icon = item;
+	if (!item)
+		r->colour = UI_GREY;
+}
+
+/* a player's bazaar looked at: its page, made again as its items come */
+static void bazaar_open(int i)
+{
+	g_bazaar_of = g_zone.entity[i].id;
+	xi_zone_bazaar_view(&g_zone, g_bazaar_of, (u16)i);
+	g_menu = 0;
+	mog_go(BAZAAR_LIST, 0);
+}
+
+static void bazaar_news(void)
+{
+	static u32 seen, bought;
+
+	if (g_zone.bazaar_changes != seen) {
+		seen = g_zone.bazaar_changes;
+		if (g_mog == BAZAAR_LIST)
+			show_mog();
+	}
+	if (g_zone.bazaar_buys != bought) {
+		bought = g_zone.bazaar_buys;
+		say_long(g_zone.bazaar_result == 0 ? "You buy it." :
+			 g_zone.bazaar_result == 2 ? "It is sold out." :
+						     "You could not buy it.");
+	}
+}
+
+/*
+ * a player's check (0x0C9): its page opens, and is made again as more of
+ * it comes
+ */
+static void inspects(void)
+{
+	static u32 seen;
+
+	if (g_zone.inspects == seen)
+		return;
+	seen = g_zone.inspects;
+	if (!g_ui || g_zone.inspect.id == g_login.character)
+		return;
+	if (g_mog != CHECK_GEAR) {
+		g_menu = 0;
+		mog_go(CHECK_GEAR, 0);
+	} else {
+		show_mog();
+	}
+}
+
+/* the Moogle's menu, each time the server opens it (0x02E) */
 static void mog_menu(void)
 {
 	static u32 seen;
@@ -17155,8 +17730,8 @@ static void mog_menu(void)
 		return;
 	forget_said();
 	g_menu = 0;
-	say_long("Moogle: Kupo! Your bags, kupo.");
-	bags_open();
+	g_bags = 0;
+	mog_go(MOG_TOP, 0);
 }
 
 /* a row touched: the cursor's, and touched again, chosen as A */
@@ -17226,16 +17801,17 @@ static void menu_pad(u32 down)
 		} else if (what == DO_ATTACK || what == DO_DISENGAGE) {
 			fight(what == DO_ATTACK);
 			g_menu = 0;
+		} else if (what == DO_RANGED) {
+			shoot(g_target);
+			g_menu = 0;
+		} else if (what == DO_BAZAAR) {
+			bazaar_open(g_target);
 		} else if (what == DO_BAGS) {
 			g_menu = 0;
 			bags_open();
 		} else if (what == DO_CHECK) {
 			xi_zone_check(&g_zone, g_zone.entity[g_target].id,
 				      (u16)g_target);
-			g_menu = 0;
-		} else if (what == DO_LEAVE) {
-			xi_zone_line(&g_zone, "zmrq");
-			log_line("leave the Mog House\n");
 			g_menu = 0;
 		} else if (what == DO_TALK) {
 			talk_to(g_target);
@@ -17366,49 +17942,196 @@ static void party_command(int what, int i)
 	say_long(line);
 }
 
+/* our party's number in an alliance (0x0DD, 0x0C8): 0 out of one */
+static int our_party(void)
+{
+	for (int i = 0; i < g_zone.nmembers; ++i)
+		if (g_zone.member[i].id == g_login.character)
+			return g_zone.member[i].party;
+	return 0;
+}
+
+/* the alliance's other parties, on the Party page */
+#define ALLIANCE_COLOUR 0xA8C8FFFFu
+
 /*
  * The Party page: the game's party flag (Seek Party), and leaving, which
- * the game does with /pcmd leave
+ * the game does with /pcmd leave. The treasure pool's items follow (A
+ * lots, Y passes, as /lot and /pass), then in a party the members with
+ * their jobs (0x0DD, 0x0DF).
  */
 static int g_seeking;
 
+/* the pool's slots that hold an item, in order */
+static int pool_slots(u8 *slots)
+{
+	int n = 0;
+
+	for (int i = 0; i < XI_POOL; ++i)
+		if (g_zone.pool[i].item)
+			slots[n++] = (u8)i;
+	return n;
+}
+
+/* what row k is: 0 Seek, 1 Leave, 2 a pool item, 3 a member; and which */
+static int party_kind(int k, int *which)
+{
+	u8 slots[XI_POOL];
+	int in_party = g_zone.nmembers > 1, npool = pool_slots(slots);
+
+	*which = 0;
+	if (k == 0)
+		return 0;
+	if (in_party && k == 1)
+		return 1;
+	k -= 1 + in_party;
+	if (k < npool) {
+		*which = slots[k];
+		return 2;
+	}
+	*which = k - npool;
+	return 3;
+}
+
 static int party_rows(void)
 {
-	return g_zone.nmembers > 1 ? 2 : 1;
+	u8 slots[XI_POOL];
+	int in_party = g_zone.nmembers > 1;
+
+	return 1 + in_party + pool_slots(slots) +
+	       (in_party ? g_zone.nmembers : 0);
+}
+
+static void pool_row(int slot, struct row *r)
+{
+	const struct xi_trophy *t = &g_zone.pool[slot];
+
+	if (t->count > 1)
+		snprintf(r->left, sizeof(r->left), "%s x%lu",
+			 item_name(t->item), (unsigned long)t->count);
+	else
+		snprintf(r->left, sizeof(r->left), "%s", item_name(t->item));
+	r->icon = t->item;
+	if (t->my_lot == XI_PASSED)
+		snprintf(r->right, sizeof(r->right), "passed");
+	else if (t->my_lot)
+		snprintf(r->right, sizeof(r->right), "lot %u", t->my_lot);
+	else if (t->best_lot && t->best_lot != XI_PASSED)
+		snprintf(r->right, sizeof(r->right), "%.10s %u", t->best_name,
+			 t->best_lot);
+	if (t->my_lot)
+		r->colour = UI_GREY;
 }
 
 static void party_row(int k, struct row *r)
 {
-	if (k == 0) {
+	const struct xi_member *p;
+	int which, kind = party_kind(k, &which);
+
+	if (kind == 0) {
 		snprintf(r->left, sizeof(r->left), "Seek Party");
 		snprintf(r->right, sizeof(r->right), "%s",
 			 g_seeking ? "On" : "Off");
-	} else {
+	} else if (kind == 1) {
 		snprintf(r->left, sizeof(r->left), "Leave Party");
+	} else if (kind == 2) {
+		pool_row(which, r);
+	} else {
+		p = &g_zone.member[which];
+		snprintf(r->left, sizeof(r->left), "%s", p->name);
+		if (p->level && p->sub_level)
+			snprintf(r->right, sizeof(r->right), "%s%u/%s%u",
+				 job_name(p->job), p->level,
+				 job_name(p->sub_job), p->sub_level);
+		else if (p->level)
+			snprintf(r->right, sizeof(r->right), "%s%u",
+				 job_name(p->job), p->level);
+		r->colour = UI_GREY;
+		if (p->leader)
+			r->colour = UI_GOLD;
+		/* the alliance's other parties: their number and HP */
+		if (p->party != our_party()) {
+			snprintf(r->right, sizeof(r->right), "party %d  %u%%",
+				 p->party + 1, p->hpp);
+			r->colour = ALLIANCE_COLOUR;
+		}
 	}
 }
 
 static void page_party(void)
 {
+	int which;
+
 	page_list("Party", "", party_rows(), g_main_at, g_main_top, party_row,
-		  "", "A: choose  B: back  X: close");
+		  "",
+		  party_kind(g_main_at, &which) == 2 ?
+			  "A: lot  Y: pass  B: back" :
+			  "A: choose  B: back  X: close");
 }
 
 static void party_pad(u32 down)
 {
+	int which, kind = party_kind(g_main_at, &which);
+
 	if (down & KEY_B) {
 		page_leave();
 		page_enter(MAIN_TOP);
-	} else if (down & KEY_A && g_main_at == 0) {
+	} else if (down & KEY_A && kind == 0) {
 		g_seeking = !g_seeking;
 		xi_zone_seek_party(&g_zone, g_seeking);
 		say_long(g_seeking ? "You are seeking a party." :
 				     "You are no longer seeking a party.");
-	} else if (down & KEY_A && g_main_at == 1) {
+	} else if (down & KEY_A && kind == 1) {
 		xi_zone_leave_party(&g_zone);
 		say_long("You leave the party.");
 		shut_main();
+	} else if (down & (KEY_A | KEY_Y) && kind == 2 &&
+		   !g_zone.pool[which].my_lot) {
+		if (down & KEY_A)
+			xi_zone_lot(&g_zone, (u8)which);
+		else
+			xi_zone_pass(&g_zone, (u8)which);
+		log_line("%s pool slot %d\n", down & KEY_A ? "lot" : "pass",
+			 which);
 	}
+}
+
+/* the Party page made again as the treasure pool changes (0x0D2, 0x0D3) */
+static void pool_news(void)
+{
+	static u32 seen;
+
+	if (g_zone.pool_changes == seen)
+		return;
+	seen = g_zone.pool_changes;
+	if (g_main == MAIN_PARTY) {
+		list_move(0, party_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
+		show_main();
+	}
+}
+
+/*
+ * a Raise or a Tractor offered while we are dead (0x0F9): a prompt, A
+ * accepts and B declines. Getting up ends it.
+ */
+static void res_offers(void)
+{
+	static u32 seen;
+
+	if (g_res_prompt && !we_are_dead()) {
+		g_res_prompt = 0;
+		show_menu();
+	}
+	if (g_zone.res_offers == seen)
+		return;
+	seen = g_zone.res_offers;
+	if (!we_are_dead() || (g_zone.res_type != 1 && g_zone.res_type != 2))
+		return;
+	g_res_prompt = g_zone.res_type;
+	g_menu = 0;
+	say_long(g_res_prompt == 1 ? "You are offered a Raise." :
+				     "You are offered a Tractor.");
+	show_menu();
 }
 
 /* an invite come: a prompt, A joins and B declines */
@@ -17689,6 +18412,10 @@ struct card {
 	int hpp, mpp, index; /* index: the entity, -1 not here */
 };
 
+/*
+ * the cards: us, then our party's members; the alliance's others are on
+ * the Party page
+ */
 static int party_cards(struct card *c)
 {
 	const struct xi_stats *st = &g_zone.stats;
@@ -17709,7 +18436,7 @@ static int party_cards(struct card *c)
 				 p->index :
 				 -1;
 
-		if (p->id == g_login.character)
+		if (p->id == g_login.character || p->party != our_party())
 			continue;
 		/* a trust's 0x0DD may not give its index or zone: by its id */
 		for (int k = 0; at < 0 && k < XI_ENTITIES; ++k)
@@ -18093,7 +18820,7 @@ static void set_tab(int tab)
 	/* a tab of ours shows now, or once the page over it closes */
 	if (g_ui && tab_page(tab)) {
 		if (!g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
-		    !g_bags)
+		    !g_bags && !g_mog)
 			show_tab_page();
 		else
 			g_tab_dirty = 1;
@@ -18120,6 +18847,25 @@ static void set_tab(int tab)
 }
 
 /* the number an event asks for, on the keyboard's number pad */
+/*
+ * An event asking for text (a password, a partner's name): the system
+ * keyboard, 15 letters at most. Cancelled, it sends nothing typed, as
+ * the PC client does.
+ */
+static void ask_text(void)
+{
+	SwkbdState kb;
+	char text[16] = "";
+
+	swkbdInit(&kb, SWKBD_TYPE_QWERTY, 2, 15);
+	swkbdSetHintText(&kb, "Password");
+	if (swkbdInputText(&kb, text, sizeof(text)) != SWKBD_BUTTON_CONFIRM)
+		text[0] = 0;
+	log_line("event text: %s\n", text);
+	ev_give_string(text);
+	run_event();
+}
+
 static void ask_number(void)
 {
 	SwkbdState kb;
@@ -18164,7 +18910,7 @@ static void escape(void)
 	g_hp_page = g_ev_page = g_sg = 0;
 	if (g_shop == SHOP_MENUS)
 		menus_close();
-	g_shop = g_bags = 0;
+	g_shop = g_bags = g_mog = 0;
 	g_noffer = 0;
 	g_asked = g_priced = 0;
 	macro_stop();
@@ -18275,7 +19021,7 @@ static void reconnect(void)
 static void pad(u32 down)
 {
 	int paged = g_hp_page || g_main || g_menu || g_ev_page || g_shop ||
-		    g_bags || ev_state() == EV_ASK;
+		    g_bags || g_mog || ev_state() == EV_ASK;
 
 	if (held_b()) {
 		escape();
@@ -18331,13 +19077,18 @@ static void pad(u32 down)
 	else if (down & KEY_X)
 		effect(EFFECT_CONFIRM);
 	/* in a menu, the D-pad held goes on (hidSetRepeatParameters) */
-	if ((g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags) &&
+	if ((g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags ||
+	     g_mog) &&
 	    g_hb_layer < 0)
 		down |= hidKeysDownRepeat() &
 			(KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT);
 	/* an event asking for a number: the keyboard's number pad */
 	if (ev_state() == EV_NUMBER) {
 		ask_number();
+		return;
+	}
+	if (ev_state() == EV_STRING) {
+		ask_text();
 		return;
 	}
 	/* an event waiting on the server: the buttons wait too */
@@ -18348,27 +19099,15 @@ static void pad(u32 down)
 		ev_pad(down);
 		return;
 	}
-	if (!g_hp_page && !g_main && !g_menu && !g_shop && !g_bags &&
-	    said_pad(down))
-		return;
-	if (g_shop) {
-		shop_pad(down);
-		return;
-	}
-	if (g_bags) {
-		bags_pad(down);
-		return;
-	}
-	if (g_hp_page) {
-		hp_pad(down);
-		return;
-	}
-	if (g_main) {
-		main_pad(down);
-		return;
-	}
-	if (down & KEY_X) {
-		open_main();
+	/* a prompt's answer comes before the lines said about it */
+	if (g_res_prompt && down & (KEY_A | KEY_B)) {
+		/* 0 accepts, 1 declines (0x01A's RaiseMenu, TractorMenu) */
+		xi_zone_use(&g_zone, g_login.character, g_zone.self_index,
+			    g_res_prompt == 1 ? XI_RAISE : XI_TRACTOR,
+			    down & KEY_A ? 0 : 1);
+		say_long(down & KEY_A ? "You accept." : "You decline.");
+		g_res_prompt = 0;
+		show_menu();
 		return;
 	}
 	if (g_invite_prompt && down & (KEY_A | KEY_B)) {
@@ -18386,6 +19125,33 @@ static void pad(u32 down)
 		show_menu();
 		return;
 	}
+	if (!g_hp_page && !g_main && !g_menu && !g_shop && !g_bags && !g_mog &&
+	    said_pad(down))
+		return;
+	if (g_shop) {
+		shop_pad(down);
+		return;
+	}
+	if (g_bags) {
+		bags_pad(down);
+		return;
+	}
+	if (g_mog) {
+		mog_pad(down);
+		return;
+	}
+	if (g_hp_page) {
+		hp_pad(down);
+		return;
+	}
+	if (g_main) {
+		main_pad(down);
+		return;
+	}
+	if (down & KEY_X) {
+		open_main();
+		return;
+	}
 	if (g_menu) {
 		menu_pad(down);
 		return;
@@ -18396,8 +19162,8 @@ static void pad(u32 down)
 
 		if (!had)
 			step_target(1);
-		if (had && g_target == MH_DOOR)
-			open_menu();
+		if (had && g_target == MH_DOOR && g_zone.in_mog_house)
+			door_open();
 		else if (had && npc(g_target))
 			talk_to(g_target);
 		else if (had || g_target < 0)
@@ -18479,7 +19245,7 @@ static void ui_touch(int px, int py)
 	int k;
 
 	if (!g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
-	    !g_bags) {
+	    !g_bags && !g_mog) {
 		if (py >= TABS_Y)
 			tab_touch(px);
 		else if (stick_at(px, py))
@@ -18555,6 +19321,8 @@ static void ui_touch(int px, int py)
 		}
 	} else if (g_bags) {
 		bags_touch(px, py);
+	} else if (g_mog) {
+		mog_touch(px, py);
 	} else if (g_menu) {
 		k = page_row_at(px, py, g_menu_list ? g_menu_n : menu_top(top),
 				g_menu_top);
@@ -18646,7 +19414,7 @@ static void keys(u32 down)
 	int hotbar = g_net && g_walking;
 	/* menus and lists page with R */
 	int r_ok = !g_hp_page && !g_main && !g_menu && !g_ev_page && !g_shop &&
-		   !g_bags && ev_state() != EV_ASK && !kb_is_open() &&
+		   !g_bags && !g_mog && ev_state() != EV_ASK && !kb_is_open() &&
 		   !g_gmap_list && !g_wf && !g_st_open;
 
 	g_hb_layer = hotbar ? hb_layer(hidKeysHeld(), down, osGetTime(), r_ok) :
@@ -19665,28 +20433,94 @@ static void status_icon(u16 e, float x, float y, float size)
 		 v + g_effect_icon);
 }
 
+/* effect e's icon at x, y, from the right; 0 when it has none */
+static int effect_icon(u16 e, float x, float y)
+{
+	float u, v;
+
+	/* 0x0FF none; 0, KO, is shown as being dead instead */
+	if (!g_effect_grid || e == 0x0FF || !e || e >= g_neffect_icons)
+		return 0;
+	u = (float)(e % g_effect_grid * g_effect_icon);
+	v = (float)(e / g_effect_grid * g_effect_icon);
+	ui_image(x, y, x + EFFECT_ICON, y + EFFECT_ICON, "effects", u, v,
+		 u + g_effect_icon, v + g_effect_icon);
+	return 1;
+}
+
+/*
+ * The seconds left on our effect e (0x063 kind 9), or -1 for no end.
+ * used marks the ends taken, for two of one effect.
+ */
+static int effect_left(u16 e, u32 *used)
+{
+	u64 now = osGetTime();
+
+	for (int j = 0; j < XI_EFFECTS; ++j) {
+		if (g_zone.effect_icon[j] != e || *used & 1u << j)
+			continue;
+		*used |= 1u << j;
+		if (!g_zone.effect_end[j])
+			return -1;
+		return g_zone.effect_end[j] > now ?
+			       (int)((g_zone.effect_end[j] - now + 999) /
+				     1000) :
+			       0;
+	}
+	return -1;
+}
+
+/*
+ * Our effects' icons, at the top right; the last minute of one counts
+ * down over its foot, as an effect about to wear off
+ */
 static float effect_icons(void)
 {
 	float y = 4;
 	int n = 0;
+	u32 used = 0;
 
-	for (int i = 0; g_effect_grid && i < XI_EFFECTS; ++i) {
+	for (int i = 0; i < XI_EFFECTS; ++i) {
 		u16 e = g_zone.effects[i];
-		float u, v, x;
+		float x = UI_TOP_W - 4 - EFFECT_ICON -
+			  n % EFFECTS_A_ROW * (EFFECT_ICON + 1);
+		float at = 4 + n / EFFECTS_A_ROW * (EFFECT_ICON + 1);
+		int left;
+		char s[4];
 
-		/* 0x0FF none; 0, KO, is shown as being dead instead */
-		if (e == 0x0FF || !e || e >= g_neffect_icons)
+		if (!effect_icon(e, x, at))
 			continue;
-		u = (float)(e % g_effect_grid * g_effect_icon);
-		v = (float)(e / g_effect_grid * g_effect_icon);
-		x = UI_TOP_W - 4 - EFFECT_ICON -
-		    n % EFFECTS_A_ROW * (EFFECT_ICON + 1);
-		y = 4 + n / EFFECTS_A_ROW * (EFFECT_ICON + 1);
-		ui_image(x, y, x + EFFECT_ICON, y + EFFECT_ICON, "effects", u,
-			 v, u + g_effect_icon, v + g_effect_icon);
+		y = at;
+		left = effect_left(e, &used);
+		if (left >= 0 && left < 60) {
+			snprintf(s, sizeof(s), "%d", left);
+			ui_print_small(x + EFFECT_ICON - ui_small_width(s),
+				       y + EFFECT_ICON - 9, s, UI_WHITE);
+		}
 		++n;
 	}
 	return n ? y + EFFECT_ICON + 4 : 4;
+}
+
+/*
+ * A party member's effects (0x076), when one is targeted: a row of their
+ * icons over the target window, its right edge at right
+ */
+static void target_effects(float right, float y)
+{
+	const struct xi_member *p = NULL;
+	int n = 0;
+
+	if (g_target < 0 || g_target == g_zone.self_index ||
+	    !in_party(g_target))
+		return;
+	for (int k = 0; k < g_zone.nmembers && !p; ++k)
+		if (g_zone.member[k].id == g_zone.entity[g_target].id)
+			p = &g_zone.member[k];
+	for (int i = 0; p && i < XI_MEMBER_EFFECTS && n < EFFECTS_A_ROW; ++i)
+		n += effect_icon(p->effects[i],
+				 right - EFFECT_ICON - n * (EFFECT_ICON + 1),
+				 y - EFFECT_ICON - 2);
 }
 
 /*
@@ -19768,13 +20602,18 @@ static void hud(void)
 
 		y -= TARGET_H + 3;
 		hud_window(x, y, TARGET_H, g_engaged);
-		snprintf(v, sizeof(v), "%u%%", t->hpp);
+		target_effects(x + 96, y);
+		/* the Mog House door has no HP to show */
+		v[0] = 0;
+		if (g_target != MH_DOOR)
+			snprintf(v, sizeof(v), "%u%%", t->hpp);
 		w = ui_small_width(v);
 		ui_print_small(x + 91 - w, y + 3, v, UI_WHITE);
 		snprintf(name, sizeof(name), "%s", shown_name(t));
 		fit_small(name, sizeof(name), 82 - w);
 		ui_print_small(x + 5, y + 3, name, name_colour(g_target));
-		gauge(x + 5, y + 16, 86, 3, t->hpp, 100, HP_COLOUR);
+		if (g_target != MH_DOOR)
+			gauge(x + 5, y + 16, 86, 3, t->hpp, 100, HP_COLOUR);
 	}
 	ui_screen(UI_BOTTOM);
 }
@@ -20085,6 +20924,7 @@ int main(void)
 		load_names(&g_zone_names, "sdmc:/3ds/xinet/zones.bin");
 		load_names(&g_item_descs, "sdmc:/3ds/xinet/descs.bin");
 		load_names(&g_messages, "sdmc:/3ds/xinet/messages.bin");
+		load_names(&g_sysmes, "sdmc:/3ds/xinet/sysmes.bin");
 		load_names(&g_words, "sdmc:/3ds/xinet/words.bin");
 		load_names(&g_statuses, "sdmc:/3ds/xinet/statuses.bin");
 		/* after the reads, the GPU long done with the title's frames */
@@ -20229,7 +21069,8 @@ int main(void)
 		}
 		if (g_ui && g_net && g_tab_dirty && tab_page(g_tab) &&
 		    !g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
-		    !g_bags && !g_trade_prompt && !g_invite_prompt)
+		    !g_bags && !g_mog && !g_trade_prompt && !g_invite_prompt &&
+		    !g_res_prompt)
 			show_tab_page();
 		u64 d2 = svcGetSystemTick();
 

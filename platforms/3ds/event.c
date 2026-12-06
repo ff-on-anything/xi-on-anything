@@ -72,6 +72,9 @@ static struct {
 	char name[20];
 } g_me;
 
+/* the event's strings (0x033, 0x05D): ev_strings() */
+static char g_strings[4][16];
+
 /* the zone's words, kept from event to event in the zone */
 static int32_t g_zone_w[ZONE_WORDS], g_memo[ZONE_WORDS], g_z1700[ZONE_WORDS];
 
@@ -91,6 +94,9 @@ static struct {
 	/* a number asked for (0x71): its digits, and the one given */
 	int number_open, digits;
 	long given;
+	/* text asked for (0x71 0): open, given, and its send due */
+	int string_open, string_due;
+	char typed[16];
 	/* each row's value in a list of 0xD4's */
 	int32_t row[ROWS];
 	/* the item whose details show (0x93) */
@@ -394,6 +400,15 @@ static void decode(const uint8_t *s, int n, long (*num)(int k), char *out,
 				put(&o,
 				    ev_name_in(s[i + 2], num(s[i + 4] & 0x7F)));
 			i += 2 + len;
+		} else if (b == 0x1C && i + 1 < n && s[i + 1] < 4 &&
+			   g_strings[s[i + 1]][0]) {
+			/* the event's string k (0x033, 0x05D), at most 15 */
+			char str[17];
+
+			memcpy(str, g_strings[s[i + 1]], 16);
+			str[16] = 0;
+			put(&o, str);
+			i += 2;
 		} else if ((b == 0x18 || b == 0x1C) && i + 1 < n) {
 			put(&o, g_me.name);
 			i += 2;
@@ -1081,6 +1096,28 @@ static int step(void)
 		return 0;
 	case 0x71:
 		/*
+		 * text asked for (atom0s's XiEvents, 0x0071): 0 opens the
+		 * window, 1 waits for it and sends what was typed (0x060, even
+		 * when nothing was), 2 waits for the server's answer
+		 */
+		if (code8(1) == 0x00) {
+			memset(g_ev.typed, 0, sizeof(g_ev.typed));
+			g_ev.string_open = 1;
+			g_ev.state = EV_STRING;
+			break;
+		} else if (code8(1) == 0x01) {
+			if (g_ev.string_open)
+				return 0;
+			g_ev.string_due = 1;
+			g_ev.waiting = 1;
+			g_ev.wait_frames = 0;
+			break;
+		} else if (code8(1) == 0x02) {
+			if (g_ev.waiting)
+				return 0;
+			break;
+		}
+		/*
 		 * a number asked for: 0x10 (its operand at +2 one less than
 		 * the window's limit, 8 digits), 0x12 (the digits at +4) or
 		 * 0x30 open the window; 0x11, 0x13 or 0x31 wait for it and
@@ -1535,6 +1572,31 @@ void ev_give_number(long number)
 	g_ev.given = number;
 	g_ev.number_open = 0;
 	g_ev.state = EV_RUN;
+}
+
+void ev_give_string(const char *text)
+{
+	if (g_ev.state != EV_STRING)
+		return;
+	memset(g_ev.typed, 0, sizeof(g_ev.typed));
+	if (text)
+		strncpy(g_ev.typed, text, sizeof(g_ev.typed) - 1);
+	g_ev.string_open = 0;
+	g_ev.state = EV_RUN;
+}
+
+int ev_string_reply(char text[16])
+{
+	if (!g_ev.string_due)
+		return 0;
+	g_ev.string_due = 0;
+	memcpy(text, g_ev.typed, 16);
+	return 1;
+}
+
+void ev_strings(const char strings[4][16])
+{
+	memcpy(g_strings, strings, sizeof(g_strings));
 }
 
 void ev_pick(int k)
