@@ -61,6 +61,11 @@
 #define IDLE_SLOT 255 /* an entry's priority when it is free */
 /* cutscenes started and not yet taken, and those playing */
 #define CUTS 4
+/* actions played on actors (0x66, 0x2C), waiting for the viewer */
+#define ACTIONS 8
+/* the actors whose action files an event loaded (0x66) */
+#define LOADED 8
+#define NO_ACTION 0x78787878u /* "xxxx": load the files, play nothing */
 
 /* the set of an event file and its dialogue in use */
 static FILE *g_evt, *g_msg;
@@ -128,6 +133,15 @@ static struct {
 	char cut_name[CUTS][4];
 	int nplaying;
 	char playing[CUTS][4];
+	/* actions played on actors, waiting: who, the value, the name */
+	int nactions;
+	struct {
+		uint32_t who, value;
+		char name[4];
+	} action[ACTIONS];
+	/* each actor's action files, by their value (0x66), for 0x2C */
+	int nloaded;
+	uint32_t loaded[LOADED][2];
 	/* the camera held (0x46), and who turns to whom, waiting */
 	int camera_held, nlooks;
 	uint32_t look[LOOKS][2];
@@ -900,6 +914,35 @@ static void cut_ended(const char name[4])
 		}
 }
 
+/* an action played on who, from the files of value, for the viewer */
+static void play_action(uint32_t who, uint32_t value, uint32_t name)
+{
+	int k;
+
+	if (!name || name == NO_ACTION || g_ev.nactions == ACTIONS)
+		return;
+	g_ev.action[g_ev.nactions].who = who;
+	g_ev.action[g_ev.nactions].value = value;
+	memcpy(g_ev.action[g_ev.nactions++].name, &name, 4);
+	for (k = 0; k < g_ev.nloaded && g_ev.loaded[k][0] != who; ++k)
+		;
+	if (k == g_ev.nloaded && k < LOADED)
+		++g_ev.nloaded;
+	if (k < LOADED) {
+		g_ev.loaded[k][0] = who;
+		g_ev.loaded[k][1] = value;
+	}
+}
+
+/* the value of who's action files, or -1 when none were loaded */
+static int64_t loaded_of(uint32_t who)
+{
+	for (int k = 0; k < g_ev.nloaded; ++k)
+		if (g_ev.loaded[k][0] == who)
+			return g_ev.loaded[k][1];
+	return -1;
+}
+
 static int req_set(uint32_t who, int tag, int priority);
 static int req_status(uint32_t who, int tag);
 static int req_busy(uint32_t who, int priority);
@@ -1374,6 +1417,27 @@ static int step(void)
 			memcpy(g_ev.playing[g_ev.nplaying++], &name, 4);
 		break;
 	}
+	case 0x66:
+		/*
+		 * an action of a player race's character (at +3) from the
+		 * files the value at +1 gives, by its scheduler at +11
+		 */
+		play_action(actor(code32(3)), (uint32_t)word(1), code32(11));
+		break;
+	case 0x2C: {
+		/* an action from files loaded before (0x66) */
+		uint32_t who = actor(code32(1));
+		int64_t value = loaded_of(who);
+
+		if (value >= 0)
+			play_action(who, (uint32_t)value, code32(9));
+		break;
+	}
+	case 0x53:
+		/* while the actor at +1 plays an action */
+		if (ev_actor_busy(actor(code32(1))))
+			return 0;
+		break;
 	case 0x55: {
 		/* until the cutscene named at +11 has played */
 		uint32_t name = code32(11);
@@ -1909,6 +1973,19 @@ int ev_mark(struct ev_mark *m)
 		return 0;
 	*m = g_ev.mark[0];
 	memmove(g_ev.mark, g_ev.mark + 1, --g_ev.nmarks * sizeof(*m));
+	return 1;
+}
+
+int ev_action(uint32_t *who, uint32_t *value, char name[4])
+{
+	if (!g_ev.nactions)
+		return 0;
+	*who = g_ev.action[0].who;
+	*value = g_ev.action[0].value;
+	memcpy(name, g_ev.action[0].name, 4);
+	--g_ev.nactions;
+	memmove(g_ev.action, g_ev.action + 1,
+		sizeof(g_ev.action[0]) * (size_t)g_ev.nactions);
 	return 1;
 }
 

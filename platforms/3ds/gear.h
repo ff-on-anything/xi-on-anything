@@ -78,6 +78,12 @@ enum {
  * another name. Whether a race has it shows when it plays.
  */
 int gear_named(const char *name);
+/*
+ * The number of an action an event plays (0x66) by its value and the
+ * name of its scheduler, as gear_named's: read from the race's .xv
+ * (tools/eventmotions3ds.py) the first time it plays
+ */
+int gear_action(u32 value, const char name[4]);
 
 /*
  * make_room is called when there is too little linear memory for a new

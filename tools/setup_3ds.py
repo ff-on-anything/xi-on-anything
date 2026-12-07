@@ -132,6 +132,9 @@ CONVERTERS = [
     ('gear3ds', 'gear.pak', 'gear and races (about 2 GB, a few minutes)'),
     ('model3ds', 'model.pak',
      'monsters, NPCs and trusts (about 1.2 GB, about 30 minutes)'),
+    ('mounts3ds', 'mounts.pak', 'mounts'),
+    ('eventmotions3ds', 'race/*.xv', "characters' actions in events "
+     '(about 330 MB, about a minute)'),
 ]
 
 

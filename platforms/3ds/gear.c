@@ -342,7 +342,7 @@ static int g_battle_quit; /* __atomic */
  * when it takes what was read (taken()).
  */
 enum { READ_FREE, READ_ASKED, READ_READING, READ_DONE };
-enum { FROM_PIECES, FROM_MODELS, FROM_MOUNTS, FROM_EXTRA };
+enum { FROM_PIECES, FROM_MODELS, FROM_MOUNTS, FROM_EXTRA, FROM_ACTION };
 #define READS 48
 struct read {
 	u32 state; /* __atomic */
@@ -352,39 +352,51 @@ struct read {
 	int ok;
 };
 static struct read g_reads[READS];
-/* the extra files, which only the reader opens */
-static FILE *g_extra_file[RACES + 1];
+/*
+ * The extra files, which only the reader opens: each race's extra
+ * motions (race/<r>.xe) and the actions events play (race/<r>.xv,
+ * tools/eventmotions3ds.py), set 0 and set 1
+ */
+#define SETS 2
+static FILE *g_extra_file[SETS][RACES + 1];
+static const char *const g_set_tail[SETS] = { "xe", "xv" };
+static const char g_set_magic[SETS][9] = { "XR3E0001", "XR3V0001" };
+/* bytes an index entry, and the most entries */
+static const u32 g_set_entry[SETS] = { 12, 16 };
+static const u32 g_set_most[SETS] = { 256, 4096 };
 
-static FILE *extra_file(int race)
+static FILE *extra_file(int set, int race)
 {
 	char path[160];
 
-	if (!g_extra_file[race]) {
-		snprintf(path, sizeof(path), "%s/race/%d.xe", g_dir, race);
-		g_extra_file[race] = fopen(path, "rb");
+	if (!g_extra_file[set][race]) {
+		snprintf(path, sizeof(path), "%s/race/%d.%s", g_dir, race,
+			 g_set_tail[set]);
+		g_extra_file[set][race] = fopen(path, "rb");
 	}
-	return g_extra_file[race];
+	return g_extra_file[set][race];
 }
 
 /* an extra file's index: its magic, count and entries, in the heap */
 static int read_extra_index(struct read *r)
 {
-	FILE *f = extra_file(r->race);
+	int set = r->from == FROM_ACTION;
+	FILE *f = extra_file(set, r->race);
 	u8 head[12];
 	u32 n;
 
 	if (!f || fseek(f, 0, SEEK_SET) || fread(head, 1, 12, f) != 12 ||
-	    memcmp(head, "XR3E0001", 8))
+	    memcmp(head, g_set_magic[set], 8))
 		return 0;
 	memcpy(&n, head + 8, 4);
-	if (n > 256)
+	if (n > g_set_most[set])
 		return 0;
-	r->bytes = 12 + 12 * n;
+	r->bytes = 12 + g_set_entry[set] * n;
 	r->blob = malloc(r->bytes);
 	if (!r->blob)
 		return 0;
 	memcpy(r->blob, head, 12);
-	return fread(r->blob + 12, 12, n, f) == n;
+	return fread(r->blob + 12, g_set_entry[set], n, f) == n;
 }
 
 static void do_read(struct read *r)
@@ -392,9 +404,10 @@ static void do_read(struct read *r)
 	FILE *f = r->from == FROM_PIECES ? g_pak :
 		  r->from == FROM_MODELS ? g_mpak :
 		  r->from == FROM_MOUNTS ? g_upak :
-					   extra_file(r->race);
+					   extra_file(r->from == FROM_ACTION,
+						      r->race);
 
-	if (r->from == FROM_EXTRA && !r->at) {
+	if ((r->from == FROM_EXTRA || r->from == FROM_ACTION) && !r->at) {
 		r->ok = read_extra_index(r);
 		return;
 	}
@@ -686,18 +699,24 @@ static int parse_piece(struct piece *p, const u8 *blob)
  * The extra motions are numbered from GEAR_MOTIONS by their names'
  * places in g_extra_name: gear.h's first, then those gear_named() adds.
  */
-#define EXTRA_NAMES 128
+#define EXTRA_NAMES 256
 static char g_extra_name[EXTRA_NAMES][4] = {
 	"fh1", "fhb", "fhc", "fhd", "fh3", "fh5",
 	"fh6", "fh7", "fh9", "fh4", "fha", "rx2",
 };
 static int g_extra_names = GEAR_NAMED - GEAR_MOTIONS;
+/*
+ * each name's action value plus 1 (gear_action), with its 4 letters; 0
+ * for an extra motion's 3
+ */
+static u32 g_extra_value[EXTRA_NAMES];
 /* the most bytes of extra motions kept: the one posed longest ago goes */
 #define EXTRA_BYTES (1u << 20)
 /* frames a character waits for an extra motion to be read */
 #define WANT_FRAMES 45
 
 struct extra {
+	u32 value; /* an action's value (set 1) */
 	char name[4];
 	u32 at, bytes;
 	u8 *blob; /* NULL until read */
@@ -714,13 +733,13 @@ struct extras {
 	s16 of[EXTRA_NAMES];
 };
 enum { EXTRA_UNREAD, EXTRA_READ, EXTRA_NONE };
-static struct extras g_extras[RACES + 1];
+static struct extras g_extras[SETS][RACES + 1];
 static u32 g_extra_bytes;
 
 int gear_named(const char *name)
 {
 	for (int i = 0; i < g_extra_names; ++i)
-		if (!strncmp(g_extra_name[i], name, 3))
+		if (!g_extra_value[i] && !strncmp(g_extra_name[i], name, 3))
 			return GEAR_MOTIONS + i;
 	if (g_extra_names == EXTRA_NAMES)
 		return -1;
@@ -728,16 +747,39 @@ int gear_named(const char *name)
 	return GEAR_MOTIONS + g_extra_names++;
 }
 
-/* 1 once race's extra index is read: 0 while it is, or if it has none */
-static int extra_index(int race)
+int gear_action(u32 value, const char name[4])
 {
-	struct extras *x = &g_extras[race];
+	for (int i = 0; i < g_extra_names; ++i)
+		if (g_extra_value[i] == value + 1 &&
+		    !memcmp(g_extra_name[i], name, 4))
+			return GEAR_MOTIONS + i;
+	if (g_extra_names == EXTRA_NAMES)
+		return -1;
+	memcpy(g_extra_name[g_extra_names], name, 4);
+	g_extra_value[g_extra_names] = value + 1;
+	return GEAR_MOTIONS + g_extra_names++;
+}
+
+/* the extra motion or action number of an entry of set's index */
+static int extra_number(int set, const struct extra *e)
+{
+	return set ? gear_action(e->value, e->name) : gear_named(e->name);
+}
+
+/*
+ * 1 once race's index of set is read: 0 while it is, or if it has
+ * none
+ */
+static int extra_index(int set, int race)
+{
+	struct extras *x = &g_extras[set][race];
+	u32 size = g_set_entry[set];
 	struct read *r;
 	u8 *blob;
 
 	if (x->state != EXTRA_UNREAD)
 		return x->state == EXTRA_READ;
-	r = ask(FROM_EXTRA, race, 0, 0, 0);
+	r = ask(set ? FROM_ACTION : FROM_EXTRA, race, 0, 0, 0);
 	if (!r || !read_done(r))
 		return 0;
 	blob = taken(r);
@@ -750,9 +792,13 @@ static int extra_index(int race)
 		return 0;
 	}
 	for (u32 i = 0; i < x->n; ++i) {
-		const u8 *at = blob + 12 + 12 * i;
+		const u8 *at = blob + 12 + size * i;
 
-		memcpy(x->e[i].name, at, 3);
+		if (set) {
+			memcpy(&x->e[i].value, at, 4);
+			at += 4;
+		}
+		memcpy(x->e[i].name, at, set ? 4 : 3);
 		memcpy(&x->e[i].at, at + 4, 4);
 		memcpy(&x->e[i].bytes, at + 8, 4);
 	}
@@ -794,15 +840,20 @@ static void extra_room(u32 bytes)
 	while (g_extra_bytes + bytes > EXTRA_BYTES) {
 		struct extra *oldest = NULL;
 
-		for (int race = 1; race <= RACES; ++race)
-			for (u32 i = 0; i < g_extras[race].n; ++i) {
-				struct extra *e = &g_extras[race].e[i];
+		for (int set = 0; set < SETS; ++set)
+			for (int race = 1; race <= RACES; ++race)
+				for (u32 i = 0; i < g_extras[set][race].n;
+				     ++i) {
+					struct extra *e =
+						&g_extras[set][race].e[i];
 
-				if (e->blob &&
-				    (!oldest || e->posed < oldest->posed) &&
-				    !extra_in_use(race, gear_named(e->name)))
-					oldest = e;
-			}
+					if (e->blob &&
+					    (!oldest ||
+					     e->posed < oldest->posed) &&
+					    !extra_in_use(race,
+							  extra_number(set, e)))
+						oldest = e;
+				}
 		if (!oldest)
 			return;
 		free_extra(oldest);
@@ -815,19 +866,23 @@ static void extra_room(u32 bytes)
  */
 static const struct motion *extra_motion(int race, int m)
 {
-	struct extras *x = &g_extras[race];
 	int k = m - GEAR_MOTIONS;
+	int set = k >= 0 && k < EXTRA_NAMES && g_extra_value[k];
+	struct extras *x = &g_extras[set][race];
 	struct extra *e;
 	struct read *r;
 	u8 *blob;
 
 	if (k < 0 || k >= g_extra_names || !g_race[race].blob ||
-	    !extra_index(race))
+	    !extra_index(set, race))
 		return NULL;
 	if (x->of[k] < 0) {
 		x->of[k] = 0;
 		for (u32 i = 0; i < x->n; ++i)
-			if (!strncmp(x->e[i].name, g_extra_name[k], 3))
+			if (set ? x->e[i].value + 1 == g_extra_value[k] &&
+					    !memcmp(x->e[i].name,
+						    g_extra_name[k], 4) :
+				  !strncmp(x->e[i].name, g_extra_name[k], 3))
 				x->of[k] = (s16)(i + 1);
 	}
 	if (!x->of[k])
@@ -836,7 +891,8 @@ static const struct motion *extra_motion(int race, int m)
 	e->posed = g_tick;
 	if (e->blob)
 		return &e->mo;
-	r = ask(FROM_EXTRA, race, (u32)x->of[k], e->at, e->bytes);
+	r = ask(set ? FROM_ACTION : FROM_EXTRA, race, (u32)x->of[k], e->at,
+		e->bytes);
 	if (!r || !read_done(r))
 		return NULL;
 	blob = taken(r);

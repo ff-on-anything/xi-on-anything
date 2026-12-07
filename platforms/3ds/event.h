@@ -52,6 +52,15 @@ int ev_cutscene(int *file, char name[4]);
 
 /* 1 while the script holds the camera (0x46), from the player */
 int ev_camera_held(void);
+/*
+ * The next action the script plays on an actor (0x66, 0x2C): who, the
+ * value of its files and its scheduler's name; 1 with one, 0 when there
+ * are no more
+ */
+int ev_action(uint32_t *who, uint32_t *value, char name[4]);
+/* The viewer's: 1 while who plays an action (for 0x53) */
+int ev_actor_busy(uint32_t who);
+
 /* The cutscene ev_cutscene() gave so has played, or could not be */
 void ev_cut_done(const char name[4]);
 

@@ -1215,6 +1215,21 @@ static int event_camera(float dt)
 				gear_play(who, motion);
 		}
 	}
+	{
+		u32 value;
+		char name[4];
+
+		/* an action the script plays on an actor (0x66, 0x2C) */
+		while (ev_action(&who, &value, name)) {
+			int motion = gear_action(value, name);
+
+			log_line("action %lu: %lu %.4s%s\n", (unsigned long)who,
+				 (unsigned long)value, name,
+				 motion >= 0 && gear_play(who, motion) ?
+					 "" :
+					 " (none)");
+		}
+	}
 	while (ev_look(&who, &at)) {
 		const float *a = place_of(who), *b = place_of(at);
 		float yaw;
@@ -8061,6 +8076,11 @@ static const struct xi_entity *me(void)
 	return g_zone.self_index < XI_ENTITIES ?
 		       &g_zone.entity[g_zone.self_index] :
 		       NULL;
+}
+
+int ev_actor_busy(uint32_t who)
+{
+	return gear_busy(who);
 }
 
 const char *ev_name_of(uint32_t id)
