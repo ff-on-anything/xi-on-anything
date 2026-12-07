@@ -2959,6 +2959,19 @@ void xi_zone_linkshell(struct xi_zone *z, int slot, int wear)
 	queue(m, sizeof(m));
 }
 
+/* 0x0F2: the state +4 (1 as we walk, 2 in an event), the sub-map +6 */
+void xi_zone_submap(struct xi_zone *z, uint16_t number)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0F2, sizeof(m), 0);
+	wr16(m + 4, 1);
+	wr16(m + 6, number);
+	queue(m, sizeof(m));
+}
+
 void xi_zone_widescan(struct xi_zone *z)
 {
 	uint8_t m[8];

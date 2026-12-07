@@ -19,6 +19,14 @@ zone may have its areas in more than one.
                     first line and its lines (3 words), then each line:
                     its name, its centre (3 floats), its turn about the
                     vertical, and half its size (3 floats)
+  <out>/submaps.bin "XS3B0001", laid out as lines.bin, each box with its
+                    sub-map number (16 bits, 2 more of nothing) where a
+                    line has its name. An area whose name starts with m
+                    is a part of the zone the server calls a boundary
+                    (its number at +44, where a line has its zone): the
+                    client says which it is in (0x0F2), and a transport
+                    takes those standing in its own (LandSandBoat's
+                    transport.boundary).
   <out>/mhdoors.bin "XD3M0001", how many, then each Mog House room's
                     door: the room (16 bits, 2 more of nothing), the
                     foot of its middle (3 floats) and its turn. A room's
@@ -64,6 +72,40 @@ def lines_of(data, own):
     return out
 
 
+def submaps_of(data):
+    """Each sub-map box in a file's RID chunks: (number, centre, turn,
+    size)."""
+    out = []
+    for at, _, typ, size in xidat.chunks(data):
+        if typ != 0x36 or data[at + 16:at + 20] != b'RID\0':
+            continue
+        for o in range(at + 16 + 64, at + size - 63, 64):
+            if data[o + 36:o + 37] != b'm':
+                continue
+            number = struct.unpack_from('<H', data, o + 44)[0]
+            if not number:
+                continue
+            v = struct.unpack_from('<9f', data, o)
+            out.append((number, v[0:3], v[4], v[6:9]))
+    return out
+
+
+def write_table(path, magic, zones):
+    """zones: {zone: [(key bytes, centre, turn, size)]}, as lines.bin"""
+    out = bytearray(magic) + struct.pack('<I', len(zones))
+    body, first = bytearray(), 0
+    for zone in sorted(zones):
+        rows = zones[zone]
+        out += struct.pack('<3I', zone, first, len(rows))
+        for key, at, turn, size in rows:
+            body += key + struct.pack('<7f', *at, turn,
+                                      *(s / 2 for s in size))
+        first += len(rows)
+    with open(path, 'wb') as f:
+        f.write(out + body)
+    return first
+
+
 def room_door(data):
     """A Mog House room's door ("_720"): the foot of its middle and its
     turn, or None."""
@@ -102,7 +144,7 @@ def main():
     ap.add_argument('--out', required=True)
     args = ap.parse_args()
     files = xifiles.Files(args.game)
-    zones = {}
+    zones, submaps = {}, {}
     tilted = odd = 0
     for number in FILES:
         path = files.path(number)
@@ -112,6 +154,11 @@ def main():
             data = f.read()
         if b'RID\0' not in data:
             continue
+        for number_, at, turn, size in submaps_of(data):
+            rows = submaps.setdefault(file_zone(number), [])
+            row = (struct.pack('<HH', number_, 0), at, turn, size)
+            if row not in rows:
+                rows.append(row)
         for zone, name, at, turn, size, other in lines_of(
                 data, file_zone(number)):
             lines = zones.setdefault(zone, {})
@@ -136,6 +183,9 @@ def main():
         f.write(out + body)
     print(f'{first} zone lines in {len(zones)} zones; {odd} not turned by '
           f'a quarter, {tilted} tilted')
+    boxes = write_table(os.path.join(args.out, 'submaps.bin'), b'XS3B0001',
+                        submaps)
+    print(f'{boxes} sub-map boxes in {len(submaps)} zones')
     print(f'{write_doors(files, args.out)} Mog House doors')
 
 

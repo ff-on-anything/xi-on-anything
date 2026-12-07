@@ -952,6 +952,21 @@ another are the zone lines LandSandBoat names in
 zones to `zones/lines.bin`. Walking into one, the console sends `0x05E`
 with its name, once until it has left them all.
 
+The areas named `m…` are a zone's sub-maps, with their number at +44.
+The tool writes the 337 of 30 zones to `zones/submaps.bin`. As the one
+we stand in changes, the console sends `0x0F2`: state 1 at +4 (2 is for
+events only, and LandSandBoat refuses 0) and the number at +6, or 0 for
+none. LandSandBoat keeps it as `loc.boundary`. A ship or airship takes
+aboard only those whose boundary is its own: Port Bastok's airship deck
+is 315.
+
+LandSandBoat's ship timer moves on only when it sees the clock inside
+each step. From away, the ship arrives only if the clock falls within
+its arrival animation (Bastok's airship: the first 14 minutes after 0:00,
+6:00, 12:00 or 18:00). A `!addtime` that jumps past that leaves the ship
+away until the next one. To test, set the clock a few minutes before
+the arrival and let it run.
+
 A zone change keeps the UDP socket: the server knows a session by its
 address and port, and one opened again is a stranger. The static server
 did not mind, so zone changes worked there and not on CatsEyeXI. The
@@ -1961,15 +1976,14 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x051, 0x053, 0x059, 0x05A, 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E,
 0x06F, 0x071, 0x074, 0x077, 0x083 to 0x085, 0x096, 0x0AA to 0x0AD,
 0x0B5, 0x0B6, 0x0BE to 0x0C0, 0x0C4, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7,
-0x0E8, 0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C,
+0x0E8, 0x0F2, 0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C,
 0x10D, 0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's actions it sends Talk,
 Attack, Magic, Disengage, Weapon skill, Job ability, Ranged attack, the
 home point, Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
-and 0x011 do nothing, 0x0F2 only saves the sub-map, and 0x112 is not
-written yet. These are the ones a player misses:
+and 0x011 do nothing, and 0x112 is not written yet. These are the ones a player misses:
 
 | Request | What it does | Cost |
 |---|---|---|
@@ -2048,7 +2062,7 @@ session, **medium** for something regular, **low** for something rare.
 | Home points | done | high | travel and setting; Raise missing |
 | Survival guides | done | medium | |
 | Waypoints | done | medium | |
-| Airships, ferries | partial | medium | the Wayfinder routes by them; riding not checked |
+| Airships, ferries | done | medium | the Wayfinder routes by them. Riding works on LandSandBoat: Port Bastok's airship to Jeuno, checked in Azahar |
 | Treasure pool | done | high | on the Party page: lot, pass, the best lot |
 | Missions, quests | done | high | logs and walkthroughs |
 | Key items | done | medium | |

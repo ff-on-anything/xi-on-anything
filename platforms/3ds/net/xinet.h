@@ -1094,6 +1094,11 @@ void xi_zone_lsmes_set(struct xi_zone *z, const char *text);
  * linkshell, or takes it off (0x0C4)
  */
 void xi_zone_linkshell(struct xi_zone *z, int slot, int wear);
+/*
+ * Says which part of the zone we are in (0x0F2): its sub-map number, 0
+ * for none. A transport takes those in its own.
+ */
+void xi_zone_submap(struct xi_zone *z, uint16_t number);
 /* Asks for a widescan (0x0F4) */
 void xi_zone_widescan(struct xi_zone *z);
 /* Tracks the entity of a widescan's index (0x0F5), or stops (0: 0x0F6) */

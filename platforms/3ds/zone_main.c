@@ -6469,41 +6469,98 @@ static u8 *g_lines_bin;
 static const struct zone_line *g_zlines; /* this zone's */
 static u32 g_nzlines;
 static int g_in_line;
+/*
+ * The zone's sub-maps (lines3ds.py's submaps.bin, as lines.bin with the
+ * number where a line's name is): the one we are in goes to the server
+ * as it changes (0x0F2), as a transport boards those in its own
+ */
+static u8 *g_submaps_bin;
+static const struct zone_line *g_submaps;
+static u32 g_nsubmaps;
+static int g_submap = -1;
 
-static void load_lines(void)
+/* a table of boxes by zone (lines.bin, submaps.bin), or NULL */
+static u8 *load_boxes(const char *path, const char *magic)
 {
-	FILE *f = fopen("sdmc:/3ds/xinet/zones/lines.bin", "rb");
+	FILE *f = fopen(path, "rb");
 	long size;
+	u8 *bin;
 
 	if (!f)
-		return;
+		return NULL;
 	fseek(f, 0, SEEK_END);
 	size = ftell(f);
 	rewind(f);
-	g_lines_bin = size > 12 ? malloc(size) : NULL;
-	if (g_lines_bin && (fread(g_lines_bin, 1, size, f) != (size_t)size ||
-			    memcmp(g_lines_bin, "XL3L0001", 8))) {
-		free(g_lines_bin);
-		g_lines_bin = NULL;
+	bin = size > 12 ? malloc(size) : NULL;
+	if (bin &&
+	    (fread(bin, 1, size, f) != (size_t)size || memcmp(bin, magic, 8))) {
+		free(bin);
+		bin = NULL;
 	}
 	fclose(f);
+	return bin;
+}
+
+static void load_lines(void)
+{
+	g_lines_bin = load_boxes("sdmc:/3ds/xinet/zones/lines.bin", "XL3L0001");
+	g_submaps_bin =
+		load_boxes("sdmc:/3ds/xinet/zones/submaps.bin", "XS3B0001");
+}
+
+/* a zone's boxes in a table of them, and how many */
+static const struct zone_line *boxes_for(const u8 *bin, u16 zone, u32 *count)
+{
+	u32 n, *index;
+
+	*count = 0;
+	if (!bin)
+		return NULL;
+	memcpy(&n, bin + 8, 4);
+	index = (u32 *)(bin + 12);
+	for (u32 i = 0; i < n; ++i)
+		if (index[3 * i] == zone) {
+			*count = index[3 * i + 2];
+			return (const struct zone_line *)(index + 3 * n) +
+			       index[3 * i + 1];
+		}
+	return NULL;
 }
 
 static void lines_for(u16 zone)
 {
-	u32 n, *index;
+	g_zlines = boxes_for(g_lines_bin, zone, &g_nzlines);
+	g_submaps = boxes_for(g_submaps_bin, zone, &g_nsubmaps);
+	g_submap = -1;
+}
 
-	g_nzlines = 0;
-	if (!g_lines_bin)
-		return;
-	memcpy(&n, g_lines_bin + 8, 4);
-	index = (u32 *)(g_lines_bin + 12);
-	for (u32 i = 0; i < n; ++i)
-		if (index[3 * i] == zone) {
-			g_zlines = (const struct zone_line *)(index + 3 * n) +
-				   index[3 * i + 1];
-			g_nzlines = index[3 * i + 2];
+/* whether we stand in a box */
+static int in_box(const struct zone_line *l)
+{
+	float dx = g_me[0] - l->at[0], dz = g_me[2] - l->at[2];
+	float c = cosf(l->turn), s = sinf(l->turn);
+
+	return fabsf(dx * c - dz * s) <= l->half[0] &&
+	       fabsf(g_me[1] - l->at[1]) <= l->half[1] &&
+	       fabsf(dx * s + dz * c) <= l->half[2];
+}
+
+/* the sub-map we stand in, said to the server as it changes */
+static void check_submap(void)
+{
+	int now = 0;
+	u16 number;
+
+	for (u32 i = 0; i < g_nsubmaps && !now; ++i)
+		if (in_box(&g_submaps[i])) {
+			memcpy(&number, g_submaps[i].name, 2);
+			now = number;
 		}
+	if (now == g_submap)
+		return;
+	g_submap = now;
+	xi_zone_submap(&g_zone, (u16)now);
+	log_line("sub-map %d\n", now);
 }
 
 static void check_lines(void)
@@ -6512,12 +6569,8 @@ static void check_lines(void)
 
 	for (u32 i = 0; i < g_nzlines && !in; ++i) {
 		const struct zone_line *l = &g_zlines[i];
-		float dx = g_me[0] - l->at[0], dz = g_me[2] - l->at[2];
-		float c = cosf(l->turn), s = sinf(l->turn);
 
-		in = fabsf(dx * c - dz * s) <= l->half[0] &&
-		     fabsf(g_me[1] - l->at[1]) <= l->half[1] &&
-		     fabsf(dx * s + dz * c) <= l->half[2];
+		in = in_box(l);
 		if (in && !g_in_line) {
 			xi_zone_line(&g_zone, l->name);
 			log_line("zone line %.4s\n", l->name);
@@ -9846,8 +9899,10 @@ static void net_frame(float dt)
 	was = tick;
 	tick = svcGetSystemTick();
 	g_net_part[1] = tick - was;
-	if (g_placed && g_walking && !g_logout_ms)
+	if (g_placed && g_walking && !g_logout_ms) {
 		check_lines();
+		check_submap();
+	}
 	logchan_set(LOG_BATTLE);
 	battle();
 	was = tick;
