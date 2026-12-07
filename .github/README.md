@@ -21,9 +21,9 @@ The whole story, with every measurement, is in
 <p>
 <img src="../docs/images/3ds_moghouse.png" alt="Laying out furniture in the Mog House" width="260">
 <img src="../docs/images/3ds_dig.png" alt="Digging on a chocobo" width="260">
-<img src="../docs/images/3ds_alliance.png" alt="An alliance's parties on the top screen" width="260">
 </p>
 <p>
+<img src="../docs/images/3ds_alliance.png" alt="An alliance's parties on the top screen" width="260">
 <img src="../docs/images/3ds_fishing.png" alt="Fishing" width="260">
 </p>
 
