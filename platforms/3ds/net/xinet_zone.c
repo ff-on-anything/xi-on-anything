@@ -1398,7 +1398,8 @@ static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 
 /*
  * an item in a bag (0x01F: count, item, bag, slot, then how it is held,
- * as a linkshell worn; 0x020 has its price before the item)
+ * as a linkshell worn; 0x020 has its price before the item, and its
+ * extra data after)
  */
 static void read_item(struct xi_zone *z, const uint8_t *m, size_t n, int attr)
 {
@@ -1409,13 +1410,17 @@ static void read_item(struct xi_zone *z, const uint8_t *m, size_t n, int attr)
 	if (n < at + 5 || m[at + 2] >= XI_BAGS || m[at + 3] >= XI_BAG_SLOTS)
 		return;
 	it = &z->bag[m[at + 2]][m[at + 3]];
-	if (it->id != rd16(m + at))
+	if (it->id != rd16(m + at)) {
 		it->price = 0;
+		memset(it->ext, 0, XI_ITEM_EXT);
+	}
 	it->id = rd16(m + at);
 	it->count = rd32(m + 4);
 	it->lock = m[at + 4];
 	if (attr)
 		it->price = rd32(m + 8);
+	if (attr && n >= at + 5 + XI_ITEM_EXT)
+		memcpy(it->ext, m + at + 5, XI_ITEM_EXT);
 	++z->bag_changes;
 }
 
@@ -1435,6 +1440,7 @@ static void read_count(struct xi_zone *z, const uint8_t *m, size_t n)
 		it->id = 0;
 		it->lock = 0;
 		it->price = 0;
+		memset(it->ext, 0, XI_ITEM_EXT);
 	}
 	++z->bag_changes;
 }

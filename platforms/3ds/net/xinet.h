@@ -251,11 +251,14 @@ struct xi_guild_item {
 };
 #define XI_GUILD_ITEMS 64
 
+#define XI_ITEM_EXT 24
 struct xi_item {
 	uint16_t id; /* 0 for none; 65535, in the inventory's first, gil */
 	uint32_t count;
 	uint8_t lock; /* XI_LOCK_LINKSHELL: a linkshell worn */
 	uint32_t price; /* in our bazaar (0x020), 0 for none */
+	/* its extra data (0x020's +17): a piece of furniture's place */
+	uint8_t ext[XI_ITEM_EXT];
 };
 #define XI_LOCK_LINKSHELL 0x13
 

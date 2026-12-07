@@ -3443,6 +3443,296 @@ static void draw_flocks(const C3D_Mtx *view, u32 *tris)
 }
 
 /*
+ * The Mog House's furniture (tools/furniture3ds.py's furniture.pak):
+ * each piece installed in a Mog Safe, ours or, when we visit, the
+ * host's, where the game puts it (FFXiMain 0x101cc4f0). The pack's head
+ * and index are read once, and a piece's model when it is first drawn.
+ * The models stay until the room changes, as the GPU may be drawing
+ * them: past FURN_MODELS, more pieces are not drawn.
+ */
+#define FURN_PAK "sdmc:/3ds/xinet/furniture.pak"
+#define FURN_MODELS 48
+#define FURN_TEXTURES 8
+#define FURN_CELL 0.6f
+#define FURN_LEVEL 0.1f
+#define FURN_WALL 1
+#define FURN_INSTALLED 0x40
+#define FURN_UPSTAIRS 1
+/* the room whose downstairs wall places are its own */
+#define FURN_OWN_WALLS 289
+#define MOG_SAFE 1
+#define MOG_SAFE2 9
+enum { FURN_DOWN, FURN_DOWN_OWN, FURN_UP, FURN_FLOORS };
+struct furn_entry {
+	u16 item;
+	u8 flags, width, depth, skinned;
+	u16 height;
+	u32 pad, at, size;
+} __attribute__((packed));
+struct furn_wall {
+	float p[3];
+	u32 turn;
+};
+static struct {
+	int tried;
+	u32 n, nwalls[FURN_FLOORS];
+	float middle[2][2];
+	struct furn_wall *wall[FURN_FLOORS];
+	struct furn_entry *index;
+	u8 *head;
+} g_furn;
+static struct furn_model {
+	u16 item;
+	u32 ntex, nbatch;
+	C3D_Tex tex[FURN_TEXTURES];
+	struct pack_batch *batch;
+	u8 *geo;
+} g_furn_model[FURN_MODELS];
+static u32 g_nfurn_models;
+
+static void furn_free(void)
+{
+	for (u32 i = 0; i < g_nfurn_models; ++i) {
+		struct furn_model *m = &g_furn_model[i];
+
+		for (u32 t = 0; t < m->ntex; ++t)
+			C3D_TexDelete(&m->tex[t]);
+		free(m->batch);
+		linearFree(m->geo);
+	}
+	memset(g_furn_model, 0, sizeof(g_furn_model));
+	g_nfurn_models = 0;
+}
+
+static int furn_open(void)
+{
+	FILE *f;
+	u32 n[5], size;
+
+	if (g_furn.tried)
+		return g_furn.index != NULL;
+	g_furn.tried = 1;
+	f = fopen(FURN_PAK, "rb");
+	if (!f)
+		return 0;
+	if (fread(n, 4, 2, f) != 2 || memcmp(n, "XF3F0002", 8) ||
+	    fread(n, 4, 4, f) != 4) {
+		fclose(f);
+		return 0;
+	}
+	size = 16 + (n[1] + n[2] + n[3]) * sizeof(struct furn_wall) +
+	       n[0] * sizeof(struct furn_entry);
+	g_furn.head = malloc(size);
+	if (!g_furn.head || fread(g_furn.head, 1, size, f) != size) {
+		free(g_furn.head);
+		g_furn.head = NULL;
+		fclose(f);
+		return 0;
+	}
+	fclose(f);
+	g_furn.n = n[0];
+	memcpy(g_furn.nwalls, n + 1, sizeof(g_furn.nwalls));
+	memcpy(g_furn.middle, g_furn.head, 16);
+	g_furn.wall[FURN_DOWN] = (struct furn_wall *)(g_furn.head + 16);
+	g_furn.wall[FURN_DOWN_OWN] = g_furn.wall[FURN_DOWN] + n[1];
+	g_furn.wall[FURN_UP] = g_furn.wall[FURN_DOWN_OWN] + n[2];
+	g_furn.index = (struct furn_entry *)(g_furn.wall[FURN_UP] + n[3]);
+	log_line("furniture: %lu pieces\n", (unsigned long)n[0]);
+	return 1;
+}
+
+static const struct furn_entry *furn_entry(u16 item)
+{
+	u32 lo = 0, hi = g_furn.n;
+
+	while (lo < hi) {
+		u32 mid = (lo + hi) / 2;
+
+		if (g_furn.index[mid].item == item)
+			return &g_furn.index[mid];
+		if (g_furn.index[mid].item < item)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return NULL;
+}
+
+/* a model as furniture.pak has it: its textures, then its batches */
+static int furn_read(struct furn_model *m, const u8 *b, u32 size)
+{
+	u32 at = 8, geo = 0;
+
+	memcpy(&m->ntex, b, 4);
+	memcpy(&m->nbatch, b + 4, 4);
+	if (m->ntex > FURN_TEXTURES || !m->nbatch)
+		return 0;
+	for (u32 t = 0; t < m->ntex; ++t) {
+		u32 h[5];
+
+		if (at + 20 > size)
+			return 0;
+		memcpy(h, b + at, 20);
+		at += 20;
+		if (at + h[4] > size)
+			return 0;
+		if (h[3] > 1 ?
+			    C3D_TexInitMipmap(&m->tex[t], h[1], h[2],
+					      h[0] ? GPU_RGBA4 : GPU_RGB565) :
+			    C3D_TexInit(&m->tex[t], h[1], h[2],
+					h[0] ? GPU_RGBA4 : GPU_RGB565)) {
+			u32 room = C3D_TexCalcTotalSize(m->tex[t].size,
+							m->tex[t].maxLevel);
+
+			memcpy(m->tex[t].data, b + at,
+			       h[4] < room ? h[4] : room);
+			C3D_TexFlush(&m->tex[t]);
+			C3D_TexSetFilter(&m->tex[t], GPU_LINEAR, GPU_LINEAR);
+		}
+		at += (h[4] + 3) & ~3u;
+	}
+	m->batch = calloc(m->nbatch, sizeof(*m->batch));
+	if (!m->batch)
+		return 0;
+	for (u32 k = 0, scan = at; k < m->nbatch; ++k) {
+		u32 h[4];
+
+		if (scan + 48 > size)
+			return 0;
+		memcpy(h, b + scan, 16);
+		scan += 48 + 16 * h[2] + ((2 * h[3] + 3) & ~3u);
+		geo += 16 * h[2] + ((2 * h[3] + 3) & ~3u);
+		if (scan > size)
+			return 0;
+	}
+	m->geo = linearAlloc(geo);
+	if (!m->geo)
+		return 0;
+	geo = 0;
+	for (u32 k = 0; k < m->nbatch; ++k) {
+		struct pack_batch *p = &m->batch[k];
+		u32 h[4], vb, ib;
+
+		memcpy(h, b + at, 16);
+		p->tex = h[0];
+		p->flags = h[1] & B_ATEST;
+		p->verts = h[2];
+		p->indices = h[3];
+		memcpy(p->org, b + at + 16, 32);
+		at += 48;
+		vb = 16 * h[2];
+		ib = 2 * h[3];
+		memcpy(m->geo + geo, b + at, vb + ib);
+		p->voff = geo;
+		p->ioff = geo + vb;
+		at += vb + ((ib + 3) & ~3u);
+		geo += vb + ((ib + 3) & ~3u);
+	}
+	GSPGPU_FlushDataCache(m->geo, geo);
+	return 1;
+}
+
+/* an item's model, read the first time; NULL for none */
+static struct furn_model *furn_model(const struct furn_entry *e)
+{
+	struct furn_model *m;
+	FILE *f;
+	u8 *b;
+	int ok;
+
+	for (u32 i = 0; i < g_nfurn_models; ++i)
+		if (g_furn_model[i].item == e->item)
+			return g_furn_model[i].nbatch ? &g_furn_model[i] : NULL;
+	if (g_nfurn_models == FURN_MODELS)
+		return NULL;
+	m = &g_furn_model[g_nfurn_models++];
+	m->item = e->item;
+	if (!e->size)
+		return NULL;
+	b = malloc(e->size);
+	f = fopen(FURN_PAK, "rb");
+	ok = b && f && !fseek(f, (long)e->at, SEEK_SET) &&
+	     fread(b, 1, e->size, f) == e->size && furn_read(m, b, e->size);
+	if (f)
+		fclose(f);
+	free(b);
+	if (!ok) {
+		log_line("furniture: item %u not read\n", e->item);
+		m->nbatch = 0;
+		return NULL;
+	}
+	log_line("furniture: item %u, %lu batches\n", e->item,
+		 (unsigned long)m->nbatch);
+	return m;
+}
+
+/*
+ * Where an installed piece stands, from its extra data (byte 1: its
+ * floor; bytes 6 to 9: its column or wall place, level, row and
+ * rotation): mv moved there. 0 when it is on the other floor.
+ */
+static int furn_place(const struct furn_entry *e, const u8 *ext, C3D_Mtx *mv)
+{
+	int up = ext[1] & FURN_UPSTAIRS, turn = ext[9] & 3;
+	float x, y, z;
+
+	if (!(ext[1] & FURN_INSTALLED) || up != !!g_zone.mog_upstairs)
+		return 0;
+	if (e->flags & FURN_WALL) {
+		int floor = up				      ? FURN_UP :
+			    g_zone.mog_room == FURN_OWN_WALLS ? FURN_DOWN_OWN :
+								FURN_DOWN;
+
+		if (ext[6] >= g_furn.nwalls[floor])
+			return 0;
+		x = g_furn.wall[floor][ext[6]].p[0];
+		y = g_furn.wall[floor][ext[6]].p[1];
+		z = g_furn.wall[floor][ext[6]].p[2];
+	} else {
+		int w = turn & 1 ? e->depth : e->width;
+		int d = turn & 1 ? e->width : e->depth;
+
+		x = ((int)ext[6] - g_furn.middle[up][0] + w * 0.5f) * FURN_CELL;
+		y = -(int)ext[7] * FURN_LEVEL;
+		z = ((int)ext[8] - g_furn.middle[up][1] + d * 0.5f) * FURN_CELL;
+	}
+	Mtx_Translate(mv, x, y, z, true);
+	Mtx_RotateY(mv, turn * (float)M_PI_2, true);
+	return 1;
+}
+
+static void draw_furniture(const C3D_Mtx *view, u32 *tris)
+{
+	static const u8 safes[] = { MOG_SAFE, MOG_SAFE2 };
+
+	if (!furn_open())
+		return;
+	for (size_t s = 0; s < ARRAY_SIZE(safes); ++s) {
+		for (int k = 1; k < XI_BAG_SLOTS; ++k) {
+			const struct xi_item *it = &g_zone.bag[safes[s]][k];
+			const struct furn_entry *e;
+			struct furn_model *m;
+			C3D_Mtx mv = *view;
+
+			if (!it->id || !(it->ext[1] & FURN_INSTALLED))
+				continue;
+			e = furn_entry(it->id);
+			if (!e || !furn_place(e, it->ext, &mv))
+				continue;
+			m = furn_model(e);
+			for (u32 b = 0; m && b < m->nbatch; ++b) {
+				const struct pack_batch *p = &m->batch[b];
+
+				draw_with(p, m->geo, &mv,
+					  p->tex < m->ntex ? &m->tex[p->tex] :
+							     NULL,
+					  tris);
+			}
+		}
+	}
+}
+
+/*
  * How much nearer a blended layer is drawn, in depth (1 the near plane):
  * the grass laid on the ground lies on it, and would lose to it by turns
  * as the camera moves. The game biases its blended layers so too.
@@ -4218,6 +4508,8 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 			draw_doors(&view, pass, tris);
 		if (!pass && !g_zone.in_mog_house)
 			draw_flocks(&view, tris);
+		if (!pass && g_zone.in_mog_house)
+			draw_furniture(&view, tris);
 		if (pass) {
 			/* effects make their own light */
 			tint(NO_TINT);
@@ -6792,6 +7084,7 @@ static void zone_pack(u16 zone, u16 room)
 		if (f) {
 			loading_screen(zone);
 			gear_clear();
+			furn_free();
 			memset(g_player, 0, sizeof(g_player));
 			memset(g_ridden, 0, sizeof(g_ridden));
 			g_room_in = load_pack(path) ? room : 0;
@@ -6829,6 +7122,7 @@ static void zone_pack(u16 zone, u16 room)
 	 */
 	loading_screen(zone);
 	gear_clear();
+	furn_free();
 	memset(g_player, 0, sizeof(g_player));
 	memset(g_ridden, 0, sizeof(g_ridden));
 	if (load_pack(path)) {

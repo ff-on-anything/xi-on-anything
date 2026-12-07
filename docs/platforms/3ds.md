@@ -845,6 +845,32 @@ of four upstairs styles. LandSandBoat uses 16 rooms
   Change Jobs changed the support job, and the door's "Area you
   entered from" left the Mog House.
 
+### Furniture
+
+A piece of furniture is an item in a Mog Safe whose extra data (0x020's
+last 24 bytes) says it is installed (bit 0x40 of byte 1), on which floor
+(bit 0 of byte 1), and where: byte 6 its column (or wall place), 7 its
+level, 8 its row and 9 its rotation. Visitors get the host's installed
+pieces in their own two safes, so the viewer draws both the same way.
+
+`tools/furniture3ds.py` makes `furniture.pak` (about 54 MB) from the
+game's files, by FFXiMain's rules (its docstring has them and their
+addresses):
+- File 32922 holds each piece's flags (wall, surface, on a table,
+  gardening pot), width and depth in cells, and height.
+- A piece's model is its own file, by its item number: textures and a
+  scrambled map mesh. 580 pieces have one. 24 more are skinned models,
+  as a character's, and are not drawn yet.
+- A cell is 0.6 across, from the floor's middle (column 10, row 12, or
+  13 upstairs). A level is 0.1 high, and a rotation a quarter turn.
+  Wall pieces stand at one of the floor's wall places, which the client
+  keeps in a table.
+
+The viewer reads the pack's index once and a piece's model when it is
+first drawn, up to 48 models, kept until the room changes. Checked
+against the PC client on LandSandBoat: a desk turned once, a table with
+a flowerpot on it, and a flag on the wall stand alike.
+
 ## Zone changes
 
 A zone change is `0x00B` with its kind 2 at +4 and the next zone
@@ -2219,7 +2245,7 @@ session, **medium** for something regular, **low** for something rare.
 | Synthesis | done | medium | no guild support or recipe skills |
 | Fishing | done | medium | Fish on ourselves with a rod, `/fish`, and the fight on the top screen; others' fishing is drawn |
 | Digging | partial | low | riding, our own target menu offers Dig (0x01A 0x11); what is found comes as the server's messages. The chocobo and its rider dig (0x02F, see Mounts) |
-| Gardening, furniture | missing | low | |
+| Gardening, furniture | partial | low | installed furniture is drawn (ours, or the host's when visiting); no layout or gardening menu; skinned pieces missing |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |
 | Mog House 2F, another's Mog House | partial | low | the door goes up and down; another's Mog House not |
 | Job change | done | high | the Moogle's Change Jobs (0x100) |
