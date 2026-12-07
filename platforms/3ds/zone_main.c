@@ -22375,29 +22375,42 @@ static void cast_bar(float y)
 }
 
 /*
- * The alliance's other two parties on the top screen, a column of cards
- * each: one on the left under the pins, the other on the right under our
- * status icons and over the target window, or beside the first when the
- * right has no room. The right keeps the icons' first row, and starts
- * level with the left under pins. A card is a member's name with HP and
- * MP bars, lit when targeted and dimmed out of sight. The hotbars are
- * drawn after, over them while held.
+ * The alliance's other two parties on the top screen as cards. The first
+ * is a column on the left under the pins. The second goes under it when
+ * the two have 9 or fewer, else on the right under our status icons and
+ * over the target window, its cards with no room there under the first. The
+ * right keeps the icons' first row, and starts level with the left
+ * under pins. A card is a member's name with HP and MP bars, lit when
+ * targeted and dimmed out of sight. The hotbars are drawn after, over
+ * them while held.
  */
 #define AC_W 74
 #define AC_H 15
 /* under the status icons' first row */
 #define AC_RIGHT_TOP (4 + EFFECT_ICON + 4)
 
-static void alliance_column(int party, float x, float y)
+/* two parties of this many in all are both on the left */
+#define AC_LEFT_MOST 9
+/* the left column's floor: over the compass */
+#define AC_LEFT_BOTTOM (UI_H - 17 - 2 - 2 * COMPASS_RY - 6)
+
+/*
+ * Up to count of a party's cards, from its member first, down from y:
+ * how many were drawn
+ */
+static int alliance_column(int party, int first, int count, float x, float y)
 {
-	for (int i = 0; i < g_zone.nmembers; ++i) {
+	int k = 0, drawn = 0;
+
+	for (int i = 0; i < g_zone.nmembers && drawn < count; ++i) {
 		const struct xi_member *p = &g_zone.member[i];
 		int at = member_at(p);
 		int lit = at >= 0 && at == g_target;
 		char name[20];
 
-		if (p->party != party)
+		if (p->party != party || k++ < first)
 			continue;
+		++drawn;
 		ui_fill(x, y, x + AC_W, y + AC_H, lit ? LIT : CARD_SHADE);
 		snprintf(name, sizeof(name), "%s", p->name);
 		fit_small(name, sizeof(name), AC_W - 6);
@@ -22410,12 +22423,19 @@ static void alliance_column(int party, float x, float y)
 		      MP_COLOUR);
 		y += AC_H + 1;
 	}
+	return drawn;
+}
+
+/* how many cards fit from top to bottom */
+static int cards_fit(float top, float bottom)
+{
+	return top < bottom ? (int)((bottom - top + 1) / (AC_H + 1)) : 0;
 }
 
 static void alliance_cards(float icons_end)
 {
-	int ours = our_party(), count[3] = { 0 }, party[2], n = 0;
-	float bottom = HUD_Y - TARGET_H - EFFECT_ICON - 8;
+	int ours = our_party(), count[3] = { 0 }, party[2], n = 0, right, left;
+	float bottom = HUD_Y - TARGET_H - EFFECT_ICON - 8, under;
 	float left_top = g_pins_end > 4.0f ? fmaxf(g_pins_end, AC_RIGHT_TOP) :
 					     4.0f;
 	float right_top = fmaxf(fmaxf(icons_end, AC_RIGHT_TOP), left_top);
@@ -22426,14 +22446,30 @@ static void alliance_cards(float icons_end)
 	for (int k = 0; k < 3 && n < 2; ++k)
 		if (k != ours && count[k])
 			party[n++] = k;
-	if (n)
-		alliance_column(party[0], 4, left_top);
+	if (!n)
+		return;
+	alliance_column(party[0], 0, count[party[0]], 4, left_top);
 	if (n < 2)
 		return;
-	if (right_top + count[party[1]] * (AC_H + 1) <= bottom)
-		alliance_column(party[1], UI_TOP_W - 4 - AC_W, right_top);
-	else
-		alliance_column(party[1], 4 + AC_W + 3, left_top);
+	/*
+	 * under the first party when the two have AC_LEFT_MOST or fewer;
+	 * else on the right, what has no room there under the first;
+	 * beside the first only when neither has room
+	 */
+	under = left_top + count[party[0]] * (AC_H + 1) + 4;
+	right = cards_fit(right_top, bottom);
+	left = cards_fit(under, AC_LEFT_BOTTOM);
+	if (count[party[0]] + count[party[1]] <= AC_LEFT_MOST &&
+	    count[party[1]] <= left) {
+		alliance_column(party[1], 0, left, 4, under);
+	} else if (count[party[1]] <= right + left) {
+		alliance_column(party[1], 0, right, UI_TOP_W - 4 - AC_W,
+				right_top);
+		alliance_column(party[1], right, left, 4, under);
+	} else {
+		alliance_column(party[1], 0, count[party[1]], 4 + AC_W + 3,
+				left_top);
+	}
 }
 
 static void hud(void)
