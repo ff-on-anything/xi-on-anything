@@ -18,9 +18,9 @@ The pack is what platforms/3ds/zone_main.c draws. It holds:
     hinge. The zone file's object list (its 0x1C chunk, unscrambled as
     tools/collision3ds.py does) names a door's leaves: an object whose
     4 letters at +52 start with "_" is one, where its +16 (x, y, z)
-    says, which matches the instance there. Of a door's two leaves (one
-    tag), the one reaching the other way from its hinge turns the other
-    way (leaf_turns).
+    says, which matches the smallest instance there. Of a door's two
+    leaves (one tag), the one reaching the other way from its hinge
+    turns the other way (leaf_turns).
 
 Packs are made from your own game files. Keep them on your own console.
 
@@ -552,19 +552,42 @@ def leaf_turns(doors, leaves):
     return turns
 
 
+def leaf_size(keyed):
+    """The longest side of a leaf's box."""
+    p = [v[0] for runs in keyed.values() for b in runs for v in b.verts]
+    if not p:
+        return 0.0
+    return max(max(v[i] for v in p) - min(v[i] for v in p)
+               for i in range(3))
+
+
+def pick_leaves(instances, vbs, leaves):
+    """Each leaf's batches, and the instances left for the zone.
+
+    A room piece can have its origin where a leaf's node is. Of the
+    instances there, the smallest is the leaf.
+    """
+    found = {}
+    for i, inst in enumerate(instances):
+        k = leaf_of(inst[0], leaves)
+        if k >= 0:
+            keyed = leaf_batches(inst, vbs)
+            found.setdefault(k, []).append((leaf_size(keyed), i, keyed))
+    doors, taken = {}, set()
+    for k, matches in found.items():
+        _, i, keyed = min(matches, key=lambda m: m[:2])
+        doors[k] = keyed
+        taken.add(i)
+    return doors, [inst for i, inst in enumerate(instances)
+                   if i not in taken]
+
+
 def convert(dump, out, cell_size, leaves=(), zone_number=None):
     view, textures, vbs, instances = read_dump(dump)
     zone = Zone(cell_size)
     doors = {}
     if leaves:
-        kept = []
-        for inst in instances:
-            k = leaf_of(inst[0], leaves)
-            if k >= 0 and k not in doors:
-                doors[k] = leaf_batches(inst, vbs)
-            else:
-                kept.append(inst)
-        instances = kept
+        doors, instances = pick_leaves(instances, vbs, leaves)
     near_tris, far_tris = zone.gather(instances, vbs)
 
     tex_blob, tex_table = bytearray(), []
