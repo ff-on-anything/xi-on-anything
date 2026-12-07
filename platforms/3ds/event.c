@@ -461,6 +461,10 @@ static void decode(const uint8_t *s, int n, long (*num)(int k), char *out,
 			i += 2;
 		} else if (b == 0x0C && i + 1 < n) {
 			i = pick_word(s, i + 2, n, num(s[i + 1]), &o);
+		} else if (b == 0x19 && i + 1 < n) {
+			/* the party member at the place after it (0xC2's) */
+			put(&o, ev_member_name(s[i + 1]));
+			i += 2;
 		} else if (b == 0x01 && i + 1 < n) {
 			/*
 			 * a name: its table, then 0x82 and 0x80 + k for the
@@ -1471,6 +1475,17 @@ static int step(void)
 		if (!wait_ticks((float)word(7), 0) && g_ev.wait >= 0.0f)
 			return 0;
 		hide_actor(actor(code32(1)), word(5) == 0);
+		break;
+	case 0xC2:
+		/*
+		 * the party members whose Mog House is open (mode 1), into
+		 * the word at +2; mode 2 the id of the one the word at +2
+		 * places, into the word at +4 (0 for none)
+		 */
+		if (code8(1) == 1)
+			set_word(2, (int32_t)ev_mog_hosts());
+		else if (code8(1) == 2)
+			set_word(4, (int32_t)ev_mog_host(word(2)));
 		break;
 	case 0x53:
 		/* while the actor at +1 plays an action */

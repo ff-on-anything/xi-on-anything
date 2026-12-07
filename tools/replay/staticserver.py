@@ -145,6 +145,14 @@ DEFAULT_CHAR = {
     'mog': 0,
     'mog_exit': 0,
     'mog_2f': False,  # the 2F open (0x067's MogExpansionFlag)
+    # visiting another's Mog House: the host's id (0x067's +0x20, 0
+    # ours), and ours open to visitors (+0x24)
+    'mog_host': 0,
+    'mog_open': False,
+    # pieces in the Mog Safes: each [bag, slot, item, extra data in hex
+    # (24 bytes: 40 in byte 1 installed, bytes 6 to 9 column, level, row
+    # and rotation)]
+    'furniture': [],
     # trusts in our party, sent as LandSandBoat sends them (a dynamic
     # entity, its first 0x00E the long one with flags 0x57): each
     # {"name", "race", "face", "dx", "dz", "index"} in the character's gear
@@ -2067,6 +2075,10 @@ class ZoneSession:
             out.append(sub(0x020, struct.pack(
                 '<IIHBB', count if iid else 0, price, iid, 0, slot)
                 + bytes(0x18)))
+        for bag, slot, iid, ext in self.srv.char.get('furniture', []):
+            out.append(sub(0x020, struct.pack(
+                '<IIHBBB', 1, 0, iid, bag, slot, 0)
+                + bytes.fromhex(ext).ljust(0x18, b'\0')[:0x18]))
         return out
 
     def synth_result(self):
@@ -2470,6 +2482,8 @@ class ZoneSession:
         c = self.srv.char
         b = bytearray(0x24)
         struct.pack_into('<BBHI', b, 0, 2, 9, TARGID, c['char_id'])
+        struct.pack_into('<I', b, 0x1C, c.get('mog_host', 0))
+        b[0x20] = 1 if c.get('mog_open') else 0  # MogHouseFlag
         b[0x21] = c['main_level']
         b[0x23] = 1 if c.get('mog_2f') else 0  # MogExpansionFlag
         return sub(0x067, b)

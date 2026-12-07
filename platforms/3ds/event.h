@@ -71,6 +71,16 @@ int ev_action(uint32_t *who, uint32_t *value, char name[4]);
 int ev_hide(uint32_t *who, int *hidden);
 /* The viewer's: 1 while who plays an action (for 0x53) */
 int ev_actor_busy(uint32_t who);
+/*
+ * The viewer's, for 0xC2: a bit for each party or alliance member (by
+ * their place in its list, 0 to 19), not us, whose Mog House is open to
+ * us (0x0DD's +0x1B); and the id of the member at a place, 0 for one
+ * whose house is not open
+ */
+uint32_t ev_mog_hosts(void);
+uint32_t ev_mog_host(int place);
+/* The viewer's: the name of the party member at a place (code 0x19) */
+const char *ev_member_name(int place);
 
 /* The cutscene ev_cutscene() gave so has played, or could not be */
 void ev_cut_done(const char name[4]);

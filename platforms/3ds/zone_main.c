@@ -8443,6 +8443,47 @@ int ev_actor_busy(uint32_t who)
 	return gear_busy(who);
 }
 
+/*
+ * The party and alliance members by the places the event scripts number
+ * them (0xC2, code 0x19): 0 us, then the others as they came (0x0DD)
+ */
+static const struct xi_member *member_placed(int place)
+{
+	int k = 0;
+
+	for (int i = 0; place > 0 && i < g_zone.nmembers; ++i)
+		if (g_zone.member[i].id != g_login.character && ++k == place)
+			return &g_zone.member[i];
+	return NULL;
+}
+
+uint32_t ev_mog_hosts(void)
+{
+	uint32_t mask = 0;
+
+	for (int k = 1; k < 20; ++k) {
+		const struct xi_member *p = member_placed(k);
+
+		if (p && p->mog_open)
+			mask |= 1u << k;
+	}
+	return mask;
+}
+
+uint32_t ev_mog_host(int place)
+{
+	const struct xi_member *p = member_placed(place);
+
+	return p && p->mog_open ? p->id : 0;
+}
+
+const char *ev_member_name(int place)
+{
+	const struct xi_member *p = member_placed(place);
+
+	return p ? p->name : "";
+}
+
 const char *ev_name_of(uint32_t id)
 {
 	if (id == g_login.character && me() && me()->name[0])
@@ -19036,7 +19077,12 @@ static int mog_row_open(int k)
 
 	switch (g_mog) {
 	case MOG_TOP:
-		return k != MOG_ROWS - 1;
+		/*
+		 * a visitor's Moogle keeps its master's: the server takes
+		 * Layout, Gardening and Open Mog only in our own
+		 */
+		return k != MOG_ROWS - 1 &&
+		       (!g_zone.mog_host || k < MOG_ROW_GARDEN);
 	case GARDEN_DO:
 		return pot_row_open(k);
 	case MOG_JOB_LIST:
@@ -19340,7 +19386,9 @@ static void door_open(void)
 	int n;
 
 	g_menu = 0;
-	if (g_zone.mog_upstairs || g_zone.mog_2f || mog_town(&n))
+	/* a visitor leaves by the way in only (LandSandBoat's 0x05E) */
+	if (!g_zone.mog_host &&
+	    (g_zone.mog_upstairs || g_zone.mog_2f || mog_town(&n)))
 		mog_go(DOOR_AREA, 0);
 	else
 		mog_go(DOOR_ASK, 1);
@@ -19360,7 +19408,9 @@ static void mog_choose(void)
 	if (!mog_row_open(k)) {
 		/* a job not had, or a choice not open, does nothing */
 		if (g_mog == MOG_TOP)
-			say_long("Not on the 3DS yet.");
+			say_long(g_zone.mog_host && k != MOG_ROWS - 1 ?
+					 "Only in your own Mog House." :
+					 "Not on the 3DS yet.");
 		return;
 	}
 	switch (g_mog) {

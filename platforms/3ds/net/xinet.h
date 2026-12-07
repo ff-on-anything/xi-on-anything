@@ -327,6 +327,7 @@ struct xi_member {
 	uint8_t hpp, mpp;
 	uint8_t leader; /* the party's leader (0x0DD's GAttr bit 2) */
 	uint8_t party; /* in an alliance, which party: 0 to 2 (GAttr) */
+	uint8_t mog_open; /* their Mog House open to us (0x0DD's +0x1B) */
 	/* 0 while the server hasn't said, as for a member in another zone */
 	uint8_t job, level, sub_job, sub_level;
 	char name[17];
@@ -414,6 +415,8 @@ struct xi_zone {
 	uint8_t mog_2f;
 	/* our Mog House open to visitors (0x067's MogHouseFlag, +0x24) */
 	uint8_t mog_open;
+	/* the host whose Mog House we visit (0x067's +0x20), 0 in ours */
+	uint32_t mog_host;
 	/* where we are */
 	uint16_t zone;
 	float pos[3];

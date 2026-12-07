@@ -894,8 +894,37 @@ first drawn, up to 48 models, kept until the room changes.
 
 On LandSandBoat, 2026-12-07: a workbench placed and turned, a tapestry
 hung, a flag put away, herb seeds planted, the pot examined, uprooted,
-and harvested when mature; each change came back in 0x020. Open Mog's
-reply was not seen: whether visitors can come in is not checked yet. Checked
+and harvested when mature; each change came back in 0x020.
+
+### Another's Mog House
+
+A town NPC (Port Bastok's Wurteh, event 382) asks "Visit the Mog House
+of a party member." Its script asks the client with 0xC2 (FFXiMain
+0x100bbd80):
+- Mode 1 puts a mask in the word at +2: a bit for each party or
+  alliance member, by place (0 us), whose Mog House is open to us. That
+  is 0x0DD's MoghouseFlg (+0x1B), which the server sets from the
+  member's open flag.
+- Its menu names each member by the text code 0x19 and their place,
+  and hides those not in the mask.
+- Mode 2 turns the chosen place (the word at +2) into the member's id,
+  in the word at +4. The event ends with that id as its option, which
+  LandSandBoat takes as the host.
+
+The viewer numbers members by place: 0 us, then the others in the
+order 0x0DD brought them. Run by event.c on the PC with one open
+member, event 382 lists that member and ends with their id.
+
+Inside, 0x067's +0x20 holds the host's id (sent only to ourselves), and
+our two safes hold the host's installed pieces, which are drawn as our
+own. A visitor's Moogle greys out Gardening, Layout and Open Mog, and
+the door only asks to leave, as the server allows a visitor no other
+way out. The static server plays a visit with its character's
+`mog_host` and `furniture`.
+
+Not tested end to end: the LandSandBoat build in Docker (February 2026)
+has no visits. There Wurteh plays only event 95, and 0x0CB does
+nothing, so Open Mog's reply was never seen either. Checked
 against the PC client on LandSandBoat: a desk turned once, a table with
 a flowerpot on it, and a flag on the wall stand alike.
 
@@ -2273,7 +2302,7 @@ session, **medium** for something regular, **low** for something rare.
 | Digging | partial | low | riding, our own target menu offers Dig (0x01A 0x11); what is found comes as the server's messages. The chocobo and its rider dig (0x02F, see Mounts) |
 | Gardening, furniture | partial | low | installed furniture is drawn (ours, or the host's when visiting); Layout places, turns and puts away pieces; Gardening plants, feeds, examines, harvests, uproots and dries; skinned pieces missing |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |
-| Mog House 2F, another's Mog House | partial | low | the door goes up and down; another's Mog House not |
+| Mog House 2F, another's Mog House | partial | low | the door goes up and down; a visit's menu (0xC2, the members' names), the host's furniture, and a visitor's limits; not tried on a server with visits |
 | Job change | done | high | the Moogle's Change Jobs (0x100) |
 | Equipment | done | high | |
 | Equipment sets, lockstyle | done | medium | Equipment's Y: 20 sets kept on the card for each character; A wears one, Y keeps what is worn, SELECT locks the look to it, and the last row lets it go |

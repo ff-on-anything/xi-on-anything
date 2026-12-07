@@ -1386,6 +1386,7 @@ static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 	p->mp = rd32(m + 12);
 	p->tp = rd32(m + 16);
 	p->index = rd16(m + 24);
+	p->mog_open = m[27] & 1;
 	p->hpp = m[29];
 	p->mpp = m[30];
 	p->leader = (rd32(m + 20) >> 2) & 1;
@@ -1446,11 +1447,12 @@ static void read_count(struct xi_zone *z, const uint8_t *m, size_t n)
 }
 
 /*
- * Our Mog House's flags (0x067, our own): open to visitors (+0x24), and
- * its 2F open to us (+0x27)
+ * Our Mog House's flags (0x067, our own): whose we visit (+0x20), ours
+ * open to visitors (+0x24), and its 2F open to us (+0x27)
  */
 static void read_mog_flags(struct xi_zone *z, const uint8_t *m)
 {
+	z->mog_host = rd32(m + 0x20);
 	z->mog_open = m[0x24] & 1;
 	z->mog_2f = m[0x27] & 1;
 }
