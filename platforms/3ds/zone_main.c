@@ -8598,7 +8598,7 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 		const char *put = NULL;
 		char num[12];
 
-		if (((c >= 1 && c <= 9) || (c >= 0x0B && c <= 0x0D)) && *t) {
+		if (((c >= 1 && c <= 9) || (c >= 0x0B && c <= 0x0F)) && *t) {
 			u8 k = (u8)*t++;
 
 			who = k == 1 ? b->actor : b->target;
@@ -8653,6 +8653,12 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 			put = roe_name(value);
 		} else if (c == 0x0C) {
 			put = name_in(&g_key_item_names, (u16)value);
+		} else if (c == 0x0E) {
+			/* a merit, by its number halved (merits.bin's) */
+			put = name_in(&g_merit_names, (u16)(2 * value));
+		} else if (c == 0x0F) {
+			/* a job point, by its number (jobpoints.bin's) */
+			put = name_in(&g_jp_names, (u16)(2 * value));
 		} else if (c != 0x0D) {
 			out[n++] = (char)c;
 		}

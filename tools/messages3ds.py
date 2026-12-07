@@ -53,6 +53,9 @@ simple for the client (each k is one more than the value's number):
   0x0B k, 0x0C k  a Records of Eminence objective or a key item, by
                   value k
   0x0D k          string k
+  0x0E k          a merit, by value k (the server's 0x0BE number: the
+                  merit's halved), from game code 0x7F 0xB0 k
+  0x0F k          a job point, by value k (its number), from 0x7F 0xB1 k
 
   <out>/messages.bin, <out>/sysmes.bin, <out>/words.bin,
   <out>/statuses.bin
@@ -76,7 +79,7 @@ TABLES = {0x04: 3, 0x13: 9, 0x14: 9, 0x26: 6, 0x27: 6, 0x41: 0x0B,
 # value codes: the client's code for each game code
 VALUES = {0x12: 3, 0x0A: 3, 0x05: 5, 0x10: 7, 0x16: 8, 0x13: 9, 0x14: 9,
           0x1C: 0x0D}
-LONG_VALUES = {0x97: 3, 0xB4: 6, 0x8F: 8}
+LONG_VALUES = {0x97: 3, 0xB4: 6, 0x8F: 8, 0xB0: 0x0E, 0xB1: 0x0F}
 
 
 def table(data):
