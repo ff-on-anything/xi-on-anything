@@ -571,7 +571,9 @@ static void set_attributes(void)
  * for full light. Alpha is the texture's (COMB_TEXTURE), or for a
  * recorded effect times the vertex's (COMB_VALPHA), doubled for a
  * model's (COMB_ALPHA2X), doubled again for blended ground
- * (COMB_ALPHA4X).
+ * (COMB_ALPHA4X). With no texture the vertex colour stands alone, not
+ * doubled: the PC client draws the sea so (MODULATE2X with no texture
+ * bound), which comes out as its colour times the light.
  */
 enum { COMB_PLAIN, COMB_TEXTURE, COMB_VALPHA, COMB_ALPHA2X, COMB_ALPHA4X };
 
@@ -598,6 +600,7 @@ static void set_combiner(int mode)
 	} else {
 		C3D_TexEnvSrc(env, C3D_Both, GPU_PRIMARY_COLOR, 0, 0);
 		C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+		return;
 	}
 	C3D_TexEnvScale(env, C3D_RGB, GPU_TEVSCALE_2);
 }
@@ -4101,13 +4104,43 @@ static u32 sky_colour(const unsigned int *c, const float *h, float up)
  */
 #define SKY_BANDS 16
 
+/*
+ * A zone file's weather folders by the weather's number (0x00A, 0x057),
+ * as the client names them (FFXiMain's table of 20 four-letter names)
+ */
+static const char *const g_weather_folder[] = {
+	"fine", "suny", "clod", "mist", "dryw", "heat", "rain",
+	"squl", "dust", "sand", "wind", "stom", "snow", "bliz",
+	"thdr", "bolt", "aura", "ligt", "fogd", "dark",
+};
+
+/* the zone's weather folder, or fine weather's when it has none */
+static const char *weather_folder(void)
+{
+	return g_zone.weather < ARRAY_SIZE(g_weather_folder) ?
+		       g_weather_folder[g_zone.weather] :
+		       "fine";
+}
+
+static int sky_now(unsigned int c[SKY_COLOURS], float h[SKY_COLOURS])
+{
+	return sky_at(vana_hour(), weather_folder(), c, h) ||
+	       sky_at(vana_hour(), "fine", c, h);
+}
+
+static int light_now(struct sky_light *light)
+{
+	return sky_lighting(vana_hour(), weather_folder(), light) ||
+	       sky_lighting(vana_hour(), "fine", light);
+}
+
 static void sky(C3D_RenderTarget *target)
 {
 	unsigned int c[SKY_COLOURS];
 	float h[SKY_COLOURS], half = tanf(C3D_AngleFromDegrees(g_fov / 2));
 	float band = 240.0f / SKY_BANDS;
 
-	if (!g_zone.vana_ms || !sky_at(vana_hour(), "fine", c, h))
+	if (!g_zone.vana_ms || !sky_now(c, h))
 		return;
 	C2D_Prepare();
 	C2D_SceneBegin(target);
@@ -4489,7 +4522,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 	sky(target);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
 	C3D_CullFace(GPU_CULL_NONE);
-	g_lit = g_zone.vana_ms && sky_lighting(vana_hour(), "fine", &g_light);
+	g_lit = g_zone.vana_ms && light_now(&g_light);
 	sky_extras(&view);
 	g_comb = -1;
 

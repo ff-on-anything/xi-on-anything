@@ -1178,6 +1178,34 @@ the setting's default, read from a running PC client) and sends it in
 LandSandBoat: Active at sign-in as on the PC, and turned off it stays
 off at the next sign-in.
 
+## Weather and water
+
+A zone file keeps a folder for each weather it has, inside "weat", named
+as the client names the weathers by number (a table of 20 in FFXiMain):
+fine, suny, clod, mist, dryw, heat, rain, squl, dust, sand, wind, stom,
+snow, bliz, thdr, bolt, aura, ligt, fogd and dark. The sky's colours, the
+fog and the light come from the folder of the weather the server says
+(0x00A, 0x057), or from "fine" when the zone has none for it. Jugner
+Forest's rain is a grey sky and thick fog, as on the PC.
+
+Each weather folder also has effect generators (type 0x05) with their
+meshes (0x2E), quads (0x21, a texture's cell) and curves (0x19). Rain
+there is a dome of clouds (the "rain" mesh, drawn six times its size
+round the camera) and about 900 falling quads of the "rain" cell of
+rain_b01 (8 by 4, falling about 27 units a second), added onto the
+scene, in a box of 40 units round the camera, with drifting mist
+(recorded on the PC with FFXI_FXREC). These are not drawn yet: the
+generators' ops for where and how often they make particles are not
+known.
+
+The sea is a mesh the game builds itself, with no texture and colours
+of their own, not 0x80 for full: Selbina's (36, 97, 90). The PC client
+draws it as that colour times the light, not doubled as the zone's
+textured meshes are, and so does the viewer. Late in the day the PC's
+sea is darker still (Selbina at 16:30, (26, 65, 50) against the
+viewer's (41, 96, 82)), as if lit by the sun at its angle, which the
+viewer does not do.
+
 ## The map
 
 Y shows the zone on the bottom screen, from just above our character's
@@ -2356,7 +2384,7 @@ session, **medium** for something regular, **low** for something rare.
 | Key items | done | medium | |
 | Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); waits and other actors' scripts (see Event timing); the actors' actions (0x66, 0x5B, 0x2C; see Actions in events) |
 | Cutscenes | partial | medium | camera paths with their field of view, fades, marks (ours too), the actors' actions, and actors hidden or shown, at the script's pace; sound and effects in schedules not done |
-| Weather | partial | low | its element's icon and name after the time (0x00A at zone-in, 0x057); no rain, snow or other effects in the world |
+| Weather | partial | low | its element's icon and name after the time (0x00A at zone-in, 0x057); the sky, fog and light of the weather's own folder (see Weather and water); no rain, snow or other effects in the world |
 | Time, day | done | low | |
 | Music | done | low | |
 | Maps | done | high | no party places |
