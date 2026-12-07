@@ -20075,9 +20075,25 @@ struct card {
 	int hpp, mpp, index; /* index: the entity, -1 not here */
 };
 
+/* a party or alliance member's entity, or -1 when not in sight */
+static int member_at(const struct xi_member *p)
+{
+	int at = p->index < XI_ENTITIES && p->zone == g_zone.zone &&
+				 g_zone.entity[p->index].seen &&
+				 g_zone.entity[p->index].id == p->id ?
+			 p->index :
+			 -1;
+
+	/* a trust's 0x0DD may not give its index or zone: by its id */
+	for (int k = 0; at < 0 && k < XI_ENTITIES; ++k)
+		if (g_zone.entity[k].seen && g_zone.entity[k].id == p->id)
+			at = k;
+	return at;
+}
+
 /*
  * the cards: us, then our party's members; the alliance's others are on
- * the Party page
+ * the top screen (alliance_cards()) and the Party page
  */
 static int party_cards(struct card *c)
 {
@@ -20093,19 +20109,10 @@ static int party_cards(struct card *c)
 	}
 	for (int i = 0; i < g_zone.nmembers && n < CARDS; ++i) {
 		const struct xi_member *p = &g_zone.member[i];
-		int at = p->index < XI_ENTITIES && p->zone == g_zone.zone &&
-					 g_zone.entity[p->index].seen &&
-					 g_zone.entity[p->index].id == p->id ?
-				 p->index :
-				 -1;
+		int at = member_at(p);
 
 		if (p->id == g_login.character || p->party != our_party())
 			continue;
-		/* a trust's 0x0DD may not give its index or zone: by its id */
-		for (int k = 0; at < 0 && k < XI_ENTITIES; ++k)
-			if (g_zone.entity[k].seen &&
-			    g_zone.entity[k].id == p->id)
-				at = k;
 		c[n].name = p->name;
 		c[n].hp = (long)p->hp;
 		c[n].hpp = p->hpp;
@@ -22363,10 +22370,67 @@ static void cast_bar(float y)
 	gauge(CAST_X + 6, y + 19, 120 - 12, 4, pct, 100, 0xE8C060FFu);
 }
 
+/*
+ * The alliance's other two parties on the top screen, a column of cards
+ * each: one on the left, the other on the right under our status icons
+ * and over the target window, or beside the first when the right has no
+ * room. A card is a member's name with HP and MP bars, lit when
+ * targeted and dimmed out of sight. The hotbars are drawn after, over
+ * them while held.
+ */
+#define AC_W 74
+#define AC_H 15
+#define AC_TOP 20.0f
+
+static void alliance_column(int party, float x, float y)
+{
+	for (int i = 0; i < g_zone.nmembers; ++i) {
+		const struct xi_member *p = &g_zone.member[i];
+		int at = member_at(p);
+		int lit = at >= 0 && at == g_target;
+		char name[20];
+
+		if (p->party != party)
+			continue;
+		ui_fill(x, y, x + AC_W, y + AC_H, lit ? LIT : CARD_SHADE);
+		snprintf(name, sizeof(name), "%s", p->name);
+		fit_small(name, sizeof(name), AC_W - 6);
+		ui_print_small(x + 3, y, name,
+			       lit    ? UI_GOLD :
+			       at < 0 ? UI_GREY :
+					ALLIANCE_COLOUR);
+		gauge(x + 3, y + AC_H - 4, 44, 2, p->hpp, 100, HP_COLOUR);
+		gauge(x + 50, y + AC_H - 4, AC_W - 53, 2, p->mpp, 100,
+		      MP_COLOUR);
+		y += AC_H + 1;
+	}
+}
+
+static void alliance_cards(float right_top)
+{
+	int ours = our_party(), count[3] = { 0 }, party[2], n = 0;
+	float bottom = HUD_Y - TARGET_H - EFFECT_ICON - 8;
+
+	for (int i = 0; i < g_zone.nmembers; ++i)
+		if (g_zone.member[i].party < 3)
+			++count[g_zone.member[i].party];
+	for (int k = 0; k < 3 && n < 2; ++k)
+		if (k != ours && count[k])
+			party[n++] = k;
+	if (n)
+		alliance_column(party[0], 4, AC_TOP);
+	if (n < 2)
+		return;
+	if (right_top + count[party[1]] * (AC_H + 1) <= bottom)
+		alliance_column(party[1], UI_TOP_W - 4 - AC_W, right_top);
+	else
+		alliance_column(party[1], 4 + AC_W + 3, AC_TOP);
+}
+
 static void hud(void)
 {
 	const struct xi_stats *s = &g_zone.stats;
-	float x = HUD_X, y = HUD_Y, w;
+	float x = HUD_X, y = HUD_Y, w, icons_end;
 	char name[24], v[24];
 
 	ui_screen(UI_TOP);
@@ -22391,7 +22455,9 @@ static void hud(void)
 		return;
 	}
 	compass();
-	cast_bar(effect_icons());
+	icons_end = effect_icons();
+	alliance_cards(icons_end);
+	cast_bar(icons_end);
 	crossbar();
 	rbar();
 	fish_draw();
