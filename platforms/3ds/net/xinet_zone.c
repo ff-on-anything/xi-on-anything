@@ -1008,6 +1008,48 @@ void xi_zone_dbox_send(struct xi_zone *z, int slot, int inventory,
 }
 
 /*
+ * The blacklist (0x041): 12 players of 20 bytes from +4, each an id and
+ * a name of 16, then flags +0xF4 (1: the first part, the list starts
+ * again) and how many +0xF5. One changed (0x042): the player +4 as
+ * those, then 0 added, 1 taken off or 2 refused +0x18.
+ */
+static void read_blacklist(struct xi_zone *z, const uint8_t *m, size_t n,
+			   int type)
+{
+	int count = type == 0x041 ? m[0xF5] : 1;
+	int mode = type == 0x042 ? m[0x18] : 0;
+
+	if (type == 0x041 && m[0xF4] & 1)
+		z->nblack = 0;
+	if (mode == 2) {
+		++z->black_failed;
+		return;
+	}
+	for (int k = 0; k < count && k < 12 && 4 + 20 * k + 20 <= (int)n; ++k) {
+		const uint8_t *e = m + 4 + 20 * k;
+		uint32_t id = rd32(e);
+		int at = 0;
+
+		while (at < z->nblack && z->black[at].id != id)
+			++at;
+		if (mode == 1) {
+			if (at < z->nblack)
+				z->black[at] = z->black[--z->nblack];
+			continue;
+		}
+		if (at == z->nblack) {
+			if (at == XI_BLACKLIST)
+				continue;
+			++z->nblack;
+		}
+		z->black[at].id = id;
+		memcpy(z->black[at].name, e + 4, 16);
+		z->black[at].name[16] = 0;
+	}
+	++z->black_changes;
+}
+
+/*
  * Job points (0x08D): from +4, 64 of 4 bytes, each the job point's
  * number (16 bits: its place in the low 5, its job above), then the
  * next level's cost in the low 10 bits of the next 16 and its level in
@@ -2086,6 +2128,9 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 		} else if (type == 0x086 && size >= 5) {
 			z->guild_state = body[o + 4];
 			++z->guild_opens;
+		} else if ((type == 0x041 && size >= 0xF6) ||
+			   (type == 0x042 && size >= 0x19)) {
+			read_blacklist(z, body + o, size, type);
 		} else if (type == 0x08D && size >= 8) {
 			read_job_points(z, body + o, size);
 		} else if (type == 0x057 && size >= 0x0A) {
@@ -2920,6 +2965,21 @@ static void merit_message(int kind, int param, uint16_t id)
 	m[4] = (uint8_t)kind;
 	m[5] = (uint8_t)param;
 	wr16(m + 6, id);
+	queue(m, sizeof(m));
+}
+
+/* 0x03D: the player's id +4 and name +8, then 0 to add, 1 to remove */
+void xi_zone_blacklist(struct xi_zone *z, uint32_t id, const char *name,
+		       int add)
+{
+	uint8_t m[0x1C];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x03D, sizeof(m), 0);
+	wr32(m + 4, id);
+	strncpy((char *)m + 8, name, 15);
+	m[0x18] = add ? 0 : 1;
 	queue(m, sizeof(m));
 }
 

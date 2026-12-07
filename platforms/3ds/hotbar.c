@@ -419,6 +419,8 @@ static const struct {
 	{ "fish", HB_FISH, 0 },
 	{ "lsmes", HB_LSMES, 0 },
 	{ "sea", HB_SEARCH, 0 },
+	{ "blacklist", HB_BLACKLIST, 0 },
+	{ "bl", HB_BLACKLIST, 0 },
 	{ "search", HB_SEARCH, 0 },
 	{ "linkshellmes", HB_LSMES, 0 },
 	{ "map", HB_MAP, 0 },
@@ -520,6 +522,7 @@ void hb_parse(const char *line, struct hb_cmd *c)
 	case HB_ECHO:
 	case HB_LSMES:
 	case HB_SEARCH:
+	case HB_BLACKLIST:
 		copy(c->what, sizeof(c->what), rest);
 		return;
 	case HB_SAY:

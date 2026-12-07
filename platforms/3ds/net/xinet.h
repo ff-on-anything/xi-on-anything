@@ -755,6 +755,18 @@ struct xi_zone {
 	 * more in ls_messages each time one comes; ls_denied counts the
 	 * server's refusals to set it
 	 */
+	/*
+	 * Our blacklist (0x041, 0x042): each player's id and name; one more
+	 * in black_changes each time it changes, and black_failed when the
+	 * server would not change it
+	 */
+#define XI_BLACKLIST 64
+	struct xi_black {
+		uint32_t id;
+		char name[17];
+	} black[XI_BLACKLIST];
+	uint8_t nblack;
+	uint32_t black_changes, black_failed;
 	/* the mounts we may call (0x0AE): bit n of the 64 for mount n */
 	uint8_t mounts[8];
 	char ls_message[129], ls_poster[17];
@@ -1086,6 +1098,9 @@ void xi_zone_linkshell(struct xi_zone *z, int slot, int wear);
 void xi_zone_widescan(struct xi_zone *z);
 /* Tracks the entity of a widescan's index (0x0F5), or stops (0: 0x0F6) */
 void xi_zone_track(struct xi_zone *z, uint16_t index);
+/* Puts a player on our blacklist, or takes one off (0x03D) */
+void xi_zone_blacklist(struct xi_zone *z, uint32_t id, const char *name,
+		       int add);
 /* Raises a job point a level (0x0BF), in a Mog House */
 void xi_zone_job_point(struct xi_zone *z, uint16_t id);
 /* Earns limit points (1) or experience (0) from now on (0x0BE) */

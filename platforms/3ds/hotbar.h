@@ -132,6 +132,7 @@ enum hb_verb {
 	HB_FISH, /* /fish: cast a line */
 	HB_LSMES, /* /lsmes [text]: the linkshell's message, or set it */
 	HB_SEARCH, /* /sea [all|name]: players here, anywhere, or by name */
+	HB_BLACKLIST, /* /blacklist [add|delete name]: or its list */
 	HB_BAD
 };
 

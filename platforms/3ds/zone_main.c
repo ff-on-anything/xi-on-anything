@@ -8340,6 +8340,8 @@ static int script_line(const struct xi_chat *c, const char **words)
 	return 1;
 }
 
+static int blacklisted(const char *name);
+
 static void chats(void)
 {
 	static u32 seen;
@@ -8357,6 +8359,9 @@ static void chats(void)
 						  "";
 		char line[200];
 
+		/* the game shows nothing a blacklisted player says */
+		if (c->name[0] && blacklisted(c->name))
+			continue;
 		/* a script's line, in our name or none shown: its text alone */
 		if (no_speaker(c->kind) || script_line(c, NULL))
 			snprintf(line, sizeof(line), "%s", c->text);
@@ -9521,6 +9526,9 @@ static int g_nsea, g_sea_total;
 static void page_sea(void);
 static void sea_tell(void);
 static int mount_count(void);
+static void page_black(void);
+static void blacklist_command(const char *what);
+static void black_news(void);
 static void page_mounts(void);
 static void mount_call(void);
 static void search_players(const char *what);
@@ -9853,6 +9861,7 @@ static void net_frame(float dt)
 	dbox_news();
 	scan_news();
 	ls_news();
+	black_news();
 	bazaar_sales();
 	g_net_part[3] = svcGetSystemTick() - tick;
 }
@@ -10062,6 +10071,7 @@ enum {
 	MAIN_SETS, /* equipment sets: wear one, keep what we wear, lockstyle */
 	MAIN_SEA, /* the players /sea found; A tells one */
 	MAIN_MOUNTS, /* the mounts we know; A calls one */
+	MAIN_BLACK, /* our blacklist; A takes one off */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -12189,6 +12199,7 @@ static int log_page_rows(void)
 	       g_main == MAIN_SETS	  ? SETS + 1 :
 	       g_main == MAIN_SEA	  ? g_nsea :
 	       g_main == MAIN_MOUNTS	  ? mount_count() :
+	       g_main == MAIN_BLACK	  ? g_zone.nblack :
 	       g_main == MAIN_QUESTS	  ? QUEST_AREAS :
 	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
 	       g_main == MAIN_LOG	  ? g_nlog_rows :
@@ -14309,6 +14320,8 @@ static void show_main(void)
 			page_sea();
 		else if (g_main == MAIN_MOUNTS)
 			page_mounts();
+		else if (g_main == MAIN_BLACK)
+			page_black();
 		else if (hotbar_page(g_main))
 			page_hotbar();
 		else if (g_main >= MAIN_CHR_HOME)
@@ -14588,6 +14601,11 @@ static void main_pad(u32 down)
 		bazaar_pad(down);
 	} else if (g_main == MAIN_SETS) {
 		sets_pad(down);
+	} else if (g_main == MAIN_BLACK && down & KEY_A) {
+		if (g_main_at < g_zone.nblack)
+			xi_zone_blacklist(&g_zone, g_zone.black[g_main_at].id,
+					  g_zone.black[g_main_at].name, 0);
+		return;
 	} else if (g_main == MAIN_MOUNTS && down & KEY_A) {
 		mount_call();
 		return;
@@ -14665,6 +14683,7 @@ enum {
 	DO_MOUNT,
 	DO_DISMOUNT,
 	DO_DIG,
+	DO_BLACKLIST,
 	DOS
 };
 #define MENU_ROWS 6
@@ -14801,6 +14820,8 @@ static int menu_top(u8 *what)
 		what[n++] = DO_BAZAAR;
 	if (monster(g_target) || other_player(g_target))
 		what[n++] = DO_CHECK;
+	if (other_player(g_target))
+		what[n++] = DO_BLACKLIST;
 	if (other_player(g_target) && we_lead())
 		what[n++] = DO_INVITE;
 	/* a party's leader may ask another party's to join an alliance */
@@ -14841,6 +14862,7 @@ static const char *do_name(int what)
 		"Mount",
 		"Dismount",
 		"Dig",
+		"Blacklist",
 	};
 
 	return name[what];
@@ -16037,6 +16059,9 @@ static u32 macro_line(const char *text)
 		break;
 	case HB_SEARCH:
 		search_players(c.what);
+		break;
+	case HB_BLACKLIST:
+		blacklist_command(c.what);
 		break;
 	case HB_LSMES:
 		if (c.what[0])
@@ -18540,6 +18565,80 @@ static void track_draw(void)
 }
 
 /*
+ * The blacklist, as the game's /blacklist: alone it lists them (A takes
+ * one off); "add name" or "delete name" changes it. The target menu
+ * puts a player on it too. What they say is not shown.
+ */
+static int blacklisted(const char *name)
+{
+	for (int k = 0; k < g_zone.nblack; ++k)
+		if (!strcasecmp(g_zone.black[k].name, name))
+			return 1;
+	return 0;
+}
+
+static void blacklist_command(const char *what)
+{
+	const char *name = strchr(what, ' ');
+	int add = !strncmp(what, "add ", 4);
+
+	if (!what[0]) {
+		if (!g_main)
+			open_main();
+		page_leave();
+		page_enter(MAIN_BLACK);
+		g_main_at = g_main_top = 0;
+		show_main();
+		return;
+	}
+	if (!name || !(add || !strncmp(what, "delete ", 7))) {
+		say_long("/blacklist add Name, or /blacklist delete Name");
+		return;
+	}
+	while (*name == ' ')
+		++name;
+	for (int k = 0; !add && k < g_zone.nblack; ++k)
+		if (!strcasecmp(g_zone.black[k].name, name)) {
+			xi_zone_blacklist(&g_zone, g_zone.black[k].id, name, 0);
+			return;
+		}
+	xi_zone_blacklist(&g_zone, 0, name, add);
+}
+
+static void black_row(int k, struct row *r)
+{
+	if (k < g_zone.nblack)
+		snprintf(r->left, sizeof(r->left), "%s", g_zone.black[k].name);
+}
+
+static void page_black(void)
+{
+	char corner[16];
+
+	snprintf(corner, sizeof(corner), "%u", g_zone.nblack);
+	page_list("Blacklist", corner, g_zone.nblack, g_main_at, g_main_top,
+		  black_row, "No one.", "A: take off  B: back  X: close");
+}
+
+static void black_news(void)
+{
+	static u32 seen, failed;
+
+	if (g_zone.black_failed != failed) {
+		failed = g_zone.black_failed;
+		say_long("The blacklist could not be changed.");
+	}
+	if (g_zone.black_changes == seen)
+		return;
+	seen = g_zone.black_changes;
+	if (g_main == MAIN_BLACK) {
+		if (g_main_at >= g_zone.nblack)
+			g_main_at = g_zone.nblack ? g_zone.nblack - 1 : 0;
+		show_main();
+	}
+}
+
+/*
  * Mounts: those we may call are bits of 0x0AE, mount n named by key
  * item 3072 + n ("Chocobo companion"). On ourselves the target menu
  * offers Mount, which lists them, or Dismount while we ride.
@@ -19103,6 +19202,11 @@ static void menu_pad(u32 down)
 			g_menu = 0;
 		} else if (what == DO_BAZAAR) {
 			bazaar_open(g_target);
+		} else if (what == DO_BLACKLIST) {
+			xi_zone_blacklist(&g_zone, g_zone.entity[g_target].id,
+					  name_of(g_zone.entity[g_target].id),
+					  1);
+			g_menu = 0;
 		} else if (what == DO_DISMOUNT || what == DO_DIG) {
 			/* the server says if a chocobo may dig here */
 			xi_zone_act(&g_zone, g_login.character,

@@ -1730,7 +1730,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x05B | an entity put somewhere by the server: a script's `setPos`, a monster's draw-in | we or the entity moved there, as 0x065 moves us; modes 2, 8 and 9 move nothing, 10 only turns |
 | 0x0CA | a checked player's bazaar message | the message, and if they have a bazaar |
 | 0x008 | the zones we have been to | skipped: no menu uses it |
-| 0x041 | the blacklist | skipped: no blacklist menu |
+| 0x041, 0x042 | the blacklist, 12 a message (an id and a name each), and a change's answer (added, taken off, refused) | the Blacklist page; their chat hidden |
 | 0x009, 0x053 | a standard message by number, from file 7031 (`sysmes.bin`): 0x009 with a text of keys (`Para0` to `Para3`, `string2`, `string3`, `CasUniqueNo`, `TarUniqueNo`), 0x053 with two numbers | said in the log, as 0x029's are |
 | 0x058 | the answer to /assist | skipped: the viewer finds the target itself |
 | 0x067 | a character's or a trust's extra data (level sync, mounts, trust master, the Mog House 2F open at +0x27) | the 2F flag, for the door's Change floors; the rest skipped |
@@ -1911,7 +1911,7 @@ player does not get.
 | 0x038 | an entity's animation (a monster fading out, NPC motions) | yes | cosmetic |
 | 0x039, 0x03A | a zone's or a spell's animation | | cosmetic |
 | 0x03B | a formatted message from the DAT files | | lost |
-| 0x041, 0x042 | the blacklist | yes | can't |
+| 0x041, 0x042 | the blacklist | yes | yes |
 | 0x043 | (LandSandBoat never sends it) | | none |
 | 0x044 | BLU spells set, the automaton, Monstrosity | | can't set them |
 | 0x047, 0x049 | /translate and /itemsearch answers | | can't |
@@ -1957,14 +1957,14 @@ player does not get.
 ### Requests the viewer does not make
 
 The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
-0x034, 0x036, 0x037, 0x03A, 0x041, 0x042, 0x04D, 0x04E, 0x050, 0x051,
-0x053, 0x059, 0x05A, 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E, 0x06F,
-0x071, 0x074, 0x077, 0x083 to 0x085, 0x096, 0x0AA to 0x0AD, 0x0B5,
-0x0B6, 0x0BE to 0x0C0, 0x0C4, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7, 0x0E8,
-0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C, 0x10D,
-0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's actions it sends Talk, Attack,
-Magic, Disengage, Weapon skill, Job ability, Ranged attack, the home
-point, Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
+0x034, 0x036, 0x037, 0x03A, 0x03D, 0x041, 0x042, 0x04D, 0x04E, 0x050,
+0x051, 0x053, 0x059, 0x05A, 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E,
+0x06F, 0x071, 0x074, 0x077, 0x083 to 0x085, 0x096, 0x0AA to 0x0AD,
+0x0B5, 0x0B6, 0x0BE to 0x0C0, 0x0C4, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7,
+0x0E8, 0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C,
+0x10D, 0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's actions it sends Talk,
+Attack, Magic, Disengage, Weapon skill, Job ability, Ranged attack, the
+home point, Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -1977,7 +1977,7 @@ written yet. These are the ones a player misses:
 | 0x01A 0x05, 0x0F | call for help, change target in a fight | can't |
 | 0x028 | drop an item | can't |
 | 0x03B | a sub-container | none |
-| 0x03C, 0x03D | the blacklist | can't |
+| 0x03C | ask for the blacklist again | none: it comes at zone-in |
 | 0x052 | ask the server to check a set's items | none |
 | 0x058 | ask a recipe's skills | can't |
 | 0x05C | answer an event with our place | some events that move us |
@@ -2022,7 +2022,7 @@ session, **medium** for something regular, **low** for something rare.
 | Alliance | partial | medium | the cards show our party; the others' members are on the Party page with their party and HP; a party's leader invites another party's from its target menu, and takes the party out with Leave Alliance. No alliance cards on the top screen, no breaking it up |
 | Linkshells | partial | medium | chat; A on a linkshell or pearl in Items wears it or takes it off; its message shows at the start and with `/lsmes`, and `/lsmes text` sets it. Can't make one, or wear a second |
 | Tells, say, shout, party chat | done | high | |
-| Blacklist | missing | low | |
+| Blacklist | done | low | `/blacklist` lists it (A takes one off), `/blacklist add` or `delete` a name, and a player's target menu offers Blacklist; what they say is not shown |
 | Search (/sea) | done | medium | `/sea` lists who is in our zone, `/sea all` everyone, `/sea name` by a name's start, with zone and jobs; A begins a tell. No job, level or area filters |
 | Trade with players and NPCs | done | high | |
 | Bazaar | done | medium | a player's bazaar from the target menu: its items, A buys one. Main → Bazaar prices our own items (A a price, Y off), and B opens it; a sale is said in the log |

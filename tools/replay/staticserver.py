@@ -1044,6 +1044,19 @@ class ZoneSession:
             self.queue.append(basic_message(
                 self.srv.char['char_id'], target, TARGID, index,
                 170 + self.checks % 9, 10, 64 + self.checks % 8))
+        elif t == 0x03D:  # a player put on the blacklist or taken off
+            pid = struct.unpack_from('<I', p, 4)[0]
+            name = bytes(p[8:0x18]).split(b'\0')[0].decode('latin-1')
+            mode = p[0x18]
+            names = self.srv.char.setdefault('blacklist', [])
+            names[:] = [n for n in names if n[1].lower() != name.lower()]
+            if mode == 0:
+                pid = pid or 0x2000 + len(name)
+                names.append([pid, name])
+            what = 'add' if mode == 0 else 'delete'
+            log('zone', f'blacklist {what} {name}')
+            self.queue.append(sub(0x042, struct.pack(
+                '<I16sb3x', pid, name.encode(), mode)))
         elif t in (0x0C0, 0x0BF):  # job points asked for, or one raised
             jps = self.srv.char.setdefault('job_points', {})
             if t == 0x0BF and self.mog:
@@ -1236,6 +1249,12 @@ class ZoneSession:
                 clock = int(time.time()) - VANA_EPOCH + self.srv.clock
                 self.queue.append(sub(0x057, struct.pack(
                     '<IHH', clock, int(words[1]), 0)))
+            elif words and words[0] == 'chat' and len(words) >= 3:
+                # another player says something (0x017, kind 0)
+                name = words[1].encode()[:15].ljust(15, bytes(1))
+                self.queue.append(sub(0x017, struct.pack(
+                    '<BBH', 0, 0, self.zone) + name
+                    + ' '.join(words[2:]).encode() + bytes(1)))
             elif words == ['fence']:
                 # a battlefield's bars and a fence 10 yalms round us
                 b = bytearray(0xA8)
@@ -2078,8 +2097,13 @@ class ZoneSession:
                                       len(text), offset, len(part)) + part)
 
     def blacklist(self):
-        """0x041: an empty blacklist (reset, last packet)"""
-        return sub(0x041, bytes(240) + struct.pack('<bbH', 3, 0, 0))
+        """0x041: the char's 'blacklist' [id, name], 12 at most (the
+        list's start and last part)"""
+        names = self.srv.char.get('blacklist', [])[:12]
+        b = bytearray(240)
+        for k, (pid, name) in enumerate(names):
+            struct.pack_into('<I16s', b, 20 * k, pid, name.encode())
+        return sub(0x041, bytes(b) + struct.pack('<bbH', 3, len(names), 0))
 
     def female(self):
         return self.srv.char['race'] in (2, 4, 6, 7)
