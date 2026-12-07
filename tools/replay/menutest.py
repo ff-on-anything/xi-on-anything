@@ -230,29 +230,34 @@ SEA_PLAYERS = (('Zorba', 236, 1, 75, 13, 37, 1, 1, 6, False),
 
 
 def _put_bits(p, at, value, n):
-    """value's n bits into bytearray p from bit at, the lowest first
-    (LandSandBoat's packBitsLE); the bit after them"""
+    """value's n bits into bytearray p from bit at, as LandSandBoat's
+    search server packs them: each byte from its top bit, the value's
+    highest bit first; the bit after them"""
     for i in range(n):
-        if value >> i & 1:
-            p[(at + i) // 8] |= 1 << (at + i) % 8
+        if value >> (n - 1 - i) & 1:
+            p[(at + i) // 8] |= 0x80 >> (at + i) % 8
     return at + n
 
 
+def _get_bits(p, at, n):
+    """n bits from bit at, as _put_bits puts them"""
+    v = 0
+    for i in range(n):
+        v = v << 1 | (p[(at + i) // 8] >> (7 - (at + i) % 8) & 1)
+    return v
+
+
 def _sea_name(p):
-    """The name a /sea request (type 3) asks for, or '' for any"""
+    """The name a /sea request (type 3) asks for, or '' for any: a
+    Name field (kind 0, a sort bit, a set bit), its length (5 bits) and
+    its 7-bit letters"""
     at, end = 0x11 * 8, (0x11 + p[0x10]) * 8
-    while at + 7 <= end:
-        kind = sum((p[(at + i) // 8] >> (at + i) % 8 & 1) << i
-                   for i in range(5))
-        if kind != 0:
-            return ''
-        at += 7
-        n = sum((p[(at + i) // 8] >> (at + i) % 8 & 1) << i for i in range(5))
-        at += 5
-        return ''.join(chr(sum((p[(at + 7 * c + i) // 8] >>
-                                (at + 7 * c + i) % 8 & 1) << i
-                               for i in range(7))) for c in range(n))
-    return ''
+    if at + 12 > end or _get_bits(p, at, 5) != 0:
+        return ''
+    at += 7
+    n = _get_bits(p, at, 5)
+    at += 5
+    return ''.join(chr(_get_bits(p, at + 7 * c, 7)) for c in range(n))
 
 
 def _players(name):

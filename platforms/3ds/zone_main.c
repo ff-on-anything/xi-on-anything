@@ -10750,6 +10750,15 @@ static void config_apply(void)
 	C3D_FrameRate((float)g_fps);
 }
 
+/*
+ * a tab slot's Chat tab, which no Main Menu button opens: a number of
+ * its own past the buttons'. Configs before TAB_VERSION 2 saved it as
+ * 18, the count of buttons then; 18 is Widescan's now.
+ */
+#define SLOT_CHAT 64
+#define OLD_SLOT_CHAT 18
+#define TAB_VERSION 2
+
 static void config_save(void)
 {
 	FILE *f = fopen(CONFIG_FILE, "w");
@@ -10766,13 +10775,11 @@ static void config_save(void)
 		fprintf(f, "time_speed=%d\n", g_time_speed);
 	fprintf(f, "fps=%d\ncrossbar=%d\n", g_fps, g_xb_shown);
 	logchan_save(f);
+	fprintf(f, "tab_version=%d\n", TAB_VERSION);
 	tabslots_save(f);
 	way_save(f);
 	fclose(f);
 }
-
-/* a tab slot's Chat tab, which no Main Menu button opens */
-#define SLOT_CHAT CMDS
 
 static void config_load(void)
 {
@@ -10780,6 +10787,7 @@ static void config_load(void)
 					      CMD_EMOTES, CMD_CONFIG };
 	FILE *f = fopen(CONFIG_FILE, "r");
 	char line[64];
+	int version = 1;
 
 	tabslots_defaults(slots);
 	if (f) {
@@ -10791,6 +10799,11 @@ static void config_load(void)
 				continue;
 			*eq = 0;
 			v = atoi(eq + 1);
+			if (!strcmp(line, "tab_version"))
+				version = v;
+			if (version < TAB_VERSION && v == OLD_SLOT_CHAT &&
+			    !strncmp(line, "tab_slot", 8))
+				v = SLOT_CHAT;
 			if (logchan_load(line, v) || tabslots_load(line, v) ||
 			    way_load_setting(line, v))
 				continue;
@@ -19765,26 +19778,10 @@ static void show_tabs(void)
 #define ROW_TABS TAB_SLOTS
 #define TAB_BUTTON_W (UI_W / ROW_TABS)
 /* what a slot holds, short enough for its button; Main's is -1 */
-static const char *const g_tab_label[CMDS + 1] = {
-	"Status",
-	"Equip",
-	"Items",
-	"Magic",
-	"Abils",
-	"Hotbar",
-	"Party",
-	"LS",
-	"Map",
-	"Quests",
-	"Missn",
-	"KeyItm",
-	"Region",
-	"Time",
-	"Synth",
-	"Emote",
-	"Trade",
-	"Config",
-	[SLOT_CHAT] = "Chat",
+static const char *const g_tab_label[CMDS] = {
+	"Status", "Equip", "Items",  "Magic",  "Abils",	 "Hotbar", "Party",
+	"LS",	  "Map",   "Quests", "Missn",  "KeyItm", "Region", "Time",
+	"Synth",  "Emote", "Trade",  "Config", "Scan",	 "Bazaar",
 };
 
 /* what the slot whose button is at px holds */
@@ -19799,9 +19796,11 @@ static const char *tab_label(int slot)
 {
 	int what = tabslot(slot);
 
-	return slot == 0		      ? "Main" :
-	       what >= 0 && what <= SLOT_CHAT ? g_tab_label[what] :
-						"?";
+	return slot == 0	 ? "Main" :
+	       what == SLOT_CHAT ? "Chat" :
+	       what >= 0 && what < CMDS && g_tab_label[what] ?
+				   g_tab_label[what] :
+				   "?";
 }
 #define LOG_ROW_H 17
 #define LOG_ROWS_MAX 16

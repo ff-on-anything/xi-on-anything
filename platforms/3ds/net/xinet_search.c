@@ -141,21 +141,25 @@ bad:
 	return 0;
 }
 
-/* bits, the lowest first, from bit *at of p, which moves on past them */
+/*
+ * n bits from bit *at of p, which moves on past them: each byte's bits
+ * from its top, and a value's highest bit first, as LandSandBoat's
+ * search server packs them
+ */
 static uint32_t bits(const uint8_t *p, size_t *at, int n)
 {
 	uint32_t v = 0;
 
 	for (int i = 0; i < n; ++i, ++*at)
-		v |= (uint32_t)(p[*at / 8] >> (*at % 8) & 1) << i;
+		v = v << 1 | (p[*at / 8] >> (7 - *at % 8) & 1);
 	return v;
 }
 
 static void put_bits(uint8_t *p, size_t *at, uint32_t v, int n)
 {
-	for (int i = 0; i < n; ++i, ++*at)
+	for (int i = n - 1; i >= 0; --i, ++*at)
 		if (v >> i & 1)
-			p[*at / 8] |= (uint8_t)(1 << (*at % 8));
+			p[*at / 8] |= (uint8_t)(0x80 >> (*at % 8));
 }
 
 struct seek_to {

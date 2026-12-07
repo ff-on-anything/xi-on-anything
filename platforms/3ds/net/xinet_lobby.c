@@ -308,6 +308,33 @@ static int data_serve(struct xi_login *l, int wait_ms)
 	return 1;
 }
 
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+
+/* a lobby error (0x04) in the game's words, else its number */
+static void lobby_error(unsigned int code, char *err, size_t errn)
+{
+	static const struct {
+		unsigned int code;
+		const char *says;
+	} known[] = {
+		{ 201,
+		  "Same character already logged in. Wait a few minutes." },
+		{ 305, "Unable to connect to the world server." },
+		{ 321, "Character's parameters are incorrect." },
+		{ 331, "The game's data has been updated." },
+		{ 332, "Could not connect to lobby server." },
+	};
+
+	for (size_t k = 0; k < ARRAY_SIZE(known); ++k)
+		if (known[k].code == code) {
+			snprintf(err, errn, "%s", known[k].says);
+			return;
+		}
+	snprintf(err, errn, "the lobby says error %u", code);
+}
+
 /*
  * The view port's reply to the last request, the data port served while
  * it comes; its command, 0 when none came, with the packet in p
@@ -340,8 +367,7 @@ static int view_reply(struct xi_login *l, uint8_t *p, size_t cap, size_t *n,
 
 			*n = rd32(p);
 			if (cmd == 0x04) {
-				snprintf(err, errn, "the lobby says error %u",
-					 rd16(p + 32));
+				lobby_error(rd16(p + 32), err, errn);
 				return 0;
 			}
 			if (steps_on_reply(cmd))
