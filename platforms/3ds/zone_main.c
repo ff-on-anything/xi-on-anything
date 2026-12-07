@@ -10758,9 +10758,17 @@ static int item_wear(int slot)
 
 	if (is_linkshell(id)) {
 		int worn = g_zone.bag[0][slot].lock == XI_LOCK_LINKSHELL;
+		/*
+		 * worn: off from the one it is in; else on as the first,
+		 * or the second when the first is taken
+		 */
+		int which = g_zone.ls_slot[0] && g_zone.ls_slot[0] != slot;
 
-		xi_zone_linkshell(&g_zone, slot, !worn);
-		log_line("linkshell slot %d\n", slot);
+		if (worn)
+			which = g_zone.ls_slot[1] == slot;
+		xi_zone_linkshell(&g_zone, slot, !worn, which + 1);
+		log_line("linkshell %d slot %d %s\n", which + 1, slot,
+			 worn ? "off" : "on");
 		return 1;
 	}
 

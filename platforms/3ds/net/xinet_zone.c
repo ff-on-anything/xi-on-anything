@@ -2163,11 +2163,17 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			z->weather = rd16(body + o + 8);
 		} else if (type == 0x0AE && size >= 12) {
 			memcpy(z->mounts, body + o + 4, 8);
-		} else if (type == 0x0CC && size >= 0xA0)
+		} else if (type == 0x0CC && size >= 0xA0) {
 			read_ls_message(z, body + o);
-		else if ((type == 0x0F4 && size >= 0x0C) ||
-			 (type == 0x0F5 && size >= 0x15) ||
-			 (type == 0x0F6 && size >= 5))
+		} else if (type == 0x0E0 && size >= 8) {
+			/* which linkshell +4 (1 or 2), its slot +5 */
+			uint8_t which = body[o + 4];
+
+			if (which == 1 || which == 2)
+				z->ls_slot[which - 1] = body[o + 5];
+		} else if ((type == 0x0F4 && size >= 0x0C) ||
+			   (type == 0x0F5 && size >= 0x15) ||
+			   (type == 0x0F6 && size >= 5))
 			read_scan(z, body + o, type);
 		else if (type == 0x04B && size >= 0x14)
 			read_dbox(z, body + o, size);
@@ -2951,7 +2957,7 @@ void xi_zone_lsmes_set(struct xi_zone *z, const char *text)
  * linkshell's is used), the item's slot +6 and bag +7, 1 to wear or 0
  * to take off +8, a new linkshell's name +0xC, which linkshell +0x1B
  */
-void xi_zone_linkshell(struct xi_zone *z, int slot, int wear)
+void xi_zone_linkshell(struct xi_zone *z, int slot, int wear, int which)
 {
 	uint8_t m[0x1C];
 
@@ -2961,7 +2967,7 @@ void xi_zone_linkshell(struct xi_zone *z, int slot, int wear)
 	wr16(m + 4, 0xF000);
 	m[6] = (uint8_t)slot;
 	m[8] = !!wear;
-	m[0x1B] = 1;
+	m[0x1B] = (uint8_t)which;
 	queue(m, sizeof(m));
 }
 

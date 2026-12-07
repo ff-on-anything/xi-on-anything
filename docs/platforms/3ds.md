@@ -2058,7 +2058,7 @@ session, **medium** for something regular, **low** for something rare.
 | Death | done | high | home point, Raise and Tractor |
 | Party | done | high | invite, leave, kick, leader, seek; cards' HP from 0x0DF; jobs on the Party page |
 | Alliance | partial | medium | the cards show our party; the others' members are on the Party page with their party and HP; a party's leader invites another party's from its target menu, and takes the party out with Leave Alliance. No alliance cards on the top screen, no breaking it up |
-| Linkshells | partial | medium | chat; A on a linkshell or pearl in Items wears it or takes it off; its message shows at the start and with `/lsmes`, and `/lsmes text` sets it. Can't make one, or wear a second |
+| Linkshells | partial | medium | chat; A on a linkshell or pearl in Items wears it, as the second when the first is worn (0x0E0 says which is where), or takes it off; its message shows at the start and with `/lsmes`, and `/lsmes text` sets it. Can't make one |
 | Tells, say, shout, party chat | done | high | |
 | Blacklist | done | low | `/blacklist` lists it (A takes one off), `/blacklist add` or `delete` a name, and a player's target menu offers Blacklist; what they say is not shown |
 | Search (/sea) | done | medium | `/sea` lists who is in our zone, `/sea all` everyone, `/sea name` by a name's start, with zone and jobs; A begins a tell. No job, level or area filters |

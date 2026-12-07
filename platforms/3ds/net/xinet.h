@@ -773,6 +773,8 @@ struct xi_zone {
 	uint8_t mounts[8];
 	char ls_message[129], ls_poster[17];
 	uint32_t ls_messages, ls_denied;
+	/* the inventory slot each linkshell is worn from (0x0E0), 0 none */
+	uint8_t ls_slot[2];
 #define XI_SCANS 192
 	struct xi_scan {
 		uint16_t index;
@@ -1099,10 +1101,10 @@ void xi_zone_lsmes_get(struct xi_zone *z);
 /* Sets the first linkshell's message (0x0E2) */
 void xi_zone_lsmes_set(struct xi_zone *z, const char *text);
 /*
- * Wears the linkshell or pearl in an inventory slot as our first
- * linkshell, or takes it off (0x0C4)
+ * Wears the linkshell or pearl in an inventory slot as our linkshell
+ * which (1 or 2), or takes it off from there (0x0C4)
  */
-void xi_zone_linkshell(struct xi_zone *z, int slot, int wear);
+void xi_zone_linkshell(struct xi_zone *z, int slot, int wear, int which);
 /*
  * Says which part of the zone we are in (0x0F2): its sub-map number, 0
  * for none. A transport takes those in its own.
