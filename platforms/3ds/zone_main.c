@@ -14578,6 +14578,7 @@ enum {
 	DO_ALLIANCE,
 	DO_MOUNT,
 	DO_DISMOUNT,
+	DO_DIG,
 	DOS
 };
 #define MENU_ROWS 6
@@ -14702,8 +14703,10 @@ static int menu_top(u8 *what)
 	if (g_target == g_zone.self_index && rod_worn())
 		what[n++] = DO_FISH;
 	/* ourselves: the mounts we know, or getting off one */
-	if (g_target == g_zone.self_index && riding())
+	if (g_target == g_zone.self_index && riding()) {
+		what[n++] = DO_DIG;
 		what[n++] = DO_DISMOUNT;
+	}
 	else if (g_target == g_zone.self_index && mount_count())
 		what[n++] = DO_MOUNT;
 	/* a player who sells (0x00D's BazaarFlag), in a party or not */
@@ -14751,6 +14754,7 @@ static const char *do_name(int what)
 		"Invite to alliance",
 		"Mount",
 		"Dismount",
+		"Dig",
 	};
 
 	return name[what];
@@ -19013,9 +19017,11 @@ static void menu_pad(u32 down)
 			g_menu = 0;
 		} else if (what == DO_BAZAAR) {
 			bazaar_open(g_target);
-		} else if (what == DO_DISMOUNT) {
+		} else if (what == DO_DISMOUNT || what == DO_DIG) {
+			/* the server says if a chocobo may dig here */
 			xi_zone_act(&g_zone, g_login.character,
-				    g_zone.self_index, XI_DISMOUNT);
+				    g_zone.self_index,
+				    what == DO_DIG ? XI_DIG : XI_DISMOUNT);
 			g_menu = 0;
 		} else if (what == DO_MOUNT) {
 			g_menu = 0;

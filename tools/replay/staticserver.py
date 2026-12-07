@@ -950,6 +950,8 @@ class ZoneSession:
         elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] == 0x0E:
             self.set_status(56)
         # a mount called or let go: the Mounted effect (252) on or off
+        elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] == 0x11:
+            log('zone', 'dig')
         elif t == 0x01A and struct.unpack_from('<H', p, 0x0A)[0] in (
                 0x1A, 0x12):
             on = struct.unpack_from('<H', p, 0x0A)[0] == 0x1A

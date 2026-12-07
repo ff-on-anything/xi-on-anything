@@ -1905,7 +1905,7 @@ player does not get.
 | 0x008 | the zones we have been to | yes | none |
 | 0x012, 0x013 | GM | | none |
 | 0x026 | an item's sub-container | | none |
-| 0x02F | chocobo digging | | can't, with 0x01A 0x11 |
+| 0x02F | chocobo digging | | not drawn |
 | 0x031 | a recipe's skills, for guild support | | lost |
 | 0x038 | an entity's animation (a monster fading out, NPC motions) | yes | cosmetic |
 | 0x039, 0x03A | a zone's or a spell's animation | | cosmetic |
@@ -1963,7 +1963,7 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C, 0x10D, 0x10E, 0x10F,
 0x110 and 0x115. Of 0x01A's actions it sends Talk, Attack, Magic,
 Disengage, Weapon skill, Job ability, Ranged attack, the home point,
-Raise, Tractor, Mount, Dismount and SendResRdy.
+Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -2032,7 +2032,7 @@ session, **medium** for something regular, **low** for something rare.
 | Guild shops | done | medium | the shop page in the guild's way: Buy lists its stock and prices, Sell what it buys, how many more it takes and its price; closed and holiday said |
 | Synthesis | done | medium | no guild support or recipe skills |
 | Fishing | done | medium | Fish on ourselves with a rod, `/fish`, and the fight on the top screen; others' fishing is drawn |
-| Digging | missing | low | |
+| Digging | partial | low | riding, our own target menu offers Dig (0x01A 0x11); what is found comes as the server's messages. The chocobo's digging (0x02F) not drawn |
 | Gardening, furniture | missing | low | |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |
 | Mog House 2F, another's Mog House | partial | low | the door goes up and down; another's Mog House not |

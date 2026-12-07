@@ -933,6 +933,7 @@ enum {
 	 */
 	XI_RES_READY = 0x14,
 	XI_DISMOUNT = 0x12,
+	XI_DIG = 0x11, /* riding a chocobo: dig for an item */
 	XI_MOUNT = 0x1A, /* what: the mount's number */
 };
 /* Acts on the entity id at index: to disengage, on our own */
