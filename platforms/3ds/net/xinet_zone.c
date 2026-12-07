@@ -2772,22 +2772,27 @@ void xi_zone_shop_buy(struct xi_zone *z, uint16_t index, uint32_t count)
 	queue(m, sizeof(m));
 }
 
+/* the last 0x084 asked, which the sale sends again */
+static uint8_t g_appraise[12];
+
 /* 0x084: how many at +4, the item at +8, its inventory slot at +0x0A */
 void xi_zone_shop_appraise(struct xi_zone *z, uint8_t slot, uint16_t item,
 			   uint32_t count)
 {
-	uint8_t m[12];
-
 	(void)z;
-	memset(m, 0, sizeof(m));
-	message(m, 0x084, sizeof(m), 0);
-	wr32(m + 4, count);
-	wr16(m + 8, item);
-	m[0x0A] = slot;
-	queue(m, sizeof(m));
+	memset(g_appraise, 0, sizeof(g_appraise));
+	message(g_appraise, 0x084, sizeof(g_appraise), 0);
+	wr32(g_appraise + 4, count);
+	wr16(g_appraise + 8, item);
+	g_appraise[0x0A] = slot;
+	queue(g_appraise, sizeof(g_appraise));
 }
 
-/* 0x085: the item the shop last priced, sold; its flag at +4 must be 1 */
+/*
+ * 0x085: the item the shop last priced, sold; its flag at +4 must be 1.
+ * The server takes it only right after a 0x084, and our position goes
+ * between them, so the 0x084 goes again just before it.
+ */
 void xi_zone_shop_sell(struct xi_zone *z)
 {
 	uint8_t m[8];
@@ -2796,6 +2801,7 @@ void xi_zone_shop_sell(struct xi_zone *z)
 	memset(m, 0, sizeof(m));
 	message(m, 0x085, sizeof(m), 0);
 	wr16(m + 4, 1);
+	queue(g_appraise, sizeof(g_appraise));
 	queue(m, sizeof(m));
 }
 
