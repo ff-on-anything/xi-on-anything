@@ -21794,6 +21794,37 @@ static void way_on_compass(float cx, float cy, float s, float c)
 	}
 }
 
+/*
+ * The weather after the time: its element's icon and its name, as the
+ * game's (0x057). Elements' weathers come two a element, the second
+ * stronger, in fire, water, earth, wind, ice, thunder, light, dark's
+ * order; the icons are the days', in fire, earth, water, wind, ice,
+ * thunder, light, dark's.
+ */
+static void weather_draw(float x, float y)
+{
+	static const char *const name[] = {
+		"",	      "Sunshine",      "Clouds",  "Fog",
+		"Hot Spell",  "Heat Wave",     "Rain",	  "Squall",
+		"Dust Storm", "Sand Storm",    "Wind",	  "Gales",
+		"Snow",	      "Blizzards",     "Thunder", "Thunderstorms",
+		"Auroras",    "Stellar Glare", "Gloom",	  "Darkness",
+	};
+	static const char *const icon[8] = { "elfire", "elwater", "elearth",
+					     "elwind", "elice",	  "elthunde",
+					     "elholy", "eldark" };
+	u16 w = g_zone.weather;
+
+	if (!w || w >= ARRAY_SIZE(name))
+		return;
+	if (w >= 4) {
+		ui_image(x, y + 1, x + 11, y + 12, icon[(w - 4) / 2], 0, 0, 16,
+			 16);
+		x += 13;
+	}
+	ui_print_small(x, y, name[w], UI_WHITE);
+}
+
 static void compass(void)
 {
 	static const char *const element[8] = { "elfire", "elearth", "elwater",
@@ -21846,6 +21877,7 @@ static void compass(void)
 	ui_image(4, y + 1, 15, y + 12, element[minutes / 1440 % 8], 0, 0, 16,
 		 16);
 	ui_print_small(17, y, line, UI_WHITE);
+	weather_draw(17 + ui_small_width(line) + 6, y);
 }
 
 /*

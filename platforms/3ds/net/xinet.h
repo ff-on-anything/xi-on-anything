@@ -384,6 +384,13 @@ struct xi_zone {
 	 * (0x00A, the first five from +0x56), changed by 0x05F
 	 */
 	uint16_t music[8];
+	/*
+	 * the zone's weather (0x00A at zone-in, 0x057 when it changes): 0
+	 * none, 1 sunshine, 2 clouds, 3 fog, then two of each element, the
+	 * second stronger: fire, water, earth, wind, ice, thunder, light,
+	 * dark
+	 */
+	uint16_t weather;
 	/* in our Mog House: the zone-in's login state (+0x80) is 1 */
 	int in_mog_house;
 	/*

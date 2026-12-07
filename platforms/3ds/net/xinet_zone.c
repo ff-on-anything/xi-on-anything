@@ -217,6 +217,8 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 	if (n >= 0x60)
 		for (int i = 0; i < 5; ++i)
 			z->music[i] = rd16(m + 0x56 + 2 * i);
+	if (n >= 0x6A)
+		z->weather = rd16(m + 0x68);
 	z->in_mog_house = n >= 0x84 && rd32(m + 0x80) == 1;
 	z->mog_room = z->in_mog_house && n >= 0xAC ? rd16(m + 0xAA) : 0;
 	z->mog_upstairs = z->in_mog_house && n >= 0xAF && m[0xA8] == 2;
@@ -2055,6 +2057,9 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 		} else if (type == 0x086 && size >= 5) {
 			z->guild_state = body[o + 4];
 			++z->guild_opens;
+		} else if (type == 0x057 && size >= 0x0A) {
+			/* its start +4, the weather +8 */
+			z->weather = rd16(body + o + 8);
 		} else if (type == 0x0AE && size >= 12) {
 			memcpy(z->mounts, body + o + 4, 8);
 		} else if (type == 0x0CC && size >= 0xA0)

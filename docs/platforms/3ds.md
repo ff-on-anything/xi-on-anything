@@ -1718,6 +1718,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x027 | a line of the zone's dialogue naming someone: speaker, line (top bit: no speaker), four numbers, the name at +0x20 | said as 0x036's, the name for the line's name codes |
 | 0x075 | a battlefield's extra, by its flags (+0x24): a countdown (its start on Vana'diel's clock +8, length +0x0C, warning +0x10), six progress bars (+0x28, when the mode is 0xFFFF), a fence (middle, radius, how far it shows, blue or red) | the time left at the top, red after the warning; the bars at the top left; the fence a ring of dots on the ground. The scoreboard (mode 0x1000) and help text skipped |
 | 0x068 | our pet: its index, HP and MP percent, TP and name | a window left of ours |
+| 0x057 | the zone's weather changes: its start and number | its icon and name after the time |
 | 0x10A | a sale from our bazaar: how many, the item, who bought it | "Zorba bought Fire Crystal x1." |
 | 0x020's price | an inventory item's price in our bazaar | the Bazaar page |
 | 0x082 to 0x086 | a guild shop: open, closed or a holiday (0x086), what it sells (0x083) and buys (0x085), and a purchase's or sale's answer (0x082, 0x084) | the shop page as the guild's; "You bought 3 Fire Crystal." |
@@ -1916,7 +1917,7 @@ player does not get.
 | 0x048 | linkshell concierge | | can't |
 | 0x04B | the delivery box | | yes |
 | 0x04D | the server's message of the day, fishing rankings | | lost |
-| 0x057 | the weather | yes | cosmetic, and weather-bound content is not shown |
+| 0x057 | the weather | yes | named, not drawn in the world |
 | 0x058 | /assist's answer | yes | none: the viewer finds the target |
 | 0x059 | world pass | | can't |
 | 0x060 | the music's volume | | cosmetic |
@@ -2053,7 +2054,7 @@ session, **medium** for something regular, **low** for something rare.
 | Key items | done | medium | |
 | Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); no cutscene camera or scheduled motions (see Cutscenes) |
 | Cutscenes | partial | medium | fades and marks only |
-| Weather | missing | low | |
+| Weather | partial | low | its element's icon and name after the time (0x00A at zone-in, 0x057); no rain, snow or other effects in the world |
 | Time, day | done | low | |
 | Music | done | low | |
 | Maps | done | high | no party places |

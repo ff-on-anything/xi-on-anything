@@ -1216,6 +1216,11 @@ class ZoneSession:
                                  int(words[2], 0) if len(words) > 2 else 0)
                 b[0x20] = 1  # the countdown's flag
                 self.queue.append(sub(0x075, b))
+            elif words and words[0] == 'weather' and len(words) >= 2:
+                # the zone's weather changes (0x057): its start, number
+                clock = int(time.time()) - VANA_EPOCH + self.srv.clock
+                self.queue.append(sub(0x057, struct.pack(
+                    '<IHH', clock, int(words[1]), 0)))
             elif words == ['fence']:
                 # a battlefield's bars and a fence 10 yalms round us
                 b = bytearray(0xA8)
