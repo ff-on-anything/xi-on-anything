@@ -674,6 +674,18 @@ struct xi_zone {
 	 */
 	uint64_t field_end, field_warn;
 	/*
+	 * Its progress bars (0x075), each a name and a value, and its fence:
+	 * a ring at fence_x, fence_z of fence_r yalms, blue or red, shown
+	 * from fence_far away; fence_r 0 for none
+	 */
+#define XI_FIELD_BARS 6
+	struct xi_field_bar {
+		uint32_t value;
+		char name[17];
+	} field_bar[XI_FIELD_BARS];
+	uint8_t nfield_bars, fence_blue;
+	float fence_x, fence_z, fence_r, fence_far;
+	/*
 	 * Our pet (0x068): its index (0 for none), HP and MP in percent, TP
 	 * and name
 	 */

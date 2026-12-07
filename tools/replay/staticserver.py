@@ -1216,6 +1216,19 @@ class ZoneSession:
                                  int(words[2], 0) if len(words) > 2 else 0)
                 b[0x20] = 1  # the countdown's flag
                 self.queue.append(sub(0x075, b))
+            elif words == ['fence']:
+                # a battlefield's bars and a fence 10 yalms round us
+                b = bytearray(0xA8)
+                x, _, z, _ = self.pos
+                struct.pack_into('<I', b, 0, 0xFFFF)
+                struct.pack_into('<iiII', b, 0x10, int(x * 1000),
+                                 int(z * 1000), 10000, 50000)
+                b[0x20] = 2 | 8  # progress bars, a fence
+                for k, (name, value) in enumerate((('Defeat foes', 40),
+                                                   ('Open chests', 75))):
+                    struct.pack_into('<I16s', b, 0x24 + 20 * k, value,
+                                     name.encode())
+                self.queue.append(sub(0x075, b))
             elif words == ['mogmenu']:
                 self.queue.append(sub(0x02E, b''))
             elif words and words[0] == 'sold' and len(words) >= 2:

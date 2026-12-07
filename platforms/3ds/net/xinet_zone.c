@@ -705,11 +705,15 @@ static void read_talk(struct xi_zone *z, const uint8_t *m, size_t n,
 }
 
 /*
- * A battlefield's extra (0x075): with the countdown flag (1 at +0x24),
- * its start +8 on Vana'diel's clock (the zone-in's, earth seconds), its
- * length +0x0C and the warning +0x10, in seconds; without it, none
+ * A battlefield's extra (0x075), each one in place of the last. Its
+ * flags +0x24 say what it has. 1 a countdown: its start +8 on
+ * Vana'diel's clock (the zone-in's, earth seconds), its length +0x0C
+ * and the warning +0x10, in seconds. 2 progress bars, when the mode +4
+ * is 0xFFFF: from +0x28 six rows of a value and a name of 16. 8 a fence:
+ * its middle +0x14 and +0x18, its radius +0x1C and how far it shows
+ * +0x20, all in thousandths of a yalm, and blue when +0x25 is set.
  */
-static void read_battlefield(struct xi_zone *z, const uint8_t *m)
+static void read_battlefield(struct xi_zone *z, const uint8_t *m, size_t n)
 {
 	uint64_t now = xi_ms();
 	uint32_t clock =
@@ -717,6 +721,28 @@ static void read_battlefield(struct xi_zone *z, const uint8_t *m)
 	int32_t left = (int32_t)(rd32(m + 8) + rd32(m + 0x0C) - clock);
 
 	z->field_end = z->field_warn = 0;
+	z->nfield_bars = 0;
+	z->fence_r = 0;
+	if (m[0x24] & 2 && rd32(m + 4) == 0xFFFF && n >= 0x28 + 6 * 20) {
+		for (int k = 0; k < XI_FIELD_BARS; ++k) {
+			const uint8_t *r = m + 0x28 + 20 * k;
+			struct xi_field_bar *b = &z->field_bar[z->nfield_bars];
+
+			if (!r[4])
+				continue;
+			b->value = rd32(r);
+			memcpy(b->name, r + 4, 16);
+			b->name[16] = 0;
+			++z->nfield_bars;
+		}
+	}
+	if (m[0x24] & 8) {
+		z->fence_x = (int32_t)rd32(m + 0x14) / 1000.0f;
+		z->fence_z = (int32_t)rd32(m + 0x18) / 1000.0f;
+		z->fence_r = rd32(m + 0x1C) / 1000.0f;
+		z->fence_far = rd32(m + 0x20) / 1000.0f;
+		z->fence_blue = m[0x25];
+	}
 	if (!(m[0x24] & 1) || !rd32(m + 0x0C) || left <= 0)
 		return;
 	z->field_end = now + (uint64_t)left * 1000;
@@ -2044,7 +2070,7 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 		else if (type == 0x027)
 			read_named_talk(z, body + o, size);
 		else if (type == 0x075 && size >= 0x28)
-			read_battlefield(z, body + o);
+			read_battlefield(z, body + o, size);
 		else if (type == 0x068 && size >= 0x0C &&
 			 rd32(body + o + 8) == z->login->character)
 			read_pet(z, body + o, size);

@@ -4359,6 +4359,37 @@ static struct tag *farthest_tag(float depth)
 	return far;
 }
 
+/*
+ * A battlefield's fence (0x075): a ring of dots on the ground at our
+ * feet's height, put on the screen as names() puts names
+ */
+#define FENCE_DOTS 64
+static float g_fence_dot[FENCE_DOTS][2];
+static int g_nfence_dots;
+
+static void fence_dots(const C3D_Mtx *vp)
+{
+	const struct xi_zone *z = &g_zone;
+	float from = hypotf(g_me[0] - z->fence_x, g_me[2] - z->fence_z);
+
+	g_nfence_dots = 0;
+	if (z->fence_r <= 0 || (z->fence_far > 0 && from > z->fence_far))
+		return;
+	for (int k = 0; k < FENCE_DOTS; ++k) {
+		float a = 2.0f * (float)M_PI * k / FENCE_DOTS;
+		C3D_FVec p = Mtx_MultiplyFVec4(
+			vp,
+			FVec4_New(z->fence_x + z->fence_r * cosf(a), g_me[1],
+				  z->fence_z + z->fence_r * sinf(a), 1.0f));
+
+		if (p.w <= 0.1f || p.w > g_far)
+			continue;
+		g_fence_dot[g_nfence_dots][0] = (p.x / p.w + 1.0f) * 200.0f;
+		g_fence_dot[g_nfence_dots][1] = (1.0f - p.y / p.w) * 120.0f;
+		++g_nfence_dots;
+	}
+}
+
 static void names(const C3D_Mtx *view)
 {
 	C3D_Mtx proj, vp;
@@ -4366,6 +4397,7 @@ static void names(const C3D_Mtx *view)
 	Mtx_Persp(&proj, C3D_AngleFromDegrees(55.0f), C3D_AspectRatioTop, 0.5f,
 		  g_far, true);
 	Mtx_Multiply(&vp, &proj, view);
+	fence_dots(&vp);
 	g_ntags = 0;
 	for (int i = 0; i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
@@ -20850,6 +20882,36 @@ static void hud_window(float x, float y, float h, int lit)
  * A battlefield's time left (0x075), at the top of the middle: red once
  * its warning has come
  */
+/*
+ * A battlefield's progress bars under the line at the top left, each its
+ * name and how far along it is, and its fence's dots
+ */
+#define FIELD_BAR_W 110.0f
+
+static void field_extra(void)
+{
+	const struct xi_zone *z = &g_zone;
+	u32 dot = z->fence_blue ? 0x4C8CFFD0u : 0xFF5040D0u;
+
+	for (int k = 0; k < g_nfence_dots; ++k)
+		ui_fill(g_fence_dot[k][0] - 1.5f, g_fence_dot[k][1] - 1.5f,
+			g_fence_dot[k][0] + 1.5f, g_fence_dot[k][1] + 1.5f,
+			dot);
+	if (!z->nfield_bars)
+		return;
+	hud_box(4, 28, FIELD_BAR_W + 12, 6 + 22 * z->nfield_bars, 0);
+	for (int k = 0; k < z->nfield_bars; ++k) {
+		const struct xi_field_bar *b = &z->field_bar[k];
+		float y = 31 + 22 * k;
+		u32 v = b->value > 100 ? 100 : b->value;
+
+		ui_print_small(10, y, b->name, UI_WHITE);
+		ui_fill(10, y + 15, 10 + FIELD_BAR_W, y + 18, 0x00000080u);
+		ui_fill(10, y + 15, 10 + FIELD_BAR_W * v / 100.0f, y + 18,
+			0x60C0E8FFu);
+	}
+}
+
 static void field_timer(void)
 {
 	u64 now = osGetTime();
@@ -21986,6 +22048,7 @@ static void hud(void)
 	rbar();
 	fish_draw();
 	field_timer();
+	field_extra();
 	track_draw();
 	if (g_st_open)
 		subtarget_draw();

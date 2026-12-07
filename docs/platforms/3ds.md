@@ -1716,7 +1716,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x0C9 | a player checked: mode 1 their jobs and linkshell, mode 3 their gear, 8 items a message | a page of their jobs, linkshell and each slot's item |
 | 0x033, 0x05D | an event begun with four strings and eight numbers (0x033), and an update with nine numbers and four strings (0x05D) | the strings named by a line's code 0x1C k; the event goes on as 0x032's |
 | 0x027 | a line of the zone's dialogue naming someone: speaker, line (top bit: no speaker), four numbers, the name at +0x20 | said as 0x036's, the name for the line's name codes |
-| 0x075 | a battlefield's extra: with the countdown flag (+0x24), its start on Vana'diel's clock (+8), length (+0x0C) and warning (+0x10) | the time left at the top, red after the warning; progress bars and fences skipped |
+| 0x075 | a battlefield's extra, by its flags (+0x24): a countdown (its start on Vana'diel's clock +8, length +0x0C, warning +0x10), six progress bars (+0x28, when the mode is 0xFFFF), a fence (middle, radius, how far it shows, blue or red) | the time left at the top, red after the warning; the bars at the top left; the fence a ring of dots on the ground. The scoreboard (mode 0x1000) and help text skipped |
 | 0x068 | our pet: its index, HP and MP percent, TP and name | a window left of ours |
 | 0x10A | a sale from our bazaar: how many, the item, who bought it | "Zorba bought Fire Crystal x1." |
 | 0x020's price | an inventory item's price in our bazaar | the Bazaar page |
@@ -2061,7 +2061,7 @@ session, **medium** for something regular, **low** for something rare.
 | Widescan, tracking | done | medium | Main → Widescan lists what is near, nearest first, with names from the zone's list; A tracks one, shown at the top. Not drawn on the map |
 | /check | done | medium | a monster's strength; a player's jobs, linkshell and gear on a page (0x0C9) |
 | System messages | done | high | 0x009, 0x027, 0x029, 0x02D and 0x053 |
-| Battlefields (BCNM) | partial | medium | the countdown (0x075); entering not checked; no progress bars or fences |
+| Battlefields (BCNM) | partial | medium | the countdown, progress bars and fence (0x075); entering not checked; no scoreboard |
 | Logout | done | high | |
 
 ### Next to build
