@@ -133,6 +133,8 @@ enum hb_verb {
 	HB_LSMES, /* /lsmes [text]: the linkshell's message, or set it */
 	HB_SEARCH, /* /sea [all|name]: players here, anywhere, or by name */
 	HB_BLACKLIST, /* /blacklist [add|delete name]: or its list */
+	HB_MOUNT, /* /mount ["Name"]: that mount, or the list of them */
+	HB_DISMOUNT, /* /dismount */
 	HB_BAD
 };
 

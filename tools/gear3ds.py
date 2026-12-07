@@ -100,8 +100,8 @@ CLASSES = 16
 # ground (2992, xe0 to xe6) and in a chair (3013, ce0 to ce6), /hurray by
 # weapon (2993, ye0 to ye6), /toss, the dances and /bell. The cutscenes'
 # mq* and the logout's rx* and rs0, which the race file has, are left
-# out. Then come synthesis's end (rx2), the rod's motions (fh0 to fhd)
-# and the job emotes (job_emote).
+# out. Then come synthesis's end (rx2), the rod's motions (fh0 to fhd),
+# the job emotes (job_emote) and the rider's (RIDE).
 EXTRA = list(range(2984, 3001)) + [3013]
 EXTRA_SKIP = ('rx', 'rs0', 'mq')
 EXTRA_MAGIC = b'XR3E0001'
@@ -112,6 +112,15 @@ JOB_EMOTES, JOBS = 3001, 22
 # follow: play a motion, and run another scheduler of the file
 SCHED_FIRST = 0x10
 SCHED_PLAY, SCHED_CALL = 0x05, 0x03
+# A rider's motions: on a chocobo from the file RIDE_CHOCOBO from the
+# rod's (chi, wlk, run, mvb, and chh as the chocobo digs), kept as qhi,
+# qlk, qun, qvb and qdg; on another mount from the file RIDE_MOUNT from
+# it, sets 1 to 7 of hi, lk, un and vb (1hi to 7vb), as
+# tools/mounts3ds.py picks them.
+RIDE_CHOCOBO, RIDE_MOUNT = -1, 4
+RIDE = (('chi', 'qhi'), ('wlk', 'qlk'), ('run', 'qun'), ('mvb', 'qvb'),
+        ('chh', 'qdg'))
+RIDE_SETS, RIDE_MOTIONS = 7, ('hi', 'lk', 'un', 'vb')
 
 
 def read(path):
@@ -450,6 +459,13 @@ def extra_file(files, client, race):
                                  if typ == 0x2b and n.startswith('fh')})]
     more += [(f'j{job:02d}', job_emote(files, base_number, job))
              for job in range(1, JOBS + 1)]
+    chocobo = read(files.path(rod_number(race) + RIDE_CHOCOBO))
+    more += [(name, [_motion(chocobo, f'{own}{layer}')
+                     for layer in (0, 1, 2)]) for own, name in RIDE]
+    mount = read(files.path(rod_number(race) + RIDE_MOUNT))
+    more += [(f'{k}{m}', [_motion(mount, f'{k}{m}{layer}')
+                          for layer in (0, 1, 2)])
+             for k in range(1, RIDE_SETS + 1) for m in RIDE_MOTIONS]
     for name, layers in more:
         if layers and any(layers):
             names.append(name)

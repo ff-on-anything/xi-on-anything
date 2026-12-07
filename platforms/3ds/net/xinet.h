@@ -135,6 +135,8 @@ struct xi_entity {
 	uint8_t speed, speed_base;
 	/* its HP in percent, and what it does: 0 nothing, 1 fights, 3 dead */
 	uint8_t hpp, status;
+	/* the mount it rides while its status is 5 (a chocobo) or 85 */
+	uint8_t mount;
 	/* who has claimed it (0x00E's ClaimID), 0 no one */
 	uint32_t claim;
 	char name[16];
@@ -417,6 +419,7 @@ struct xi_zone {
 	uint32_t hp, mp, tp;
 	uint8_t hpp;
 	uint8_t status; /* as xi_entity's: 3 when we are dead */
+	uint8_t mount; /* as xi_entity's */
 	/* our status effects (0x037), in the server's order; 0x00FF: none */
 #define XI_EFFECTS 32
 	uint16_t effects[XI_EFFECTS];
@@ -538,6 +541,8 @@ struct xi_zone {
 	uint16_t synth_item, synth_lost[8];
 	struct xi_emote emotes[XI_EMOTES];
 	uint32_t nemotes; /* counts those that came */
+	/* who last dug from a chocobo (0x02F), and how many digs came */
+	uint32_t dig_actor, digs;
 	struct xi_item bag[XI_BAGS][XI_BAG_SLOTS];
 	/*
 	 * A shop: its list (0x03C, in parts), one more each time it opens

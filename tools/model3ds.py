@@ -83,9 +83,11 @@ def layers_of(motions, name):
     return [layers[0], layers[1], None, layers[2]]
 
 
-def race_blob(data, skel):
-    """The model's own race file: its motions, in their layers."""
-    motions = {n: xidat.read_mo2(data, at)
+def race_blob(data, skel, aliases=None):
+    """The model's own race file: its motions, in their layers. aliases
+    maps a motion's name (3 letters) to the one it plays as."""
+    aliases = aliases or {}
+    motions = {aliases.get(n[:3], n[:3]) + n[3:]: xidat.read_mo2(data, at)
                for at, n, typ, _ in xidat.chunks(data) if typ == 0x2b}
     idle = layers_of(motions, 'idl')
     if not idle and motions:
@@ -108,7 +110,7 @@ def race_blob(data, skel):
     return bytes(out)
 
 
-def model_blob(data):
+def model_blob(data, aliases=None):
     """A model's piece and race file in one, or None without a model."""
     skel = gear3ds.skeleton_of(data)
     if not skel:
@@ -117,7 +119,7 @@ def model_blob(data):
     piece = gear3ds.piece(data, rest)
     if piece is None:
         return None
-    race = race_blob(data, skel)
+    race = race_blob(data, skel, aliases)
     head = 8 + 16
     piece_at = head + (-head % 16)
     race_at = piece_at + len(piece) + (-len(piece) % 16)

@@ -437,6 +437,9 @@ static void read_player(struct xi_zone *z, const uint8_t *m, size_t n)
 		z->hpp = e->hpp;
 		z->status = e->status;
 	}
+	/* Flags6's MountIndex */
+	if (flags & 0x04 && n >= 72)
+		e->mount = (uint8_t)(rd32(m + 68) >> 4);
 	if (flags & 0x10 && n >= 72 + 18) {
 		for (int k = 0; k < 9; ++k)
 			e->look[k] = rd16(m + 72 + 2 * k);
@@ -1256,9 +1259,14 @@ static void read_own_status(struct xi_zone *z, const uint8_t *m, size_t n)
 			(uint16_t)(m[4 + i] |
 				   ((m[0x4C + i / 4] >> (2 * (i % 4)) & 3)
 				    << 8));
+	/* mount_id: the mount we ride */
+	if (n >= 92)
+		z->mount = m[91];
 	if (z->self_index < XI_ENTITIES) {
 		z->entity[z->self_index].status = m[48];
 		z->entity[z->self_index].hpp = m[42];
+		if (n >= 92)
+			z->entity[z->self_index].mount = m[91];
 	}
 }
 
@@ -2288,6 +2296,9 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			z->synth_effect = rd16(body + o + 0x0A);
 			z->synth_param = body[o + 0x0C];
 			++z->synth_starts;
+		} else if (type == 0x02F && size >= 0x0C) {
+			z->dig_actor = rd32(body + o + 4);
+			++z->digs;
 		} else if (type == 0x05A && size >= 0x18) {
 			struct xi_emote *m =
 				&z->emotes[z->nemotes++ % XI_EMOTES];

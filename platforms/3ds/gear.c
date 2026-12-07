@@ -172,8 +172,21 @@ struct model {
 	struct model *next;
 };
 
-static FILE *g_pak, *g_mpak;
-static u32 *g_index, g_npieces, *g_mindex, g_nmodels;
+static FILE *g_pak, *g_mpak, *g_upak;
+static u32 *g_index, g_npieces, *g_mindex, g_nmodels, *g_uindex, g_nmounts;
+/*
+ * A mount is a model of mounts.pak (tools/mounts3ds.py), numbered from
+ * MOUNT_MODEL apart from model.pak's. Its rider's motions and place on
+ * it are in mounts.bin, for each race.
+ */
+#define MOUNT_MODEL 0x10000u
+#define MOUNTS 64
+struct seat {
+	u8 set, pad[3];
+	float off[3];
+};
+static struct seat g_seat[MOUNTS][RACES];
+static u32 g_seats;
 static struct model *g_models;
 static u32 g_race_files[RACES + 1];
 static u32 g_gear[RACES][SLOTS][GROUPS][2];
@@ -328,7 +341,7 @@ static int g_battle_quit; /* __atomic */
  * when it takes what was read (taken()).
  */
 enum { READ_FREE, READ_ASKED, READ_READING, READ_DONE };
-enum { FROM_PIECES, FROM_MODELS, FROM_EXTRA };
+enum { FROM_PIECES, FROM_MODELS, FROM_MOUNTS, FROM_EXTRA };
 #define READS 48
 struct read {
 	u32 state; /* __atomic */
@@ -377,6 +390,7 @@ static void do_read(struct read *r)
 {
 	FILE *f = r->from == FROM_PIECES ? g_pak :
 		  r->from == FROM_MODELS ? g_mpak :
+		  r->from == FROM_MOUNTS ? g_upak :
 					   extra_file(r->race);
 
 	if (r->from == FROM_EXTRA && !r->at) {
@@ -1005,10 +1019,15 @@ static struct model *load_model(u32 number)
 	for (m = g_models; m; m = m->next)
 		if (m->number == number)
 			return m;
-	e = g_mpak ? find(g_mindex, g_nmodels, number) : NULL;
+	if (number >= MOUNT_MODEL)
+		e = g_upak ? find(g_uindex, g_nmounts, number - MOUNT_MODEL) :
+			     NULL;
+	else
+		e = g_mpak ? find(g_mindex, g_nmodels, number) : NULL;
 	if (!e)
 		return NULL;
-	r = ask(FROM_MODELS, 0, number, e[1], e[2]);
+	r = ask(number >= MOUNT_MODEL ? FROM_MOUNTS : FROM_MODELS, 0, number,
+		e[1], e[2]);
 	if (!r || !read_done(r))
 		return &g_wait_model;
 	entry = taken(r);
@@ -1551,6 +1570,24 @@ static struct kind *model_kind(int model, const float *at)
 	return k;
 }
 
+/* a pak of models: its file, with its index and count; NULL when none */
+static FILE *open_models(const char *path, u32 **index, u32 *count)
+{
+	FILE *f = fopen(path, "rb");
+	u8 head[16];
+
+	*count = 0;
+	if (!f)
+		return NULL;
+	if (fread(head, 1, 16, f) == 16 && !memcmp(head, "XMPK0001", 8)) {
+		memcpy(count, head + 8, 4);
+		*index = malloc(12 * (size_t)*count);
+		if (!*index || fread(*index, 12, *count, f) != *count)
+			*count = 0;
+	}
+	return f;
+}
+
 int gear_open(const char *dir)
 {
 	char path[160];
@@ -1594,17 +1631,25 @@ int gear_open(const char *dir)
 	g_index = malloc(12 * (size_t)g_npieces);
 	if (!g_index || fread(g_index, 12, g_npieces, g_pak) != g_npieces)
 		return 0;
-	/* the models are there when tools/model3ds.py has made them */
+	/*
+	 * the models and mounts are there when tools/model3ds.py and
+	 * tools/mounts3ds.py have made them
+	 */
 	snprintf(path, sizeof(path), "%s/model.pak", dir);
-	g_mpak = fopen(path, "rb");
-	if (g_mpak && fread(head, 1, 16, g_mpak) == 16 &&
-	    !memcmp(head, "XMPK0001", 8)) {
-		memcpy(&g_nmodels, head + 8, 4);
-		g_mindex = malloc(12 * (size_t)g_nmodels);
-		if (!g_mindex ||
-		    fread(g_mindex, 12, g_nmodels, g_mpak) != g_nmodels)
-			g_nmodels = 0;
+	g_mpak = open_models(path, &g_mindex, &g_nmodels);
+	snprintf(path, sizeof(path), "%s/mounts.pak", dir);
+	g_upak = open_models(path, &g_uindex, &g_nmounts);
+	snprintf(path, sizeof(path), "%s/mounts.bin", dir);
+	t = read_all(path, &size, 0);
+	if (t && size >= 12 && !memcmp(t, "XM3S0001", 8)) {
+		memcpy(&g_seats, t + 8, 4);
+		if (g_seats > MOUNTS)
+			g_seats = MOUNTS;
+		if (size < 12 + g_seats * sizeof(g_seat[0]))
+			g_seats = 0;
+		memcpy(g_seat, t + 12, g_seats * sizeof(g_seat[0]));
 	}
+	free(t);
 	bin = read_all("romfs:/chars.shbin", &size, 0);
 	if (!bin)
 		return 0;
@@ -1785,6 +1830,26 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 					 1;
 	}
 	return place(c, k, at, yaw, motion, rate);
+}
+
+int gear_set_mount(u32 id, int mount, const float at[3], float yaw, int motion,
+		   float rate)
+{
+	return gear_set_model(id, (int)(MOUNT_MODEL + (u32)mount), at, yaw,
+			      motion, rate);
+}
+
+int gear_rider(int mount, int race, float off[3])
+{
+	const struct seat *s;
+
+	if (mount < 0 || (u32)mount >= g_seats || race < 1 || race > RACES)
+		return -1;
+	s = &g_seat[mount][race - 1];
+	if (s->set > 7)
+		return -1;
+	memcpy(off, s->off, sizeof(s->off));
+	return s->set;
 }
 
 float gear_top(u32 id)

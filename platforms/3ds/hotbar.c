@@ -424,6 +424,8 @@ static const struct {
 	{ "search", HB_SEARCH, 0 },
 	{ "linkshellmes", HB_LSMES, 0 },
 	{ "map", HB_MAP, 0 },
+	{ "mount", HB_MOUNT, 0 },
+	{ "dismount", HB_DISMOUNT, 0 },
 	{ "targetnpc", HB_NEAREST, 0 },
 	{ "targetbnpc", HB_NEAREST, 0 },
 	{ "targetpc", HB_NEAREST, 1 },

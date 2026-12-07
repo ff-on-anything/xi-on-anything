@@ -110,6 +110,19 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 		   float rate);
 /*
+ * As gear_set_model, for a mount (0x00D's mount number, 0 the chocobo),
+ * from dir's mounts.pak
+ */
+int gear_set_mount(u32 id, int mount, const float at[3], float yaw, int motion,
+		   float rate);
+/*
+ * How a race rides a mount: the set of the rider's motions, 0 for the
+ * chocobo's (qhi...) or 1 to 7 (1hi... in the race's extra file), and
+ * off, where the rider stands from where the mount does in the mount's
+ * own frame. -1 when there is no such mount.
+ */
+int gear_rider(int mount, int race, float off[3]);
+/*
  * How far its highest bone is above (or, upside down, below) its feet,
  * as last posed: 0 when it is not posed
  */

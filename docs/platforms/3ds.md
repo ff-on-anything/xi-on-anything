@@ -1009,6 +1009,39 @@ arena. A used orb is cracked and cannot be traded again; `!delitem`
 and `!additem` give a new one. The circle's entrance is a separate NPC
 from the three areas' `Burning_Circle` exits.
 
+## Mounts
+
+A rider's status is 5 on a chocobo and 85 on another mount. The mount's
+number is Flags6's MountIndex in 0x00D (bits 4 to 11 at +68), and ours is
+0x037's mount_id at +91. The viewer draws the mount where the rider
+stands, walking and running as the rider does, and the rider on it.
+
+`tools/mounts3ds.py` makes `mounts.pak` (as `model.pak`, a model a mount)
+and `mounts.bin` (each race's place on each mount). The PC client loads
+these files when a character mounts:
+
+- **The chocobo** is file 39275. Its rider plays the race's chocobo
+  motions, from the file one before the race's rod file
+  (`gear3ds.rod_number`). They are made for the same origin as the
+  chocobo and sit the rider in its saddle.
+- **Mount n** is file 102704 + n. Its rider plays one of seven sets of
+  motions (1hi to 7vb) from the file 4 after the rod file. The mount's
+  `moun` chunk (type 0x45) picks the set for each race in its last 8
+  bytes. Its skeleton has a list of points after the bones (a 16-bit
+  count, then 26 bytes each: a bone and an offset from it). Points 48 to
+  55 are where each race sits. The viewer puts the rider's hips there.
+- **Digging** (0x02F, the digger's id at +4): the chocobo's scheduler
+  `chor` plays `chh` on the chocobo and its rider.
+
+The rider motions are in each race's extra file (`race/<race>.xe`):
+qhi, qlk, qun, qvb and qdg on the chocobo, 1hi to 7vb on other mounts.
+`/mount ["Name"]` calls the mount whose name starts so, or lists them,
+and `/dismount` gets off.
+
+Not right yet: the rider on the tiger looks wrong, and the other mounts
+are not checked. The first 8 bytes of `moun`, one a race, are not used
+(the tiger has 0x40 for the three female races). The chocobo is right.
+
 ## The map
 
 Y shows the zone on the bottom screen, from just above our character's
@@ -1778,6 +1811,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x063 kind 9 | when each of our effects ends (Vana'diel's timestamp times 60, kept to 32 bits) | an effect's last minute counts down over its icon |
 | 0x08C | our merits: each one's number, its next upgrade's cost and its count, a whole list in several messages or one after a change | Status → Merits, a page a category |
 | 0x0AE | mounts owned: a bit each, mount n named by key item 3072 + n | the Mounts list |
+| 0x02F | a chocobo digs: the digger's id at +4 | its dig motion (see Mounts) |
 | 0x0B4 | the client's settings | skipped: the viewer has its own |
 | 0x0C8 | who is in the party and the alliance, each with their party's number | players it leaves out are dropped; each member's party kept |
 | 0x0E0 | the linkshell equipped | skipped: its name and colour are not shown |
@@ -1923,7 +1957,7 @@ comes.
 | Message | What the viewer skips | Cost |
 |---|---|---|
 | 0x00A login | the weather, the sub-map | cosmetic |
-| 0x00D player | Flags1 to Flags6: anonymous, away, LFG, bazaar, GM, linkshell colour, mount, costume, the target fought (BtTargetID), the pet's index | information lost: no bazaar or LFG marks, no mounts or costumes, no target-of-target |
+| 0x00D player | Flags1 to Flags6: anonymous, away, LFG, bazaar, GM, linkshell colour, costume, the target fought (BtTargetID), the pet's index | information lost: no bazaar or LFG marks, no costumes, no target-of-target |
 | 0x00E NPC, monster | the TargetOffFlag and name flags, the target fought, SubKind 2 (doors) and 5 to 7 | cosmetic: untargetable NPCs can be targeted, some objects are not drawn |
 | 0x01F, 0x020 item | the item's state (worn, in a bazaar, locked) and its extra data (augments, charges, a signature) | information lost |
 | 0x028 action | the results past the 32nd of one action | none: an area spell reaches 18 at most |
@@ -1946,7 +1980,6 @@ player does not get.
 | 0x008 | the zones we have been to | yes | none |
 | 0x012, 0x013 | GM | | none |
 | 0x026 | an item's sub-container | | none |
-| 0x02F | chocobo digging | | not drawn |
 | 0x031 | a recipe's skills, for guild support | | lost |
 | 0x038 | an entity's animation (a monster fading out, NPC motions) | yes | cosmetic |
 | 0x039, 0x03A | a zone's or a spell's animation | | cosmetic |
@@ -1974,7 +2007,7 @@ player does not get.
 | 0x0A0 | the party's places on the map | | lost |
 | 0x0AB | (unknown) | | none |
 | 0x0AD | Moblin Maze Mongers | | can't |
-| 0x0AE | mounts owned | yes | yes; riding not drawn |
+| 0x0AE | mounts owned | yes | yes |
 | 0x0B4 | the client's settings | yes | none |
 | 0x0B5 to 0x0B7 | GM calls | | none |
 | 0x0BF | battlefield registration (Dynamis and others) | | can't |
@@ -2070,7 +2103,7 @@ session, **medium** for something regular, **low** for something rare.
 | Guild shops | done | medium | the shop page in the guild's way: Buy lists its stock and prices, Sell what it buys, how many more it takes and its price; closed and holiday said |
 | Synthesis | done | medium | no guild support or recipe skills |
 | Fishing | done | medium | Fish on ourselves with a rod, `/fish`, and the fight on the top screen; others' fishing is drawn |
-| Digging | partial | low | riding, our own target menu offers Dig (0x01A 0x11); what is found comes as the server's messages. The chocobo's digging (0x02F) not drawn |
+| Digging | partial | low | riding, our own target menu offers Dig (0x01A 0x11); what is found comes as the server's messages. The chocobo and its rider dig (0x02F, see Mounts) |
 | Gardening, furniture | missing | low | |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |
 | Mog House 2F, another's Mog House | partial | low | the door goes up and down; another's Mog House not |
@@ -2082,7 +2115,7 @@ session, **medium** for something regular, **low** for something rare.
 | Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
 | Unity | partial | low | which Unity we are in shows; no Unity menu |
 | Currencies | done | low | read only, as on the PC |
-| Mounts, chocobos | partial | medium | on ourselves the target menu offers Mount, a list of the mounts we know (0x0AE), or Dismount (0x01A 0x1A, 0x12). The mount isn't drawn: we stand as we ride |
+| Mounts, chocobos | partial | medium | on ourselves the target menu offers Mount, a list of the mounts we know (0x0AE), or Dismount (0x01A 0x1A, 0x12); `/mount` and `/dismount` too. Riders are drawn on their mounts (see Mounts). The chocobo is right; the rider on the tiger looks wrong, and the other mounts are not checked |
 | Home points | done | high | travel and setting; Raise missing |
 | Survival guides | done | medium | |
 | Waypoints | done | medium | |

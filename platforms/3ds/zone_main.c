@@ -1156,6 +1156,10 @@ static void step_dust(float dt, int running);
 #define RESTING 33 /* our status while /heal rests us */
 #define SYNTHESIZING 44
 #define SITTING 47 /* /sit */
+#define ON_CHOCOBO 5
+#define ON_MOUNT 85 /* any other mount, xi_entity's mount */
+/* a rider's mount's own id for gear.c, apart from the server's ids */
+#define MOUNT_ID(id) ((id) | 0x80000000u)
 
 /* the statuses LandSandBoat's fishing goes through, old and new */
 static int fishing(int status)
@@ -5872,6 +5876,8 @@ static void set_tab(int tab);
 static struct xi_login g_login;
 static struct xi_huffman g_huffman;
 static u32 g_player[XI_ENTITIES]; /* the id each entity was drawn as */
+/* the id each one's mount was drawn as, 0 for none */
+static u32 g_ridden[XI_ENTITIES];
 static u32 g_logged[XI_ENTITIES]; /* the id each entity was logged as */
 /* the model each was drawn with, and whether its not being drawn is logged */
 static u16 g_model_was[XI_ENTITIES];
@@ -6685,6 +6691,7 @@ static void zone_pack(u16 zone, u16 room)
 			loading_screen(zone);
 			gear_clear();
 			memset(g_player, 0, sizeof(g_player));
+			memset(g_ridden, 0, sizeof(g_ridden));
 			g_room_in = load_pack(path) ? room : 0;
 			log_line("mog house room %u: %s\n", room,
 				 g_room_in ? "read" : "not read");
@@ -6721,6 +6728,7 @@ static void zone_pack(u16 zone, u16 room)
 	loading_screen(zone);
 	gear_clear();
 	memset(g_player, 0, sizeof(g_player));
+	memset(g_ridden, 0, sizeof(g_ridden));
 	if (load_pack(path)) {
 		read_near(g_zone.pos[0], g_zone.pos[2]);
 		log_line("zone %u: %s\n", zone,
@@ -9016,6 +9024,18 @@ static int status_of(u32 id)
 	return 0;
 }
 
+/* a dig (0x02F): the chocobo digs, and its rider leans with it */
+static void dug(void)
+{
+	static u32 seen;
+
+	if (seen == g_zone.digs)
+		return;
+	seen = g_zone.digs;
+	gear_play(MOUNT_ID(g_zone.dig_actor), GEAR_ATTACK);
+	gear_play(g_zone.dig_actor, gear_named("qdg"));
+}
+
 /*
  * The emotes that came (0x05A), each played on whoever sent it and its
  * line said
@@ -9024,6 +9044,8 @@ static void emotes(void)
 {
 	static u32 seen;
 	char line[128];
+
+	dug();
 
 	if (g_zone.nemotes - seen > XI_EMOTES)
 		seen = g_zone.nemotes - XI_EMOTES;
@@ -9623,6 +9645,7 @@ static void blacklist_command(const char *what);
 static void black_news(void);
 static void page_mounts(void);
 static void mount_call(void);
+static void mount_named(const char *name);
 static void search_players(const char *what);
 static void page_sets(void);
 static void sets_pad(u32 down);
@@ -9649,6 +9672,45 @@ static void slow_frame(const u64 mark[6])
 		 g_net_part[1] * tick_ms);
 	log_line("battle %.1f, the rest %.1f)\n", g_net_part[2] * tick_ms,
 		 g_net_part[3] * tick_ms);
+}
+
+/*
+ * A rider: its mount where it stands, walking or running as it does,
+ * and the rider on it, playing its race's motions for that mount
+ * (gear_rider()). 1, or 0 when there is no such mount.
+ */
+static int ride(int i, const struct xi_entity *e, const float at[3], float yaw,
+		int motion, float rate)
+{
+	static const char *const how[] = { "hi", "lk", "un" };
+	static const int moves[] = { GEAR_IDLE, GEAR_WALK, GEAR_RUN };
+	int mount = e->status == ON_CHOCOBO ? 0 : e->mount;
+	int pace = motion == GEAR_WALK				   ? 1 :
+		   motion == GEAR_RUN || motion == GEAR_BATTLE_RUN ? 2 :
+								     0;
+	float off[3], on[3], a = 1.5707963f - yaw;
+	int set = gear_rider(mount, e->race, off);
+	char name[4];
+
+	if (set < 0)
+		return 0;
+	/* the offset turned as gear.c turns the mount */
+	on[0] = at[0] + off[0] * cosf(a) - off[2] * sinf(a);
+	on[1] = at[1] + off[1];
+	on[2] = at[2] + off[0] * sinf(a) + off[2] * cosf(a);
+	snprintf(name, sizeof(name), "%c%s", set ? '0' + set : 'q', how[pace]);
+	g_ridden[i] = MOUNT_ID(e->id);
+	gear_set_mount(g_ridden[i], mount, at, yaw, moves[pace], rate);
+	return gear_set(e->id, e->race, e->look, on, yaw, gear_named(name),
+			rate);
+}
+
+/* a mount drawn for entity i let go, when it is no longer ridden */
+static void unride(int i)
+{
+	if (g_ridden[i])
+		gear_remove(g_ridden[i]);
+	g_ridden[i] = 0;
 }
 
 static void net_frame(float dt)
@@ -9787,6 +9849,9 @@ static void net_frame(float dt)
 				 g_other_status[i], e->status);
 		g_other_status[i] = e->status;
 
+		if (!here || !dressed ||
+		    (status != ON_CHOCOBO && status != ON_MOUNT))
+			unride(i);
 		if (!here) {
 			if (g_player[i]) {
 				gear_remove(g_player[i]);
@@ -9826,12 +9891,17 @@ static void net_frame(float dt)
 				g_me_speed = e->speed;
 				g_me_speed_base = e->speed_base;
 			}
-			ok = gear_set(e->id, e->race, e->look, g_me, g_me_yaw,
-				      g_me_moving ? run : motion,
-				      g_me_moving ?
-					      motion_rate(g_me_speed,
-							  g_me_speed_base) :
-					      1.0f);
+			int m = g_me_moving ? run : motion;
+			float rate = g_me_moving ?
+					     motion_rate(g_me_speed,
+							 g_me_speed_base) :
+					     1.0f;
+
+			ok = (status == ON_CHOCOBO || status == ON_MOUNT) &&
+			     ride(i, e, g_me, g_me_yaw, m, rate);
+			if (!ok)
+				ok = gear_set(e->id, e->race, e->look, g_me,
+					      g_me_yaw, m, rate);
 		} else {
 			float rate = 1.0f;
 
@@ -9844,7 +9914,14 @@ static void net_frame(float dt)
 				motion = walk_motion(g_pace[i], e->speed_base,
 						     run, &rate);
 
-			ok = dressed ?
+			ok = dressed &&
+					     (status == ON_CHOCOBO ||
+					      status == ON_MOUNT) &&
+					     ride(i, e, g_shown[i],
+						  g_shown_yaw[i], motion,
+						  rate) ?
+				     1 :
+			     dressed ?
 				     gear_set(e->id, e->race, e->look,
 					      g_shown[i], g_shown_yaw[i],
 					      motion, rate) :
@@ -16179,6 +16256,13 @@ static u32 macro_line(const char *text)
 	case HB_SEARCH:
 		search_players(c.what);
 		break;
+	case HB_MOUNT:
+		mount_named(c.what);
+		break;
+	case HB_DISMOUNT:
+		xi_zone_act(&g_zone, g_login.character, g_zone.self_index,
+			    XI_DISMOUNT);
+		break;
 	case HB_BLACKLIST:
 		blacklist_command(c.what);
 		break;
@@ -18806,6 +18890,33 @@ static void page_mounts(void)
 {
 	page_list("Mounts", "", mount_count(), g_main_at, g_main_top, mount_row,
 		  "", "A: call  B: back  X: close");
+}
+
+/*
+ * /mount: the mount we know whose name starts with name ("chocobo"
+ * calls the Chocobo companion), or with no name the list of them
+ */
+static void mount_named(const char *name)
+{
+	u8 m[64];
+	int n = mounts_known(m);
+
+	if (!*name) {
+		open_main();
+		page_leave();
+		page_enter(MAIN_MOUNTS);
+		g_main_at = g_main_top = 0;
+		show_main();
+		return;
+	}
+	for (int k = 0; k < n; ++k)
+		if (!strncasecmp(mount_name(m[k]), name, strlen(name))) {
+			xi_zone_use(&g_zone, g_login.character,
+				    g_zone.self_index, XI_MOUNT, m[k]);
+			log_line("mount %u\n", m[k]);
+			return;
+		}
+	chat_line(0, "You do not have that mount.");
 }
 
 static void mount_call(void)
