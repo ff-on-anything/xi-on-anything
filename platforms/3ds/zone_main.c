@@ -6706,7 +6706,7 @@ static struct names g_item_names, g_spell_names, g_ability_names;
 static struct names g_key_item_names, g_zone_names, g_item_descs;
 static struct names g_spell_descs, g_ability_descs, g_title_names;
 /* merits' and their categories' names and descriptions (skills3ds.py) */
-static struct names g_merit_names;
+static struct names g_merit_names, g_jp_names;
 /* the battle messages, their words and status effects (messages3ds.py) */
 static struct names g_messages, g_sysmes, g_words, g_statuses;
 
@@ -11330,6 +11330,8 @@ static int g_stat_page;
 static u32 g_status_shown;
 /* the merit category open on the Merits page, or 0 for its top */
 static int g_merit_cat;
+/* the job open on the Job Points page, or 0 for its top */
+static int g_jp_job;
 #define MERIT_HEAD 3 /* the Merits page's rows before its categories */
 
 /* the skills of a page: their places in g_skill, how many */
@@ -11398,6 +11400,38 @@ static int merits_of(int cat, int *out)
 	return n;
 }
 
+/* a job's job points, as places in g_zone.job_point, in order */
+static int job_points_of(int job, int *out)
+{
+	int n = 0;
+
+	for (int i = 0; i < g_zone.njob_points; ++i) {
+		int at = n;
+
+		if (g_zone.job_point[i].id >> 5 != job)
+			continue;
+		while (at > 0 && g_zone.job_point[out[at - 1]].id >
+					 g_zone.job_point[i].id) {
+			out[at] = out[at - 1];
+			--at;
+		}
+		out[at] = i;
+		++n;
+	}
+	return n;
+}
+
+/* the job point under the Job Points page's cursor, or NULL */
+static const struct xi_job_point *jp_at(void)
+{
+	int k[XI_JOB_POINTS];
+
+	if (g_main != MAIN_STAT_ROWS || g_stat_page != STAT_JOB_POINTS ||
+	    !g_jp_job || g_main_at >= job_points_of(g_jp_job, k))
+		return NULL;
+	return &g_zone.job_point[k[g_main_at]];
+}
+
 /* the merit under the Merits page's cursor, or NULL */
 static const struct xi_merit *merit_at(void)
 {
@@ -11416,8 +11450,9 @@ static int stat_rows(void)
 
 	switch (g_stat_page) {
 	case STAT_JOBS:
-	case STAT_JOB_POINTS:
 		return JOBS;
+	case STAT_JOB_POINTS:
+		return g_jp_job ? job_points_of(g_jp_job, k) : JOBS;
 	case STAT_MERITS:
 		return g_merit_cat ? merits_of(g_merit_cat, k) :
 				     MERIT_HEAD + merit_cats(c);
@@ -11560,7 +11595,19 @@ static void stat_row(int k, struct row *r)
 	}
 	case STAT_JOB_POINTS: {
 		const u8 *j = z->job_points + 0x0C + 6 * (k + 1);
+		const struct xi_job_point *p;
 
+		if (g_jp_job) {
+			if (k >= job_points_of(g_jp_job, idx))
+				break;
+			p = &z->job_point[idx[k]];
+			snprintf(r->left, sizeof(r->left), "%s",
+				 name_in(&g_jp_names, (u16)(2 * p->id)));
+			snprintf(r->right, sizeof(r->right), "%u  next %u",
+				 p->level, p->next);
+			r->colour = p->level ? UI_WHITE : UI_GREY;
+			break;
+		}
 		snprintf(r->left, sizeof(r->left), "%s", job_name(k + 1));
 		snprintf(r->right, sizeof(r->right), "%u JP  %u spent",
 			 status_word(j, 2), status_word(j, 4));
@@ -11624,6 +11671,17 @@ static void page_stats(void)
 		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
 			  g_main_top, stat_row, "Not sent yet",
 			  "A: open  B: back  X: close");
+	else if (g_stat_page == STAT_JOB_POINTS && g_jp_job)
+		page_list(name_in(&g_jp_names, (u16)(2 * g_jp_job)), "",
+			  stat_rows(), g_main_at, g_main_top, stat_row,
+			  "None sent yet",
+			  g_zone.in_mog_house ?
+				  "A: raise  B: back  X: close" :
+				  "Raise them in a Mog House  B: back");
+	else if (g_stat_page == STAT_JOB_POINTS)
+		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
+			  g_main_top, stat_row, "Not sent yet",
+			  "A: open  B: back  X: close");
 	else
 		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
 			  g_main_top, stat_row, "Not sent yet",
@@ -11664,14 +11722,42 @@ static int merits_pad(u32 down)
 	return 1;
 }
 
+/* A or B on the Job Points page; 1 when it took the press */
+static int job_points_pad(u32 down)
+{
+	const struct xi_job_point *p = jp_at();
+
+	if (g_jp_job && down & KEY_B) {
+		g_main_at = g_jp_job - 1;
+		g_main_top = 0;
+		g_jp_job = 0;
+		list_move(0, stat_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
+		return 1;
+	}
+	if (!(down & KEY_A))
+		return 0;
+	if (p && g_zone.in_mog_house)
+		xi_zone_job_point(&g_zone, p->id);
+	if (!g_jp_job) {
+		g_jp_job = g_main_at + 1;
+		g_main_at = g_main_top = 0;
+	}
+	return 1;
+}
+
 static void stats_pad(u32 down)
 {
 	if (g_main == MAIN_STAT_ROWS && g_stat_page == STAT_MERITS &&
 	    merits_pad(down))
 		return;
+	if (g_main == MAIN_STAT_ROWS && g_stat_page == STAT_JOB_POINTS &&
+	    job_points_pad(down))
+		return;
 	if (down & KEY_A && g_main == MAIN_STATUS_MENU) {
 		g_stat_page = g_main_at;
-		g_merit_cat = 0;
+		g_merit_cat = g_jp_job = 0;
+		if (g_stat_page == STAT_JOB_POINTS)
+			xi_zone_ask(&g_zone, 0x0C0);
 		page_leave();
 		if (g_stat_page == STAT_PROFILE) {
 			page_enter(MAIN_STATUS);
@@ -21694,6 +21780,24 @@ static int merit_window(const struct xi_merit *e, float y)
 	return 1;
 }
 
+/* the job point under the cursor: its name and description */
+static int jp_window(const struct xi_job_point *p, float y)
+{
+	char text[512];
+
+	if (!p)
+		return 0;
+	snprintf(text, sizeof(text), "%s",
+		 name_in(&g_jp_names, (u16)(2 * p->id + 1)));
+	wrap_talk(text, TALK_W - 20);
+	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
+	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
+	ui_print(14, y + 4, name_in(&g_jp_names, (u16)(2 * p->id)), UI_GOLD);
+	for (int k = 0; k < TALK_LINES && k < g_nwrapped; ++k)
+		ui_print(14, y + 20 + k * TALK_LINE_H, g_wrapped[k], UI_WHITE);
+	return 1;
+}
+
 /* the lost connection's box, over the top screen */
 static void lost_window(void)
 {
@@ -22076,7 +22180,8 @@ static void hud(void)
 	    item_window(detail_item(), UI_H - TALK_H - 4) ||
 	    spell_window(detail_spell(), UI_H - TALK_H - 4) ||
 	    ability_window(detail_ability(), UI_H - TALK_H - 4) ||
-	    merit_window(merit_at(), UI_H - TALK_H - 4)) {
+	    merit_window(merit_at(), UI_H - TALK_H - 4) ||
+	    jp_window(jp_at(), UI_H - TALK_H - 4)) {
 		ui_screen(UI_BOTTOM);
 		return;
 	}
@@ -22440,6 +22545,7 @@ int main(void)
 		load_dust();
 		load_names(&g_spell_descs, "sdmc:/3ds/xinet/spelldescs.bin");
 		load_names(&g_merit_names, "sdmc:/3ds/xinet/merits.bin");
+		load_names(&g_jp_names, "sdmc:/3ds/xinet/jobpoints.bin");
 		load_names(&g_ability_descs,
 			   "sdmc:/3ds/xinet/abilitydescs.bin");
 		g_spell_info = read_all("sdmc:/3ds/xinet/spellinfo.bin",

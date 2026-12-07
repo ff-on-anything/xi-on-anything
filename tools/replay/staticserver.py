@@ -1044,6 +1044,19 @@ class ZoneSession:
             self.queue.append(basic_message(
                 self.srv.char['char_id'], target, TARGID, index,
                 170 + self.checks % 9, 10, 64 + self.checks % 8))
+        elif t in (0x0C0, 0x0BF):  # job points asked for, or one raised
+            jps = self.srv.char.setdefault('job_points', {})
+            if t == 0x0BF and self.mog:
+                jid = struct.unpack_from('<H', p, 4)[0]
+                jps[jid] = min(jps.get(jid, 0) + 1, 20)
+                log('zone', f'job point {jid:#x} now {jps[jid]}')
+            b = bytearray(0x100)
+            for k in range(10):  # the warrior's ten
+                jid = (1 << 5) | k
+                level = jps.get(jid, 0)
+                struct.pack_into('<HH', b, 4 * k, jid,
+                                 (level << 10) | (level + 1))
+            self.queue.append(sub(0x08D, b))
         elif t == 0x0BE:  # merits: the mode, or one raised or lowered
             kind, up, half = struct.unpack_from('<BBH', p, 4)
             c = self.srv.char

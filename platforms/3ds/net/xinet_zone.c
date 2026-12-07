@@ -1008,6 +1008,35 @@ void xi_zone_dbox_send(struct xi_zone *z, int slot, int inventory,
 }
 
 /*
+ * Job points (0x08D): from +4, 64 of 4 bytes, each the job point's
+ * number (16 bits: its place in the low 5, its job above), then the
+ * next level's cost in the low 10 bits of the next 16 and its level in
+ * the top 6. A list comes in several messages and one after a change,
+ * so each replaces the one of its number.
+ */
+static void read_job_points(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	for (size_t at = 4; at + 4 <= n && at < 4 + 64 * 4; at += 4) {
+		uint16_t id = rd16(m + at), v = rd16(m + at + 2);
+		int k = 0;
+
+		if (!id)
+			continue;
+		while (k < z->njob_points && z->job_point[k].id != id)
+			++k;
+		if (k == z->njob_points) {
+			if (k == XI_JOB_POINTS)
+				continue;
+			++z->njob_points;
+		}
+		z->job_point[k].id = id;
+		z->job_point[k].next = v & 0x3FF;
+		z->job_point[k].level = (uint8_t)(v >> 10);
+	}
+	++z->status_changes;
+}
+
+/*
  * A guild shop's lists (0x083 what it sells, 0x085 what it buys): 30
  * items of 8 bytes from +4 (the item, the count and most, a byte each,
  * the price), then how many +0xF4 and which part +0xF5 (0x40 the first
@@ -2057,6 +2086,8 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 		} else if (type == 0x086 && size >= 5) {
 			z->guild_state = body[o + 4];
 			++z->guild_opens;
+		} else if (type == 0x08D && size >= 8) {
+			read_job_points(z, body + o, size);
 		} else if (type == 0x057 && size >= 0x0A) {
 			/* its start +4, the weather +8 */
 			z->weather = rd16(body + o + 8);
@@ -2889,6 +2920,17 @@ static void merit_message(int kind, int param, uint16_t id)
 	m[4] = (uint8_t)kind;
 	m[5] = (uint8_t)param;
 	wr16(m + 6, id);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_job_point(struct xi_zone *z, uint16_t id)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0BF, sizeof(m), 0);
+	wr16(m + 4, id);
 	queue(m, sizeof(m));
 }
 

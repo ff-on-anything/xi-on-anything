@@ -1718,6 +1718,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x027 | a line of the zone's dialogue naming someone: speaker, line (top bit: no speaker), four numbers, the name at +0x20 | said as 0x036's, the name for the line's name codes |
 | 0x075 | a battlefield's extra, by its flags (+0x24): a countdown (its start on Vana'diel's clock +8, length +0x0C, warning +0x10), six progress bars (+0x28, when the mode is 0xFFFF), a fence (middle, radius, how far it shows, blue or red) | the time left at the top, red after the warning; the bars at the top left; the fence a ring of dots on the ground. The scoreboard (mode 0x1000) and help text skipped |
 | 0x068 | our pet: its index, HP and MP percent, TP and name | a window left of ours |
+| 0x08D | job points, 64 a message: each one's number (its job times 32 and its place), level and next cost | Status → Job Points |
 | 0x057 | the zone's weather changes: its start and number | its icon and name after the time |
 | 0x10A | a sale from our bazaar: how many, the item, who bought it | "Zorba bought Fire Crystal x1." |
 | 0x020's price | an inventory item's price in our bazaar | the Bazaar page |
@@ -1927,7 +1928,7 @@ player does not get.
 | 0x077 | which NPCs a script shows to us | | cosmetic: such NPCs show wrongly |
 | 0x078, 0x079 | alliance votes | | can't |
 | 0x082 to 0x086 | guild shops | | yes |
-| 0x08C, 0x08D | merit categories, job points per job | yes (08C) | job points lost, and can't spend them |
+| 0x08C, 0x08D | merit categories, job points per job | yes | yes |
 | 0x08E, 0x08F | trust ascension | | can't |
 | 0x096, 0x097 | another's Mog House | | can't |
 | 0x0A0 | the party's places on the map | | lost |
@@ -1959,11 +1960,11 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x034, 0x036, 0x037, 0x03A, 0x041, 0x042, 0x04D, 0x04E, 0x050, 0x051,
 0x053, 0x059, 0x05A, 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E, 0x06F,
 0x071, 0x074, 0x077, 0x083 to 0x085, 0x096, 0x0AA to 0x0AD, 0x0B5,
-0x0B6, 0x0BE, 0x0C4, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7, 0x0E8, 0x0F4 to
-0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C, 0x10D, 0x10E, 0x10F,
-0x110 and 0x115. Of 0x01A's actions it sends Talk, Attack, Magic,
-Disengage, Weapon skill, Job ability, Ranged attack, the home point,
-Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
+0x0B6, 0x0BE to 0x0C0, 0x0C4, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7, 0x0E8,
+0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C, 0x10D,
+0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's actions it sends Talk, Attack,
+Magic, Disengage, Weapon skill, Job ability, Ranged attack, the home
+point, Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
@@ -1986,7 +1987,6 @@ written yet. These are the ones a player misses:
 | 0x0A0, 0x0A1 | alliance votes | can't |
 | 0x0A2 | /random | can't |
 | 0x0B7 | the assist channel | can't |
-| 0x0BF, 0x0C0 | spend job points | can't |
 | 0x0C1, 0x0C5, 0x0C6 | trust ascension | can't |
 | 0x0C3, 0x0C4 | make a linkshell or pearl, wear the second one | can't |
 | 0x0CB | open the Mog House to others, the 2F | can't |
@@ -2040,7 +2040,7 @@ session, **medium** for something regular, **low** for something rare.
 | Equipment | done | high | |
 | Equipment sets, lockstyle | done | medium | Equipment's Y: 20 sets kept on the card for each character; A wears one, Y keeps what is worn, SELECT locks the look to it, and the last row lets it go |
 | Merits | done | medium | the points and categories show; A raises a merit and Y lowers it in a Mog House; A on Earn chooses experience or limit points |
-| Job points | partial | low | they show; can't spend |
+| Job points | done | low | Status → Job Points: each job's points, then A on a job its job points with the game's names (jobpoints.bin from table 55694); A raises one in a Mog House (0x0BF) |
 | Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
 | Unity | partial | low | which Unity we are in shows; no Unity menu |
 | Currencies | done | low | read only, as on the PC |

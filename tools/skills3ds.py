@@ -62,6 +62,12 @@ entries are named "MeripoName" or "Meripo".
 
   <out>/merits.bin      as items.bin, by those numbers
 
+Job points' names are in 55694, the same way: job point n (its job
+times 32 and its place) named at 2n, described at 2n + 1, and job j's
+name at 2j.
+
+  <out>/jobpoints.bin   as items.bin, by those numbers
+
 Made from your own game files. Keep them on your own console.
 """
 import argparse
@@ -74,7 +80,7 @@ import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
 TABLES = (('spells.bin', 55702), ('abilities.bin', 55701))
 NAME_AT = 40
-KEY_ITEMS, ZONES, MERITS = 55695, 55465, 55686
+KEY_ITEMS, ZONES, MERITS, JOB_POINTS = 55695, 55465, 55686, 55694
 SPELL_DATA, SPELL = 86, 0x400
 JOBS = 24
 DESC_AT, DESC_SIZE = 0xD1, 0x80
@@ -263,7 +269,8 @@ def main():
     print(f'{len(info)} spells\' costs and levels')
     for name, number, read in (('keyitems.bin', KEY_ITEMS, key_item_names),
                                ('zones.bin', ZONES, zone_names),
-                               ('merits.bin', MERITS, merit_names)):
+                               ('merits.bin', MERITS, merit_names),
+                               ('jobpoints.bin', JOB_POINTS, merit_names)):
         with open(files.path(number), 'rb') as f:
             found = read(f.read())
         write(os.path.join(args.out, name), found)

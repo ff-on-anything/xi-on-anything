@@ -713,6 +713,16 @@ struct xi_zone {
 	} merit[XI_MERITS];
 	uint16_t merit_count;
 	/*
+	 * Our job points (0x08D), each its number (its job times 32 and its
+	 * place), its level and what the next level costs
+	 */
+#define XI_JOB_POINTS 320
+	struct xi_job_point {
+		uint16_t id, next;
+		uint8_t level;
+	} job_point[XI_JOB_POINTS];
+	uint16_t njob_points;
+	/*
 	 * The delivery box (0x04B): which one is open (XI_DBOX_IN to receive
 	 * in, XI_DBOX_OUT to send from; 0 none), its 8 slots, each its item,
 	 * how many, who sent it or who it goes to, and whether it is on its
@@ -1076,6 +1086,8 @@ void xi_zone_linkshell(struct xi_zone *z, int slot, int wear);
 void xi_zone_widescan(struct xi_zone *z);
 /* Tracks the entity of a widescan's index (0x0F5), or stops (0: 0x0F6) */
 void xi_zone_track(struct xi_zone *z, uint16_t index);
+/* Raises a job point a level (0x0BF), in a Mog House */
+void xi_zone_job_point(struct xi_zone *z, uint16_t id);
 /* Earns limit points (1) or experience (0) from now on (0x0BE) */
 void xi_zone_merit_mode(struct xi_zone *z, int limit);
 /* The server sorts a bag (0x03A) and sends its items again */
