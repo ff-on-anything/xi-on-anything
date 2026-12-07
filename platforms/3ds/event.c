@@ -397,13 +397,19 @@ static void decode(const uint8_t *s, int n, long (*num)(int k), char *out,
 		} else if (b == 0x01 && i + 1 < n) {
 			/*
 			 * a name: its table, then 0x82 and 0x80 + k for the
-			 * name numbered by number k
+			 * name numbered by number k. A counted one (table
+			 * EV_COUNTED, 9 long) has two: how many, then which
+			 * item, named here as it is singly.
 			 */
 			int len = s[i + 1];
 
 			if (len == 5 && i + 6 < n && s[i + 3] == 0x82)
 				put(&o,
 				    ev_name_in(s[i + 2], num(s[i + 4] & 0x7F)));
+			else if (len == 9 && i + 10 < n &&
+				 s[i + 2] == EV_COUNTED && s[i + 7] == 0x82)
+				put(&o,
+				    ev_name_in(EV_ITEMS, num(s[i + 8] & 0x7F)));
 			i += 2 + len;
 		} else if (b == 0x1C && i + 1 < n && s[i + 1] < 4 &&
 			   g_strings[s[i + 1]][0] && !g_line_name) {

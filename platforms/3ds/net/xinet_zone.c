@@ -241,10 +241,13 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 		memset(ask, 0, sizeof(ask));
 		message(ask, 0x061, sizeof(ask), 0);
 		queue(ask, sizeof(ask));
-		/* and how the regions stand (0x05A): the server sends 0x05E */
+		/*
+		 * and how the regions stand (0x05A, its header alone): the
+		 * server sends 0x05E
+		 */
 		memset(ask, 0, sizeof(ask));
-		message(ask, 0x05A, sizeof(ask), 0);
-		queue(ask, sizeof(ask));
+		message(ask, 0x05A, 4, 0);
+		queue(ask, 4);
 	}
 	/* in the Mog House, as the game asks for its Moogle */
 	if (z->in_mog_house)
@@ -1947,7 +1950,9 @@ static void read_trophy_end(struct xi_zone *z, const uint8_t *m)
  * A notice (LandSandBoat's s2c layouts): 0x070 another's synthesis, its
  * result at +4, count +6, item +8 and name +0x1E; 0x0D2 an item found,
  * on whom at +8, the item +0x10 and its pool slot +0x14; 0x0CA a check's
- * bazaar message at +4, its flags +0x7F and the name +0x80
+ * bazaar message at +4, its flags +0x7F and the name +0x80. 0x0CA's
+ * bazaar flag (bit 0) is always set; bit 1 is ours, which comes at
+ * every zone-in, and is kept as no notice.
  */
 static void read_notice(struct xi_zone *z, const uint8_t *m, int type)
 {
@@ -1965,9 +1970,10 @@ static void read_notice(struct xi_zone *z, const uint8_t *m, int type)
 		t->item = rd16(m + 0x10);
 		t->result = m[0x14];
 		read_trophy(z, m);
+	} else if (m[0x7F] & 2) {
+		--z->nnotices;
 	} else {
 		memcpy(t->text, m + 4, sizeof(t->text) - 1);
-		t->result = m[0x7F] & 1;
 		memcpy(t->name, m + 0x80, sizeof(t->name) - 1);
 	}
 }
@@ -2767,12 +2773,17 @@ void xi_zone_synth(struct xi_zone *z, uint16_t crystal, int crystal_slot, int n,
 
 void xi_zone_ask(struct xi_zone *z, uint16_t type)
 {
-	uint8_t m[8];
+	/*
+	 * the header alone, as LandSandBoat checks; 0x059 (a synthesis's
+	 * end) has 12 bytes of nothing after it
+	 */
+	uint8_t m[16];
+	size_t n = type == 0x059 ? sizeof(m) : 4;
 
 	(void)z;
 	memset(m, 0, sizeof(m));
-	message(m, type, sizeof(m), 0);
-	queue(m, sizeof(m));
+	message(m, type, n, 0);
+	queue(m, n);
 }
 
 void xi_zone_roe(struct xi_zone *z, uint16_t id, int set)

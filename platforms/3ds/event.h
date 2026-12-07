@@ -146,6 +146,7 @@ const char *ev_name_of(uint32_t id);
 /* the tables a line names things from */
 enum {
 	EV_ITEMS = 0x24,
+	EV_COUNTED = 0x29, /* how many of an item: "5 fire crystals" */
 	EV_KEY_ITEMS = 0x33,
 	EV_ZONES = 0x38,
 };

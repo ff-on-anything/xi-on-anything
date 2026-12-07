@@ -44,16 +44,10 @@ static void say(const struct xi_notice *t, const char *(*name)(u32 id))
 				 item_name(t->item), name(t->who));
 		break;
 	default:
+		/* whether they sell is 0x00D's: this flag is always set */
 		if (t->text[0])
 			snprintf(line, sizeof(line), "%.15s's message: %s",
 				 t->name, t->text);
-		if (line[0])
-			chat_line(0, line);
-		if (t->result)
-			snprintf(line, sizeof(line), "%.15s has a bazaar.",
-				 t->name);
-		else
-			line[0] = 0;
 		break;
 	}
 	if (line[0])
