@@ -14706,9 +14706,9 @@ static int menu_top(u8 *what)
 	if (g_target == g_zone.self_index && riding()) {
 		what[n++] = DO_DIG;
 		what[n++] = DO_DISMOUNT;
-	}
-	else if (g_target == g_zone.self_index && mount_count())
+	} else if (g_target == g_zone.self_index && mount_count()) {
 		what[n++] = DO_MOUNT;
+	}
 	/* a player who sells (0x00D's BazaarFlag), in a party or not */
 	if (g_target >= 0 && g_target != g_zone.self_index &&
 	    g_zone.entity[g_target].is_player && g_zone.entity[g_target].bazaar)
