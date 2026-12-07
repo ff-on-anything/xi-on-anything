@@ -15,11 +15,15 @@
  * eight numbers are words 2 to 9, the choice made is word 0), or facts
  * about us or the NPC. Jumps are to an offset in the block's code.
  *
- * Only what talk and choices need is done here: the arithmetic, the
- * jumps, the lines and choices, waiting on the player and telling the
- * server. Camera work, motions, sound and the rest are stepped over by
- * their lengths. These are as atom0s's notes on the client describe
- * them (github.com/atom0s/XiEvents).
+ * Done here: the arithmetic, the jumps, the lines and choices, waiting
+ * on the player and telling the server, the waits (0x1C, 0x6F), and the
+ * scripts an event starts on other actors (0x27 to 0x2A). The client
+ * gives each actor its own interpreter, with 16 entries each at a
+ * priority; every tick it runs the most urgent until it yields. Here
+ * the event's own script runs as before, and each other actor's (a
+ * side) has its entries, run after it. Sound, effects and the rest are
+ * stepped over by their lengths. These are as atom0s's notes on the
+ * client describe them (github.com/atom0s/XiEvents).
  *
  * A zone's dialogue file is a size (or'd with 0x10000000), then every
  * byte xor 0x80: offsets of its entries (the first, over 4, the count)
@@ -49,6 +53,14 @@
 #define OPS_A_FRAME 4000
 /* frames to wait on the server before going on without it */
 #define SERVER_FRAMES 300
+/* the client's ticks a second, which waits count */
+#define TICKS 60.0f
+/* other actors running the event's scripts, and entries each */
+#define SIDES 4
+#define SLOTS 16
+#define IDLE_SLOT 255 /* an entry's priority when it is free */
+/* cutscenes started and not yet taken, and those playing */
+#define CUTS 4
 
 /* the set of an event file and its dialogue in use */
 static FILE *g_evt, *g_msg;
@@ -92,6 +104,10 @@ static struct {
 	uint16_t calls[CALLS];
 	int ncalls;
 	int32_t local[LOCALS];
+	/* ticks left of a wait (0x1C, 0x6F), below 0 when none */
+	float wait;
+	/* waiting on another actor's entry it started (0x29) */
+	int req;
 	int text_open, ask_open, picked, waiting, wait_frames;
 	/* a number asked for (0x71): its digits, and the one given */
 	int number_open, digits;
@@ -103,9 +119,15 @@ static struct {
 	int32_t row[ROWS];
 	/* the item whose details show (0x93) */
 	int item;
-	/* a cutscene started (0x45), for the viewer: its file and name */
-	int cut_file, cut_new;
-	char cut_name[4];
+	/*
+	 * cutscenes started (0x45), for the viewer: their files and names,
+	 * a camera's and a fade's together. Each plays until the viewer
+	 * says it has ended (ev_cut_done) or the script ends it (0x52).
+	 */
+	int ncuts, cut_file[CUTS];
+	char cut_name[CUTS][4];
+	int nplaying;
+	char playing[CUTS][4];
 	/* the camera held (0x46), and who turns to whom, waiting */
 	int camera_held, nlooks;
 	uint32_t look[LOOKS][2];
@@ -125,6 +147,30 @@ static struct {
 	char choices[TEXT];
 	int nchoices, at, number[CHOICES];
 } g_ev;
+
+/* what one entry of a side runs: where, and its own wait */
+struct slot {
+	uint32_t pc;
+	uint16_t calls[CALLS];
+	int ncalls, req;
+	float wait;
+	uint8_t priority, tag;
+};
+
+/* another actor's interpreter: its block and its entries */
+static struct side {
+	uint32_t id;
+	uint8_t *block;
+	const uint8_t *code, *consts, *starts;
+	uint32_t code_size, nconst, nevents;
+	int32_t local[LOCALS];
+	struct slot slot[SLOTS];
+} g_side[SIDES];
+static int g_nsides;
+/* the side whose entry is running, or NULL for the event's own */
+static struct side *g_in_side;
+/* this frame's ticks, for the waits */
+static float g_ticks;
 
 static struct {
 	uint32_t option;
@@ -690,12 +736,15 @@ static void reply(uint32_t option, int update)
  * The end sends Work_Zone[1], which the script sets to its result. A
  * choice cancelled sends CANCELLED instead, as the PC client does.
  */
+static void free_sides(void);
+
 static void finish_as(uint32_t option)
 {
 	reply(option, 0);
 	g_ev.state = EV_OFF;
 	free(g_ev.block);
 	g_ev.block = NULL;
+	free_sides();
 }
 
 static void finish(void)
@@ -829,6 +878,74 @@ static int length(void)
 	default:
 		return 0;
 	}
+}
+
+/* whether the cutscene named so is playing */
+static int cut_playing(const char name[4])
+{
+	for (int k = 0; k < g_ev.nplaying; ++k)
+		if (!memcmp(g_ev.playing[k], name, 4))
+			return 1;
+	return 0;
+}
+
+/* the cutscene named so no longer playing */
+static void cut_ended(const char name[4])
+{
+	for (int k = 0; k < g_ev.nplaying; ++k)
+		if (!memcmp(g_ev.playing[k], name, 4)) {
+			memmove(g_ev.playing[k], g_ev.playing[k + 1],
+				4 * (size_t)(--g_ev.nplaying - k));
+			return;
+		}
+}
+
+static int req_set(uint32_t who, int tag, int priority);
+static int req_status(uint32_t who, int tag);
+static int req_busy(uint32_t who, int priority);
+
+/*
+ * A wait of ticks (0x1C, 0x6F): it yields each frame until they have
+ * passed, then goes on by len. 0, to stop this frame.
+ */
+static int wait_ticks(float ticks, int len)
+{
+	if (g_ev.wait < 0.0f)
+		g_ev.wait = ticks;
+	g_ev.wait -= g_ticks;
+	if (g_ev.wait < 0.0f) {
+		g_ev.wait = -1.0f;
+		g_ev.pc += (uint32_t)len;
+	}
+	return 0;
+}
+
+/*
+ * 0x27 to 0x29: an entry of tag (the byte at +6) at the priority at +1
+ * started on the actor at +2. 0x29 waits until it has run; 0x27 and
+ * 0x28 go on once it is set. 1 to go on, 0 to stop this frame.
+ */
+static int op_req(uint8_t op)
+{
+	uint32_t who = actor(code32(2));
+	int tag = code8(6), r;
+
+	if (op == 0x29 && g_ev.req) {
+		if (req_status(who, tag) >= 0)
+			return 0;
+		g_ev.req = 0;
+		g_ev.pc += 7;
+		return 1;
+	}
+	r = req_set(who, tag, code8(1));
+	if (r == 2)
+		return 0;
+	if (op == 0x29 && r == 1) {
+		g_ev.req = 1;
+		return 0;
+	}
+	g_ev.pc += 7;
+	return 1;
 }
 
 /* 0x02: compare two values; jump to its third operand or go on */
@@ -1048,11 +1165,30 @@ static int step(void)
 #endif
 	if (op_value(op) || op_bits(op))
 		return 1;
+	/* a side's entry that ends frees itself, not the event */
+	if (g_in_side &&
+	    (op == 0x00 || op == 0x21 || (op == 0x1B && !g_ev.ncalls))) {
+		g_ev.pc = 0;
+		g_ev.ncalls = -1;
+		return 0;
+	}
 	switch (op) {
 	case 0x00:
 	case 0x21:
 		finish();
 		return 0;
+	case 0x1C:
+		return wait_ticks((float)word(1), 3);
+	case 0x6F:
+		return wait_ticks(16.0f, 1);
+	case 0x27:
+	case 0x28:
+	case 0x29:
+		return op_req(op);
+	case 0x2A:
+		if (req_busy(actor(code32(2)), code8(1)))
+			return 0;
+		break;
 	case 0x1B:
 		if (!g_ev.ncalls) {
 			finish();
@@ -1229,9 +1365,27 @@ static int step(void)
 		/* a schedule of file 30704 + the operand at +1, named at +11 */
 		uint32_t name = code32(11);
 
-		g_ev.cut_file = word(1);
-		memcpy(g_ev.cut_name, &name, 4);
-		g_ev.cut_new = 1;
+		if (g_ev.ncuts < CUTS) {
+			g_ev.cut_file[g_ev.ncuts] = word(1);
+			memcpy(g_ev.cut_name[g_ev.ncuts++], &name, 4);
+		}
+		cut_ended((const char *)&name);
+		if (g_ev.nplaying < CUTS)
+			memcpy(g_ev.playing[g_ev.nplaying++], &name, 4);
+		break;
+	}
+	case 0x55: {
+		/* until the cutscene named at +11 has played */
+		uint32_t name = code32(11);
+
+		if (cut_playing((const char *)&name))
+			return 0;
+		break;
+	}
+	case 0x52: {
+		uint32_t name = code32(11);
+
+		cut_ended((const char *)&name);
 		break;
 	}
 	case 0x46:
@@ -1363,6 +1517,199 @@ static void use_block(uint8_t *b, uint32_t i, uint16_t id, int any)
 	g_ev.code_size = rd32(b + 12 + 4 * events + 4 * g_ev.nconst);
 	g_ev.code = b + 16 + 4 * events + 4 * g_ev.nconst;
 	g_ev.block = b;
+}
+
+/* the side of actor who, made the first time; NULL when it has no block */
+static struct side *side_of(uint32_t who)
+{
+	struct side *s;
+	uint8_t head[4];
+	uint32_t n, events;
+
+	for (int k = 0; k < g_nsides; ++k)
+		if (g_side[k].id == who)
+			return &g_side[k];
+	if (g_nsides == SIDES || who == g_ev.npc || who == g_me.id)
+		return NULL;
+	for (uint32_t i = 0; i < g_blocks; ++i) {
+		uint8_t *b;
+
+		if (fseek(g_evt, g_block_at[i], SEEK_SET) ||
+		    fread(head, 4, 1, g_evt) != 1 || rd32(head) != who)
+			continue;
+		b = read_block(i);
+		n = g_block_size[i];
+		events = b && n >= 12 ? rd32(b + 4) : 0;
+		if (!b || 12 + 4 * events > n ||
+		    16 + 4 * events + 4 * rd32(b + 8 + 4 * events) > n) {
+			free(b);
+			return NULL;
+		}
+		s = &g_side[g_nsides++];
+		memset(s, 0, sizeof(*s));
+		s->id = who;
+		s->block = b;
+		s->nevents = events;
+		s->starts = b + 8;
+		s->nconst = rd32(b + 8 + 4 * events);
+		s->consts = b + 12 + 4 * events;
+		s->code_size = rd32(s->consts + 4 * s->nconst);
+		s->code = s->consts + 4 * s->nconst + 4;
+		if (16 + 4 * events + 4 * s->nconst + s->code_size > n)
+			s->code_size = 0;
+		for (int k = 0; k < SLOTS; ++k)
+			s->slot[k].priority = IDLE_SLOT;
+		return s;
+	}
+	return NULL;
+}
+
+/*
+ * XiEvent::ReqSet: the entry of tag set on who's side. 0 when it is set
+ * there already, 1 when it is set now, 2 when there is no room; -1 when
+ * who has no such entry, and is passed by.
+ */
+static int req_set(uint32_t who, int tag, int priority)
+{
+	struct side *s = side_of(who);
+	int free_slot = -1;
+
+	if (!s || (uint32_t)tag >= s->nevents)
+		return -1;
+	for (int k = 0; k < SLOTS; ++k) {
+		if (s->slot[k].priority == IDLE_SLOT)
+			free_slot = k;
+		else if (s->slot[k].tag == tag)
+			return 0;
+	}
+	if (free_slot < 0)
+		return 2;
+	memset(&s->slot[free_slot], 0, sizeof(s->slot[0]));
+	s->slot[free_slot].priority = (uint8_t)priority;
+	s->slot[free_slot].tag = (uint8_t)tag;
+	s->slot[free_slot].pc = s->starts[2 * tag] | s->starts[2 * tag + 1]
+							     << 8;
+	s->slot[free_slot].wait = -1.0f;
+	return 1;
+}
+
+/* whether who's side still has tag set: 0 or more while it does, -1 not */
+static int req_status(uint32_t who, int tag)
+{
+	struct side *s = side_of(who);
+
+	for (int k = 0; s && k < SLOTS; ++k)
+		if (s->slot[k].priority != IDLE_SLOT && s->slot[k].tag == tag)
+			return k;
+	return -1;
+}
+
+/* XiEvent::GetReqLevel's opposite: who runs or waits to run as urgent */
+static int req_busy(uint32_t who, int priority)
+{
+	struct side *s = side_of(who);
+
+	for (int k = 0; s && k < SLOTS; ++k)
+		if (s->slot[k].priority != IDLE_SLOT &&
+		    s->slot[k].priority <= priority)
+			return 1;
+	return 0;
+}
+
+/* the fields of g_ev a side's entry runs with, saved and given back */
+struct frame {
+	const uint8_t *code, *consts;
+	uint32_t code_size, nconst, pc, npc, actor;
+	uint16_t calls[CALLS];
+	int ncalls, req;
+	float wait;
+	int32_t local[LOCALS];
+};
+
+static void frame_save(struct frame *f)
+{
+	f->code = g_ev.code;
+	f->consts = g_ev.consts;
+	f->code_size = g_ev.code_size;
+	f->nconst = g_ev.nconst;
+	f->pc = g_ev.pc;
+	f->npc = g_ev.npc;
+	f->actor = g_ev.actor;
+	memcpy(f->calls, g_ev.calls, sizeof(f->calls));
+	f->ncalls = g_ev.ncalls;
+	f->req = g_ev.req;
+	f->wait = g_ev.wait;
+	memcpy(f->local, g_ev.local, sizeof(f->local));
+}
+
+static void frame_load(const struct frame *f)
+{
+	g_ev.code = f->code;
+	g_ev.consts = f->consts;
+	g_ev.code_size = f->code_size;
+	g_ev.nconst = f->nconst;
+	g_ev.pc = f->pc;
+	g_ev.npc = f->npc;
+	g_ev.actor = f->actor;
+	memcpy(g_ev.calls, f->calls, sizeof(g_ev.calls));
+	g_ev.ncalls = f->ncalls;
+	g_ev.req = f->req;
+	g_ev.wait = f->wait;
+	memcpy(g_ev.local, f->local, sizeof(g_ev.local));
+}
+
+/* each side's most urgent entry, run until it yields */
+static void run_sides(void)
+{
+	struct frame own, f;
+
+	for (int k = 0; k < g_nsides && g_ev.state != EV_OFF; ++k) {
+		struct side *s = &g_side[k];
+		struct slot *e = NULL;
+
+		for (int j = 0; j < SLOTS; ++j)
+			if (s->slot[j].priority != IDLE_SLOT &&
+			    (!e || s->slot[j].priority <= e->priority))
+				e = &s->slot[j];
+		if (!e || !s->code_size)
+			continue;
+		frame_save(&own);
+		f.code = s->code;
+		f.consts = s->consts;
+		f.code_size = s->code_size;
+		f.nconst = s->nconst;
+		f.pc = e->pc;
+		f.npc = f.actor = s->id;
+		memcpy(f.calls, e->calls, sizeof(f.calls));
+		f.ncalls = e->ncalls;
+		f.req = e->req;
+		f.wait = e->wait;
+		memcpy(f.local, s->local, sizeof(f.local));
+		frame_load(&f);
+		g_in_side = s;
+		for (int i = 0; i < OPS_A_FRAME && g_ev.state != EV_OFF; ++i)
+			if (!step())
+				break;
+		g_in_side = NULL;
+		e->pc = g_ev.pc;
+		memcpy(e->calls, g_ev.calls, sizeof(e->calls));
+		e->ncalls = g_ev.ncalls;
+		e->req = g_ev.req;
+		e->wait = g_ev.wait;
+		memcpy(s->local, g_ev.local, sizeof(s->local));
+		/* the entry ended (0x00, 0x21): free again */
+		if (e->ncalls < 0)
+			e->priority = IDLE_SLOT;
+		frame_load(&own);
+	}
+}
+
+/* every side let go, as the event ends or another starts */
+static void free_sides(void)
+{
+	for (int k = 0; k < g_nsides; ++k)
+		free(g_side[k].block);
+	g_nsides = 0;
 }
 
 /*
@@ -1516,7 +1863,9 @@ static int find_set(uint32_t npc, uint16_t id)
 int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8])
 {
 	free(g_ev.block);
+	free_sides();
 	memset(&g_ev, 0, sizeof(g_ev));
+	g_ev.wait = -1.0f;
 	if (!g_evt)
 		return 0;
 	g_ev.npc = npc;
@@ -1532,15 +1881,17 @@ int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8])
 	return 1;
 }
 
-int ev_run(void)
+int ev_run(float dt)
 {
 	if (g_ev.state == EV_OFF)
 		return EV_OFF;
+	g_ticks = dt * TICKS;
 	if (g_ev.waiting && ++g_ev.wait_frames > SERVER_FRAMES)
 		g_ev.waiting = 0;
 	for (int i = 0; i < OPS_A_FRAME && g_ev.state != EV_OFF; ++i)
 		if (!step())
 			break;
+	run_sides();
 	return g_ev.state;
 }
 
@@ -1563,12 +1914,20 @@ int ev_mark(struct ev_mark *m)
 
 int ev_cutscene(int *file, char name[4])
 {
-	if (!g_ev.cut_new)
+	if (!g_ev.ncuts)
 		return 0;
-	g_ev.cut_new = 0;
-	*file = g_ev.cut_file;
-	memcpy(name, g_ev.cut_name, 4);
+	*file = g_ev.cut_file[0];
+	memcpy(name, g_ev.cut_name[0], 4);
+	--g_ev.ncuts;
+	memmove(g_ev.cut_file, g_ev.cut_file + 1,
+		sizeof(int) * (size_t)g_ev.ncuts);
+	memmove(g_ev.cut_name, g_ev.cut_name + 1, 4 * (size_t)g_ev.ncuts);
 	return 1;
+}
+
+void ev_cut_done(const char name[4])
+{
+	cut_ended(name);
 }
 
 int ev_camera_held(void)

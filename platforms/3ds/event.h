@@ -36,8 +36,11 @@ void ev_player(uint32_t id, const char *name, int job, int level, int race);
  */
 int ev_start(uint32_t npc, uint16_t index, uint16_t id, const int32_t num[8]);
 
-/* Runs the script until it waits. Its state. */
-int ev_run(void);
+/*
+ * Runs the scripts until they wait, dt seconds since the last time. Its
+ * state.
+ */
+int ev_run(float dt);
 int ev_state(void);
 
 /*
@@ -49,6 +52,8 @@ int ev_cutscene(int *file, char name[4]);
 
 /* 1 while the script holds the camera (0x46), from the player */
 int ev_camera_held(void);
+/* The cutscene ev_cutscene() gave so has played, or could not be */
+void ev_cut_done(const char name[4]);
 
 /*
  * The next entity the script turns towards another (0x1E, 0x4A, 0x79):

@@ -899,12 +899,27 @@ static const float *place_of(u32 id)
  * path's keys on a Catmull-Rom curve. CUT_TICKS a second.
  */
 #define CUT_TICKS 60.0f
-#define CUT_KEY 28 /* bytes: eye, look (3 floats each) and when */
+/*
+ * bytes a key: eye, look (3 floats each) and when, then from
+ * "XC3T0003" the focal length (a float)
+ */
+#define CUT_KEY 28
+#define CUT_KEY3 32
+/*
+ * The field of view: the camera's own, and a cutscene's from its focal
+ * length, in pixels of a screen 480 high
+ */
+#define FOV_DEGREES 55.0f
+#define CUT_HALF_HEIGHT 240.0f
+static float g_fov = FOV_DEGREES;
 #define CUT_FADE 8 /* bytes: start, ticks (16 bits each), colour */
 static u8 *g_cut;
 static const u8 *g_cut_paths; /* the schedule's, in g_cut */
 static u32 g_cut_npaths;
 static float g_cut_time;
+static u32 g_cut_ticks; /* the schedule's paths' ticks in all */
+static u32 g_cut_key = CUT_KEY; /* its keys' bytes, by the file's version */
+static char g_cut_name[4]; /* the schedule's */
 
 /*
  * The screen's fades (cut<n>.bin's, since "XC3T0002"): each takes the
@@ -1003,14 +1018,18 @@ static void cut_start(int file, const char name[4])
 	char path[64];
 	size_t size = 0;
 	u32 n, at = 12;
-	int v2;
+	int v2, v3;
+	u32 key_size;
 
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/cut%d.bin", file);
 	u8 *cut = read_all(path, &size, 0);
 
-	v2 = cut && size >= 12 && !memcmp(cut, "XC3T0002", 8);
+	v3 = cut && size >= 12 && !memcmp(cut, "XC3T0003", 8);
+	v2 = v3 || (cut && size >= 12 && !memcmp(cut, "XC3T0002", 8));
+	key_size = v3 ? CUT_KEY3 : CUT_KEY;
 	if (!cut || size < 12 || (!v2 && memcmp(cut, "XC3T0001", 8))) {
 		free(cut);
+		ev_cut_done(name);
 		return;
 	}
 	memcpy(&n, cut + 8, 4);
@@ -1025,7 +1044,7 @@ static void cut_start(int file, const char name[4])
 			u16 keys;
 
 			memcpy(&keys, cut + end + 2, 2);
-			end += 4 + CUT_KEY * keys;
+			end += 4 + key_size * keys;
 		}
 		if (end + CUT_FADE * fades > size)
 			break;
@@ -1039,6 +1058,7 @@ static void cut_start(int file, const char name[4])
 		/* a schedule of fades alone leaves the camera's playing */
 		if (!paths) {
 			free(cut);
+			ev_cut_done(name);
 			return;
 		}
 		free(g_cut);
@@ -1046,10 +1066,22 @@ static void cut_start(int file, const char name[4])
 		g_cut_paths = cut + first;
 		g_cut_npaths = paths;
 		g_cut_time = 0.0f;
+		g_cut_key = key_size;
+		memcpy(g_cut_name, name, 4);
+		g_cut_ticks = 0;
+		for (u32 k = 0, at = first; k < paths; ++k) {
+			u16 ticks, keys;
+
+			memcpy(&ticks, cut + at, 2);
+			memcpy(&keys, cut + at + 2, 2);
+			g_cut_ticks += ticks;
+			at += 4 + key_size * keys;
+		}
 		return;
 	}
 	free(cut);
 	log_line("cutscene %d %.4s: not found\n", file, name);
+	ev_cut_done(name);
 }
 
 static float catmull(float p0, float p1, float p2, float p3, float t)
@@ -1057,34 +1089,6 @@ static float catmull(float p0, float p1, float p2, float p3, float t)
 	return 0.5f * (2 * p1 + (p2 - p0) * t +
 		       (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t +
 		       (3 * p1 - p0 - 3 * p2 + p3) * t * t * t);
-}
-
-/*
- * a cutscene's shot is of someone standing within SHOT_REACH of where it
- * looks, across the ground, and SHOT_HIGH up or down (feet to head)
- */
-#define SHOT_REACH 2.0f
-#define SHOT_HIGH 3.0f
-
-static int stands_near(const float p[3], const float at[3])
-{
-	float dx = p[0] - at[0], dz = p[2] - at[2];
-
-	return dx * dx + dz * dz < SHOT_REACH * SHOT_REACH &&
-	       fabsf(p[1] - at[1]) < SHOT_HIGH;
-}
-
-static int someone_near(const float at[3])
-{
-	if (stands_near(g_me, at))
-		return 1;
-	for (int i = 0; i < XI_ENTITIES; ++i) {
-		const struct xi_entity *e = &g_zone.entity[i];
-
-		if (e->seen && !e->hidden && stands_near(e->pos, at))
-			return 1;
-	}
-	return 0;
 }
 
 /* the camera where the cutscene is now; 0 when none plays */
@@ -1097,11 +1101,13 @@ static int cut_camera(float dt)
 		return 0;
 	g_cut_time += dt * CUT_TICKS;
 	t = g_cut_time;
+	if (t > g_cut_ticks)
+		ev_cut_done(g_cut_name);
 	for (u32 k = 0; k < g_cut_npaths; ++k) {
 		u16 ticks, keys;
 		const float *key;
 		float u, f[3], eye[3], look[3], n;
-		int i = 0;
+		int i = 0, kf = (int)(g_cut_key / 4);
 
 		memcpy(&ticks, p, 2);
 		memcpy(&keys, p + 2, 2);
@@ -1109,32 +1115,39 @@ static int cut_camera(float dt)
 		/* the last path's end holds */
 		if (t > ticks && k + 1 < g_cut_npaths) {
 			t -= ticks;
-			p += 4 + CUT_KEY * keys;
+			p += 4 + g_cut_key * keys;
 			continue;
 		}
 		u = ticks ? fminf(1.0f, t / ticks) : 1.0f;
-		while (i + 2 < keys && key[7 * (i + 1) + 6] <= u)
+		while (i + 2 < keys && key[kf * (i + 1) + 6] <= u)
 			++i;
 		for (int c = 0; c < 6; ++c) {
 			int a = i ? i - 1 : i, b = i + 1 < keys ? i + 1 : i;
 			int d = b + 1 < keys ? b + 1 : b;
-			float t0 = key[7 * i + 6], t1 = key[7 * b + 6];
+			float t0 = key[kf * i + 6], t1 = key[kf * b + 6];
 			float w = t1 > t0 ? (u - t0) / (t1 - t0) : 0.0f;
-			float v = catmull(key[7 * a + c], key[7 * i + c],
-					  key[7 * b + c], key[7 * d + c],
+			float v = catmull(key[kf * a + c], key[kf * i + c],
+					  key[kf * b + c], key[kf * d + c],
 					  fmaxf(0.0f, fminf(1.0f, w)));
 
 			if (c < 3)
 				eye[c] = v;
 			else
 				look[c - 3] = v;
+			/* the focal length goes straight from key to key */
+			if (c == 0 && kf > 7) {
+				float f0 = key[kf * i + 7],
+				      f1 = key[kf * b + 7];
+				float focal =
+					f0 +
+					(f1 - f0) * fmaxf(0.0f, fminf(1.0f, w));
+
+				if (focal > 1.0f)
+					g_fov = 2.0f *
+						atanf(CUT_HALF_HEIGHT / focal) *
+						180.0f / 3.14159265f;
+			}
 		}
-		/*
-		 * a shot made for actors on their marks: the viewer does
-		 * not move them there, so one looking at no one is not used
-		 */
-		if (!someone_near(look))
-			return 0;
 		memcpy(g_pos, eye, sizeof(eye));
 		for (int c = 0; c < 3; ++c)
 			f[c] = look[c] - eye[c];
@@ -1308,6 +1321,8 @@ static int follow_stick(circlePosition *cp)
 
 static void walk(float dt)
 {
+	/* a cutscene's camera sets its own, for this frame */
+	g_fov = FOV_DEGREES;
 	if (event_camera(dt)) {
 		gear_hide(g_zone.login->character, 0);
 		return;
@@ -3403,7 +3418,7 @@ static void camera(C3D_Mtx *proj, C3D_Mtx *view)
 	if (g_up < 0.0f)
 		for (int k = 0; k < 4; ++k)
 			view->r[0].c[k] = -view->r[0].c[k];
-	Mtx_PerspTilt(proj, C3D_AngleFromDegrees(55.0f), C3D_AspectRatioTop,
+	Mtx_PerspTilt(proj, C3D_AngleFromDegrees(g_fov), C3D_AspectRatioTop,
 		      0.5f, g_far, true);
 }
 
@@ -3470,10 +3485,10 @@ static int eyes(C3D_Mtx *left, C3D_Mtx *right)
 	}
 	g_3d_on = 1;
 	focus = fmaxf(FOCUS_LEAST, sqrtf(d));
-	Mtx_PerspStereoTilt(left, C3D_AngleFromDegrees(55.0f),
+	Mtx_PerspStereoTilt(left, C3D_AngleFromDegrees(g_fov),
 			    C3D_AspectRatioTop, 0.5f, g_far,
 			    -slider * EYES_APART, focus, true);
-	Mtx_PerspStereoTilt(right, C3D_AngleFromDegrees(55.0f),
+	Mtx_PerspStereoTilt(right, C3D_AngleFromDegrees(g_fov),
 			    C3D_AspectRatioTop, 0.5f, g_far,
 			    slider * EYES_APART, focus, true);
 	return 1;
@@ -3718,7 +3733,7 @@ static u32 sky_colour(const unsigned int *c, const float *h, float up)
 static void sky(C3D_RenderTarget *target)
 {
 	unsigned int c[SKY_COLOURS];
-	float h[SKY_COLOURS], half = tanf(C3D_AngleFromDegrees(27.5f));
+	float h[SKY_COLOURS], half = tanf(C3D_AngleFromDegrees(g_fov / 2));
 	float band = 240.0f / SKY_BANDS;
 
 	if (!g_zone.vana_ms || !sky_at(vana_hour(), "fine", c, h))
@@ -6053,8 +6068,8 @@ static void turn(int i, float to, int fresh, float dt)
 /*
  * Actors on their marks for a scene (ev_mark()): each stays there while
  * the event runs, as the server's updates would move it back, and goes
- * back to where it was when the event ends. Our own character is left
- * where it is: its place goes to the server every frame.
+ * back to where it was when the event ends. Our own character is moved
+ * too, as the PC client moves it, and back again after.
  */
 #define MARKED 16
 static struct {
@@ -6063,6 +6078,9 @@ static struct {
 	int turns;
 } g_marked[MARKED];
 static int g_nmarked;
+/* our own mark: whether there is one, and where we stood before it */
+static int g_self_marked;
+static float g_self_was[3], g_self_was_yaw;
 
 static void keep_marks(int running)
 {
@@ -6075,6 +6093,21 @@ static void keep_marks(int running)
 			if (g_zone.entity[j].seen &&
 			    g_zone.entity[j].id == m.who)
 				i = j;
+		if (m.who == g_zone.login->character) {
+			if (!g_self_marked) {
+				g_self_marked = 1;
+				memcpy(g_self_was, g_me, sizeof(g_me));
+				g_self_was_yaw = g_me_yaw;
+			}
+			g_me[0] = m.pos[0];
+			g_me[1] = ground(m.pos[0], m.pos[1], m.pos[2]);
+			g_me[2] = m.pos[2];
+			if (m.turns)
+				g_me_yaw = m.yaw;
+			log_line("mark us at %.1f %.1f %.1f\n", m.pos[0],
+				 m.pos[1], m.pos[2]);
+			continue;
+		}
 		if (i < 0 || i == g_zone.self_index)
 			continue;
 		for (k = 0; k < g_nmarked && g_marked[k].i != i; ++k)
@@ -6109,6 +6142,11 @@ static void keep_marks(int running)
 			e->yaw = g_marked[k].was_yaw;
 			g_shown_ok[g_marked[k].i] = 0;
 		}
+	}
+	if (!running && g_self_marked) {
+		memcpy(g_me, g_self_was, sizeof(g_me));
+		g_me_yaw = g_self_was_yaw;
+		g_self_marked = 0;
 	}
 	if (!running)
 		g_nmarked = 0;
@@ -8173,7 +8211,14 @@ static void run_event(void)
 		g_ev_answers = g_zone.event_answers;
 		ev_answered();
 	}
-	ev_run();
+	{
+		static u64 last;
+		u64 now = osGetTime();
+		float dt = last ? (float)(now - last) / 1000.0f : 0.0f;
+
+		last = now;
+		ev_run(dt > 0.1f ? 0.1f : dt);
+	}
 	/* a line the event ends on, without waiting, is said too */
 	if ((ev_state() == EV_TEXT || ev_state() == EV_OFF) && ev_text()[0] &&
 	    strcmp(ev_text(), g_ev_logged)) {

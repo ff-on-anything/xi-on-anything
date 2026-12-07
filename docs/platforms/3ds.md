@@ -1434,11 +1434,23 @@ fades: `fai1` and `fai2` fade in, `fao1` and `fao2` fade out to black,
 camera runs 420 ticks with a fade to black over its last 60.
 
 `tools/cutscenes3ds.py` writes them in `cut<n>.bin` from `XC3T0002`,
-schedules of fades alone too. The viewer reads both versions. A schedule
-of fades alone leaves the camera's path playing. A fade is drawn over
-the world, under the HUD's windows, as a black or white veil by the
-channels' mean. When an event ends with the picture faded, it comes back
-over half a second.
+schedules of fades alone too. The viewer reads all three versions. A
+schedule of fades alone leaves the camera's path playing. A fade is
+drawn over the world, under the HUD's windows, as a black or white veil
+by the channels' mean. When an event ends with the picture faded, it
+comes back over half a second.
+
+A camera key's fourth float is its focal length, in pixels of a screen
+480 high: the shot's field of view is 2 atan(240 / it), about 39
+degrees for Port Bastok's event 242 against the viewer's own 55.
+`XC3T0003` keeps it, and the viewer narrows the view to it while the
+path plays.
+
+A script starts a camera schedule with 0x45, waits for it with 0x55
+and ends it with 0x52, each naming it at +11. A fade and a camera
+schedule often start in the same frame, so the viewer takes them as a
+queue. 0x55 waits until the viewer says the schedule's paths have
+played, or that it has none.
 
 Actors are put on their marks by the opcodes atom0s's XiEvents notes
 describe: 0x36 and 0x37 place the script's actor (with a heading for
@@ -1451,9 +1463,33 @@ it back, and puts it back where it was when the event ends. Our own
 character is not moved, since its place goes to the server every frame.
 Each mark is logged (`mark <id> at x y z`).
 
-Neither has been seen in a cutscene yet. The viewer runs only the
-event's own script, not those it starts on other actors, so marks given
-there are missed.
+Our own character goes to its marks too, as the PC client puts it
+there, and back where it stood when the event ends.
+
+## Event timing and other actors' scripts
+
+The client gives each actor its own interpreter, with 16 entries, each
+at a priority (255 free, lower first). Every tick it runs each actor's
+most urgent entry until that yields. The viewer runs the event's own
+script as before, and keeps a "side" for each other actor the script
+starts one on (four at most), with that actor's block, its words and
+its 16 entries, run after it each frame.
+
+- 0x1C waits the ticks its operand gives (60 a second), and 0x6F 16:
+  each yields every frame until they have passed.
+- 0x27 starts the entry at the index at +6 of the actor at +2's event
+  list, at the priority at +1. 0x28 does the same. 0x29 starts it and
+  waits until it ends. 0x2A waits while that actor has an entry as
+  urgent as its +1 set.
+- A side's entry that ends (0x00, 0x21, or 0x1B with nothing to return
+  to) frees its place, not the event.
+
+On LandSandBoat, `!cs 242` in Port Bastok plays Ensetsu and Kaede's
+scene: Kaede's own entries walk her to her father and away again, the
+five camera schedules (`s021` to `s025`) play one after another as the
+script waits on each, and the shots match the PC client's. Not yet:
+Kaede, a child (race 0x1E in her Look), is not drawn, and the actors'
+gestures in the scene (0x5B, 0x66: `tlk1`, `ikr0`...) do not play.
 
 An actor's emote in an event is opcode 0x63 (the script's own actor,
 the emote a word at +1) or 0x6E (the actor at +1, the emote at +5): the
@@ -2140,8 +2176,8 @@ session, **medium** for something regular, **low** for something rare.
 | Treasure pool | done | high | on the Party page: lot, pass, the best lot |
 | Missions, quests | done | high | logs and walkthroughs |
 | Key items | done | medium | |
-| Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); no cutscene camera or scheduled motions (see Cutscenes) |
-| Cutscenes | partial | medium | fades and marks only |
+| Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); waits and other actors' scripts (see Event timing); no scheduled motions (0x5B, 0x66, 0x2C) yet |
+| Cutscenes | partial | medium | camera paths with their field of view, fades, and marks (ours too), at the script's pace; child NPCs and the actors' gestures missing |
 | Weather | partial | low | its element's icon and name after the time (0x00A at zone-in, 0x057); no rain, snow or other effects in the world |
 | Time, day | done | low | |
 | Music | done | low | |

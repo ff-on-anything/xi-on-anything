@@ -21,15 +21,17 @@ holds until the next. File 200's schedules are the events' own fades:
 fai1 and fai2 fade in, fao1 and fao2 out to black, fdil to white.
 
 A camera path: how many keys at +0x10, then 0x30 bytes a key from +0x20:
-where the camera is (3 floats), a fourth not used here, where it looks
-(3 floats), one not used, and when the key is, from 0 at the path's
-start to 1 at its end.
+where the camera is (3 floats), its focal length (in pixels of a screen
+480 high: the field of view is 2 atan(240 / it)), where it looks (3
+floats), one not used, and when the key is, from 0 at the path's start
+to 1 at its end.
 
-  <out>/zones/cut<n>.bin   "XC3T0002", the schedules (32 bits), then
+  <out>/zones/cut<n>.bin   "XC3T0003", the schedules (32 bits), then
                            each: its four letters, its paths and its
                            fades (32 bits each), then each path: its
                            ticks and keys (16 bits each), then each
-                           key: x, y, z, look x, y, z, when (floats);
+                           key: x, y, z, look x, y, z, when and focal
+                           length (floats);
                            then each fade: its start and ticks (16 bits
                            each) and its colour (4 bytes)
 
@@ -60,7 +62,7 @@ def file_of(n):
 
 
 def camera_path(b):
-    """A camera chunk's keys: (eye, at, when)."""
+    """A camera chunk's keys: (eye, at, when, focal length)."""
     count = struct.unpack_from('<I', b, 0x10)[0]
     keys = []
     for k in range(count):
@@ -68,7 +70,7 @@ def camera_path(b):
         if at + 0x30 > len(b):
             break
         v = struct.unpack_from('<12f', b, at)
-        keys.append((v[0:3], v[4:7], v[8]))
+        keys.append((v[0:3], v[4:7], v[8], v[3]))
     return keys
 
 
@@ -119,15 +121,15 @@ def cutscenes(data):
 
 
 def write(path, found):
-    body = bytearray(b'XC3T0002' + struct.pack('<I', len(found)))
+    body = bytearray(b'XC3T0003' + struct.pack('<I', len(found)))
     for name in sorted(found):
         plays, fades = found[name]
         body += name.ljust(4, b'\0')[:4]
         body += struct.pack('<2I', len(plays), len(fades))
         for ticks, keys in plays:
             body += struct.pack('<2H', ticks, len(keys))
-            for eye, look, when in keys:
-                body += struct.pack('<7f', *eye, *look, when)
+            for eye, look, when, focal in keys:
+                body += struct.pack('<8f', *eye, *look, when, focal)
         for start, ticks, colour in fades:
             body += struct.pack('<2H', start, ticks) + colour
     with open(path, 'wb') as f:
