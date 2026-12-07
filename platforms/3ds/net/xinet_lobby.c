@@ -322,7 +322,11 @@ static int view_reply(struct xi_login *l, uint8_t *p, size_t cap, size_t *n,
 		long r;
 
 		if (!data_serve(l, 20)) {
-			snprintf(err, errn, "the login data connection closed");
+			const struct xi_conn *d = l->data;
+
+			snprintf(err, errn,
+				 "the login data connection closed (-0x%04X)",
+				 (unsigned int)-d->error);
 			return 0;
 		}
 		r = xi_conn_recv(l->view, p + have, cap - have, 20);

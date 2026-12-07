@@ -227,6 +227,13 @@ long xi_conn_recv(struct xi_conn *c, void *p, size_t n, int wait_ms)
 		r = mbedtls_ssl_read(&c->ssl, p, n);
 		if (r > 0)
 			return r;
+		/*
+		 * an empty record (LandSandBoat answers the data port's 0xFE
+		 * with one), or the wait for the record after it run out: no
+		 * data yet. A close is an error code.
+		 */
+		if (r == 0 || r == MBEDTLS_ERR_SSL_TIMEOUT)
+			return 0;
 		if (r == MBEDTLS_ERR_SSL_WANT_READ ||
 		    r == MBEDTLS_ERR_SSL_WANT_WRITE
 #if defined(MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
@@ -234,6 +241,7 @@ long xi_conn_recv(struct xi_conn *c, void *p, size_t n, int wait_ms)
 #endif
 		)
 			continue;
+		c->error = r;
 		return -1;
 	}
 }

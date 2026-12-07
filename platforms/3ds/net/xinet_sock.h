@@ -9,6 +9,7 @@
 struct xi_conn {
 	intptr_t fd; /* -1 when closed */
 	int tls;
+	int error; /* the last read's TLS error, for messages */
 	mbedtls_ssl_context ssl;
 	mbedtls_ssl_config conf;
 };
