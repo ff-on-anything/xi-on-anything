@@ -11904,12 +11904,13 @@ enum {
 	STAT_MERITS,
 	STAT_JOB_POINTS,
 	STAT_CURRENCIES,
+	STAT_UNITY,
 	STAT_PAGES
 };
 static const char *const stat_page[STAT_PAGES] = {
-	"Profile",	 "Details",	 "Job Levels",
-	"Combat Skills", "Magic Skills", "Craft Skills",
-	"Merits",	 "Job Points",	 "Currencies",
+	"Profile",	"Details",	"Job Levels", "Combat Skills",
+	"Magic Skills", "Craft Skills", "Merits",     "Job Points",
+	"Currencies",	"Unity",
 };
 #define DETAILS 13
 static const struct {
@@ -12137,6 +12138,219 @@ static const struct xi_merit *merit_at(void)
 	return &g_zone.merit[k[g_main_at]];
 }
 
+/*
+ * Status's Unity page, as the PC client's: its menu (UNITY_MENU), Unity
+ * Info, Ranking Info and a week's ranking. The words are the client's
+ * (string table 0xC, file 55653: 0x18B on, the leaders from 0x193).
+ */
+enum {
+	UNITY_MENU,
+	UNITY_INFO,
+	UNITY_RANKINGS,
+	UNITY_LAST_WEEK,
+	UNITY_THIS_WEEK
+};
+enum { UNITY_ROW_INFO, UNITY_ROW_RANKINGS, UNITY_ROW_LISTS, UNITY_ROWS };
+#define UNITY_INFO_ROWS 7
+#define UNITY_CHAT_ROW 5
+#define UNITY_LEADERS 11
+#define UNITY_MOST_POINTS 999999
+#define UNITY_MOST_ACCOLADES 99999
+static int g_unity_view;
+static const char *const g_unity_leader[UNITY_LEADERS + 1] = {
+	"None",		 "Pieuje",   "Ayame",	   "Invincible Shield",
+	"Apururu",	 "Maat",     "Aldo",	   "Jakoh Wahcondalo",
+	"Naja Salaheem", "Flaviria", "Yoran-Oran", "Sylvie",
+};
+
+/*
+ * A week's ranking as the client works it out (FFXiMain 0x100fda80): a
+ * Unity's points are its points over its members (0 with none), the
+ * Unities sorted most first, ties by number; a rank is shared by equal
+ * points and the next skips past them (1, 2, 2, 4). With all at 0 none
+ * has a rank (0, shown "--").
+ */
+static void unity_ranking(int week, u32 points[XI_UNITIES],
+			  u8 order[XI_UNITIES], u8 rank[XI_UNITIES])
+{
+	const struct xi_zone *z = &g_zone;
+	int any = 0;
+
+	for (int k = 0; k < XI_UNITIES; ++k) {
+		u32 members = z->unity_members[week][k];
+
+		points[k] = members ? z->unity_points[week][k] / members : 0;
+		order[k] = (u8)k;
+		rank[k] = 0;
+		any |= points[k] != 0;
+	}
+	if (!any)
+		return;
+	for (int i = 1; i < XI_UNITIES; ++i)
+		for (int j = i;
+		     j > 0 && points[order[j]] > points[order[j - 1]]; --j) {
+			u8 t = order[j];
+
+			order[j] = order[j - 1];
+			order[j - 1] = t;
+		}
+	rank[order[0]] = 1;
+	for (int i = 1; i < XI_UNITIES; ++i)
+		rank[order[i]] = points[order[i]] == points[order[i - 1]] ?
+					 rank[order[i - 1]] :
+					 (u8)(i + 1);
+}
+
+static void unity_result(int week, struct row *r)
+{
+	u32 points[XI_UNITIES];
+	u8 order[XI_UNITIES], rank[XI_UNITIES];
+	int k = g_zone.unity < XI_UNITIES ? g_zone.unity : 0;
+
+	unity_ranking(week, points, order, rank);
+	if (!rank[k] || !k) {
+		snprintf(r->right, sizeof(r->right), "--");
+		return;
+	}
+	snprintf(r->right, sizeof(r->right), "%u  %lupt", rank[k],
+		 (unsigned long)(points[k] < UNITY_MOST_POINTS ?
+					 points[k] :
+					 UNITY_MOST_POINTS));
+}
+
+static int unity_rows(void)
+{
+	switch (g_unity_view) {
+	case UNITY_INFO:
+		return UNITY_INFO_ROWS;
+	case UNITY_RANKINGS:
+		return 2;
+	case UNITY_LAST_WEEK:
+	case UNITY_THIS_WEEK:
+		return UNITY_LEADERS;
+	}
+	return UNITY_ROWS;
+}
+
+static void unity_row(int k, struct row *r)
+{
+	static const char *const menu[UNITY_ROWS] = { "Unity Info",
+						      "Ranking Info",
+						      "Unity Lists" };
+	static const char *const info[UNITY_INFO_ROWS] = {
+		"Current Unity:",
+		"Ranking Results:",
+		"Partial Ranking Results:",
+		"Personal Evaluation:",
+		"Partial Personal Evaluation",
+		"Unity chat settings:",
+		"Unity Accolades",
+	};
+	const struct xi_zone *z = &g_zone;
+
+	switch (g_unity_view) {
+	case UNITY_MENU:
+		snprintf(r->left, sizeof(r->left), "%s", menu[k]);
+		if (k == UNITY_ROW_LISTS)
+			r->colour = UI_GREY;
+		break;
+	case UNITY_INFO:
+		snprintf(r->left, sizeof(r->left), "%s", info[k]);
+		if (k == 0)
+			snprintf(r->right, sizeof(r->right), "%s",
+				 g_unity_leader[z->unity <= UNITY_LEADERS ?
+							z->unity :
+							0]);
+		else if (k == 1 || k == 2)
+			unity_result(k == 2, r);
+		else if (k == 3 || k == 4)
+			snprintf(r->right, sizeof(r->right), "%upt",
+				 z->unity_personal[k == 4]);
+		else if (k == UNITY_CHAT_ROW)
+			snprintf(r->right, sizeof(r->right), "%s",
+				 z->unity_chat ? "Active" : "Inactive");
+		else
+			snprintf(r->right, sizeof(r->right), "%lu/%u",
+				 (unsigned long)z->unity_accolades,
+				 UNITY_MOST_ACCOLADES);
+		break;
+	case UNITY_RANKINGS:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 k ? "Partial Ranking Results" : "Ranking Results");
+		break;
+	default: {
+		u32 points[XI_UNITIES];
+		u8 order[XI_UNITIES], rank[XI_UNITIES], at = 0;
+		int u = 0;
+
+		unity_ranking(g_unity_view == UNITY_THIS_WEEK, points, order,
+			      rank);
+		/* the leaders in their order, leader 0 left out */
+		for (int i = 0, n = 0; i < XI_UNITIES; ++i)
+			if (order[i] && n++ == k)
+				at = order[i];
+		u = at;
+		if (rank[u])
+			snprintf(r->left, sizeof(r->left), "%u  %s", rank[u],
+				 g_unity_leader[u]);
+		else
+			snprintf(r->left, sizeof(r->left), "--  %s",
+				 g_unity_leader[u]);
+		snprintf(r->right, sizeof(r->right), "%lupt",
+			 (unsigned long)(points[u] < UNITY_MOST_POINTS ?
+						 points[u] :
+						 UNITY_MOST_POINTS));
+		if (u == z->unity)
+			r->colour = UI_GOLD;
+		break;
+	}
+	}
+}
+
+/* A or B on the Unity page; 1 when it took the press */
+static int unity_pad(u32 down)
+{
+	if (down & KEY_B && g_unity_view != UNITY_MENU) {
+		g_main_at = g_unity_view == UNITY_INFO ? UNITY_ROW_INFO :
+			    g_unity_view == UNITY_RANKINGS ?
+							 UNITY_ROW_RANKINGS :
+			    g_unity_view == UNITY_THIS_WEEK ? 1 :
+							      0;
+		g_unity_view = g_unity_view >= UNITY_LAST_WEEK ?
+				       UNITY_RANKINGS :
+				       UNITY_MENU;
+		g_main_top = 0;
+		return 1;
+	}
+	if (!(down & KEY_A))
+		return 0;
+	switch (g_unity_view) {
+	case UNITY_MENU:
+		if (g_main_at == UNITY_ROW_LISTS) {
+			say_long("Not on the 3DS yet.");
+			return 1;
+		}
+		g_unity_view = g_main_at == UNITY_ROW_INFO ? UNITY_INFO :
+							     UNITY_RANKINGS;
+		break;
+	case UNITY_INFO:
+		if (g_main_at == UNITY_CHAT_ROW && g_zone.unity) {
+			xi_zone_unity_chat(&g_zone, !g_zone.unity_chat);
+			log_line("unity chat %s\n",
+				 g_zone.unity_chat ? "off" : "on");
+		}
+		return 1;
+	case UNITY_RANKINGS:
+		g_unity_view = g_main_at ? UNITY_THIS_WEEK : UNITY_LAST_WEEK;
+		xi_zone_unity_ask(&g_zone, g_main_at);
+		break;
+	default:
+		return 1;
+	}
+	g_main_at = g_main_top = 0;
+	return 1;
+}
+
 static int stat_rows(void)
 {
 	int c[64];
@@ -12154,6 +12368,8 @@ static int stat_rows(void)
 		return DETAILS;
 	case STAT_CURRENCIES:
 		return CURRENCIES;
+	case STAT_UNITY:
+		return unity_rows();
 	default:
 		return skills_of(g_stat_page, k);
 	}
@@ -12310,6 +12526,9 @@ static void stat_row(int k, struct row *r)
 	case STAT_MERITS:
 		merit_row(k, r);
 		break;
+	case STAT_UNITY:
+		unity_row(k, r);
+		break;
 	case STAT_CURRENCIES: {
 		const u8 *m = g_currency[k].which == 1 ? z->currency :
 							 z->currency2;
@@ -12376,6 +12595,22 @@ static void page_stats(void)
 		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
 			  g_main_top, stat_row, "Not sent yet",
 			  "A: open  B: back  X: close");
+	else if (g_stat_page == STAT_UNITY)
+		page_list(g_unity_view == UNITY_INFO ?
+				  "Unity Information" :
+			  g_unity_view == UNITY_RANKINGS ?
+				  "Ranking Information" :
+			  g_unity_view == UNITY_LAST_WEEK ?
+				  "Ranking Results" :
+			  g_unity_view == UNITY_THIS_WEEK ?
+				  "Partial Ranking Results" :
+				  "Unity",
+			  "", stat_rows(), g_main_at, g_main_top, stat_row, "",
+			  g_unity_view == UNITY_INFO ?
+				  "A: Unity chat on or off  B: back" :
+			  g_unity_view >= UNITY_LAST_WEEK ?
+				  "B: back  X: close" :
+				  "A: open  B: back  X: close");
 	else
 		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
 			  g_main_top, stat_row, "Not sent yet",
@@ -12447,6 +12682,9 @@ static void stats_pad(u32 down)
 	if (g_main == MAIN_STAT_ROWS && g_stat_page == STAT_JOB_POINTS &&
 	    job_points_pad(down))
 		return;
+	if (g_main == MAIN_STAT_ROWS && g_stat_page == STAT_UNITY &&
+	    unity_pad(down))
+		return;
 	if (down & KEY_A && g_main == MAIN_STATUS_MENU) {
 		g_stat_page = g_main_at;
 		g_merit_cat = g_jp_job = 0;
@@ -12460,6 +12698,10 @@ static void stats_pad(u32 down)
 		if (g_stat_page == STAT_CURRENCIES) {
 			xi_zone_ask(&g_zone, 0x10F);
 			xi_zone_ask(&g_zone, 0x115);
+		}
+		if (g_stat_page == STAT_UNITY) {
+			g_unity_view = UNITY_MENU;
+			xi_zone_unity_ask(&g_zone, 0);
 		}
 		page_enter(MAIN_STAT_ROWS);
 		g_main_at = g_main_top = 0;

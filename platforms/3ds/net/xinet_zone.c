@@ -1510,13 +1510,41 @@ static void read_roe(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 	++z->roe_changes;
 }
 
+/*
+ * A block of the Unities' rankings (0x063 kind 7), as the client keeps
+ * them (FFXiMain 0x10099151): the members and the points
+ */
+static void read_unity(struct xi_zone *z, const uint8_t *m)
+{
+	int week = m[8] ? 1 : 0;
+	uint32_t *to = m[9] == 1 ? z->unity_members[week] :
+		       m[9] == 2 ? z->unity_points[week] :
+				   NULL;
+
+	for (int k = 0; to && k < XI_UNITIES; ++k)
+		to[k] = rd32(m + 0xC + 4 * k);
+	if (m[9] == 31)
+		z->unity_ready[week] = 1;
+	++z->unity_changes;
+}
+
 static void read_stats(struct xi_zone *z, const uint8_t *m, size_t n)
 {
 	struct xi_stats *s = &z->stats;
 
 	if (n >= 0x5C) {
-		z->unity = m[0x58] & 31;
+		uint32_t u = rd32(m + 0x58);
+
+		z->unity = u & 31;
+		z->unity_rank = (u >> 5) & 31;
+		z->unity_accolades = (u >> 10) & 0x1FFFF;
 		++z->roe_changes;
+		++z->unity_changes;
+	}
+	if (n >= 0x64) {
+		z->unity_personal[1] = rd16(m + 0x5C);
+		z->unity_personal[0] = rd16(m + 0x5E);
+		z->unity_chat = m[0x60] & 1;
 	}
 	if (n < 52)
 		return;
@@ -1765,6 +1793,10 @@ static void read_status(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 
 	if (type == 0x063 && n >= 0xC8 && rd16(m + 4) == 9) {
 		read_effect_times(z, m);
+		return;
+	}
+	if (type == 0x063 && n >= 0xC + 4 * XI_UNITIES && rd16(m + 4) == 7) {
+		read_unity(z, m);
 		return;
 	}
 	if (!to)
@@ -3218,6 +3250,28 @@ void xi_zone_job(struct xi_zone *z, uint8_t main, uint8_t sub)
 	message(m, 0x100, sizeof(m), 0);
 	m[4] = main;
 	m[5] = sub;
+	queue(m, sizeof(m));
+}
+
+void xi_zone_unity_ask(struct xi_zone *z, int week)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x116, sizeof(m), 0);
+	m[4] = week ? 1 : 0;
+	queue(m, sizeof(m));
+}
+
+void xi_zone_unity_chat(struct xi_zone *z, int on)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x118, sizeof(m), 0);
+	m[4] = on ? 1 : 0;
 	queue(m, sizeof(m));
 }
 

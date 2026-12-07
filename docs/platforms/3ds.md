@@ -1142,6 +1142,37 @@ raptor, moogle, morbol and magic pot. Not right yet: the magic pot's
 lid stands above its body, where the PC's sits on it. Riders of other
 sizes (the 2 bits the client reads at +0x120) are drawn medium.
 
+## Unity
+
+Status → Unity is the PC client's Unity page: Unity Info, Ranking Info
+and Unity Lists. The words are the client's, from its string table 0xC
+(file 55653): "Unity Information" at 0x18B, the leaders' names at 0x192
++ the leader, "Personal Evaluation:" at 0x1C4.
+
+- **Unity Info:** our Unity (0x061 +0x58, bits 0-4), last week's and
+  this week's result (Ranking Results, Partial Ranking Results), our
+  personal evaluation for each (0x061 +0x5E and +0x5C), Unity chat
+  (0x061 +0x60 bit 0; A sends 0x118, 1 on and 0 off) and our accolades
+  (+0x58, bits 10-26, out of 99,999).
+- **Ranking Info:** each week's ranking of the 11 leaders, ours in gold.
+  Opening it asks for them (0x116: 0 last week, 1 this week).
+- **Unity Lists**, a search for a Unity's members, is not done.
+
+The rankings come in 0x063 kind 7: the week at +8, the type at +9, then
+a word a leader from +0xC (leader 0 none). The client keeps 32 words of
+each of 32 types (FFXiMain 0x10099151). Type 1 is each Unity's members,
+type 2 its points. A Unity's points are its points over its members (0
+with none). The Unities are sorted most first, ties by number, and
+equal points share a rank, the next one skipping past them. With all at
+0, none has a rank, and the client shows "--" (0x100fda80, 0x100fdb20).
+
+LandSandBoat writes its members and points from +0x12, after a status
+word at +0x10, so the client reads that word as Pieuje's: 0x0208 over
+0x0108, 1 point. On LandSandBoat the PC client and the viewer both show
+Pieuje first with 1pt, and everyone else 2nd at 0. Unity chat showed
+Inactive at sign-in where the PC showed Active: the PC client sends
+0x118 itself as it signs in, from its own setting.
+
 ## The map
 
 Y shows the zone on the bottom screen, from just above our character's
@@ -2233,7 +2264,7 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x06F, 0x071, 0x074, 0x077, 0x083 to 0x085, 0x096, 0x0AA to 0x0AD,
 0x0B5, 0x0B6, 0x0BE to 0x0C0, 0x0C4, 0x0CB, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7,
 0x0E8, 0x0F2, 0x0F4 to 0x0F6, 0x0FA to 0x0FF, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C,
-0x10D, 0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's actions it sends Talk,
+0x10D, 0x10E, 0x10F, 0x110, 0x115, 0x116 and 0x118. Of 0x01A's actions it sends Talk,
 Attack, Magic, Disengage, Weapon skill, Job ability, Ranged attack, the
 home point, Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
 
@@ -2265,7 +2296,6 @@ and 0x011 do nothing, and 0x112 is not written yet. These are the ones a player 
 | 0x0F1 | cancel a buff | can't |
 | 0x102 | set BLU spells, the automaton | can't |
 | 0x104 | leave another's bazaar | none |
-| 0x116 to 0x118 | Unity | can't |
 | 0x11C | ask to join a party | can't |
 | 0x11D | /jump | can't |
 
@@ -2309,7 +2339,7 @@ session, **medium** for something regular, **low** for something rare.
 | Merits | done | medium | the points and categories show; A raises a merit and Y lowers it in a Mog House; A on Earn chooses experience or limit points |
 | Job points | done | low | Status → Job Points: each job's points, then A on a job its job points with the game's names (jobpoints.bin from table 55694); A raises one in a Mog House (0x0BF) |
 | Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
-| Unity | partial | low | which Unity we are in shows; no Unity menu |
+| Unity | partial | low | Status → Unity: Unity Info (our Unity, results, evaluation, accolades, Unity chat on or off) and both weeks' rankings, by the client's rules; Unity Lists (a search) not done |
 | Currencies | done | low | read only, as on the PC |
 | Mounts, chocobos | partial | medium | on ourselves the target menu offers Mount, a list of the mounts we know (0x0AE), or Dismount (0x01A 0x1A, 0x12); `/mount` and `/dismount` too. Riders are drawn on their mounts (see Mounts), placed and sized as the PC client does |
 | Home points | done | high | travel and setting; Raise missing |

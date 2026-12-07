@@ -505,6 +505,24 @@ struct xi_zone {
 	uint32_t roe_sparks, roe_slot[64], roe_changes;
 	uint16_t roe_deeds;
 	uint8_t roe_gate[8], roe_done[512], roe_quarters, unity;
+	/*
+	 * Unity (0x061 +0x58): our leader's rank (bits 5-9) and our
+	 * accolades (bits 10-26); our personal evaluation, last week's and
+	 * this week's (+0x5E, +0x5C); Unity chat on (+0x60 bit 0)
+	 */
+	uint8_t unity_rank, unity_chat;
+	uint32_t unity_accolades;
+	uint16_t unity_personal[2];
+	/*
+	 * The Unities' members (type 1) and points (type 2), last week's
+	 * and this week's (0x063 kind 7: the week at +8, the type at +9,
+	 * a word a leader from +0xC, leader 0 none); ready once a week's
+	 * last type (31) came
+	 */
+#define XI_UNITIES 12
+	uint32_t unity_members[2][XI_UNITIES], unity_points[2][XI_UNITIES];
+	uint8_t unity_ready[2];
+	uint32_t unity_changes;
 	uint32_t logs;
 	/* the key items we have, a bit each, 512 a table (0x055) */
 	uint8_t key_items[XI_KEY_TABLES][64];
@@ -942,6 +960,12 @@ void xi_zone_fishing(struct xi_zone *z, int mode, int32_t para, int32_t para2);
 /* Lots on the treasure pool's slot (0x041), or passes on it (0x042) */
 void xi_zone_lot(struct xi_zone *z, uint8_t slot);
 void xi_zone_pass(struct xi_zone *z, uint8_t slot);
+/*
+ * Asks for the Unities' rankings (0x116: 0 last week's, 1 this week's),
+ * and turns Unity chat on or off (0x118)
+ */
+void xi_zone_unity_ask(struct xi_zone *z, int week);
+void xi_zone_unity_chat(struct xi_zone *z, int on);
 /* Changes jobs at the Moogle (0x100): main or support, 0 to keep it */
 void xi_zone_job(struct xi_zone *z, uint8_t main, uint8_t sub);
 /*
