@@ -984,6 +984,31 @@ point, or 2 and the destination's index times 65536 to go there. Any
 other event is ended at once. The crystal is an effect, not drawn yet:
 a turning diamond stands in for it.
 
+## Battlefields
+
+Trading an orb to a battlefield's entrance (LandSandBoat's
+`BC_Entrance`, the game's "Burning Circle") begins event 32000. Its
+fourth number is a mask of the battlefields we may enter, by index. The
+circle's own part of the event only ends, so the zone's part runs, on
+us. It lists the battlefields the mask allows ("None." first), and,
+when the fifth number has the chosen one's bit, asks a difficulty.
+
+The script then asks for each of the zone's areas in turn with op 0x47:
+an update with a place (`0x05C`), the option the area (bits 0 to 3),
+the battlefield's index (4 to 8) and the difficulty (9 to 11), the place
+the area's entry in thousandths and the turn in 4096ths. It waits for
+the answer (0x47 1). The server takes the first free area, sends `0x05C`
+with its numbers and then `0x05D` with the record's name and its
+numbers 0, and moves us in (`0x065`). The `0x05C`'s numbers stand
+until the viewer has them, or the `0x05D` would hide the answer and the
+script would go on to the next area and say to wait.
+
+Waughroon Shrine's Cloudy Orb ("Crustacean Conundrum") was entered so in
+Azahar on LandSandBoat: the level cap, the 15-minute timer and the
+arena. A used orb is cracked and cannot be traded again; `!delitem`
+and `!additem` give a new one. The circle's entrance is a separate NPC
+from the three areas' `Burning_Circle` exits.
+
 ## The map
 
 Y shows the zone on the bottom screen, from just above our character's
@@ -1973,7 +1998,7 @@ player does not get.
 
 The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x034, 0x036, 0x037, 0x03A, 0x03D, 0x041, 0x042, 0x04D, 0x04E, 0x050,
-0x051, 0x053, 0x059, 0x05A, 0x05B, 0x05D, 0x05E, 0x060, 0x061, 0x06E,
+0x051, 0x053, 0x059, 0x05A, 0x05B, 0x05C, 0x05D, 0x05E, 0x060, 0x061, 0x06E,
 0x06F, 0x071, 0x074, 0x077, 0x083 to 0x085, 0x096, 0x0AA to 0x0AD,
 0x0B5, 0x0B6, 0x0BE to 0x0C0, 0x0C4, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7,
 0x0E8, 0x0F2, 0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C,
@@ -1994,7 +2019,6 @@ and 0x011 do nothing, and 0x112 is not written yet. These are the ones a player 
 | 0x03C | ask for the blacklist again | none: it comes at zone-in |
 | 0x052 | ask the server to check a set's items | none |
 | 0x058 | ask a recipe's skills | can't |
-| 0x05C | answer an event with our place | some events that move us |
 | 0x063 | dig | can't |
 | 0x064 | mark key items seen | none |
 | 0x070, 0x076, 0x078 | break up the party, ask for its list | can't break up |
@@ -2076,7 +2100,7 @@ session, **medium** for something regular, **low** for something rare.
 | Widescan, tracking | done | medium | Main → Widescan lists what is near, nearest first, with names from the zone's list; A tracks one, shown at the top. Not drawn on the map |
 | /check | done | medium | a monster's strength; a player's jobs, linkshell and gear on a page (0x0C9) |
 | System messages | done | high | 0x009, 0x027, 0x029, 0x02D and 0x053 |
-| Battlefields (BCNM) | partial | medium | the countdown, progress bars and fence (0x075); entering not checked; no scoreboard |
+| Battlefields (BCNM) | done | medium | entering by an orb (event 32000, area requests by 0x05C), checked on LandSandBoat; the countdown, progress bars and fence (0x075); no scoreboard |
 | Logout | done | high | |
 
 ### Next to build

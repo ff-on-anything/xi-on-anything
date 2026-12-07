@@ -8138,6 +8138,7 @@ static void run_event(void)
 		const s32 *n = g_zone.event_num;
 
 		g_ev_nums = g_zone.event_nums;
+		g_zone.event_nums_held = 0;
 		ev_numbers(n);
 		log_line("event numbers %ld %ld %ld %ld %ld %ld %ld %ld\n",
 			 (long)n[0], (long)n[1], (long)n[2], (long)n[3],
@@ -8172,6 +8173,17 @@ static void run_event(void)
 		log_line("event text sent: %.16s\n", typed);
 	}
 	while (ev_reply(&option, &update)) {
+		if (update == 2) {
+			float pos[3];
+			uint8_t dir;
+
+			ev_reply_place(pos, &dir);
+			xi_zone_event_place(&g_zone, option, pos, dir);
+			log_line("event %u at %.1f %.1f %.1f, option %lu\n",
+				 g_zone.event.id, pos[0], pos[1], pos[2],
+				 (unsigned long)option);
+			continue;
+		}
 		xi_zone_event_reply(&g_zone, option, update);
 		log_line("event %u %s, option %lu\n", g_zone.event.id,
 			 update ? "update" : "end", (unsigned long)option);
@@ -20012,9 +20024,7 @@ static void health_strip(float h)
 		.mp_max = g_zone.stats.mp_max,
 		.tp = (long)g_zone.tp,
 		.dead = we_are_dead(),
-		.target = !t	     ? NULL :
-			  t->name[0] ? t->name :
-				       "a monster",
+		.target = t ? shown_name(t) : NULL,
 		.target_hpp = t ? t->hpp : 0,
 		.engaged = g_engaged,
 		.away = t ? distance_to(g_target) : 0.0f,

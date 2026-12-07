@@ -596,6 +596,8 @@ struct xi_zone {
 	char event_strings[4][16];
 	uint32_t event_string_changes;
 	uint32_t event_nums, event_answers;
+	/* 1 while a 0x05C's numbers wait for the viewer, which clears it */
+	int event_nums_held;
 	/* the last NPC lines, line i (from 0) at i % XI_TALKS, of ntalks */
 	struct xi_talk talk[XI_TALKS];
 	uint32_t ntalks;
@@ -932,6 +934,13 @@ void xi_zone_job(struct xi_zone *z, uint8_t main, uint8_t sub);
  * going on) when update is 1, else its end
  */
 void xi_zone_event_reply(struct xi_zone *z, uint32_t option, int update);
+/*
+ * Updates the event with a place too (0x05C): x, height and z, and the
+ * turn (256 a circle). A battlefield's menu asks for its areas so; the
+ * server puts us at the place when it lets us in.
+ */
+void xi_zone_event_place(struct xi_zone *z, uint32_t option, const float pos[3],
+			 uint8_t dir);
 /* Answers the event with text the player typed (0x060): 15 at most */
 void xi_zone_event_text(struct xi_zone *z, const char text[16]);
 /* actions on an entity (0x01A) */

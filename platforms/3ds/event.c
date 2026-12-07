@@ -129,7 +129,9 @@ static struct {
 static struct {
 	uint32_t option;
 	int update;
-} g_reply[REPLIES];
+	float pos[3];
+	uint8_t dir;
+} g_reply[REPLIES], g_last_reply;
 static int g_nreplies;
 
 static uint32_t rd32(const uint8_t *p)
@@ -655,7 +657,11 @@ static void show_choices(int message, int32_t first, uint32_t hidden)
 
 		if (end)
 			*end = 0;
-		if (!((hidden >> (k & 31)) & 1)) {
+		/*
+		 * past the mask's 32, a choice shows only when nothing is
+		 * hidden: a battlefield's menu ends in a "." to leave out
+		 */
+		if (k < 32 ? !((hidden >> k) & 1) : !hidden) {
 			if (k == first)
 				g_ev.at = g_ev.nchoices;
 			if (o.n)
@@ -1170,6 +1176,27 @@ static int step(void)
 			return 0;
 		}
 		break;
+	case 0x47:
+		/*
+		 * as 0x43, with a place: x, z and height in thousandths, and
+		 * the turn in 4096ths. A battlefield's menu asks for each
+		 * area so; the server sends us there when it lets us in.
+		 */
+		if (code8(1) == 0) {
+			if (g_nreplies < REPLIES) {
+				g_reply[g_nreplies].pos[0] = word(2) / 1000.0f;
+				g_reply[g_nreplies].pos[1] = word(6) / 1000.0f;
+				g_reply[g_nreplies].pos[2] = word(4) / 1000.0f;
+				g_reply[g_nreplies].dir =
+					(uint8_t)(word(8) >> 4);
+			}
+			reply((uint32_t)g_zone_w[1], 2);
+			g_ev.waiting = 1;
+			g_ev.wait_frames = 0;
+		} else if (code8(1) == 1 && g_ev.waiting) {
+			return 0;
+		}
+		break;
 	case 0x44:
 		/* the entity is there: go on */
 		break;
@@ -1427,6 +1454,13 @@ static int find_longest(uint16_t id)
 	return 1;
 }
 
+/* 1 when the event found does nothing but end */
+static int ends_at_once(void)
+{
+	return g_ev.pc >= g_ev.code_size || g_ev.code[g_ev.pc] == 0x00 ||
+	       g_ev.code[g_ev.pc] == 0x21;
+}
+
 /*
  * Each entity in the event, the NPC and us, runs it from its own block
  * if that has its number, else by the number that takes any. The zone's
@@ -1440,8 +1474,24 @@ static int find_start(uint32_t npc, uint16_t id)
 
 	if (find_event(own, id, 0) || find_event(npc, id, 0) ||
 	    find_named(npc, id) ||
-	    (own != ZONE_ACTOR && find_event(own, id, 1)))
+	    (own != ZONE_ACTOR && find_event(own, id, 1))) {
+		/*
+		 * An NPC's part that only ends leaves the scene to ours, in
+		 * the zone's block: a battlefield's menu (32000) is there
+		 */
+		if (own != ZONE_ACTOR && ends_at_once()) {
+			uint8_t *b = g_ev.block;
+
+			g_ev.block = NULL;
+			if (find_event(ZONE_ACTOR, id, 0)) {
+				free(b);
+				g_ev.actor = g_me.id;
+			} else {
+				g_ev.block = b;
+			}
+		}
 		return 1;
+	}
 	g_ev.actor = g_me.id;
 	return find_event(ZONE_ACTOR, id, 0) || find_longest(id);
 }
@@ -1653,8 +1703,16 @@ int ev_reply(uint32_t *option, int *update)
 		return 0;
 	*option = g_reply[0].option;
 	*update = g_reply[0].update;
+	g_last_reply = g_reply[0];
 	memmove(g_reply, g_reply + 1, sizeof(g_reply[0]) * --g_nreplies);
 	return 1;
+}
+
+void ev_reply_place(float pos[3], uint8_t *dir)
+{
+	for (int i = 0; i < 3; ++i)
+		pos[i] = g_last_reply.pos[i];
+	*dir = g_last_reply.dir;
 }
 
 static const int32_t *g_line_num;

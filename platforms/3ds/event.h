@@ -127,9 +127,12 @@ int ev_string_reply(char text[16]);
 
 /*
  * What to send the server now (0x05B), if anything: the option, and 1
- * for an update or 0 for the end. 1 when there is something.
+ * for an update or 0 for the end. 1 when there is something. An update
+ * with a place (0x05C) is 2, its place from ev_reply_place().
  */
 int ev_reply(uint32_t *option, int *update);
+/* The last reply's place: x, height, z, and the turn (256 a circle) */
+void ev_reply_place(float pos[3], uint8_t *dir);
 
 /*
  * A line of the zone's dialogue file as text, with its numbers num[0

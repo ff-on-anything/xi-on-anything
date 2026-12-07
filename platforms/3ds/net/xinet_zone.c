@@ -684,19 +684,25 @@ static void read_event(struct xi_zone *z, const uint8_t *m, size_t n, int type)
 
 /*
  * The event's numbers again, after an update of ours: 0x05C eight from
- * +4; 0x05D nine (the first eight kept), then four strings of 16 at +0x28
+ * +4; 0x05D nine (the first eight kept), then four strings of 16 at +0x28.
+ * LandSandBoat answers a battlefield's area with 0x05C, then 0x05D for
+ * the record's name with its numbers 0: the 0x05C's numbers stand until
+ * the viewer has them (event_nums_held).
  */
 static void read_event_numbers(struct xi_zone *z, const uint8_t *m, size_t n,
 			       int type)
 {
 	if (n < 36 || (type == 0x05D && n < 0x68))
 		return;
-	for (int i = 0; i < 8; ++i)
-		z->event_num[i] = (int32_t)rd32(m + 4 + 4 * i);
 	if (type == 0x05D) {
 		memcpy(z->event_strings, m + 0x28, sizeof(z->event_strings));
 		++z->event_string_changes;
+		if (z->event_nums_held)
+			return;
 	}
+	for (int i = 0; i < 8; ++i)
+		z->event_num[i] = (int32_t)rd32(m + 4 + 4 * i);
+	z->event_nums_held = type == 0x05C;
 	++z->event_nums;
 }
 
@@ -3193,6 +3199,31 @@ void xi_zone_event_reply(struct xi_zone *z, uint32_t option, int update)
 	wr16(m + 14, update ? 1 : 0);
 	wr16(m + 16, e->zone);
 	wr16(m + 18, e->id);
+	queue(m, sizeof(m));
+}
+
+/*
+ * 0x05C: the place +4 (x, height, z), the NPC +0x10, the option +0x14,
+ * the zone +0x18, the event +0x1A, the NPC's index +0x1C, the update
+ * (1) +0x1E and the turn +0x1F
+ */
+void xi_zone_event_place(struct xi_zone *z, uint32_t option, const float pos[3],
+			 uint8_t dir)
+{
+	const struct xi_event *e = &z->event;
+	uint8_t m[32];
+
+	memset(m, 0, sizeof(m));
+	message(m, 0x05C, sizeof(m), 0);
+	for (int i = 0; i < 3; ++i)
+		memcpy(m + 4 + 4 * i, &pos[i], 4);
+	wr32(m + 0x10, e->npc);
+	wr32(m + 0x14, option);
+	wr16(m + 0x18, e->zone);
+	wr16(m + 0x1A, e->id);
+	wr16(m + 0x1C, e->index);
+	m[0x1E] = 1;
+	m[0x1F] = dir;
 	queue(m, sizeof(m));
 }
 
