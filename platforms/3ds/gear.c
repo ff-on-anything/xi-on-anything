@@ -161,6 +161,7 @@ struct gchar {
 	C3D_FVec *rows;
 	u32 tint; /* light added, 0xAABBGGRR as a constant colour; 0 none */
 	u8 hidden; /* not drawn: ours, seen from our own eyes */
+	float size; /* times its kind's scale: a mount's for its rider */
 };
 
 struct model {
@@ -182,8 +183,8 @@ static u32 *g_index, g_npieces, *g_mindex, g_nmodels, *g_uindex, g_nmounts;
 #define MOUNT_MODEL 0x10000u
 #define MOUNTS 64
 struct seat {
-	u8 set, pad[3];
-	float off[3];
+	u8 set, seat_bone, sit_bone, pad;
+	float off[3], turn, size, seat[3], sit[3];
 };
 static struct seat g_seat[MOUNTS][RACES];
 static u32 g_seats;
@@ -1641,7 +1642,7 @@ int gear_open(const char *dir)
 	g_upak = open_models(path, &g_uindex, &g_nmounts);
 	snprintf(path, sizeof(path), "%s/mounts.bin", dir);
 	t = read_all(path, &size, 0);
-	if (t && size >= 12 && !memcmp(t, "XM3S0001", 8)) {
+	if (t && size >= 12 && !memcmp(t, "XM3S0003", 8)) {
 		memcpy(&g_seats, t + 8, 4);
 		if (g_seats > MOUNTS)
 			g_seats = MOUNTS;
@@ -1785,7 +1786,7 @@ static int place(struct gchar *c, struct kind *k, const float at[3], float yaw,
 		c->motion = motion;
 	}
 	c->rate = rate > 0.0f ? rate : 1.0f;
-	standing(w, at, yaw, k->scale);
+	standing(w, at, yaw, k->scale * (c->size > 0.0f ? c->size : 1.0f));
 	mat_mul(c->root, k->unrest, w);
 	c->used = 1;
 	return 1;
@@ -1833,13 +1834,17 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 }
 
 int gear_set_mount(u32 id, int mount, const float at[3], float yaw, int motion,
-		   float rate)
+		   float rate, float size)
 {
+	struct gchar *c = g_open ? char_of(id) : NULL;
+
+	if (c)
+		c->size = size;
 	return gear_set_model(id, (int)(MOUNT_MODEL + (u32)mount), at, yaw,
 			      motion, rate);
 }
 
-int gear_rider(int mount, int race, float off[3])
+int gear_rider(int mount, int race, struct gear_seat *out)
 {
 	const struct seat *s;
 
@@ -1848,8 +1853,32 @@ int gear_rider(int mount, int race, float off[3])
 	s = &g_seat[mount][race - 1];
 	if (s->set > 7)
 		return -1;
-	memcpy(off, s->off, sizeof(s->off));
+	out->seat_bone = s->seat_bone;
+	out->sit_bone = s->sit_bone;
+	memcpy(out->off, s->off, sizeof(s->off));
+	memcpy(out->seat, s->seat, sizeof(s->seat));
+	memcpy(out->sit, s->sit, sizeof(s->sit));
+	out->turn = s->turn;
+	out->size = s->size;
 	return s->set;
+}
+
+int gear_point(u32 id, int bone, const float off[3], float out[3])
+{
+	for (int i = 0; i < CHARS; ++i) {
+		const struct gchar *c = &g_char[i];
+		const C3D_FVec *r;
+
+		if (!c->used || c->id != id || !c->posed || !c->kind ||
+		    bone < 0 || (u32)bone >= c->kind->r->nbones)
+			continue;
+		r = c->rows + 3 * bone;
+		for (int k = 0; k < 3; ++k)
+			out[k] = r[k].x * off[0] + r[k].y * off[1] +
+				 r[k].z * off[2] + r[k].w;
+		return 1;
+	}
+	return 0;
 }
 
 float gear_top(u32 id)

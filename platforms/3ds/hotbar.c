@@ -426,6 +426,7 @@ static const struct {
 	{ "map", HB_MAP, 0 },
 	{ "mount", HB_MOUNT, 0 },
 	{ "dismount", HB_DISMOUNT, 0 },
+	{ "dig", HB_DIG, 0 },
 	{ "targetnpc", HB_NEAREST, 0 },
 	{ "targetbnpc", HB_NEAREST, 0 },
 	{ "targetpc", HB_NEAREST, 1 },

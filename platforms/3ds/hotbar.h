@@ -135,6 +135,7 @@ enum hb_verb {
 	HB_BLACKLIST, /* /blacklist [add|delete name]: or its list */
 	HB_MOUNT, /* /mount ["Name"]: that mount, or the list of them */
 	HB_DISMOUNT, /* /dismount */
+	HB_DIG, /* /dig: on a chocobo, where the server allows it */
 	HB_BAD
 };
 

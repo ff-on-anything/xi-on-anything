@@ -9024,7 +9024,10 @@ static int status_of(u32 id)
 	return 0;
 }
 
-/* a dig (0x02F): the chocobo digs, and its rider leans with it */
+/*
+ * A dig (0x02F): the chocobo digs, and its rider leans with it. Only a
+ * chocobo's files have a dig; LandSandBoat lets any mount dig.
+ */
 static void dug(void)
 {
 	static u32 seen;
@@ -9032,6 +9035,9 @@ static void dug(void)
 	if (seen == g_zone.digs)
 		return;
 	seen = g_zone.digs;
+	log_line("dig: %08lx\n", g_zone.dig_actor);
+	if (status_of(g_zone.dig_actor) != ON_CHOCOBO)
+		return;
 	gear_play(MOUNT_ID(g_zone.dig_actor), GEAR_ATTACK);
 	gear_play(g_zone.dig_actor, gear_named("qdg"));
 }
@@ -9674,10 +9680,16 @@ static void slow_frame(const u64 mark[6])
 		 g_net_part[3] * tick_ms);
 }
 
+/* where each rider was put on its mount, and its mount, for ride() */
+static float g_ride_at[XI_ENTITIES][3], g_mount_at[XI_ENTITIES][3];
+
 /*
  * A rider: its mount where it stands, walking or running as it does,
  * and the rider on it, playing its race's motions for that mount
- * (gear_rider()). 1, or 0 when there is no such mount.
+ * (gear_rider()). As the PC client does each frame, the rider's sit
+ * point goes to the mount's seat, as both were last posed; until they
+ * are, the rider stands where the seat's offset puts it. 1, or 0 when
+ * there is no such mount.
  */
 static int ride(int i, const struct xi_entity *e, const float at[3], float yaw,
 		int motion, float rate)
@@ -9688,21 +9700,33 @@ static int ride(int i, const struct xi_entity *e, const float at[3], float yaw,
 	int pace = motion == GEAR_WALK				   ? 1 :
 		   motion == GEAR_RUN || motion == GEAR_BATTLE_RUN ? 2 :
 								     0;
-	float off[3], on[3], a = 1.5707963f - yaw;
-	int set = gear_rider(mount, e->race, off);
+	struct gear_seat s;
+	float on[3], seat[3], sit[3], a = 1.5707963f - yaw;
+	int set = gear_rider(mount, e->race, &s);
 	char name[4];
 
 	if (set < 0)
 		return 0;
-	/* the offset turned as gear.c turns the mount */
-	on[0] = at[0] + off[0] * cosf(a) - off[2] * sinf(a);
-	on[1] = at[1] + off[1];
-	on[2] = at[2] + off[0] * sinf(a) + off[2] * cosf(a);
+	if (g_ridden[i] == MOUNT_ID(e->id) &&
+	    gear_point(g_ridden[i], s.seat_bone, s.seat, seat) &&
+	    gear_point(e->id, s.sit_bone, s.sit, sit)) {
+		/* the seat moves on with the mount since it was posed */
+		for (int k = 0; k < 3; ++k)
+			on[k] = g_ride_at[i][k] + seat[k] - sit[k] + at[k] -
+				g_mount_at[i][k];
+	} else {
+		/* the offset turned as gear.c turns the mount */
+		on[0] = at[0] + s.off[0] * cosf(a) - s.off[2] * sinf(a);
+		on[1] = at[1] + s.off[1];
+		on[2] = at[2] + s.off[0] * sinf(a) + s.off[2] * cosf(a);
+	}
+	memcpy(g_ride_at[i], on, sizeof(on));
+	memcpy(g_mount_at[i], at, sizeof(on));
 	snprintf(name, sizeof(name), "%c%s", set ? '0' + set : 'q', how[pace]);
 	g_ridden[i] = MOUNT_ID(e->id);
-	gear_set_mount(g_ridden[i], mount, at, yaw, moves[pace], rate);
-	return gear_set(e->id, e->race, e->look, on, yaw, gear_named(name),
-			rate);
+	gear_set_mount(g_ridden[i], mount, at, yaw, moves[pace], rate, s.size);
+	return gear_set(e->id, e->race, e->look, on, yaw + s.turn,
+			gear_named(name), rate);
 }
 
 /* a mount drawn for entity i let go, when it is no longer ridden */
@@ -15005,7 +15029,8 @@ static int menu_top(u8 *what)
 		what[n++] = DO_FISH;
 	/* ourselves: the mounts we know, or getting off one */
 	if (g_target == g_zone.self_index && riding()) {
-		what[n++] = DO_DIG;
+		if (g_zone.status == ON_CHOCOBO)
+			what[n++] = DO_DIG;
 		what[n++] = DO_DISMOUNT;
 	} else if (g_target == g_zone.self_index && mount_count()) {
 		what[n++] = DO_MOUNT;
@@ -16260,8 +16285,9 @@ static u32 macro_line(const char *text)
 		mount_named(c.what);
 		break;
 	case HB_DISMOUNT:
+	case HB_DIG:
 		xi_zone_act(&g_zone, g_login.character, g_zone.self_index,
-			    XI_DISMOUNT);
+			    c.verb == HB_DIG ? XI_DIG : XI_DISMOUNT);
 		break;
 	case HB_BLACKLIST:
 		blacklist_command(c.what);

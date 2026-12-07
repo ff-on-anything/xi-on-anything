@@ -1026,21 +1026,38 @@ these files when a character mounts:
   chocobo and sit the rider in its saddle.
 - **Mount n** is file 102704 + n. Its rider plays one of seven sets of
   motions (1hi to 7vb) from the file 4 after the rod file. The mount's
-  `moun` chunk (type 0x45) picks the set for each race in its last 8
-  bytes. Its skeleton has a list of points after the bones (a 16-bit
-  count, then 26 bytes each: a bone and an offset from it). Points 48 to
-  55 are where each race sits. The viewer puts the rider's hips there.
+  `moun` chunk (type 0x45) has 8 bytes a race: the rider's turn, then
+  its set.
+- **Where the rider sits**, as FFXiMain places it each frame
+  (0x100c9510): a skeleton has a list of points after its bones (a
+  16-bit count, then 26 bytes each: a bone and an offset from it). The
+  rider's point 107, just under the hips, goes to the mount's point
+  48 + race - 1 (the table at 0x1032eed4), both as they are posed. The
+  rider then turns about the upright by its turn byte times pi / 127.75
+  (0x40 is a quarter turn: the women ride the tiger side-saddle). The
+  viewer pins the two points each frame from the bones it posed last;
+  until both are posed, `mounts.bin`'s offset stands in.
+- **The mount's size** (0x100cf3b5): a model's `info` chunk (type 0x45)
+  has four sizes in hundredths at bytes 10 to 13. The rider's race's
+  byte 13 picks the mount's, times the race's own at byte 11. The
+  magic pot is half size, the tiger and raptor 0.85.
 - **Digging** (0x02F, the digger's id at +4): the chocobo's scheduler
-  `chor` plays `chh` on the chocobo and its rider.
+  `chor` plays `chh` on the chocobo and its rider. LandSandBoat lets any
+  mount dig and sends 0x02F for each, but only the chocobo has a dig in
+  its files, so only a chocobo plays it. `/dig` digs too.
 
 The rider motions are in each race's extra file (`race/<race>.xe`):
 qhi, qlk, qun, qvb and qdg on the chocobo, 1hi to 7vb on other mounts.
 `/mount ["Name"]` calls the mount whose name starts so, or lists them,
 and `/dismount` gets off.
 
-Not right yet: the rider on the tiger looks wrong, and the other mounts
-are not checked. The first 8 bytes of `moun`, one a race, are not used
-(the tiger has 0x40 for the three female races). The chocobo is right.
+Checked against the PC client with a Hume woman: its rider actor's
+offset (+0x60C), turn (+0x62C) and the mount's size (+0x754), read
+through the control port, match `mounts.bin` on the moogle, raptor and
+tiger, and Azahar's pictures match the PC's on the chocobo, tiger,
+raptor, moogle, morbol and magic pot. Not right yet: the magic pot's
+lid stands above its body, where the PC's sits on it. Riders of other
+sizes (the 2 bits the client reads at +0x120) are drawn medium.
 
 ## The map
 
@@ -2115,7 +2132,7 @@ session, **medium** for something regular, **low** for something rare.
 | Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
 | Unity | partial | low | which Unity we are in shows; no Unity menu |
 | Currencies | done | low | read only, as on the PC |
-| Mounts, chocobos | partial | medium | on ourselves the target menu offers Mount, a list of the mounts we know (0x0AE), or Dismount (0x01A 0x1A, 0x12); `/mount` and `/dismount` too. Riders are drawn on their mounts (see Mounts). The chocobo is right; the rider on the tiger looks wrong, and the other mounts are not checked |
+| Mounts, chocobos | partial | medium | on ourselves the target menu offers Mount, a list of the mounts we know (0x0AE), or Dismount (0x01A 0x1A, 0x12); `/mount` and `/dismount` too. Riders are drawn on their mounts (see Mounts), placed and sized as the PC client does |
 | Home points | done | high | travel and setting; Raise missing |
 | Survival guides | done | medium | |
 | Waypoints | done | medium | |

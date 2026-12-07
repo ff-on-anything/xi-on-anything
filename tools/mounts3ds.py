@@ -10,21 +10,31 @@ called chi.
 A chocobo's rider plays its race's chocobo motions (gear3ds.py's extra
 file) where the chocobo stands: they sit the rider on its back. A
 chocobo digs with chh (its scheduler chor), kept in its attack's place.
-On
-another mount the rider plays one of seven sets of motions (1hi to 7hi,
-also in the extra file), picked for each race by the mount file's moun
-chunk (type 0x45): a byte a race after 8 others. Its skeleton (sk2) has
-a list of points after the bones, each a bone and an offset from it;
-points SEAT to SEAT + 7 are where each race's rider sits. The rider's
-hips are put there, as the mount and the rider stand at the start of
-their idles.
+
+On another mount the rider plays one of seven sets of motions (1hi to
+7hi, also in the extra file). The mount file's moun chunk (type 0x45)
+has 8 bytes a race: first its turn, then its set. A skeleton (sk2) has
+a list of points after the bones, each a bone and an offset from it.
+As the PC client places a rider (FFXiMain 0x100c9510 in build
+30251227_0), the rider's point SIT goes to the mount's point SEAT +
+race - 1, and the rider turns about the upright by its turn byte times
+TURN radians (0xff for none). The client does this every frame, with
+both as they are posed then.
+
+A model's info chunk (type 0x45) has its sizes in its bytes 10 to 13,
+in hundredths. A race's byte 13 picks the mount's size for it, and its
+byte 11 is the race's own (FFXiMain 0x100cf3b5). The mount is drawn at
+the two times over, and its seat moves with it.
 
   <out>/mounts.pak  as model.pak, a model a mount
-  <out>/mounts.bin  "XM3S0001", the count of mounts, then for each mount
+  <out>/mounts.bin  "XM3S0003", the count of mounts, then for each mount
                     and race (1 to 8): its set of motions (0 for the
-                    chocobo's, 0xff for none), three zero bytes, and the
-                    rider's offset from where the mount stands (x, y, z
-                    floats, the mount's own frame)
+                    chocobo's, 0xff for none), the seat's bone and the
+                    sit point's, a zero byte, then floats: the rider's
+                    offset from where the mount stands (x, y, z, the
+                    mount's own frame, as both start their idles), its
+                    turn (radians), the mount's size, and the seat's and
+                    the sit point's offsets from their bones (x, y, z)
 
 Mounts are made from your own game files. Keep them on your own console.
 """
@@ -42,9 +52,10 @@ import xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
 MOUNTS_COUNT = 38
 CHOCOBO, MOUNTS = 39275, 102704
-SEAT = 48
-HIPS = 1
+SEAT, SIT = 48, 107
+RIDE = 4  # the riders' motions on mounts, as a file from the rod's
 NONE = 0xff
+TURN = 0.024591723  # FFXiMain's float at 0x10328428: pi / 127.75
 # a mount's idle, and the chocobo's digging, as model3ds.py names them
 ALIASES = {'chi': 'idl', 'chh': 'at0'}
 
@@ -64,11 +75,20 @@ def points_of(data):
     return []
 
 
-def sets_of(data):
-    """Each race's set of rider motions (1 to 7), or None."""
+def info_of(data):
+    """A model's info chunk's 16 bytes, or None."""
+    for at, name, typ, _ in xidat.chunks(data):
+        if typ == 0x45 and name == 'info':
+            return data[at + 16:at + 16 + 16]
+    return None
+
+
+def moun_of(data):
+    """The moun chunk's 16 bytes: each race's turn, then its set; None
+    without one."""
     for at, name, typ, _ in xidat.chunks(data):
         if typ == 0x45 and name == 'moun':
-            return list(data[at + 16 + 8:at + 16 + 16])
+            return data[at + 16:at + 16 + 16]
     return None
 
 
@@ -85,31 +105,34 @@ def apply(m, v):
             v[0] * m[2] + v[1] * m[6] + v[2] * m[10] + m[14]]
 
 
-def rider_file(race):
-    """The file of a race's motions on mounts other than the chocobo."""
-    return gear3ds.rod_number(race) + 4
-
-
 def seats(files, client, data):
-    """Each race's (set, offset) on the mount in data."""
-    sets = sets_of(data)
-    if not sets:
-        return [(0, (0.0, 0.0, 0.0))] * 8
+    """Each race's place on the mount in data: (set, seat, sit, offset,
+    turn, size), where seat and sit are (bone, offset) points."""
+    none = (NONE, (0, (0.0,) * 3), (0, (0.0,) * 3), (0.0,) * 3, 0.0, 1.0)
+    moun, info = moun_of(data), info_of(data)
+    if not moun or not info:
+        return [(0,) + none[1:]] * 8
     skel = gear3ds.skeleton_of(data)
     points = points_of(data)
     mount = posed(data, skel, 'chi0')
     out = []
     for race in range(1, 9):
-        s = sets[race - 1]
+        s, turn = moun[8 + race - 1], moun[race - 1]
         if not 1 <= s <= 7 or len(points) <= SEAT + race - 1:
-            out.append((NONE, (0.0, 0.0, 0.0)))
+            out.append(none)
             continue
-        bone, offset = points[SEAT + race - 1]
-        seat = apply(mount[bone], offset)
         base = gear3ds.read(files.path(client.race_files[race]))
-        rider = gear3ds.read(files.path(rider_file(race)))
-        hips = posed(rider, gear3ds.skeleton_of(base), f'{s}hi0')[HIPS]
-        out.append((s, tuple(seat[i] - hips[12 + i] for i in range(3))))
+        own = info_of(base)
+        size = info[10 + own[13]] / 100 * own[11] / 100
+        seat = points[SEAT + race - 1]
+        at_seat = [v * size for v in apply(mount[seat[0]], seat[1])]
+        sit = points_of(base)[SIT]
+        rider = gear3ds.read(files.path(gear3ds.rod_number(race) + RIDE))
+        at_sit = apply(posed(rider, gear3ds.skeleton_of(base),
+                             f'{s}hi0')[sit[0]], sit[1])
+        out.append((s, seat, sit,
+                    tuple(at_seat[i] - at_sit[i] for i in range(3)),
+                    0.0 if turn == NONE else turn * TURN, size))
     return out
 
 
@@ -128,9 +151,12 @@ def main():
         blob = model3ds.model_blob(data, ALIASES) if data else None
         if blob:
             made[mount] = blob
-        for s, off in (seats(files, client, data) if blob else
-                       [(NONE, (0.0, 0.0, 0.0))] * 8):
-            table += struct.pack('<B3x3f', s, *off)
+        for s, seat, sit, off, turn, size in (
+                seats(files, client, data) if blob else
+                [(NONE, (0, (0.0,) * 3), (0, (0.0,) * 3), (0.0,) * 3, 0.0,
+                  1.0)] * 8):
+            table += struct.pack('<3Bx11f', s, seat[0], sit[0], *off, turn,
+                                 size, *seat[1], *sit[1])
     os.makedirs(args.out, exist_ok=True)
     at = 16 + 12 * len(made)
     at += -at % 16
@@ -146,7 +172,7 @@ def main():
         f.write(bytes(at - 16 - len(index)))
         f.write(body)
     with open(os.path.join(args.out, 'mounts.bin'), 'wb') as f:
-        f.write(b'XM3S0001' + struct.pack('<I', MOUNTS_COUNT) + table)
+        f.write(b'XM3S0003' + struct.pack('<I', MOUNTS_COUNT) + table)
     print(f'{len(made)} mounts of {MOUNTS_COUNT}, '
           f'{(at + len(body)) // 1024} KB')
 

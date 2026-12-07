@@ -111,17 +111,32 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 		   float rate);
 /*
  * As gear_set_model, for a mount (0x00D's mount number, 0 the chocobo),
- * from dir's mounts.pak
+ * from dir's mounts.pak, drawn size times as large
  */
 int gear_set_mount(u32 id, int mount, const float at[3], float yaw, int motion,
-		   float rate);
+		   float rate, float size);
+/* How a race rides a mount (tools/mounts3ds.py) */
+struct gear_seat {
+	/* the mount's seat and the rider's sit point: a bone, an offset */
+	int seat_bone, sit_bone;
+	float seat[3], sit[3];
+	/* where the rider stands from the mount, in its frame, at first */
+	float off[3];
+	float turn; /* the rider's yaw from the mount's, in radians */
+	float size; /* how large the mount is drawn */
+};
+
 /*
- * How a race rides a mount: the set of the rider's motions, 0 for the
- * chocobo's (qhi...) or 1 to 7 (1hi... in the race's extra file), and
- * off, where the rider stands from where the mount does in the mount's
- * own frame. -1 when there is no such mount.
+ * The set of a race's motions on a mount, 0 for the chocobo's (qhi...)
+ * or 1 to 7 (1hi... in the race's extra file), with its seat; -1 when
+ * there is no such mount
  */
-int gear_rider(int mount, int race, float off[3]);
+int gear_rider(int mount, int race, struct gear_seat *out);
+/*
+ * Where a point of a character's skeleton (a bone and an offset from it)
+ * was last posed; 0 when it was not
+ */
+int gear_point(u32 id, int bone, const float off[3], float out[3]);
 /*
  * How far its highest bone is above (or, upside down, below) its feet,
  * as last posed: 0 when it is not posed
