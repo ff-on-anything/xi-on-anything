@@ -1424,6 +1424,11 @@ static int step(void)
 		 */
 		play_action(actor(code32(3)), (uint32_t)word(1), code32(11));
 		break;
+	case 0x5B:
+		/* as 0x66, from the files of the NPC's own model or body */
+		play_action(actor(code32(3)),
+			    (uint32_t)word(1) | EV_MODEL_ACTION, code32(11));
+		break;
 	case 0x2C: {
 		/* an action from files loaded before (0x66) */
 		uint32_t who = actor(code32(1));

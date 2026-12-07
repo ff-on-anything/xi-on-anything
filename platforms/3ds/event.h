@@ -58,6 +58,11 @@ int ev_camera_held(void);
  * are no more
  */
 int ev_action(uint32_t *who, uint32_t *value, char name[4]);
+/*
+ * Set in an action's value when 0x5B played it (its files by the
+ * value's range, for the NPC's own skeleton), not 0x66
+ */
+#define EV_MODEL_ACTION 0x80000000u
 /* The viewer's: 1 while who plays an action (for 0x53) */
 int ev_actor_busy(uint32_t who);
 

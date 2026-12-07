@@ -96,9 +96,11 @@ LSB_URL = ('https://codeload.github.com/LandSandBoat/server/tar.gz/'
            'refs/heads/base')
 NAVMESH_URL = ('https://codeload.github.com/LandSandBoat/xiNavmeshes/tar.gz/'
                'refs/heads/master')
-# LandSandBoat's files that tools/wayfinder3ds.py reads, in its archive
+# LandSandBoat's files that tools/wayfinder3ds.py and
+# tools/eventactions3ds.py read, in its archive
 LSB_WAYFINDER = [
     'sql/zone_settings.sql',
+    'sql/npc_list.sql',
     'data/zones/*/zone.yaml',
     'data/zones/*/npcs.yaml',
     'scripts/globals/homepoint.lua',
@@ -135,6 +137,8 @@ CONVERTERS = [
     ('mounts3ds', 'mounts.pak', 'mounts'),
     ('eventmotions3ds', 'race/*.xv', "characters' actions in events "
      '(about 330 MB, about a minute)'),
+    ('eventactions3ds', 'evactions.pak', "NPCs' actions in events "
+     '(about 390 MB, about 6 minutes)'),
 ]
 
 
@@ -530,6 +534,12 @@ def convert_data(game, label, a):
         out.mkdir(parents=True, exist_ok=True)
         if name == 'wayfinder3ds':
             args = [lsb_files(a.redo_data), '--data', DATA]
+        elif name == 'eventactions3ds':
+            lsb = lsb_files(a.redo_data)
+            # a download from before it read npc_list.sql lacks it
+            if not (lsb / 'sql' / 'npc_list.sql').exists():
+                lsb = lsb_files(True)
+            args = [game, '--sql', lsb / 'sql', '--out', out]
         elif name == 'walkgrid3ds':
             args = [navmeshes(a.redo_data), lsb_files(a.redo_data), '--out',
                     DATA]
@@ -558,7 +568,7 @@ def chronicle(fresh):
 
 
 def lsb_files(fresh):
-    """LandSandBoat's files the Wayfinder reads (LSB_WAYFINDER)."""
+    """LandSandBoat's files the converters read (LSB_WAYFINDER)."""
     return kept_files(LSB_URL, OUT / 'lsb' / 'server', LSB_WAYFINDER, fresh)
 
 

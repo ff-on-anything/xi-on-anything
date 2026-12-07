@@ -179,7 +179,7 @@ struct model {
 	struct model *next;
 };
 
-static FILE *g_pak, *g_mpak, *g_upak;
+static FILE *g_pak, *g_mpak, *g_upak, *g_apak;
 static u32 *g_index, g_npieces, *g_mindex, g_nmodels, *g_uindex, g_nmounts;
 /*
  * A mount is a model of mounts.pak (tools/mounts3ds.py), numbered from
@@ -348,7 +348,14 @@ static int g_battle_quit; /* __atomic */
  * when it takes what was read (taken()).
  */
 enum { READ_FREE, READ_ASKED, READ_READING, READ_DONE };
-enum { FROM_PIECES, FROM_MODELS, FROM_MOUNTS, FROM_EXTRA, FROM_ACTION };
+enum {
+	FROM_PIECES,
+	FROM_MODELS,
+	FROM_MOUNTS,
+	FROM_EXTRA,
+	FROM_ACTION,
+	FROM_PAK_ACTION
+};
 #define READS 48
 struct read {
 	u32 state; /* __atomic */
@@ -410,6 +417,8 @@ static void do_read(struct read *r)
 	FILE *f = r->from == FROM_PIECES ? g_pak :
 		  r->from == FROM_MODELS ? g_mpak :
 		  r->from == FROM_MOUNTS ? g_upak :
+		  r->from == FROM_PAK_ACTION ?
+					   g_apak :
 					   extra_file(r->from == FROM_ACTION,
 						      r->race);
 
@@ -751,6 +760,26 @@ struct extras {
 enum { EXTRA_UNREAD, EXTRA_READ, EXTRA_NONE };
 static struct extras g_extras[SETS][BODIES + 1];
 static u32 g_extra_bytes;
+
+/*
+ * The actions 0x5B plays, and any on a model (evactions.pak,
+ * tools/eventactions3ds.py): its index, an entry a key (a body, or
+ * PAK_MODEL + a model), value, name, where and bytes, sorted so; and
+ * those read, the one posed longest ago let go for another
+ */
+#define PAK_MODEL 0x10000000u
+#define PAK_ENTRY 20
+#define PAK_ACTIONS 24
+#define MODEL_ACTION 0x80000000u /* event.h's EV_MODEL_ACTION */
+static u8 *g_aindex;
+static u32 g_nactions;
+static struct pak_action {
+	u32 key;
+	int m; /* its number, as gear_action() gave it */
+	u8 *blob; /* NULL while it is read */
+	struct motion mo;
+	u32 posed;
+} g_pak_action[PAK_ACTIONS];
 
 int gear_named(const char *name)
 {
@@ -1230,12 +1259,122 @@ static const u8 g_in_battle[GEAR_MOTIONS] = {
  * motions from its battle file, its extra motions from its race's extra
  * file; NULL when it has none, or while it is read
  */
+/* the entry of key, value and name in evactions.pak's index, or -1 */
+static int pak_entry(u32 key, u32 value, const char name[4])
+{
+	int lo = 0, hi = (int)g_nactions;
+
+	while (lo < hi) {
+		int mid = (lo + hi) / 2;
+		const u8 *e = g_aindex + PAK_ENTRY * mid;
+		u32 k, v;
+		int c;
+
+		memcpy(&k, e, 4);
+		memcpy(&v, e + 4, 4);
+		c = k != key   ? (k < key ? -1 : 1) :
+		    v != value ? (v < value ? -1 : 1) :
+				 memcmp(e + 8, name, 4);
+		if (!c)
+			return mid;
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return -1;
+}
+
+/* whether a character of a kind of key plays or eases out of m */
+static int pak_in_use(u32 key, int m)
+{
+	for (int i = 0; i < CHARS; ++i) {
+		const struct gchar *c = &g_char[i];
+		u32 k;
+
+		if (!c->used || !c->kind)
+			continue;
+		k = c->kind->race ? (u32)c->kind->race :
+				    PAK_MODEL + (u32)c->kind->model;
+		if (k == key && (c->motion == m || c->once == m + 1 ||
+				 (c->fade > 0.0f && c->from == m)))
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * An action of evactions.pak for a kind, asked for the first time: NULL
+ * while it is read, or when there is none for it
+ */
+static const struct motion *pak_motion(struct kind *k, int m)
+{
+	u32 key = k->race ? (u32)k->race : PAK_MODEL + (u32)k->model;
+	int x = m - GEAR_MOTIONS, e, free_slot = -1;
+	struct pak_action *a;
+	struct read *r;
+	u32 at, bytes;
+
+	for (int i = 0; i < PAK_ACTIONS; ++i) {
+		a = &g_pak_action[i];
+		if (a->blob && a->key == key && a->m == m) {
+			a->posed = g_tick;
+			return &a->mo;
+		}
+	}
+	e = pak_entry(key, (g_extra_value[x] - 1) & ~MODEL_ACTION,
+		      g_extra_name[x]);
+	if (e < 0)
+		return NULL;
+	memcpy(&at, g_aindex + PAK_ENTRY * e + 12, 4);
+	memcpy(&bytes, g_aindex + PAK_ENTRY * e + 16, 4);
+	r = ask(FROM_PAK_ACTION, 0, (u32)e, at, bytes);
+	if (!r || !read_done(r))
+		return NULL;
+	for (int i = 0; i < PAK_ACTIONS; ++i) {
+		a = &g_pak_action[i];
+		if (!a->blob) {
+			free_slot = i;
+			break;
+		}
+		if (!pak_in_use(a->key, a->m) &&
+		    (free_slot < 0 || a->posed < g_pak_action[free_slot].posed))
+			free_slot = i;
+	}
+	if (free_slot < 0) {
+		free(taken(r));
+		return NULL;
+	}
+	a = &g_pak_action[free_slot];
+	if (a->blob) {
+		for (int l = 0; l < LAYERS; ++l) {
+			free(a->mo.layer[l].bone);
+			a->mo.layer[l].bone = NULL;
+		}
+		free(a->blob);
+	}
+	a->blob = taken(r);
+	if (!a->blob)
+		return NULL;
+	a->key = key;
+	a->m = m;
+	a->posed = g_tick;
+	parse_motion(&a->mo, k->r->nbones, a->blob);
+	return &a->mo;
+}
+
 static const struct motion *motion_of(struct kind *k, int m)
 {
 	const struct race *r = k->r;
 
-	if (m >= GEAR_MOTIONS)
+	if (m >= GEAR_MOTIONS) {
+		int x = m - GEAR_MOTIONS;
+
+		if (x < EXTRA_NAMES && g_extra_value[x] &&
+		    ((g_extra_value[x] - 1) & MODEL_ACTION || !k->race))
+			return g_aindex ? pak_motion(k, m) : NULL;
 		return k->race ? extra_motion(k->race, m) : NULL;
+	}
 	if (m < 0)
 		return NULL;
 	if (k->race && g_in_battle[m]) {
@@ -1714,6 +1853,19 @@ int gear_open(const char *dir)
 	g_mpak = open_models(path, &g_mindex, &g_nmodels);
 	snprintf(path, sizeof(path), "%s/mounts.pak", dir);
 	g_upak = open_models(path, &g_uindex, &g_nmounts);
+	snprintf(path, sizeof(path), "%s/evactions.pak", dir);
+	g_apak = fopen(path, "rb");
+	if (g_apak && fread(head, 1, 12, g_apak) == 12 &&
+	    !memcmp(head, "XEAP0001", 8)) {
+		memcpy(&g_nactions, head + 8, 4);
+		g_aindex = malloc(PAK_ENTRY * (size_t)g_nactions);
+		if (!g_aindex || fread(g_aindex, PAK_ENTRY, g_nactions,
+				       g_apak) != g_nactions) {
+			free(g_aindex);
+			g_aindex = NULL;
+			g_nactions = 0;
+		}
+	}
 	snprintf(path, sizeof(path), "%s/mounts.bin", dir);
 	t = read_all(path, &size, 0);
 	if (t && size >= 12 && !memcmp(t, "XM3S0003", 8)) {
@@ -2006,7 +2158,7 @@ int gear_play(u32 id, int motion)
 			return 1;
 		}
 		/* an extra motion plays once it is read, if that is soon */
-		if (motion >= GEAR_MOTIONS && c->kind->race) {
+		if (motion >= GEAR_MOTIONS) {
 			c->wanted = motion + 1;
 			c->wait_until = g_tick + WANT_FRAMES;
 			return 1;

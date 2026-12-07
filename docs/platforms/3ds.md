@@ -1523,10 +1523,20 @@ each race's skeleton, in `race/<race>.xv` (about 40 MB a race). The
 viewer reads one when it first plays, as it reads the extra motions.
 Ensetsu's six actions in event 242 play.
 
-0x5B plays an action the same way on other characters, from files by
-value (32104 + it under 512, then 49135, 56345, 59739 and 66339), whose
-skeletons are the models'. The scripts name about 2,500 of them. The
-viewer does not play those yet.
+0x5B plays an action the same way on any NPC, from files by value
+(32104 + it under 512, then 49135, 56345, 59739 and 66339; FFXiMain
+0x100b50e0), made for the NPC's own skeleton: its model's, or its
+body's (a race's or a child's). The game's files do not say what an NPC
+looks like; the server does. So `tools/eventactions3ds.py` reads
+LandSandBoat's `npc_list.sql` for each actor's look, walks every zone's
+scripts for the 0x5B they play, and makes each for its skeleton:
+13,469 actions in `evactions.pak` (390 MB, about 6 minutes). It needs
+the server's own `npc_list.sql`: an old checkout of LandSandBoat has
+far fewer NPCs (4,740 against 31,402). `setup_3ds.py` takes it from
+the LandSandBoat archive it downloads.
+
+The viewer keeps the pack's index (20 bytes an action) and the last 24
+actions read. Kaede's `ikr0` and `ikr1` in event 242 play.
 
 An actor's emote in an event is opcode 0x63 (the script's own actor,
 the emote a word at +1) or 0x6E (the actor at +1, the emote at +5): the
@@ -2213,8 +2223,8 @@ session, **medium** for something regular, **low** for something rare.
 | Treasure pool | done | high | on the Party page: lot, pass, the best lot |
 | Missions, quests | done | high | logs and walkthroughs |
 | Key items | done | medium | |
-| Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); waits and other actors' scripts (see Event timing); player-race actors' actions (0x66, 0x2C; see Actions in events); not the models' (0x5B) |
-| Cutscenes | partial | medium | camera paths with their field of view, fades, and marks (ours too), at the script's pace; child NPCs and the actors' gestures missing |
+| Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); waits and other actors' scripts (see Event timing); the actors' actions (0x66, 0x5B, 0x2C; see Actions in events) |
+| Cutscenes | partial | medium | camera paths with their field of view, fades, marks (ours too) and the actors' actions, at the script's pace; sound and effects in schedules, and hiding or fading actors, not done |
 | Weather | partial | low | its element's icon and name after the time (0x00A at zone-in, 0x057); no rain, snow or other effects in the world |
 | Time, day | done | low | |
 | Music | done | low | |
