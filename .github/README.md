@@ -19,11 +19,6 @@ The whole story, with every measurement, is in
 [docs/platforms/3ds.md](../docs/platforms/3ds.md).
 
 <p>
-<img src="../docs/images/3ds_field.png" alt="In a field with a party, the cross hotbar and the compass" width="260">
-<img src="../docs/images/3ds_map.png" alt="The map on the touch screen" width="260">
-<img src="../docs/images/3ds_menu.png" alt="The main menu on the touch screen" width="260">
-</p>
-<p>
 <img src="../docs/images/3ds_moghouse.png" alt="Laying out furniture in the Mog House" width="260">
 <img src="../docs/images/3ds_dig.png" alt="Digging on a chocobo" width="260">
 <img src="../docs/images/3ds_alliance.png" alt="An alliance's parties on the top screen" width="260">
