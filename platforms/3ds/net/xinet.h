@@ -511,6 +511,11 @@ struct xi_zone {
 	 * this week's (+0x5E, +0x5C); Unity chat on (+0x60 bit 0)
 	 */
 	uint8_t unity_rank, unity_chat;
+	/*
+	 * Unity chat as we want it, which every zone-in sends (0x118), as
+	 * the client sends its setting 0xB2 (on unless turned off)
+	 */
+	uint8_t unity_chat_on;
 	uint32_t unity_accolades;
 	uint16_t unity_personal[2];
 	/*

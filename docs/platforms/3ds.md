@@ -1169,9 +1169,14 @@ equal points share a rank, the next one skipping past them. With all at
 LandSandBoat writes its members and points from +0x12, after a status
 word at +0x10, so the client reads that word as Pieuje's: 0x0208 over
 0x0108, 1 point. On LandSandBoat the PC client and the viewer both show
-Pieuje first with 1pt, and everyone else 2nd at 0. Unity chat showed
-Inactive at sign-in where the PC showed Active: the PC client sends
-0x118 itself as it signs in, from its own setting.
+Pieuje first with 1pt, and everyone else 2nd at 0.
+
+The client keeps Unity chat as its setting 0xB2 (on unless turned off:
+the setting's default, read from a running PC client) and sends it in
+0x118 at every zone-in (0x10095420). The viewer does the same, from
+`unity_chat=` in xizone.cfg, which the Unity Info row sets. Checked on
+LandSandBoat: Active at sign-in as on the PC, and turned off it stays
+off at the next sign-in.
 
 ## The map
 
@@ -2339,7 +2344,7 @@ session, **medium** for something regular, **low** for something rare.
 | Merits | done | medium | the points and categories show; A raises a merit and Y lowers it in a Mog House; A on Earn chooses experience or limit points |
 | Job points | done | low | Status → Job Points: each job's points, then A on a job its job points with the game's names (jobpoints.bin from table 55694); A raises one in a Mog House (0x0BF) |
 | Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
-| Unity | partial | low | Status → Unity: Unity Info (our Unity, results, evaluation, accolades, Unity chat on or off) and both weeks' rankings, by the client's rules; Unity Lists (a search) not done |
+| Unity | partial | low | Status → Unity: Unity Info (our Unity, results, evaluation, accolades, Unity chat on or off, kept and sent at each zone-in) and both weeks' rankings, by the client's rules; Unity Lists (a search) not done |
 | Currencies | done | low | read only, as on the PC |
 | Mounts, chocobos | partial | medium | on ourselves the target menu offers Mount, a list of the mounts we know (0x0AE), or Dismount (0x01A 0x1A, 0x12); `/mount` and `/dismount` too. Riders are drawn on their mounts (see Mounts), placed and sized as the PC client does |
 | Home points | done | high | travel and setting; Raise missing |

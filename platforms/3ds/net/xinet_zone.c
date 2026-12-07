@@ -265,6 +265,8 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 	/* in the Mog House, as the game asks for its Moogle */
 	if (z->in_mog_house)
 		xi_zone_act(z, rd32(m + 4), z->self_index, XI_RES_READY);
+	/* Unity chat, as the client says at each zone-in (0x10095420) */
+	xi_zone_unity_chat(z, z->unity_chat_on);
 	z->logged_in = 1;
 }
 

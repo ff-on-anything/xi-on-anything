@@ -6843,6 +6843,9 @@ static int net_ready(void)
 	return 1;
 }
 
+/* Unity chat as we want it, on unless turned off (the client's 0xB2) */
+static int g_unity_chat = 1;
+
 /* signs in again with the profile and character last used */
 static int net_start(void)
 {
@@ -6861,6 +6864,7 @@ static int net_start(void)
 		lost(err);
 		return 0;
 	}
+	g_zone.unity_chat_on = (u8)g_unity_chat;
 	printf("in the zone server's hands\n");
 	return 1;
 }
@@ -11444,7 +11448,8 @@ static void config_save(void)
 		g_log_compact);
 	if (g_time_speed > 1)
 		fprintf(f, "time_speed=%d\n", g_time_speed);
-	fprintf(f, "fps=%d\ncrossbar=%d\n", g_fps, g_xb_shown);
+	fprintf(f, "fps=%d\ncrossbar=%d\nunity_chat=%d\n", g_fps, g_xb_shown,
+		g_unity_chat);
 	logchan_save(f);
 	fprintf(f, "tab_version=%d\n", TAB_VERSION);
 	tabslots_save(f);
@@ -11502,6 +11507,8 @@ static void config_load(void)
 				g_log_compact = !!v;
 			else if (!strcmp(line, "crossbar"))
 				g_xb_shown = !!v;
+			else if (!strcmp(line, "unity_chat"))
+				g_unity_chat = !!v;
 		}
 		fclose(f);
 	}
@@ -12335,7 +12342,10 @@ static int unity_pad(u32 down)
 		break;
 	case UNITY_INFO:
 		if (g_main_at == UNITY_CHAT_ROW && g_zone.unity) {
-			xi_zone_unity_chat(&g_zone, !g_zone.unity_chat);
+			g_unity_chat = !g_zone.unity_chat;
+			g_zone.unity_chat_on = (u8)g_unity_chat;
+			config_save();
+			xi_zone_unity_chat(&g_zone, g_zone.unity_chat_on);
 			log_line("unity chat %s\n",
 				 g_zone.unity_chat ? "off" : "on");
 		}
@@ -24159,6 +24169,7 @@ static int title_screen(void)
 			title_draw("Entering the world...");
 			if (net_enter(&g_login, &g_zone, &g_huffman, g_title_at,
 				      err, sizeof(err))) {
+				g_zone.unity_chat_on = (u8)g_unity_chat;
 				g_profiles[g_profile].character = g_title_at;
 				return 1;
 			}
