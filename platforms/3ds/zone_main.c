@@ -18484,19 +18484,23 @@ static int scan_order(int *out)
 	return n;
 }
 
+/*
+ * the zone's own name for what is at index, as names() prefers it (the
+ * server's has underscores: "Field_Manual"); else the server's
+ */
 static const char *scan_name(u16 index)
 {
-	if (index < XI_ENTITIES && g_zone.entity[index].id &&
-	    g_zone.entity[index].name[0])
-		return g_zone.entity[index].name;
 	if (index < g_nnpc_names) {
 		u8 *r = g_npc_names + index * NPC_RECORD;
 
-		if ((r[28] | r[29] << 8) % 0x1000 == index) {
+		if ((r[28] | r[29] << 8) % 0x1000 == index && r[0]) {
 			r[27] = 0;
 			return (const char *)r;
 		}
 	}
+	if (index < XI_ENTITIES && g_zone.entity[index].id &&
+	    g_zone.entity[index].name[0])
+		return g_zone.entity[index].name;
 	return "?";
 }
 

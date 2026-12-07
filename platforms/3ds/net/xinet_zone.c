@@ -2899,7 +2899,8 @@ void xi_zone_guild_trade(struct xi_zone *z, uint16_t item, int slot, int count,
 
 /*
  * 0x0E1 and 0x0E2: flags +4 (0x40 a new message), the linkshell +5 (its
- * top 2 bits, 1 the first), then the text +0x10 (128)
+ * top 2 bits: 0 the first, 1 the second, unlike 0x0C4's), then the text
+ * +0x10 (128)
  */
 static void lsmes(int type, const char *text)
 {
@@ -2908,7 +2909,7 @@ static void lsmes(int type, const char *text)
 	memset(m, 0, sizeof(m));
 	message(m, type, sizeof(m), 0);
 	m[4] = text ? 0x40 : 0;
-	m[5] = 1 << 6;
+	m[5] = 0; /* the first linkshell */
 	if (text)
 		strncpy((char *)m + 0x10, text, 127);
 	queue(m, sizeof(m));
