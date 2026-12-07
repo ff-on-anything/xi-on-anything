@@ -1184,6 +1184,54 @@ static int fishing(int status)
 static void keep_marks(int running);
 static int status_of(u32 id);
 
+/*
+ * The actors an event hid (ev_hide()), shown again when it ends, and
+ * those it showed, drawn while it runs though the server hides them
+ */
+#define EVENT_HIDDEN 16
+static u32 g_event_hidden[EVENT_HIDDEN], g_event_shown[EVENT_HIDDEN];
+static int g_nevent_hidden, g_nevent_shown, g_self_hidden;
+
+static int event_shown(u32 id)
+{
+	for (int k = 0; k < g_nevent_shown; ++k)
+		if (g_event_shown[k] == id)
+			return 1;
+	return 0;
+}
+
+static void event_hides(int running)
+{
+	u32 who;
+	int hidden;
+
+	while (ev_hide(&who, &hidden)) {
+		int k;
+
+		log_line("%s %lu\n", hidden ? "hide" : "show",
+			 (unsigned long)who);
+		if (who == g_zone.login->character) {
+			g_self_hidden = hidden;
+			continue;
+		}
+		gear_hide(who, hidden);
+		for (k = 0; k < g_nevent_hidden && g_event_hidden[k] != who;
+		     ++k)
+			;
+		if (hidden && k == g_nevent_hidden && k < EVENT_HIDDEN)
+			g_event_hidden[g_nevent_hidden++] = who;
+		if (!hidden && !event_shown(who) &&
+		    g_nevent_shown < EVENT_HIDDEN)
+			g_event_shown[g_nevent_shown++] = who;
+	}
+	if (running)
+		return;
+	for (int k = 0; k < g_nevent_hidden; ++k)
+		gear_hide(g_event_hidden[k], 0);
+	g_nevent_hidden = g_nevent_shown = 0;
+	g_self_hidden = 0;
+}
+
 static int event_camera(float dt)
 {
 	static int held;
@@ -1196,6 +1244,7 @@ static int event_camera(float dt)
 	while (ev_cutscene(&file, name))
 		cut_start(file, name);
 	keep_marks(ev_state() != EV_OFF);
+	event_hides(ev_state() != EV_OFF);
 	fade_step(dt, ev_state() != EV_OFF);
 	if (ev_state() == EV_OFF && g_cut_paths) {
 		g_cut_paths = NULL;
@@ -1339,7 +1388,7 @@ static void walk(float dt)
 	/* a cutscene's camera sets its own, for this frame */
 	g_fov = FOV_DEGREES;
 	if (event_camera(dt)) {
-		gear_hide(g_zone.login->character, 0);
+		gear_hide(g_zone.login->character, g_self_hidden);
 		return;
 	}
 	gear_hide(g_zone.login->character, g_first);
@@ -9904,7 +9953,7 @@ static void net_frame(float dt)
 		 */
 		int model = e->kind == XI_MODEL && e->model;
 		int stand_in = model && !gear_model_shown(e->model);
-		int here = e->seen && !e->hidden &&
+		int here = e->seen && (!e->hidden || event_shown(e->id)) &&
 			   (dressed ||
 			    (model && (!stand_in || world_fx(e->model))));
 		/*

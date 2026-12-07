@@ -65,6 +65,8 @@
 #define ACTIONS 8
 /* the actors whose action files an event loaded (0x66) */
 #define LOADED 8
+/* actors hidden or shown (0x22, 0x4E, 0x6C), waiting for the viewer */
+#define HIDES 8
 #define NO_ACTION 0x78787878u /* "xxxx": load the files, play nothing */
 
 /* the set of an event file and its dialogue in use */
@@ -142,6 +144,9 @@ static struct {
 	/* each actor's action files, by their value (0x66), for 0x2C */
 	int nloaded;
 	uint32_t loaded[LOADED][2];
+	/* actors hidden (1) or shown (0) for the event: who, which */
+	int nhides;
+	uint32_t hide[HIDES][2];
 	/* the camera held (0x46), and who turns to whom, waiting */
 	int camera_held, nlooks;
 	uint32_t look[LOOKS][2];
@@ -934,6 +939,15 @@ static void play_action(uint32_t who, uint32_t value, uint32_t name)
 	}
 }
 
+/* who hidden for the event, or shown again, for the viewer */
+static void hide_actor(uint32_t who, int hidden)
+{
+	if (g_ev.nhides == HIDES)
+		return;
+	g_ev.hide[g_ev.nhides][0] = who;
+	g_ev.hide[g_ev.nhides++][1] = (uint32_t)hidden;
+}
+
 /* the value of who's action files, or -1 when none were loaded */
 static int64_t loaded_of(uint32_t who)
 {
@@ -1438,6 +1452,26 @@ static int step(void)
 			play_action(who, (uint32_t)value, code32(9));
 		break;
 	}
+	case 0x22:
+		/* the event's NPC hidden for the event (1), or shown */
+		hide_actor(g_ev.npc, code8(1) & 1);
+		break;
+	case 0x4E:
+		/* as 0x22, the actor at +2 */
+		hide_actor(actor(code32(2)), code8(1) & 1);
+		break;
+	case 0x6C:
+		/*
+		 * the actor at +1 fades to the alpha at +5 over the ticks at
+		 * +7: the viewer hides it at the end when that is 0, else
+		 * shows it
+		 */
+		if (g_ev.wait < 0.0f)
+			hide_actor(actor(code32(1)), 0);
+		if (!wait_ticks((float)word(7), 0) && g_ev.wait >= 0.0f)
+			return 0;
+		hide_actor(actor(code32(1)), word(5) == 0);
+		break;
 	case 0x53:
 		/* while the actor at +1 plays an action */
 		if (ev_actor_busy(actor(code32(1))))
@@ -1978,6 +2012,18 @@ int ev_mark(struct ev_mark *m)
 		return 0;
 	*m = g_ev.mark[0];
 	memmove(g_ev.mark, g_ev.mark + 1, --g_ev.nmarks * sizeof(*m));
+	return 1;
+}
+
+int ev_hide(uint32_t *who, int *hidden)
+{
+	if (!g_ev.nhides)
+		return 0;
+	*who = g_ev.hide[0][0];
+	*hidden = (int)g_ev.hide[0][1];
+	--g_ev.nhides;
+	memmove(g_ev.hide, g_ev.hide + 1,
+		sizeof(g_ev.hide[0]) * (size_t)g_ev.nhides);
 	return 1;
 }
 

@@ -63,6 +63,12 @@ int ev_action(uint32_t *who, uint32_t *value, char name[4]);
  * value's range, for the NPC's own skeleton), not 0x66
  */
 #define EV_MODEL_ACTION 0x80000000u
+/*
+ * The next actor the script hides for the event (0x22, 0x4E, or a fade
+ * to nothing, 0x6C) or shows again: 1 with one, 0 when there are no
+ * more
+ */
+int ev_hide(uint32_t *who, int *hidden);
 /* The viewer's: 1 while who plays an action (for 0x53) */
 int ev_actor_busy(uint32_t who);
 

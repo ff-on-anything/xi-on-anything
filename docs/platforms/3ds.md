@@ -1538,6 +1538,21 @@ the LandSandBoat archive it downloads.
 The viewer keeps the pack's index (20 bytes an action) and the last 24
 actions read. Kaede's `ikr0` and `ikr1` in event 242 play.
 
+## Actors hidden for an event
+
+0x22 sets the event's own NPC's hide flag for the event (bit 17 of its
+render flags) from its +1, and 0x4E another actor's (at +2). 0x6C fades
+the actor at +1 to the alpha at +5 over the ticks at +7, waiting while
+it does. The viewer hides or shows each one, and undoes them all when
+the event ends. It has no see-through characters, so a fade shows its
+actor at the start and hides it at the end when it fades to nothing.
+An actor an event shows is drawn while it runs, though the server's
+updates hide it.
+
+LandSandBoat sends no NPC whose status is 6 ("cutscene only") unless
+its own scripts ask: Port Bastok's event 231 shows Cornelia, whom
+`!cs 231` alone never spawns.
+
 An actor's emote in an event is opcode 0x63 (the script's own actor,
 the emote a word at +1) or 0x6E (the actor at +1, the emote at +5): the
 emote's number is the low byte, its parameter the high one, and the
@@ -2224,7 +2239,7 @@ session, **medium** for something regular, **low** for something rare.
 | Missions, quests | done | high | logs and walkthroughs |
 | Key items | done | medium | |
 | Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); waits and other actors' scripts (see Event timing); the actors' actions (0x66, 0x5B, 0x2C; see Actions in events) |
-| Cutscenes | partial | medium | camera paths with their field of view, fades, marks (ours too) and the actors' actions, at the script's pace; sound and effects in schedules, and hiding or fading actors, not done |
+| Cutscenes | partial | medium | camera paths with their field of view, fades, marks (ours too), the actors' actions, and actors hidden or shown, at the script's pace; sound and effects in schedules not done |
 | Weather | partial | low | its element's icon and name after the time (0x00A at zone-in, 0x057); no rain, snow or other effects in the world |
 | Time, day | done | low | |
 | Music | done | low | |
