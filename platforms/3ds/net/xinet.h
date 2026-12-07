@@ -412,6 +412,8 @@ struct xi_zone {
 	uint8_t mog_upstairs, mog_exit;
 	/* the 2F open to us (0x067's MogExpansionFlag, +0x27) */
 	uint8_t mog_2f;
+	/* our Mog House open to visitors (0x067's MogHouseFlag, +0x24) */
+	uint8_t mog_open;
 	/* where we are */
 	uint16_t zone;
 	float pos[3];
@@ -939,6 +941,31 @@ void xi_zone_lot(struct xi_zone *z, uint8_t slot);
 void xi_zone_pass(struct xi_zone *z, uint8_t slot);
 /* Changes jobs at the Moogle (0x100): main or support, 0 to keep it */
 void xi_zone_job(struct xi_zone *z, uint8_t main, uint8_t sub);
+/*
+ * Places a piece of furniture from a Mog Safe (0x0FA): its item, bag and
+ * slot, the floor (1 upstairs), its column (or wall place), level, row
+ * and rotation. Item 0 says the layout is done.
+ */
+void xi_zone_furn_place(struct xi_zone *z, uint16_t item, uint8_t bag,
+			uint8_t slot, uint8_t floor, const uint8_t at[4]);
+/* Puts a piece back in its safe (0x0FB) */
+void xi_zone_furn_remove(struct xi_zone *z, uint16_t item, uint8_t bag,
+			 uint8_t slot);
+/*
+ * A gardening pot (item, bag, slot): planted with a seed or fed a
+ * crystal from a safe (0x0FC), examined (0x0FD), harvested or, with
+ * uproot, cleared (0x0FE), or dried (0x0FF)
+ */
+void xi_zone_pot_add(struct xi_zone *z, uint16_t pot, uint8_t bag, uint8_t slot,
+		     uint16_t item, uint8_t item_bag, uint8_t item_slot);
+void xi_zone_pot_examine(struct xi_zone *z, uint16_t pot, uint8_t bag,
+			 uint8_t slot);
+void xi_zone_pot_crop(struct xi_zone *z, uint16_t pot, uint8_t bag,
+		      uint8_t slot, int uproot);
+void xi_zone_pot_dry(struct xi_zone *z, uint16_t pot, uint8_t bag,
+		     uint8_t slot);
+/* Opens our Mog House to visitors, or shuts it (0x0CB kind 1 or 2) */
+void xi_zone_mog_open(struct xi_zone *z, int open);
 /*
  * Answers the event (0x05B): its update (an option chosen, the event
  * going on) when update is 1, else its end

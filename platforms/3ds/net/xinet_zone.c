@@ -1445,6 +1445,16 @@ static void read_count(struct xi_zone *z, const uint8_t *m, size_t n)
 	++z->bag_changes;
 }
 
+/*
+ * Our Mog House's flags (0x067, our own): open to visitors (+0x24), and
+ * its 2F open to us (+0x27)
+ */
+static void read_mog_flags(struct xi_zone *z, const uint8_t *m)
+{
+	z->mog_open = m[0x24] & 1;
+	z->mog_2f = m[0x27] & 1;
+}
+
 /* each bag's size (0x01C: a byte each, from +4), the inventory's first */
 static void read_bag_sizes(struct xi_zone *z, const uint8_t *m, size_t n)
 {
@@ -2202,7 +2212,7 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_pet(z, body + o, size);
 		else if (type == 0x067 && size >= 0x28 && body[o + 4] == 2 &&
 			 rd32(body + o + 8) == z->login->character)
-			z->mog_2f = body[o + 0x27] & 1;
+			read_mog_flags(z, body + o);
 		else if (type == 0x065 || type == 0x05B)
 			read_place(z, body + o, size);
 		else if (type == 0x01F || type == 0x020)
@@ -3206,6 +3216,98 @@ void xi_zone_job(struct xi_zone *z, uint8_t main, uint8_t sub)
 	message(m, 0x100, sizeof(m), 0);
 	m[4] = main;
 	m[5] = sub;
+	queue(m, sizeof(m));
+}
+
+/* a Mog Safe item's request: item, slot, bag, from +4 */
+static void myroom(uint16_t type, size_t size, uint16_t item, uint8_t bag,
+		   uint8_t slot, uint8_t *m)
+{
+	memset(m, 0, size);
+	message(m, type, size, 0);
+	wr16(m + 4, item);
+	m[6] = slot;
+	m[7] = bag;
+}
+
+void xi_zone_furn_place(struct xi_zone *z, uint16_t item, uint8_t bag,
+			uint8_t slot, uint8_t floor, const uint8_t at[4])
+{
+	uint8_t m[16];
+
+	(void)z;
+	myroom(0x0FA, sizeof(m), item, bag, slot, m);
+	m[8] = floor;
+	memcpy(m + 9, at, 4);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_furn_remove(struct xi_zone *z, uint16_t item, uint8_t bag,
+			 uint8_t slot)
+{
+	uint8_t m[8];
+
+	(void)z;
+	myroom(0x0FB, sizeof(m), item, bag, slot, m);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_pot_add(struct xi_zone *z, uint16_t pot, uint8_t bag, uint8_t slot,
+		     uint16_t item, uint8_t item_bag, uint8_t item_slot)
+{
+	uint8_t m[12];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0FC, sizeof(m), 0);
+	wr16(m + 4, pot);
+	wr16(m + 6, item);
+	m[8] = slot;
+	m[9] = item_slot;
+	m[10] = bag;
+	m[11] = item_bag;
+	queue(m, sizeof(m));
+}
+
+void xi_zone_pot_examine(struct xi_zone *z, uint16_t pot, uint8_t bag,
+			 uint8_t slot)
+{
+	uint8_t m[8];
+
+	(void)z;
+	myroom(0x0FD, sizeof(m), pot, bag, slot, m);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_pot_crop(struct xi_zone *z, uint16_t pot, uint8_t bag,
+		      uint8_t slot, int uproot)
+{
+	uint8_t m[12];
+
+	(void)z;
+	myroom(0x0FE, sizeof(m), pot, bag, slot, m);
+	m[8] = uproot ? 1 : 0;
+	queue(m, sizeof(m));
+}
+
+void xi_zone_pot_dry(struct xi_zone *z, uint16_t pot, uint8_t bag, uint8_t slot)
+{
+	uint8_t m[8];
+
+	(void)z;
+	myroom(0x0FF, sizeof(m), pot, bag, slot, m);
+	queue(m, sizeof(m));
+}
+
+void xi_zone_mog_open(struct xi_zone *z, int open)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0CB, sizeof(m), 0);
+	m[4] = open ? 1 : 2;
+	wr16(m + 6, open ? 0 : 1);
 	queue(m, sizeof(m));
 }
 

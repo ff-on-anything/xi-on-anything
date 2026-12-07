@@ -819,7 +819,8 @@ of four upstairs styles. LandSandBoat uses 16 rooms
   - **Change Jobs** asks Main Job or Support Job, then shows the 22 jobs
     with their levels (0x01B). Jobs at level 0 are grey. A job is asked
     for with 0x100.
-  - The other five are greyed out, as the viewer can't do them yet.
+  - Gardening, Layout and Open Mog are under Furniture below.
+    Remodel is greyed out, as the viewer can't do it yet.
 - **The door:** each room's file has one area, `_720`.
   `tools/lines3ds.py` writes its place to `mhdoors.bin`, and the viewer
   puts a "Back to Town" door there to target. A on it opens the game's
@@ -867,7 +868,34 @@ addresses):
   keeps in a table.
 
 The viewer reads the pack's index once and a piece's model when it is
-first drawn, up to 48 models, kept until the room changes. Checked
+first drawn, up to 48 models, kept until the room changes.
+
+- **Layout** lists the pieces in both safes. A starts placing one; it
+  blinks where it would go. The D-pad moves it a cell the way the
+  camera faces, L and R turn it, and A places it (0x0FA: the item, its
+  slot and safe, the floor, then column, level, row and rotation). A
+  wall piece steps through the floor's wall places instead, turned as
+  each one says. A piece for a table stands on a surface piece under
+  its cell, at that piece's height in tenths. The page greys out a
+  place the server refuses, by LandSandBoat's checks: off the grid,
+  downstairs in the 8 by 18 cells in front of the door, on another
+  floor piece, a wall place taken, or a pot upstairs. Y puts a piece
+  away (0x0FB). Leaving the page sends 0x0FA with no item, once
+  anything moved.
+- **Gardening** lists the installed pots, each with its stage (byte 0
+  of its extra data, and bit 0x80 of byte 1 when dried). A pot can be
+  given a seed or a crystal from a safe (0x0FC), examined (0x0FD),
+  harvested or uprooted (0x0FE, its +8 1 to uproot) and dried (0x0FF).
+  The server's answers are basic messages: "Your moogle plants the
+  Herb Seeds in the flowerpot.", "In this flower pot: Seeds sown: Herb
+  Seeds", "Your moogle picked 2 King Truffle from the plant!"
+- **Open Mog** sends 0x0CB kind 1 (open) or 2 (shut). 0x067's
+  MogHouseFlag (+0x24) says which.
+
+On LandSandBoat, 2026-12-07: a workbench placed and turned, a tapestry
+hung, a flag put away, herb seeds planted, the pot examined, uprooted,
+and harvested when mature; each change came back in 0x020. Open Mog's
+reply was not seen: whether visitors can come in is not checked yet. Checked
 against the PC client on LandSandBoat: a desk turned once, a table with
 a flowerpot on it, and a flag on the wall stand alike.
 
@@ -2158,7 +2186,7 @@ player does not get.
 | 0x0E1, 0x0E2 | the party's id, another party list | | none |
 | 0x0E6 | Ballista | | none |
 | 0x0F4 to 0x0F6 | widescan and tracking | | yes |
-| 0x0FA | furniture placed | | can't |
+| 0x0FA | furniture placed | | none: 0x020 follows |
 | 0x107 to 0x10A | our own bazaar: shoppers, sales | | sales said; shoppers coming and going lost |
 | 0x10E | the sub-map we are in | | none |
 | 0x116, 0x117 | equipment sets | | can't |
@@ -2174,8 +2202,8 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 0x034, 0x036, 0x037, 0x03A, 0x03D, 0x041, 0x042, 0x04D, 0x04E, 0x050,
 0x051, 0x053, 0x059, 0x05A, 0x05B, 0x05C, 0x05D, 0x05E, 0x060, 0x061, 0x06E,
 0x06F, 0x071, 0x074, 0x077, 0x083 to 0x085, 0x096, 0x0AA to 0x0AD,
-0x0B5, 0x0B6, 0x0BE to 0x0C0, 0x0C4, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7,
-0x0E8, 0x0F2, 0x0F4 to 0x0F6, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C,
+0x0B5, 0x0B6, 0x0BE to 0x0C0, 0x0C4, 0x0CB, 0x0DC, 0x0DD, 0x0E1, 0x0E2, 0x0E7,
+0x0E8, 0x0F2, 0x0F4 to 0x0F6, 0x0FA to 0x0FF, 0x100, 0x105, 0x106, 0x109 to 0x10B, 0x10C,
 0x10D, 0x10E, 0x10F, 0x110 and 0x115. Of 0x01A's actions it sends Talk,
 Attack, Magic, Disengage, Weapon skill, Job ability, Ranged attack, the
 home point, Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
@@ -2201,13 +2229,11 @@ and 0x011 do nothing, and 0x112 is not written yet. These are the ones a player 
 | 0x0B7 | the assist channel | can't |
 | 0x0C1, 0x0C5, 0x0C6 | trust ascension | can't |
 | 0x0C3, 0x0C4 | make a linkshell or pearl, wear the second one | can't |
-| 0x0CB | open the Mog House to others, the 2F | can't |
 | 0x0D2 | ask for the party's places | can't show them |
 | 0x0DE, 0x0E0 | set our bazaar and search messages | can't |
 | 0x0E2 with rights, 0x0E4 | who may set the message | can't |
 | 0x0EA, 0x113 | /sit, /sitchair | can't (emotes still play) |
 | 0x0F1 | cancel a buff | can't |
-| 0x0FA to 0x0FF | furniture and gardening | can't |
 | 0x102 | set BLU spells, the automaton | can't |
 | 0x104 | leave another's bazaar | none |
 | 0x116 to 0x118 | Unity | can't |
@@ -2245,7 +2271,7 @@ session, **medium** for something regular, **low** for something rare.
 | Synthesis | done | medium | no guild support or recipe skills |
 | Fishing | done | medium | Fish on ourselves with a rod, `/fish`, and the fight on the top screen; others' fishing is drawn |
 | Digging | partial | low | riding, our own target menu offers Dig (0x01A 0x11); what is found comes as the server's messages. The chocobo and its rider dig (0x02F, see Mounts) |
-| Gardening, furniture | partial | low | installed furniture is drawn (ours, or the host's when visiting); no layout or gardening menu; skinned pieces missing |
+| Gardening, furniture | partial | low | installed furniture is drawn (ours, or the host's when visiting); Layout places, turns and puts away pieces; Gardening plants, feeds, examines, harvests, uproots and dries; skinned pieces missing |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |
 | Mog House 2F, another's Mog House | partial | low | the door goes up and down; another's Mog House not |
 | Job change | done | high | the Moogle's Change Jobs (0x100) |

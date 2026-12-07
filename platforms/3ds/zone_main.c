@@ -3456,6 +3456,9 @@ static void draw_flocks(const C3D_Mtx *view, u32 *tris)
 #define FURN_CELL 0.6f
 #define FURN_LEVEL 0.1f
 #define FURN_WALL 1
+#define FURN_SURFACE 2
+#define FURN_ON_TABLE 4
+#define FURN_POT 8
 #define FURN_INSTALLED 0x40
 #define FURN_UPSTAIRS 1
 /* the room whose downstairs wall places are its own */
@@ -3701,6 +3704,16 @@ static int furn_place(const struct furn_entry *e, const u8 *ext, C3D_Mtx *mv)
 	return 1;
 }
 
+/*
+ * The piece the Layout page is placing: where it would go, as its extra
+ * data would say, drawn there, blinking, in place of where it stands
+ */
+static struct {
+	int on, changed, row;
+	u8 bag, slot;
+	u8 ext[XI_ITEM_EXT];
+} g_lay;
+
 static void draw_furniture(const C3D_Mtx *view, u32 *tris)
 {
 	static const u8 safes[] = { MOG_SAFE, MOG_SAFE2 };
@@ -3710,14 +3723,18 @@ static void draw_furniture(const C3D_Mtx *view, u32 *tris)
 	for (size_t s = 0; s < ARRAY_SIZE(safes); ++s) {
 		for (int k = 1; k < XI_BAG_SLOTS; ++k) {
 			const struct xi_item *it = &g_zone.bag[safes[s]][k];
+			int placing = g_lay.on && g_lay.bag == safes[s] &&
+				      g_lay.slot == k;
+			const u8 *ext = placing ? g_lay.ext : it->ext;
 			const struct furn_entry *e;
 			struct furn_model *m;
 			C3D_Mtx mv = *view;
 
-			if (!it->id || !(it->ext[1] & FURN_INSTALLED))
+			if (!it->id || !(ext[1] & FURN_INSTALLED) ||
+			    (placing && g_frame & 16))
 				continue;
 			e = furn_entry(it->id);
-			if (!e || !furn_place(e, it->ext, &mv))
+			if (!e || !furn_place(e, ext, &mv))
 				continue;
 			m = furn_model(e);
 			for (u32 b = 0; m && b < m->nbatch; ++b) {
@@ -10042,6 +10059,7 @@ static void dbox_news(void);
 static void scan_news(void);
 static void ls_news(void);
 static void bazaar_sales(void);
+static void mog_watch(void);
 static void page_scan(void);
 static void scan_pad(u32 down);
 static void page_bazaar(void);
@@ -10466,6 +10484,7 @@ static void net_frame(float dt)
 	ls_news();
 	black_news();
 	bazaar_sales();
+	mog_watch();
 	g_net_part[3] = svcGetSystemTick() - tick;
 }
 
@@ -18521,6 +18540,11 @@ enum {
 	BAZAAR_LIST, /* a player's bazaar (0x105): A buys one */
 	DBOX_LIST, /* the delivery box (0x04B): A takes or sends an item */
 	DBOX_PICK, /* what to send from the inventory */
+	LAYOUT_LIST, /* the furniture in our safes: A places one */
+	LAYOUT_PLACE, /* where it goes */
+	GARDEN_POTS, /* the installed gardening pots */
+	GARDEN_DO, /* what to do with one */
+	GARDEN_ITEM, /* the seed or crystal to give it */
 };
 static void check_row(int k, struct row *r);
 static u32 g_bazaar_of; /* whose bazaar the page shows */
@@ -18560,7 +18584,15 @@ static void dbox_send(int slot)
 	log_line("delivery box: %lu of slot %d to %s\n", (unsigned long)count,
 		 slot, to);
 }
-enum { MOG_ROW_STORAGE, MOG_ROW_DBOX, MOG_ROW_JOBS, MOG_ROWS = 7 };
+enum {
+	MOG_ROW_STORAGE,
+	MOG_ROW_DBOX,
+	MOG_ROW_JOBS,
+	MOG_ROW_GARDEN,
+	MOG_ROW_LAYOUT,
+	MOG_ROW_OPEN,
+	MOG_ROWS = 7
+};
 static const char *const g_mog_rows[MOG_ROWS] = {
 	"Storage", "Delivery Box", "Change Jobs", "Gardening",
 	"Layout",  "Open Mog",	   "Remodel",
@@ -18621,6 +18653,333 @@ static const char *const *mog_town(int *n)
 	return NULL;
 }
 
+/*
+ * The furniture in our two safes, each as its bag and slot (bag << 8 |
+ * slot): every piece, or the installed gardening pots
+ */
+static u16 g_furn_list[2 * XI_BAG_SLOTS];
+static int g_pot;
+
+static int furn_list(int pots)
+{
+	static const u8 safes[] = { MOG_SAFE, MOG_SAFE2 };
+	int n = 0;
+
+	if (!furn_open())
+		return 0;
+	for (size_t s = 0; s < ARRAY_SIZE(safes); ++s) {
+		for (int k = 1; k < XI_BAG_SLOTS; ++k) {
+			const struct xi_item *it = &g_zone.bag[safes[s]][k];
+			const struct furn_entry *e;
+
+			if (!it->id)
+				continue;
+			e = furn_entry(it->id);
+			if (!e || (pots && (!(e->flags & FURN_POT) ||
+					    !(it->ext[1] & FURN_INSTALLED))))
+				continue;
+			g_furn_list[n++] = (u16)(safes[s] << 8 | k);
+		}
+	}
+	return n;
+}
+
+static const struct xi_item *furn_item(int k)
+{
+	u16 at = g_furn_list[k];
+
+	return &g_zone.bag[at >> 8][at & 0xff];
+}
+
+/* the cells a piece covers turned as its extra data says */
+static void furn_size(const struct furn_entry *e, const u8 *ext, int *w, int *d)
+{
+	*w = ext[9] & 1 ? e->depth : e->width;
+	*d = ext[9] & 1 ? e->width : e->depth;
+}
+
+/*
+ * The next installed piece on our floor, but the one being placed, from
+ * *at (0 for the first): 0 when there are no more
+ */
+static int furn_next(int *at, const struct xi_item **it,
+		     const struct furn_entry **e)
+{
+	while (*at < 2 * XI_BAG_SLOTS) {
+		int k = *at % XI_BAG_SLOTS;
+		u8 bag = *at < XI_BAG_SLOTS ? MOG_SAFE : MOG_SAFE2;
+
+		++*at;
+		if (!k || (bag == g_lay.bag && k == g_lay.slot))
+			continue;
+		*it = &g_zone.bag[bag][k];
+		if (!(*it)->id || !((*it)->ext[1] & FURN_INSTALLED) ||
+		    ((*it)->ext[1] & FURN_UPSTAIRS) != !!g_zone.mog_upstairs)
+			continue;
+		*e = furn_entry((*it)->id);
+		if (*e)
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * How high a piece for a table stands at its cell: on a surface piece
+ * there, at its height (in tenths, as the server checks), else on the
+ * floor
+ */
+static int furn_level(const struct furn_entry *e, const u8 *ext)
+{
+	const struct xi_item *it;
+	const struct furn_entry *o;
+
+	if (!(e->flags & FURN_ON_TABLE))
+		return 0;
+	for (int at = 0; furn_next(&at, &it, &o);) {
+		int w, d;
+
+		if (!(o->flags & FURN_SURFACE))
+			continue;
+		furn_size(o, it->ext, &w, &d);
+		if (ext[6] >= it->ext[6] && ext[6] < it->ext[6] + w &&
+		    ext[8] >= it->ext[8] && ext[8] < it->ext[8] + d)
+			return o->height / 10;
+	}
+	return 0;
+}
+
+/*
+ * Whether the server takes the piece where g_lay puts it (LandSandBoat's
+ * 0x0FA checks): its cells on the floor's grid, downstairs not the 8 by
+ * 18 cells in front of the door, no other floor piece on them when it
+ * stands on the floor, and a wall place no other piece hangs on.
+ * Gardening pots stay downstairs.
+ */
+static int furn_fits(const struct furn_entry *e)
+{
+	const u8 *ext = g_lay.ext;
+	int up = !!g_zone.mog_upstairs, w, d;
+	const struct xi_item *it;
+	const struct furn_entry *o;
+
+	if (up && e->flags & FURN_POT)
+		return 0;
+	if (e->flags & FURN_WALL) {
+		for (int at = 0; furn_next(&at, &it, &o);)
+			if (o->flags & FURN_WALL && it->ext[6] == ext[6])
+				return 0;
+		return 1;
+	}
+	furn_size(e, ext, &w, &d);
+	for (int x = ext[6]; x < ext[6] + w; ++x)
+		for (int z = ext[8]; z < ext[8] + d; ++z)
+			if (x >= 2 * g_furn.middle[up][0] ||
+			    z >= 2 * g_furn.middle[up][1] ||
+			    (!up && x >= 6 && x <= 13 && z <= 17))
+				return 0;
+	if (ext[7])
+		return 1;
+	for (int at = 0; furn_next(&at, &it, &o);) {
+		int ow, od;
+
+		if (o->flags & FURN_WALL || it->ext[7])
+			continue;
+		furn_size(o, it->ext, &ow, &od);
+		if (ext[6] < it->ext[6] + ow && it->ext[6] < ext[6] + w &&
+		    ext[8] < it->ext[8] + od && it->ext[8] < ext[8] + d)
+			return 0;
+	}
+	return 1;
+}
+
+/* the wall places of the floor we are on */
+static int furn_walls(const struct furn_wall **walls)
+{
+	int floor = g_zone.mog_upstairs		      ? FURN_UP :
+		    g_zone.mog_room == FURN_OWN_WALLS ? FURN_DOWN_OWN :
+							FURN_DOWN;
+
+	*walls = g_furn.wall[floor];
+	return (int)g_furn.nwalls[floor];
+}
+
+/* the Layout page starts placing the piece in the list's row k */
+static void lay_start(int k)
+{
+	const struct xi_item *it = furn_item(k);
+	const struct furn_entry *e = furn_entry(it->id);
+	const struct furn_wall *walls;
+
+	g_lay.on = 1;
+	g_lay.bag = (u8)(g_furn_list[k] >> 8);
+	g_lay.slot = (u8)(g_furn_list[k] & 0xff);
+	memcpy(g_lay.ext, it->ext, XI_ITEM_EXT);
+	if (!(it->ext[1] & FURN_INSTALLED) ||
+	    (it->ext[1] & FURN_UPSTAIRS) != !!g_zone.mog_upstairs) {
+		g_lay.ext[6] = g_lay.ext[7] = g_lay.ext[8] = 0;
+		g_lay.ext[9] = 0;
+	}
+	g_lay.ext[1] = (u8)((g_lay.ext[1] & ~FURN_UPSTAIRS) | FURN_INSTALLED |
+			    (g_zone.mog_upstairs ? FURN_UPSTAIRS : 0));
+	if (e && e->flags & FURN_WALL && furn_walls(&walls) > g_lay.ext[6])
+		g_lay.ext[9] = (u8)walls[g_lay.ext[6]].turn;
+	if (e)
+		g_lay.ext[7] = (u8)furn_level(e, g_lay.ext);
+}
+
+/*
+ * The D-pad moves the piece a cell the way the screen shows (up is the
+ * camera's forward, the axis nearest it), or to the next wall place;
+ * L and R turn it a quarter
+ */
+static void lay_pad(u32 down)
+{
+	const struct xi_item *it = &g_zone.bag[g_lay.bag][g_lay.slot];
+	const struct furn_entry *e = furn_entry(it->id);
+	const struct furn_wall *walls;
+	float fx = sinf(g_yaw), fz = cosf(g_yaw), mx = 0, mz = 0;
+	int up = !!g_zone.mog_upstairs;
+
+	if (!e)
+		return;
+	if (e->flags & FURN_WALL) {
+		int n = furn_walls(&walls);
+
+		if (n && down & (KEY_RIGHT | KEY_UP))
+			g_lay.ext[6] = (u8)((g_lay.ext[6] + 1) % n);
+		if (n && down & (KEY_LEFT | KEY_DOWN))
+			g_lay.ext[6] = (u8)((g_lay.ext[6] + n - 1) % n);
+		if (n)
+			g_lay.ext[9] = (u8)walls[g_lay.ext[6] % n].turn;
+		return;
+	}
+	if (down & KEY_UP) {
+		mx += fx;
+		mz += fz;
+	}
+	if (down & KEY_DOWN) {
+		mx -= fx;
+		mz -= fz;
+	}
+	if (down & KEY_RIGHT) {
+		mx += fz;
+		mz -= fx;
+	}
+	if (down & KEY_LEFT) {
+		mx -= fz;
+		mz += fx;
+	}
+	if (fabsf(mx) > fabsf(mz) && fabsf(mx) > 0.1f) {
+		int x = g_lay.ext[6] + (mx > 0 ? 1 : -1);
+
+		if (x >= 0 && x < 2 * g_furn.middle[up][0])
+			g_lay.ext[6] = (u8)x;
+	} else if (fabsf(mz) > 0.1f) {
+		int z = g_lay.ext[8] + (mz > 0 ? 1 : -1);
+
+		if (z >= 0 && z < 2 * g_furn.middle[up][1])
+			g_lay.ext[8] = (u8)z;
+	}
+	if (down & KEY_R)
+		g_lay.ext[9] = (u8)((g_lay.ext[9] + 1) & 3);
+	if (down & KEY_L)
+		g_lay.ext[9] = (u8)((g_lay.ext[9] + 3) & 3);
+	g_lay.ext[7] = (u8)furn_level(e, g_lay.ext);
+}
+
+/* the piece placed where g_lay has it, when the server would take it */
+static int lay_place(void)
+{
+	const struct xi_item *it = &g_zone.bag[g_lay.bag][g_lay.slot];
+	const struct furn_entry *e = furn_entry(it->id);
+	u8 at[4] = { g_lay.ext[6], g_lay.ext[7], g_lay.ext[8], g_lay.ext[9] };
+
+	if (!e || !furn_fits(e))
+		return 0;
+	if (e->flags & FURN_WALL)
+		at[1] = at[2] = 0;
+	xi_zone_furn_place(&g_zone, it->id, g_lay.bag, g_lay.slot,
+			   (u8) !!g_zone.mog_upstairs, at);
+	log_line("layout: item %u to %u, %u, %u turn %u\n", it->id, at[0],
+		 at[1], at[2], at[3]);
+	g_lay.changed = 1;
+	return 1;
+}
+
+/* the layout done (0x0FA of no item), once anything moved */
+static void lay_done(void)
+{
+	static const u8 none[4];
+
+	g_lay.on = 0;
+	if (g_lay.changed)
+		xi_zone_furn_place(&g_zone, 0, 0, 0, 0, none);
+	g_lay.changed = 0;
+}
+
+/*
+ * A pot's stage (its extra data's first byte, LandSandBoat's flowerpot
+ * steps), and dried (bit 0x80 of the second)
+ */
+static const char *pot_stage(const u8 *ext)
+{
+	static const char *const stage[] = {
+		"Empty",	 "Sown",    "Sprouting", "Sprouting",
+		"Wants crystal", "Growing", "Growing",	 "Wants crystal",
+		"Growing",	 "Budding", "Mature",	 "Withered",
+	};
+
+	if (ext[1] & 0x80)
+		return "Dried";
+	return ext[0] < ARRAY_SIZE(stage) ? stage[ext[0]] : "";
+}
+
+enum { POT_ADD, POT_EXAMINE, POT_HARVEST, POT_UPROOT, POT_DRY, POT_ROWS };
+#define POT_EMPTY 0
+#define POT_MATURE 10
+#define POT_WITHERED 11
+#define FIRST_CRYSTAL 4096
+#define LAST_CRYSTAL 4103
+/* the seeds a pot takes (LandSandBoat's getPlantFromSeed) */
+static const u16 g_seeds[] = { 572, 573, 574, 575, 1236, 1237, 1238, 2235 };
+
+/* a seed or crystal in our safes, the ones a pot takes, by bag and slot */
+static int pot_items(void)
+{
+	static const u8 safes[] = { MOG_SAFE, MOG_SAFE2 };
+	int n = 0;
+
+	for (size_t s = 0; s < ARRAY_SIZE(safes); ++s) {
+		for (int k = 1; k < XI_BAG_SLOTS; ++k) {
+			u16 id = g_zone.bag[safes[s]][k].id;
+			int ok = id >= FIRST_CRYSTAL && id <= LAST_CRYSTAL;
+
+			for (size_t i = 0; i < ARRAY_SIZE(g_seeds); ++i)
+				ok |= id == g_seeds[i];
+			if (ok)
+				g_furn_list[n++] = (u16)(safes[s] << 8 | k);
+		}
+	}
+	return n;
+}
+
+static int pot_row_open(int k)
+{
+	const struct xi_item *it = &g_zone.bag[g_pot >> 8][g_pot & 0xff];
+	int step = it->ext[0];
+
+	switch (k) {
+	case POT_HARVEST:
+		return step == POT_MATURE;
+	case POT_UPROOT:
+	case POT_EXAMINE:
+		return step != POT_EMPTY;
+	case POT_DRY:
+		return step > 1 && step < POT_WITHERED && !(it->ext[1] & 0x80);
+	}
+	return 1;
+}
+
 /* a job's level (0x01B), 0 for one not had */
 static u8 job_level(int job)
 {
@@ -18657,6 +19016,16 @@ static int mog_count(void)
 		return XI_DBOX;
 	case DBOX_PICK:
 		return inventory(g_dbox_inv);
+	case LAYOUT_LIST:
+		return furn_list(0);
+	case LAYOUT_PLACE:
+		return 3;
+	case GARDEN_POTS:
+		return furn_list(1);
+	case GARDEN_DO:
+		return POT_ROWS;
+	case GARDEN_ITEM:
+		return pot_items();
 	}
 	return 0;
 }
@@ -18667,8 +19036,9 @@ static int mog_row_open(int k)
 
 	switch (g_mog) {
 	case MOG_TOP:
-		return k == MOG_ROW_STORAGE || k == MOG_ROW_DBOX ||
-		       k == MOG_ROW_JOBS;
+		return k != MOG_ROWS - 1;
+	case GARDEN_DO:
+		return pot_row_open(k);
 	case MOG_JOB_LIST:
 		return job_level(k + 1) > 0;
 	case DOOR_AREA:
@@ -18694,7 +19064,79 @@ static void mog_row(int k, struct row *r)
 	switch (g_mog) {
 	case MOG_TOP:
 		snprintf(r->left, sizeof(r->left), "%s", g_mog_rows[k]);
+		if (k == MOG_ROW_OPEN)
+			snprintf(r->right, sizeof(r->right), "%s",
+				 g_zone.mog_open ? "Open" : "Shut");
 		break;
+	case LAYOUT_LIST: {
+		const struct xi_item *it = furn_item(k);
+
+		snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+		if (it->ext[1] & FURN_INSTALLED)
+			snprintf(r->right, sizeof(r->right), "%s",
+				 it->ext[1] & FURN_UPSTAIRS ? "Upstairs" :
+							      "Placed");
+		r->icon = it->id;
+		break;
+	}
+	case LAYOUT_PLACE: {
+		const struct xi_item *it = &g_zone.bag[g_lay.bag][g_lay.slot];
+		const struct furn_entry *e = furn_entry(it->id);
+		int wall = e && e->flags & FURN_WALL;
+
+		if (k == 0) {
+			snprintf(r->left, sizeof(r->left), "%s",
+				 wall ? "Wall place" : "Column, row");
+			if (wall)
+				snprintf(r->right, sizeof(r->right), "%u",
+					 g_lay.ext[6] + 1);
+			else
+				snprintf(r->right, sizeof(r->right), "%u, %u",
+					 g_lay.ext[6], g_lay.ext[8]);
+		} else if (k == 1) {
+			snprintf(r->left, sizeof(r->left), "Turned");
+			snprintf(r->right, sizeof(r->right), "%u",
+				 g_lay.ext[9] * 90);
+		} else {
+			int fits = e && furn_fits(e);
+
+			snprintf(r->left, sizeof(r->left), "%s",
+				 fits ? "It fits here." : "It won't fit here.");
+			if (!fits)
+				r->colour = UI_GREY;
+		}
+		break;
+	}
+	case GARDEN_POTS: {
+		const struct xi_item *it = furn_item(k);
+
+		snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+		snprintf(r->right, sizeof(r->right), "%s", pot_stage(it->ext));
+		r->icon = it->id;
+		break;
+	}
+	case GARDEN_DO: {
+		static const char *const what[POT_ROWS] = {
+			"Plant seeds, or use a crystal",
+			"Examine",
+			"Harvest",
+			"Uproot",
+			"Dry",
+		};
+
+		snprintf(r->left, sizeof(r->left), "%s", what[k]);
+		break;
+	}
+	case GARDEN_ITEM: {
+		const struct xi_item *it = furn_item(k);
+
+		snprintf(r->left, sizeof(r->left), "%s", item_name(it->id));
+		if (it->count > 1)
+			snprintf(r->right, sizeof(r->right), "x%lu",
+				 (unsigned long)it->count);
+		r->icon = it->id;
+		break;
+	}
 	case MOG_STORAGE:
 		snprintf(r->left, sizeof(r->left), "%s",
 			 g_bag_name[g_mog_bags[k]]);
@@ -18833,6 +19275,42 @@ static void show_mog(void)
 			  mog_row, "Nothing to send.", "A: send  B: back");
 		return;
 	}
+	if (g_mog == LAYOUT_LIST) {
+		page_list("Layout", "", mog_count(), g_mog_at, g_mog_top,
+			  mog_row, "No furniture in the Mog Safes.",
+			  "A: place  Y: put away  B: done");
+		return;
+	}
+	if (g_mog == LAYOUT_PLACE) {
+		const struct furn_entry *e =
+			furn_entry(g_zone.bag[g_lay.bag][g_lay.slot].id);
+
+		page_list(item_name(g_zone.bag[g_lay.bag][g_lay.slot].id), "",
+			  mog_count(), g_mog_at, 0, mog_row, "",
+			  e && e->flags & FURN_WALL ?
+				  "D-pad: wall place  A: place  B: back" :
+				  "D-pad: move  L/R: turn  A: place  B: back");
+		return;
+	}
+	if (g_mog == GARDEN_POTS) {
+		page_list("Gardening", "", mog_count(), g_mog_at, g_mog_top,
+			  mog_row, "No gardening pot is placed.",
+			  "A: choose  B: back");
+		return;
+	}
+	if (g_mog == GARDEN_DO) {
+		page_list(item_name(g_zone.bag[g_pot >> 8][g_pot & 0xff].id),
+			  pot_stage(g_zone.bag[g_pot >> 8][g_pot & 0xff].ext),
+			  mog_count(), g_mog_at, g_mog_top, mog_row, "",
+			  "A: choose  B: back");
+		return;
+	}
+	if (g_mog == GARDEN_ITEM) {
+		page_list("Give it what?", "", mog_count(), g_mog_at, g_mog_top,
+			  mog_row, "No seeds or crystals in the Mog Safes.",
+			  "A: give  B: back");
+		return;
+	}
 	page_list(title[g_mog], "", mog_count(), g_mog_at, g_mog_top, mog_row,
 		  "", "A: choose  B: back");
 }
@@ -18850,6 +19328,8 @@ static void mog_close(void)
 {
 	if (g_mog == DBOX_LIST || g_mog == DBOX_PICK)
 		xi_zone_dbox_open(&g_zone, 0);
+	if (g_mog == LAYOUT_LIST || g_mog == LAYOUT_PLACE)
+		lay_done();
 	g_mog = 0;
 	page_closed();
 }
@@ -18890,6 +19370,15 @@ static void mog_choose(void)
 		} else if (k == MOG_ROW_DBOX) {
 			xi_zone_dbox_open(&g_zone, XI_DBOX_IN);
 			mog_go(DBOX_LIST, 0);
+		} else if (k == MOG_ROW_GARDEN) {
+			mog_go(GARDEN_POTS, 0);
+		} else if (k == MOG_ROW_LAYOUT) {
+			mog_go(LAYOUT_LIST, 0);
+		} else if (k == MOG_ROW_OPEN) {
+			xi_zone_mog_open(&g_zone, !g_zone.mog_open);
+			log_line("mog house %s\n",
+				 g_zone.mog_open ? "shut" : "open");
+			mog_close();
 		} else {
 			mog_go(MOG_JOBS, 0);
 		}
@@ -18954,6 +19443,48 @@ static void mog_choose(void)
 		dbox_send(g_dbox_inv[k]);
 		mog_go(DBOX_LIST, g_dbox_slot);
 		break;
+	case LAYOUT_LIST:
+		lay_start(k);
+		g_lay.row = k;
+		mog_go(LAYOUT_PLACE, 0);
+		break;
+	case GARDEN_POTS:
+		g_pot = g_furn_list[k];
+		mog_go(GARDEN_DO, 0);
+		break;
+	case GARDEN_DO: {
+		const struct xi_item *it =
+			&g_zone.bag[g_pot >> 8][g_pot & 0xff];
+		u8 bag = (u8)(g_pot >> 8), slot = (u8)(g_pot & 0xff);
+
+		if (k == POT_ADD) {
+			mog_go(GARDEN_ITEM, 0);
+			break;
+		}
+		if (k == POT_EXAMINE)
+			xi_zone_pot_examine(&g_zone, it->id, bag, slot);
+		else if (k == POT_DRY)
+			xi_zone_pot_dry(&g_zone, it->id, bag, slot);
+		else
+			xi_zone_pot_crop(&g_zone, it->id, bag, slot,
+					 k == POT_UPROOT);
+		log_line("gardening: pot %u, %d\n", it->id, k);
+		mog_close();
+		break;
+	}
+	case GARDEN_ITEM: {
+		const struct xi_item *pot =
+			&g_zone.bag[g_pot >> 8][g_pot & 0xff];
+		const struct xi_item *it = furn_item(k);
+
+		xi_zone_pot_add(&g_zone, pot->id, (u8)(g_pot >> 8),
+				(u8)(g_pot & 0xff), it->id,
+				(u8)(g_furn_list[k] >> 8),
+				(u8)(g_furn_list[k] & 0xff));
+		log_line("gardening: pot %u given %u\n", pot->id, it->id);
+		mog_close();
+		break;
+	}
 	}
 }
 
@@ -18961,7 +19492,33 @@ static void mog_pad(u32 down)
 {
 	if (!down)
 		return;
+	if (g_mog == LAYOUT_PLACE) {
+		if (down & KEY_A && lay_place()) {
+			g_lay.on = 0;
+			mog_go(LAYOUT_LIST, g_lay.row);
+		} else if (down & KEY_B) {
+			g_lay.on = 0;
+			mog_go(LAYOUT_LIST, g_lay.row);
+		} else {
+			lay_pad(down);
+			show_mog();
+		}
+		return;
+	}
 	list_move(down, mog_count(), PAGE_ROWS, &g_mog_at, &g_mog_top);
+	if (down & KEY_Y && g_mog == LAYOUT_LIST && g_mog_at < mog_count()) {
+		const struct xi_item *it = furn_item(g_mog_at);
+
+		if (it->ext[1] & FURN_INSTALLED) {
+			xi_zone_furn_remove(&g_zone, it->id,
+					    (u8)(g_furn_list[g_mog_at] >> 8),
+					    (u8)(g_furn_list[g_mog_at] & 0xff));
+			log_line("layout: item %u put away\n", it->id);
+			g_lay.changed = 1;
+		}
+		show_mog();
+		return;
+	}
 	if (down & KEY_Y && g_mog == DBOX_LIST) {
 		/* the other box: the server opens one at a time */
 		xi_zone_dbox_open(&g_zone, g_zone.dbox_open == XI_DBOX_OUT ?
@@ -18978,6 +19535,15 @@ static void mog_pad(u32 down)
 			mog_go(MOG_TOP, MOG_ROW_DBOX);
 		} else if (g_mog == DBOX_PICK) {
 			mog_go(DBOX_LIST, g_dbox_slot);
+		} else if (g_mog == LAYOUT_LIST) {
+			lay_done();
+			mog_go(MOG_TOP, MOG_ROW_LAYOUT);
+		} else if (g_mog == GARDEN_POTS) {
+			mog_go(MOG_TOP, MOG_ROW_GARDEN);
+		} else if (g_mog == GARDEN_DO) {
+			mog_go(GARDEN_POTS, 0);
+		} else if (g_mog == GARDEN_ITEM) {
+			mog_go(GARDEN_DO, POT_ADD);
 		} else if (g_mog == MOG_STORAGE || g_mog == MOG_JOBS) {
 			mog_go(MOG_TOP, g_mog == MOG_JOBS ? MOG_ROW_JOBS : 0);
 		} else if (g_mog == MOG_JOB_LIST) {
@@ -18991,6 +19557,21 @@ static void mog_pad(u32 down)
 	}
 	if (g_mog)
 		show_mog();
+}
+
+/* the Layout and Gardening pages made again as the server moves items */
+static void mog_watch(void)
+{
+	static u32 bag;
+
+	if (g_zone.bag_changes == bag)
+		return;
+	bag = g_zone.bag_changes;
+	if (g_mog == LAYOUT_LIST || g_mog == GARDEN_POTS ||
+	    g_mog == GARDEN_DO || g_mog == GARDEN_ITEM) {
+		list_move(0, mog_count(), PAGE_ROWS, &g_mog_at, &g_mog_top);
+		show_mog();
+	}
 }
 
 static void mog_touch(int px, int py)
