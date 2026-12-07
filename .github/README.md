@@ -23,6 +23,14 @@ The whole story, with every measurement, is in
 <img src="../docs/images/3ds_map.png" alt="The map on the touch screen" width="260">
 <img src="../docs/images/3ds_menu.png" alt="The main menu on the touch screen" width="260">
 </p>
+<p>
+<img src="../docs/images/3ds_moghouse.png" alt="Laying out furniture in the Mog House" width="260">
+<img src="../docs/images/3ds_dig.png" alt="Digging on a chocobo" width="260">
+<img src="../docs/images/3ds_alliance.png" alt="An alliance's parties on the top screen" width="260">
+</p>
+<p>
+<img src="../docs/images/3ds_fishing.png" alt="Fishing" width="260">
+</p>
 
 Screenshots from the Azahar emulator, signed in to a local test server.
 
@@ -37,18 +45,33 @@ Tested on a New 3DS and in Azahar, against a LandSandBoat server.
   model files, with their gear and animation. Busy towns hold 60 fps in
   most views at the default draw distance.
 - **Playing.** Sign-in with saved profiles, walking and running, fighting,
-  magic and abilities, effects, events and NPC dialogue, cutscene fades,
-  trading, shops, the auction house, the Mog House, home point crystals,
-  party management, emotes, fishing and synthesis.
+  magic and abilities, effects, events and NPC dialogue, trading, shops
+  and guild shops, the auction house, bazaars, the delivery box, home
+  point crystals, parties and alliances, linkshells (two at once),
+  battlefields, emotes, fishing with the rod drawn, synthesis, widescan
+  and the blacklist.
+- **Cutscenes** at the script's pace: the actors' motions, emotes and
+  appearances, child NPCs, and fades.
+- **Mounts.** Call a chocobo or another mount and ride it, with the
+  rider seated as on the PC, and dig with a chocobo.
+- **Mog House.** Your room with its furniture. Lay out furniture, tend
+  gardening pots, and visit a party member's Mog House (not yet tested
+  on a server that allows visits).
+- **Weather.** The sky and light follow the weather, and the sea takes
+  its colour.
+- **Character.** Merits and job points to spend, equipment sets and
+  lockstyle, and Unity (Status → Unity, its chat on).
 - **Menus** in the game's own art, laid out for the touch screen: gear and
   bags, items, magic, abilities, the map with pins and drawing, status,
   party, linkshell, synthesis, emotes, and chat with an on-screen
   keyboard.
 - **Cross hotbar.** Hold ZL or ZR and press a D-pad or face button to use
   a slot, as console MMOs do. Tap a trigger twice for a second layer, so
-  there are four layers of eight slots. Slots hold spells, abilities,
-  weapon skills, items and macros, and darken while on recast or short of
-  MP or TP. Macros run several lines with waits and targets such as
+  there are four layers of eight slots, and two more on R (held, or
+  tapped twice and held) at the right of the top screen. The Main tab's
+  **Bar** button shows the crossbar only while ZL or ZR is held. Slots
+  hold spells, abilities, weapon skills, items and macros, and darken
+  while on recast or short of MP or TP. Macros run several lines with waits and targets such as
   `<t>`, `<me>` and `<stpc>`, and a library of ready-made macros by job
   can be added.
 - **Quest tracker with walkthroughs.** Quests, missions and Records of
@@ -73,8 +96,9 @@ Not done yet: the Old 3DS (too slow) and sleep mode.
 | X | Main menu |
 | Y | Map |
 | L | Autorun (in a list: page up) |
-| R | Keyboard (in a list: page down) |
+| R | R's hotbars (in a list: page down) |
 | ZL / ZR | Cross hotbar |
+| Touch the log | Keyboard |
 | SELECT | Next tab |
 | START | Log out |
 | D-pad | Targets and menus |
