@@ -14085,6 +14085,9 @@ static void pin_rows_set(char rows[][PIN_CHARS], const u32 *colour, int n)
 	g_tab_dirty = 1;
 }
 
+/* where the pins' names end at the top left, 4 with none */
+static float g_pins_end = 4.0f;
+
 static void chr_pins_draw(void)
 {
 	char rows[PIN_ROWS][PIN_CHARS], way[96];
@@ -14174,6 +14177,7 @@ static void chr_pins_draw(void)
 	if (way[0])
 		pin_row(rows, colour, &nrows, way, WAY_COLOUR_TEXT);
 	pin_rows_set(rows, colour, nrows);
+	g_pins_end = y;
 }
 
 static int chr_page_rows(void)
@@ -22372,15 +22376,17 @@ static void cast_bar(float y)
 
 /*
  * The alliance's other two parties on the top screen, a column of cards
- * each: one on the left, the other on the right under our status icons
- * and over the target window, or beside the first when the right has no
- * room. A card is a member's name with HP and MP bars, lit when
- * targeted and dimmed out of sight. The hotbars are drawn after, over
- * them while held.
+ * each: one on the left under the pins, the other on the right under our
+ * status icons and over the target window, or beside the first when the
+ * right has no room. The right keeps the icons' first row, and starts
+ * level with the left under pins. A card is a member's name with HP and
+ * MP bars, lit when targeted and dimmed out of sight. The hotbars are
+ * drawn after, over them while held.
  */
 #define AC_W 74
 #define AC_H 15
-#define AC_TOP 20.0f
+/* under the status icons' first row */
+#define AC_RIGHT_TOP (4 + EFFECT_ICON + 4)
 
 static void alliance_column(int party, float x, float y)
 {
@@ -22406,10 +22412,13 @@ static void alliance_column(int party, float x, float y)
 	}
 }
 
-static void alliance_cards(float right_top)
+static void alliance_cards(float icons_end)
 {
 	int ours = our_party(), count[3] = { 0 }, party[2], n = 0;
 	float bottom = HUD_Y - TARGET_H - EFFECT_ICON - 8;
+	float left_top = g_pins_end > 4.0f ? fmaxf(g_pins_end, AC_RIGHT_TOP) :
+					     4.0f;
+	float right_top = fmaxf(fmaxf(icons_end, AC_RIGHT_TOP), left_top);
 
 	for (int i = 0; i < g_zone.nmembers; ++i)
 		if (g_zone.member[i].party < 3)
@@ -22418,13 +22427,13 @@ static void alliance_cards(float right_top)
 		if (k != ours && count[k])
 			party[n++] = k;
 	if (n)
-		alliance_column(party[0], 4, AC_TOP);
+		alliance_column(party[0], 4, left_top);
 	if (n < 2)
 		return;
 	if (right_top + count[party[1]] * (AC_H + 1) <= bottom)
 		alliance_column(party[1], UI_TOP_W - 4 - AC_W, right_top);
 	else
-		alliance_column(party[1], 4 + AC_W + 3, AC_TOP);
+		alliance_column(party[1], 4 + AC_W + 3, left_top);
 }
 
 static void hud(void)
