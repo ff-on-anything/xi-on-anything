@@ -300,6 +300,22 @@ def motion_blob(skel, layers):
     return out
 
 
+def child_race_file(files, client, body):
+    """A child's body's skeleton and its motions, as race_file's: its
+    file has only the idle, the walk and the run, in one layer."""
+    base = read(files.path(client.race_files[body]))
+    skel = skeleton_of(base)
+    count = (len(MOTIONS) + 5 + len(LAST) + 3 + len(CAST) + len(REST) +
+             3 + 3)
+    out = race_head(skel, count)
+    for motion in MOTIONS:
+        out += motion_blob(skel, [_motion(base, f'{motion}0')] +
+                           [None] * (len(LAYERS) - 1))
+    for _ in range(count - len(MOTIONS)):
+        out += motion_blob(skel, [None] * len(LAYERS))
+    return bytes(out)
+
+
 def race_file(files, client, race):
     """A race's skeleton and its motions, each in layers: the idle, the
     walk and the run, none in the battle motions' places (a battle file's,
@@ -607,11 +623,12 @@ def battle(out, files, client, races):
 
 def tables(client):
     """The client's tables the console needs to find a Look's files
-    (tools/xifiles.py): "XT3T0001", each race's file (9, the first for no
-    race), then each race's, slot's and group's first file and models
-    (8 x 9 x 6 pairs)."""
-    out = bytearray(b'XT3T0001')
-    out += struct.pack(f'<{xifiles.RACES + 1}I', *client.race_files)
+    (tools/xifiles.py): "XT3T0002", each body's race file (12: the first
+    for no race, the eight races, the three children's), then each
+    body's, slot's and group's first file and models (11 x 9 x 6
+    pairs)."""
+    out = bytearray(b'XT3T0002')
+    out += struct.pack(f'<{xifiles.BODIES + 1}I', *client.race_files)
     for race in client.gear:
         for slot in race:
             for first, count in slot:
@@ -741,18 +758,24 @@ def main():
                     'DEST/crowd.txt and a gear.pak of its pieces only')
     ap.add_argument('--image', default=xifiles.IMAGE)
     args = ap.parse_args()
-    races = args.race or list(range(1, xifiles.RACES + 1))
+    races = args.race or list(range(1, xifiles.BODIES + 1))
     files, client = xifiles.Files(args.game), xifiles.Client(args.image)
 
     os.makedirs(os.path.join(args.out, 'race'), exist_ok=True)
     with open(os.path.join(args.out, 'tables.bin'), 'wb') as f:
         f.write(tables(client))
     for race in races:
+        if race > xifiles.RACES:
+            with open(os.path.join(args.out, 'race', f'{race}.xr'),
+                      'wb') as f:
+                f.write(child_race_file(files, client, race))
+            continue
         with open(os.path.join(args.out, 'race', f'{race}.xr'), 'wb') as f:
             f.write(race_file(files, client, race))
         with open(os.path.join(args.out, 'race', f'{race}.xe'), 'wb') as f:
             f.write(extra_file(files, client, race))
-    battle(args.out, files, client, races)
+    battle(args.out, files, client,
+           [race for race in races if race <= xifiles.RACES])
 
     jobs = []
     for number, race in sorted(numbers_of(client, races).items()):

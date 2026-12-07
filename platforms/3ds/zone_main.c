@@ -9894,9 +9894,10 @@ static void net_frame(float dt)
 	gear_focus(g_me);
 	for (int i = 0; i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
-		/* players, dressed NPCs and models: what gear.c draws */
+		/* players, dressed NPCs (children too) and models: gear.c's */
+		int body = gear_body(e->race);
 		int dressed = (e->kind == XI_PLAYER || e->kind == XI_DRESSED) &&
-			      e->race >= 1 && e->race <= 8;
+			      body;
 		/*
 		 * a stand-in model is not drawn, though one with a recorded
 		 * effect (a home point's crystal) is placed, for the effect
@@ -9989,7 +9990,7 @@ static void net_frame(float dt)
 			ok = (status == ON_CHOCOBO || status == ON_MOUNT) &&
 			     ride(i, e, g_me, g_me_yaw, m, rate);
 			if (!ok)
-				ok = gear_set(e->id, e->race, e->look, g_me,
+				ok = gear_set(e->id, body, e->look, g_me,
 					      g_me_yaw, m, rate);
 		} else {
 			float rate = 1.0f;
@@ -10011,9 +10012,8 @@ static void net_frame(float dt)
 						  rate) ?
 				     1 :
 			     dressed ?
-				     gear_set(e->id, e->race, e->look,
-					      g_shown[i], g_shown_yaw[i],
-					      motion, rate) :
+				     gear_set(e->id, body, e->look, g_shown[i],
+					      g_shown_yaw[i], motion, rate) :
 			     world_fx(e->model) ?
 				     1 :
 				     gear_set_model(e->id, e->model, g_shown[i],

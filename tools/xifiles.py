@@ -22,6 +22,13 @@ in generated/FFXiMain.unpacked.dll, so a new build needs no addresses:
 Checked against the game on the player-crowd replay scene: for 26 actors
 of three races, every mesh the game drew is in the files their race and
 Look give, and the skeleton it used is the race file's.
+
+NPCs have bodies past the eight races: a Look's race 29 to 31 is a
+child's. The client keeps them in the same tables: the race files' goes
+on to them, and its list of pointers into the gear groups (at 0x1035d380
+in build 30251227_0, a pointer a race) gives each its own row, after the
+eight races' rows. Here they are bodies 9 to 11 (CHILDREN), so a body
+indexes the tables as a race does.
 """
 import os
 import struct
@@ -31,6 +38,9 @@ SLOTS = ('face', 'head', 'body', 'hands', 'legs', 'feet', 'main', 'sub',
          'ranged')
 RACES = 8
 GROUPS = 6
+# the Look's races of the children's bodies, which follow the eight races
+CHILDREN = (29, 30, 31)
+BODIES = RACES + len(CHILDREN)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGE = os.path.join(ROOT, 'generated', 'FFXiMain.unpacked.dll')
 
@@ -87,12 +97,14 @@ class Client:
             data = f.read()
         gear = one(data, GEAR_SIG, 'gear groups') - 48
         self.gear = [[[struct.unpack_from(
-            '<2I', data, gear + ((race * 9 + slot) * GROUPS + g) * 8)
+            '<2I', data, gear + ((row * 9 + slot) * GROUPS + g) * 8)
                        for g in range(GROUPS)]
                       for slot in range(len(SLOTS))]
-                     for race in range(RACES)]
+                     for row in range(BODIES)]
         at = one(data, RACE_SIG, 'race files')
-        self.race_files = struct.unpack_from(f'<{RACES + 1}H', data, at)
+        files = struct.unpack_from(f'<{max(CHILDREN) + 1}H', data, at)
+        self.race_files = files[:RACES + 1] + tuple(files[r]
+                                                     for r in CHILDREN)
 
     def gear_file(self, race, slot, model):
         """The file of a race's model in a slot (race from 1), or None."""

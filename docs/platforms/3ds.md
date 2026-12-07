@@ -1487,8 +1487,25 @@ its 16 entries, run after it each frame.
 On LandSandBoat, `!cs 242` in Port Bastok plays Ensetsu and Kaede's
 scene: Kaede's own entries walk her to her father and away again, the
 five camera schedules (`s021` to `s025`) play one after another as the
-script waits on each, and the shots match the PC client's. Not yet:
-Kaede, a child (race 0x1E in her Look), is not drawn.
+script waits on each, and the shots match the PC client's. Kaede is a
+child (see Children).
+
+## Children
+
+An NPC's Look's race 29 to 31 is a child's body. The client keeps them
+in the races' own tables: its race files' table goes on past the eight
+races (29: 30696, 30: 29912, 31: 30304), and a list of pointers into
+the gear groups (0x1035d380 in build 30251227_0, a pointer a race)
+gives races 29 to 36 rows 8 to 15, after the eight races'. Races 32 to
+36 are chocobos', which no NPC on LandSandBoat wears. A child's file
+has a skeleton of 68 bones and only the idle, the walk and the run.
+
+`tools/xifiles.py` calls the children bodies 9 to 11, which index the
+tables as a race does. `tools/gear3ds.py` makes their race files
+(`race/9.xr` to `race/11.xr`, from those three motions), their gear's
+pieces (1,152, 7 MB) and `tables.bin` version `XT3T0002` with all
+eleven bodies; the viewer reads both versions. 115 of LandSandBoat's
+NPCs are children.
 
 ## Actions in events
 

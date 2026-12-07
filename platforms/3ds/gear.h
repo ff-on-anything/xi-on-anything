@@ -160,6 +160,11 @@ int gear_busy(u32 id);
 /* Hides a character, or shows it again */
 void gear_hide(u32 id, int hidden);
 /*
+ * The body a Look's race gives, for gear_set: the race itself (1 to 8),
+ * 9 to 11 for a child's (29 to 31); 0 for none drawn
+ */
+int gear_body(int race);
+/*
  * A player's main hand's battle kind (tools/gear3ds.py's battle/<race>.xk:
  * 10 for none), by its race and Look; -1 when it is not known
  */

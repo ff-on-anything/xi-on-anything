@@ -57,6 +57,12 @@
 #define SAME_GROUP 0x100
 #define SLOTS 9
 #define RACES 8
+/*
+ * the bodies a Look's race gives: the eight races, then a child's (the
+ * Look's race 29 to 31) as 9 to 11 (tools/xifiles.py)
+ */
+#define BODIES 11
+#define FIRST_CHILD 29
 #define GROUPS 6
 #define LAYERS 4
 #define OUT 0
@@ -189,17 +195,17 @@ struct seat {
 static struct seat g_seat[MOUNTS][RACES];
 static u32 g_seats;
 static struct model *g_models;
-static u32 g_race_files[RACES + 1];
-static u32 g_gear[RACES][SLOTS][GROUPS][2];
-static struct race g_race[RACES + 1];
+static u32 g_race_files[BODIES + 1];
+static u32 g_gear[BODIES][SLOTS][GROUPS][2];
+static struct race g_race[BODIES + 1];
 /*
  * A player's battle motions (tools/gear3ds.py's BATTLE), by its main
  * hand's battle kind: each race's kinds a main hand model, and each race
  * and kind's file, read when first played
  */
-static u8 *g_bkinds[RACES + 1];
-static size_t g_nbkinds[RACES + 1];
-static struct race *g_battle[RACES + 1][256];
+static u8 *g_bkinds[BODIES + 1];
+static size_t g_nbkinds[BODIES + 1];
+static struct race *g_battle[BODIES + 1][256];
 static struct piece *g_pieces;
 static struct kind g_kind[KINDS];
 static struct gchar g_char[CHARS];
@@ -326,9 +332,9 @@ static int parse_race(struct race *r, const u8 *p)
  * in g_battle_file), then made.
  */
 enum { BATTLE_NONE, BATTLE_ASKED, BATTLE_READ, BATTLE_MADE };
-static u32 g_battle_state[RACES + 1][256]; /* __atomic */
-static u8 *g_battle_file[RACES + 1][256];
-static size_t g_battle_size[RACES + 1][256];
+static u32 g_battle_state[BODIES + 1][256]; /* __atomic */
+static u8 *g_battle_file[BODIES + 1][256];
+static size_t g_battle_size[BODIES + 1][256];
 static LightEvent g_battle_event;
 static Thread g_battle_reader;
 static int g_battle_quit; /* __atomic */
@@ -358,7 +364,7 @@ static struct read g_reads[READS];
  * tools/eventmotions3ds.py), set 0 and set 1
  */
 #define SETS 2
-static FILE *g_extra_file[SETS][RACES + 1];
+static FILE *g_extra_file[SETS][BODIES + 1];
 static const char *const g_set_tail[SETS] = { "xe", "xv" };
 static const char g_set_magic[SETS][9] = { "XR3E0001", "XR3V0001" };
 /* bytes an index entry, and the most entries */
@@ -518,7 +524,7 @@ static void battle_reader(void *arg)
 	while (!__atomic_load_n(&g_battle_quit, __ATOMIC_ACQUIRE)) {
 		LightEvent_Wait(&g_battle_event);
 		do_reads();
-		for (int race = 1; race <= RACES; ++race)
+		for (int race = 1; race <= BODIES; ++race)
 			for (int kind = 0; kind < 256; ++kind) {
 				char path[160];
 
@@ -584,11 +590,21 @@ static const struct race *load_battle(int race, int kind)
 	return b;
 }
 
+int gear_body(int race)
+{
+	if (race >= 1 && race <= RACES)
+		return race;
+	if (race >= FIRST_CHILD && race < FIRST_CHILD + BODIES - RACES &&
+	    g_race_files[race - FIRST_CHILD + RACES + 1])
+		return race - FIRST_CHILD + RACES + 1;
+	return 0;
+}
+
 int gear_battle_kind(int race, const u16 look[9])
 {
 	u32 model = look[6] & 0xfff;
 
-	if (race < 1 || race > RACES || model >= g_nbkinds[race])
+	if (race < 1 || race > BODIES || model >= g_nbkinds[race])
 		return -1;
 	return g_bkinds[race][model];
 }
@@ -598,7 +614,7 @@ static const struct race *battle_of(struct kind *k)
 {
 	u32 model = k->look[6] & 0xfff;
 
-	if (!k->battle_read && k->race >= 1 && k->race <= RACES) {
+	if (!k->battle_read && k->race >= 1 && k->race <= BODIES) {
 		int kind = model < g_nbkinds[k->race] ?
 				   g_bkinds[k->race][model] :
 				   -1;
@@ -733,7 +749,7 @@ struct extras {
 	s16 of[EXTRA_NAMES];
 };
 enum { EXTRA_UNREAD, EXTRA_READ, EXTRA_NONE };
-static struct extras g_extras[SETS][RACES + 1];
+static struct extras g_extras[SETS][BODIES + 1];
 static u32 g_extra_bytes;
 
 int gear_named(const char *name)
@@ -841,7 +857,7 @@ static void extra_room(u32 bytes)
 		struct extra *oldest = NULL;
 
 		for (int set = 0; set < SETS; ++set)
-			for (int race = 1; race <= RACES; ++race)
+			for (int race = 1; race <= BODIES; ++race)
 				for (u32 i = 0; i < g_extras[set][race].n;
 				     ++i) {
 					struct extra *e =
@@ -1534,7 +1550,7 @@ static struct kind *make_kind(int race, const u16 look[SLOTS], const float *at)
 		if (g_kind[i].used && g_kind[i].race == race &&
 		    !memcmp(g_kind[i].look, look, sizeof(g_kind[i].look)))
 			return &g_kind[i];
-	if (!room_for_kind(at) || race < 1 || race > RACES || !load_race(race))
+	if (!room_for_kind(at) || race < 1 || race > BODIES || !load_race(race))
 		return NULL;
 	if (!pieces_read(race, look)) {
 		g_waiting = 1;
@@ -1671,13 +1687,15 @@ int gear_open(const char *dir)
 	}
 	snprintf(path, sizeof(path), "%s/tables.bin", dir);
 	t = read_all(path, &size, 0);
-	n = 8 + 4 * (RACES + 1) + sizeof(g_gear);
-	if (!t || size != n || memcmp(t, "XT3T0001", 8)) {
+	/* "XT3T0001" has the eight races, "XT3T0002" the children's too */
+	n = t && size >= 8 && !memcmp(t, "XT3T0002", 8) ? BODIES : RACES;
+	if (!t || size != 8 + 4 * (n + 1) + n * sizeof(g_gear[0]) ||
+	    (memcmp(t, "XT3T0001", 8) && n == RACES)) {
 		free(t);
 		return 0;
 	}
-	memcpy(g_race_files, t + 8, sizeof(g_race_files));
-	memcpy(g_gear, t + 8 + sizeof(g_race_files), sizeof(g_gear));
+	memcpy(g_race_files, t + 8, 4 * (n + 1));
+	memcpy(g_gear, t + 8 + 4 * (n + 1), n * sizeof(g_gear[0]));
 	free(t);
 	snprintf(path, sizeof(path), "%s/gear.pak", dir);
 	g_pak = fopen(path, "rb");
