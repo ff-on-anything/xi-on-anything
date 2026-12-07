@@ -225,6 +225,19 @@ static void read_login(struct xi_zone *z, const uint8_t *m, size_t n)
 	z->mog_exit = z->in_mog_house && n >= 0xAF ? m[0xAE] : 0;
 	/* EventNum (+0x62) 0: the zone-in plays no event */
 	z->zonein_event = n >= 0x66 && rd16(m + 0x62) ? rd16(m + 0x64) : 0;
+	if (z->zonein_event) {
+		/*
+		 * the event the zone-in plays (LandSandBoat's onZoneIn: an
+		 * arrival, a Mog House's), ours as the actor, run as 0x032's:
+		 * the server holds us in it till it ends
+		 */
+		memset(&z->event, 0, sizeof(z->event));
+		z->event.npc = z->login->character;
+		z->event.index = z->self_index;
+		z->event.zone = rd16(m + 0x62);
+		z->event.id = z->zonein_event;
+		++z->events;
+	}
 	++z->zone_ins;
 	if (!z->logged_in) {
 		uint8_t ok[12], ask[8];

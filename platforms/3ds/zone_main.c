@@ -7030,22 +7030,30 @@ static const char *name_of(u32 id)
 		if (g_login.characters[i].id == id &&
 		    g_login.characters[i].name[0])
 			return g_login.characters[i].name;
+	/*
+	 * an NPC's or a monster's from the zone's list first, as the game
+	 * names them (the server's have underscores: "Field_Manual")
+	 */
+	name = npc_name(id);
+	if (name && name[0])
+		return name;
 	for (int i = 0; i < XI_ENTITIES; ++i) {
 		const struct xi_entity *e = &g_zone.entity[i];
 
 		if (e->seen && e->id == id && e->name[0])
 			return e->name;
 	}
-	name = npc_name(id);
-	return name && name[0] ? name : "someone";
+	return "someone";
 }
 
-/* an entity's name: the server's, else the zone's list's (doors) */
+/* an entity's name: a player's from the server, else as name_of() */
 static const char *shown_name(const struct xi_entity *e)
 {
-	const char *name = e->name[0] ? e->name : npc_name(e->id);
+	const char *name = e->is_player ? e->name : npc_name(e->id);
 
-	return name && name[0] ? name : "Target";
+	if (!name || !name[0])
+		name = e->name;
+	return name[0] ? name : "Target";
 }
 
 static void show_done(void)
@@ -18490,14 +18498,12 @@ static int scan_order(int *out)
  */
 static const char *scan_name(u16 index)
 {
-	if (index < g_nnpc_names) {
-		u8 *r = g_npc_names + index * NPC_RECORD;
+	/* an NPC's or a monster's id: 0x01000000, the zone, the index */
+	const char *name =
+		npc_name(0x01000000u | (u32)g_zone.zone << 12 | index);
 
-		if ((r[28] | r[29] << 8) % 0x1000 == index && r[0]) {
-			r[27] = 0;
-			return (const char *)r;
-		}
-	}
+	if (name && name[0])
+		return name;
 	if (index < XI_ENTITIES && g_zone.entity[index].id &&
 	    g_zone.entity[index].name[0])
 		return g_zone.entity[index].name;
