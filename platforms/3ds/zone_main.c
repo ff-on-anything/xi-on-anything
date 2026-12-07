@@ -6756,6 +6756,8 @@ struct names {
 };
 
 static struct names g_item_names, g_spell_names, g_ability_names;
+/* the log's names for one of an item and for more (items3ds.py) */
+static struct names g_item_one, g_item_many;
 static struct names g_key_item_names, g_zone_names, g_item_descs;
 static struct names g_spell_descs, g_ability_descs, g_title_names;
 /* merits' and their categories' names and descriptions (skills3ds.py) */
@@ -8036,6 +8038,17 @@ const char *ev_name_in(int table, long number)
 	if (table == EV_ZONES && number >= 0 && number < 0x10000)
 		return name_in(&g_zone_names, (u16)number);
 	return "";
+}
+
+const char *ev_item_counted(long item, long count)
+{
+	const char *name;
+
+	if (item <= 0 || item >= 0x10000)
+		return "";
+	name = name_in(count == 1 ? &g_item_one : &g_item_many, (u16)item);
+	return name[0] && strcmp(name, "?") ? name :
+					      name_in(&g_item_names, (u16)item);
 }
 
 static u32 g_ev_nums, g_ev_answers, g_ev_strs;
@@ -22714,6 +22727,8 @@ int main(void)
 		}
 		load_lines();
 		load_names(&g_item_names, "sdmc:/3ds/xinet/items.bin");
+		load_names(&g_item_one, "sdmc:/3ds/xinet/items_one.bin");
+		load_names(&g_item_many, "sdmc:/3ds/xinet/items_many.bin");
 		load_names(&g_spell_names, "sdmc:/3ds/xinet/spells.bin");
 		load_names(&g_ability_names, "sdmc:/3ds/xinet/abilities.bin");
 		load_names(&g_key_item_names, "sdmc:/3ds/xinet/keyitems.bin");

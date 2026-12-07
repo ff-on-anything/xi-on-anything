@@ -15,6 +15,11 @@ text follows a few words of its own head, up to a zero.
                     bits, 16 bits of nothing) and where its name starts,
                     by number, then the names, each ending in a zero
 
+The third and fourth strings are the names the log uses, one and
+more than one: "fire crystal", "fire crystals".
+
+  <out>/items_one.bin, items_many.bin   as items.bin, with those names
+
 The fifth string is the item's description, or a piece of gear's
 stats. An 0xEF before a byte from 0x1F to 0x26 is an element's mark,
 written here as the element's name.
@@ -69,7 +74,7 @@ def unturn(data):
 
 ELEMENTS = ('Fire', 'Ice', 'Wind', 'Earth', 'Lightning', 'Water', 'Light',
             'Dark')
-DESCRIPTION = 4
+ONE, MANY, DESCRIPTION = 2, 3, 4
 
 
 def strings(item):
@@ -129,9 +134,10 @@ MOST_LEVEL = 150  # past it, the words are not gear's
 
 
 def items(files):
-    """Each item's name, description and (slots, races, level, jobs,
-    flags, skill), the first four 0 for an item that is not gear."""
-    found, gear, descs = {}, {}, {}
+    """Each item's name, description, (slots, races, level, jobs,
+    flags, skill), the first four 0 for an item that is not gear, and
+    its log names for one and for more."""
+    found, gear, descs, one, many = {}, {}, {}, {}, {}
     for number in FILES:
         path = files.path(number)
         if not path or not os.path.exists(path):
@@ -149,6 +155,9 @@ def items(files):
             texts = strings(item)
             if len(texts) > DESCRIPTION and texts[DESCRIPTION]:
                 descs[key] = readable(texts[DESCRIPTION])
+            if len(texts) > MANY and texts[ONE] and texts[MANY]:
+                one[key] = readable(texts[ONE])
+                many[key] = readable(texts[MANY])
             level, slots, races = struct.unpack_from('<3H', item, GEAR)
             jobs = struct.unpack_from('<I', item, GEAR + 6)[0]
             flags = struct.unpack_from('<H', item, FLAGS)[0]
@@ -158,7 +167,7 @@ def items(files):
             # fishing rod's and bait's (48)
             gear[key] = (slots, races, level, jobs, flags,
                          item[SKILL] if slots & 0x0F else 0)
-    return found, gear, descs
+    return found, gear, descs, one, many
 
 
 ICON_AT, ICON_SIZE, ICON = 0x280, 32, 16
@@ -245,10 +254,12 @@ def main():
     ap.add_argument('game')
     ap.add_argument('--out', required=True)
     args = ap.parse_args()
-    found, gear, descs = items(xifiles.Files(args.game))
+    found, gear, descs, one, many = items(xifiles.Files(args.game))
     os.makedirs(args.out, exist_ok=True)
     write_names(os.path.join(args.out, 'items.bin'), found)
     write_names(os.path.join(args.out, 'descs.bin'), descs)
+    write_names(os.path.join(args.out, 'items_one.bin'), one)
+    write_names(os.path.join(args.out, 'items_many.bin'), many)
     found_icons = icons(xifiles.Files(args.game))
     write_icons(os.path.join(args.out, 'item_icons.bin'), found_icons)
     print(f'{len(found_icons)} icons')

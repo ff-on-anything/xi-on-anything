@@ -156,3 +156,8 @@ enum {
 
 /* Names thing number of a table (EV_ITEMS...), or "": the viewer's */
 const char *ev_name_in(int table, long number);
+/*
+ * An item's name as the log counts it: "fire crystal" for one, "fire
+ * crystals" for more (EV_COUNTED). The viewer's.
+ */
+const char *ev_item_counted(long item, long count);
