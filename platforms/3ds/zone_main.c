@@ -23104,6 +23104,7 @@ int main(void)
 				break;
 			xi_zone_logout(&g_zone);
 			g_logout_ms = now;
+			log_line("logging out\n");
 			say_long("Logging out. Move to cancel, START to quit.");
 			on_tab(TAB_MAIN);
 			printf("\x1b[18;0Hlogging out: START quits now\x1b[K\n");
