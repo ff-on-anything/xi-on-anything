@@ -1718,8 +1718,13 @@ one and answers the text with a 0x05D.
 Fish, in the command menu when we target ourselves with a fishing rod
 worn (its skill, 48, from `equip.bin`), casts, as `/fish` does in a
 macro's line or typed: 0x01A action 0x0E, and our status goes to 56.
-The PC offers it near water only; the viewer does not know where water
-is, and the server refuses a cast where there is none. As the PC client does, the viewer waits 13 seconds,
+The PC offers it only facing water. The viewer asks the collision mesh:
+`tools/collision3ds.py` keeps each triangle's surface kind (the flags'
+bits 4 to 7, as `XC3C0002`), and kind 9 is water. As the client does
+(FFXiMain 0x10180090), a cast looks 4 units ahead and 1 over our feet
+for water below, with nothing between, and says "You cannot fish
+here." when there is none. Run `collision3ds.py` again for the new
+`.col` files. As the PC client does, the viewer waits 13 seconds,
 LandSandBoat's longest wait for a bite, then asks whether anything bit
 (0x110 mode 2). A fish comes as 0x115, and the fight is `fish.c`'s, with
 the numbers XiPackets gives for the PC's game:
@@ -1823,6 +1828,15 @@ The fight (38, 51, 57) holds `fhb`, and 52 and 53 hold `fhc` and `fhd`.
 The catch (39, 58) plays `fh3`, then `fh4`; the rod breaking (40, 59)
 `fh5`, then `fha`; the line (41, 60) `fh6`, a monster (42, 61) `fh7`
 and giving up (43, 62) `fh9`, each then `fh4`.
+
+The rod is its own model, separate from the gear: the rod item's model
+in the rod files for the race's skeleton (`tools/mounts3ds.py` puts them
+in `mounts.pak` from id 0x400, 32 to a skeleton). It plays the angler's
+motion, synced to its frame. The cast holds its last frame up to 1.5
+seconds while the wait (`fh1`, a race's extra motion) is still being
+read, and the rod keeps the wanted motion's pose meanwhile, so it
+neither drops away nor casts twice. The end (`fh4`, `fha`) plays once
+and stays on its last frame until the status changes.
 
 **Synthesis.** The character plays the race's `res0` (`rx0`, then
 `rx1` held) at its start and `res2` (`rx2`) at its end, whatever the
@@ -2361,7 +2375,7 @@ session, **medium** for something regular, **low** for something rare.
 | Shops | done | high | |
 | Guild shops | done | medium | the shop page in the guild's way: Buy lists its stock and prices, Sell what it buys, how many more it takes and its price; closed and holiday said |
 | Synthesis | done | medium | no guild support or recipe skills |
-| Fishing | done | medium | Fish on ourselves with a rod, `/fish`, and the fight on the top screen; others' fishing is drawn |
+| Fishing | done | medium | Fish on ourselves with a rod, facing water, `/fish`, and the fight on the top screen; the rod drawn; others' fishing is drawn |
 | Digging | partial | low | riding, our own target menu offers Dig (0x01A 0x11); what is found comes as the server's messages. The chocobo and its rider dig (0x02F, see Mounts) |
 | Gardening, furniture | partial | low | installed furniture is drawn (ours, or the host's when visiting); Layout places, turns and puts away pieces; Gardening plants, feeds, examines, harvests, uproots and dries; skinned pieces missing |
 | Mog House storage | done | high | Safe, Storage, Locker, wardrobes |

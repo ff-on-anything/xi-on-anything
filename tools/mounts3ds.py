@@ -26,7 +26,7 @@ in hundredths. A race's byte 13 picks the mount's size for it, and its
 byte 11 is the race's own (FFXiMain 0x100cf3b5). The mount is drawn at
 the two times over, and its seat moves with it.
 
-  <out>/mounts.pak  as model.pak, a model a mount
+  <out>/mounts.pak  as model.pak, a model a mount, then the rods
   <out>/mounts.bin  "XM3S0003", the count of mounts, then for each mount
                     and race (1 to 8): its set of motions (0 for the
                     chocobo's, 0xff for none), the seat's bone and the
@@ -35,6 +35,15 @@ the two times over, and its seat moves with it.
                     mount's own frame, as both start their idles), its
                     turn (radians), the mount's size, and the seat's and
                     the sit point's offsets from their bones (x, y, z)
+
+A fishing rod is a model of its own, which the PC client draws where
+its angler stands only while they fish (FFXiMain 0x10090b5a), playing
+its motions as the angler plays theirs. Its file is ROD + ROD_BLOCK *
+the angler's skeleton group (tools/gear3ds.py's ROD_GROUP) + the rod's
+model (the ranged slot's in the Look): the Willow Fishing Rod, 10, is
+39349 for a Hume woman. Each has a skeleton named "sao", its idle and
+fh0 to fhd. mounts.pak keeps them as mount ROD_FIRST + ROD_BLOCK * group
++ rod: the idle first, fh0 to fhd in ROD_SLOTS' places.
 
 Mounts are made from your own game files. Keep them on your own console.
 """
@@ -58,6 +67,16 @@ NONE = 0xff
 TURN = 0.024591723  # FFXiMain's float at 0x10328428: pi / 127.75
 # a mount's idle, and the chocobo's digging, as model3ds.py names them
 ALIASES = {'chi': 'idl', 'chh': 'at0'}
+ROD, ROD_BLOCK, ROD_FIRST, ROD_GROUPS = 39307, 32, 0x400, 7
+ROD_SKELETON = 'sao '
+# the places of fh0 to fhd: those gear.c plays as they are, away from
+# the walk, run, attacks, hit and death it eases and cuts (platforms/3ds
+# zone_main.c's g_rod_slot keeps the same)
+ROD_SLOTS = (3, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22)
+ROD_MOTIONS = tuple(
+    'idl' if k == 0 else
+    f'fh{ROD_SLOTS.index(k):x}' if k in ROD_SLOTS else None
+    for k in range(max(ROD_SLOTS) + 1))
 
 
 def points_of(data):
@@ -157,6 +176,20 @@ def main():
                   1.0)] * 8):
             table += struct.pack('<3Bx11f', s, seat[0], sit[0], *off, turn,
                                  size, *seat[1], *sit[1])
+    rods = 0
+    for group in range(ROD_GROUPS):
+        for rod in range(ROD_BLOCK):
+            path = files.path(ROD + ROD_BLOCK * group + rod)
+            data = gear3ds.read(path) if path and os.path.exists(path) \
+                else None
+            if not data or not any(
+                    typ == 0x29 and name == ROD_SKELETON
+                    for _, name, typ, _ in xidat.chunks(data)):
+                continue
+            blob = model3ds.model_blob(data, names=ROD_MOTIONS)
+            if blob:
+                made[ROD_FIRST + ROD_BLOCK * group + rod] = blob
+                rods += 1
     os.makedirs(args.out, exist_ok=True)
     at = 16 + 12 * len(made)
     at += -at % 16
@@ -173,7 +206,7 @@ def main():
         f.write(body)
     with open(os.path.join(args.out, 'mounts.bin'), 'wb') as f:
         f.write(b'XM3S0003' + struct.pack('<I', MOUNTS_COUNT) + table)
-    print(f'{len(made)} mounts of {MOUNTS_COUNT}, '
+    print(f'{len(made) - rods} mounts of {MOUNTS_COUNT}, {rods} rods, '
           f'{(at + len(body)) // 1024} KB')
 
 

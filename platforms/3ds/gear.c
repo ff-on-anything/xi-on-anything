@@ -155,6 +155,12 @@ struct gchar {
 	 */
 	int wanted;
 	u32 wait_until;
+	/*
+	 * the motion asked for, which motion stands in for until it is read,
+	 * and the frame a once played over it waits for it until
+	 */
+	int asked;
+	u32 hold_until;
 	/* the motion eased out of and its frame then; fade 1 to 0 */
 	int from;
 	float from_time, fade, fade_for;
@@ -167,6 +173,8 @@ struct gchar {
 	C3D_FVec *rows;
 	u32 tint; /* light added, 0xAABBGGRR as a constant colour; 0 none */
 	u8 hidden; /* not drawn: ours, seen from our own eyes */
+	/* its motion plays once and stays on its last frame (gear_hold_end) */
+	u8 to_end;
 	float size; /* times its kind's scale: a mount's for its rider */
 };
 
@@ -739,6 +747,8 @@ static u32 g_extra_value[EXTRA_NAMES];
 #define EXTRA_BYTES (1u << 20)
 /* frames a character waits for an extra motion to be read */
 #define WANT_FRAMES 45
+/* how long a once's last frame waits for the extra motion after it */
+#define HOLD_FRAMES 90
 
 struct extra {
 	u32 value; /* an action's value (set 1) */
@@ -2001,6 +2011,7 @@ static int place(struct gchar *c, struct kind *k, const float at[3], float yaw,
 		}
 	}
 	/* a new motion starts from its first frame, after one played once */
+	c->asked = motion;
 	motion = playable(k, motion);
 	if (motion < 0)
 		motion = GEAR_IDLE;
@@ -2172,6 +2183,33 @@ int gear_play(u32 id, int motion)
 		return 0;
 	}
 	return 0;
+}
+
+void gear_hold_end(u32 id, int on)
+{
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].id == id)
+			g_char[i].to_end = (u8) !!on;
+}
+
+int gear_now(u32 id, float *time)
+{
+	for (int i = 0; i < CHARS; ++i) {
+		const struct gchar *c = &g_char[i];
+
+		if (!c->used || c->id != id || !c->kind)
+			continue;
+		*time = c->time;
+		return c->once ? c->once - 1 : c->motion;
+	}
+	return -1;
+}
+
+void gear_time(u32 id, float time)
+{
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].id == id && !g_char[i].once)
+			g_char[i].time = time;
 }
 
 void gear_hide(u32 id, int hidden)
@@ -2468,14 +2506,26 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt)
 		if (c->fade > 0.0f)
 			c->fade = fmaxf(0.0f, c->fade - dt / c->fade_for);
 		t = c->time + dt * mo->speed * c->rate * TICKS;
-		/* a motion played once gives way to the other at its end */
-		if (c->once && t >= (float)(mo->frames - 1)) {
+		if (!c->once || t < (float)(mo->frames - 1))
+			c->hold_until = g_tick + HOLD_FRAMES;
+		/*
+		 * a motion played once gives way to the other at its end, or
+		 * stays on its last frame a while for the one asked for, still
+		 * read (fishing's cast, before the wait)
+		 */
+		if (c->once && t >= (float)(mo->frames - 1) &&
+		    c->asked >= GEAR_MOTIONS && c->asked != c->motion &&
+		    g_tick < c->hold_until) {
+			c->time = (float)(mo->frames - 1);
+		} else if (c->once && t >= (float)(mo->frames - 1)) {
 			ease_out(c);
 			c->once = 0;
 			c->time = 0.0f;
 		} else if (!c->once && c->motion < GEAR_MOTIONS &&
 			   g_held[c->motion]) {
 			c->time = 0.0f;
+		} else if (!c->once && c->to_end) {
+			c->time = fminf(t, (float)(mo->frames - 1));
 		} else {
 			c->time = fmodf(t, (float)mo->frames);
 		}

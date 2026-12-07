@@ -1339,6 +1339,7 @@ static int event_camera(float dt)
 	return 1;
 }
 
+static void fish_try_cast(void);
 static void say_long(const char *line);
 static void chr_watch(void);
 
@@ -6299,6 +6300,8 @@ static struct xi_huffman g_huffman;
 static u32 g_player[XI_ENTITIES]; /* the id each entity was drawn as */
 /* the id each one's mount was drawn as, 0 for none */
 static u32 g_ridden[XI_ENTITIES];
+/* each angler's rod as gear.c draws it (ROD_ID), 0 for none */
+static u32 g_rod[XI_ENTITIES];
 static u32 g_logged[XI_ENTITIES]; /* the id each entity was logged as */
 /* the model each was drawn with, and whether its not being drawn is logged */
 static u16 g_model_was[XI_ENTITIES];
@@ -7141,6 +7144,7 @@ static void zone_pack(u16 zone, u16 room)
 			furn_free();
 			memset(g_player, 0, sizeof(g_player));
 			memset(g_ridden, 0, sizeof(g_ridden));
+			memset(g_rod, 0, sizeof(g_rod));
 			g_room_in = load_pack(path) ? room : 0;
 			log_line("mog house room %u: %s\n", room,
 				 g_room_in ? "read" : "not read");
@@ -7179,6 +7183,7 @@ static void zone_pack(u16 zone, u16 room)
 	furn_free();
 	memset(g_player, 0, sizeof(g_player));
 	memset(g_ridden, 0, sizeof(g_ridden));
+	memset(g_rod, 0, sizeof(g_rod));
 	if (load_pack(path)) {
 		read_near(g_zone.pos[0], g_zone.pos[2]);
 		log_line("zone %u: %s\n", zone,
@@ -10241,6 +10246,82 @@ static void unride(int i)
 	g_ridden[i] = 0;
 }
 
+/*
+ * A fishing rod (tools/mounts3ds.py): a model of its own, mount
+ * ROD_FIRST + ROD_BLOCK * the angler's skeleton group + the rod's model
+ * (the Look's ranged), drawn where the angler stands only while they
+ * fish, as the PC client does, playing fh0 to fhd as the angler plays
+ * them. They are in the model's places g_rod_slot (mounts3ds.py's
+ * ROD_SLOTS).
+ */
+#define ROD_ID(id) ((id) | 0x40000000u)
+#define ROD_FIRST 0x400
+#define ROD_BLOCK 32
+static const u8 g_rod_slot[] = { 3,  9,	 10, 11, 13, 14, 15,
+				 16, 17, 18, 19, 20, 21, 22 };
+/* the skeleton groups of the races 1 to 8 (tools/gear3ds.py's ROD_GROUP) */
+static const u8 g_rod_group[] = { 0, 0, 1, 2, 3, 4, 4, 5, 6 };
+
+/* the rod's place for an angler's fishing motion, or -1 */
+static int rod_slot(int motion)
+{
+	static const struct {
+		int motion;
+		u8 fh;
+	} fh[] = {
+		{ GEAR_FISH, 0x0 },	      { GEAR_FISH_WAIT, 0x1 },
+		{ GEAR_FISH_FIGHT, 0xb },     { GEAR_FISH_FIGHT2, 0xc },
+		{ GEAR_FISH_FIGHT3, 0xd },    { GEAR_FISH_CATCH, 0x3 },
+		{ GEAR_FISH_ROD_BREAK, 0x5 }, { GEAR_FISH_LINE_BREAK, 0x6 },
+		{ GEAR_FISH_MONSTER, 0x7 },   { GEAR_FISH_STOP, 0x9 },
+		{ GEAR_FISH_DONE, 0x4 },      { GEAR_FISH_BROKEN, 0xa },
+	};
+
+	for (size_t k = 0; k < ARRAY_SIZE(fh); ++k)
+		if (fh[k].motion == motion)
+			return g_rod_slot[fh[k].fh];
+	return -1;
+}
+
+/*
+ * Entity i's rod while it fishes, else none: in the motion the angler
+ * plays now, as far into it, so a cast it plays once starts with it.
+ * While the angler stands in the idle for a motion still read, the rod
+ * holds the wanted motion's pose.
+ */
+static void fish_rod(int i, const struct xi_entity *e, const float at[3],
+		     float yaw, int motion)
+{
+	int rod = e->look[8] & 0xfff, slot;
+	float time = 0.0f;
+	int now = gear_now(e->id, &time);
+
+	/* fishing's end plays to its last frame and stays */
+	gear_hold_end(e->id,
+		      fishing(e->status) && (motion == GEAR_FISH_DONE ||
+					     motion == GEAR_FISH_BROKEN));
+	slot = rod_slot(now);
+	/* the angler stands in the idle while its motion is read */
+	if (slot < 0) {
+		slot = rod_slot(motion);
+		now = -1;
+	}
+	if (fishing(e->status) && rod && slot >= 0 && e->race >= 1 &&
+	    e->race < ARRAY_SIZE(g_rod_group)) {
+		g_rod[i] = ROD_ID(e->id);
+		gear_set_mount(g_rod[i],
+			       ROD_FIRST + ROD_BLOCK * g_rod_group[e->race] +
+				       rod,
+			       at, yaw, slot, 1.0f, 1.0f);
+		if (now >= 0)
+			gear_time(g_rod[i], time);
+		return;
+	}
+	if (g_rod[i])
+		gear_remove(g_rod[i]);
+	g_rod[i] = 0;
+}
+
 static void net_frame(float dt)
 {
 	u64 tick = svcGetSystemTick(), was;
@@ -10381,6 +10462,10 @@ static void net_frame(float dt)
 		if (!here || !dressed ||
 		    (status != ON_CHOCOBO && status != ON_MOUNT))
 			unride(i);
+		if ((!here || !dressed) && g_rod[i]) {
+			gear_remove(g_rod[i]);
+			g_rod[i] = 0;
+		}
 		if (!here) {
 			if (g_player[i]) {
 				gear_remove(g_player[i]);
@@ -10431,6 +10516,7 @@ static void net_frame(float dt)
 			if (!ok)
 				ok = gear_set(e->id, body, e->look, g_me,
 					      g_me_yaw, m, rate);
+			fish_rod(i, e, g_me, g_me_yaw, m);
 		} else {
 			float rate = 1.0f;
 
@@ -10458,6 +10544,9 @@ static void net_frame(float dt)
 				     gear_set_model(e->id, e->model, g_shown[i],
 						    g_shown_yaw[i], motion,
 						    rate);
+			if (dressed)
+				fish_rod(i, e, g_shown[i], g_shown_yaw[i],
+					 motion);
 		}
 		if (log)
 			log_line("%u: %s, %lu KB linear free\n", i,
@@ -17052,9 +17141,7 @@ static u32 macro_line(const char *text)
 			xi_zone_lsmes_get(&g_zone);
 		break;
 	case HB_FISH:
-		xi_zone_act(&g_zone, g_login.character, g_zone.self_index,
-			    XI_FISH);
-		log_line("fishing: cast\n");
+		fish_try_cast();
 		break;
 	case HB_MAP:
 		set_tab(TAB_MAP);
@@ -20803,9 +20890,7 @@ static void menu_pad(u32 down)
 			g_main_at = g_main_top = 0;
 			show_main();
 		} else if (what == DO_FISH) {
-			xi_zone_act(&g_zone, g_login.character,
-				    g_zone.self_index, XI_FISH);
-			log_line("fishing: cast\n");
+			fish_try_cast();
 			g_menu = 0;
 		} else if (what == DO_BAGS) {
 			g_menu = 0;
@@ -21188,6 +21273,34 @@ static int fish_fighting(void)
 
 	fish_state(&v);
 	return v.on;
+}
+
+/*
+ * A cast, where the client allows one (FFXiMain 0x10180090): a point
+ * FISH_AHEAD before us and FISH_UP over our feet, which nothing stands
+ * between us and, over water (collide.h's COL_WATER) no more than
+ * FISH_BELOW down. Collision from before the surfaces' kinds were kept
+ * lets any cast go.
+ */
+#define FISH_AHEAD 4.0f
+#define FISH_UP 1.0f
+#define FISH_BELOW 100.0f
+static void fish_try_cast(void)
+{
+	float from[3] = { g_me[0], g_me[1] + FISH_UP * g_up, g_me[2] };
+	float at[3] = { g_me[0] + FISH_AHEAD * cosf(g_me_yaw), from[1],
+			g_me[2] - FISH_AHEAD * sinf(g_me_yaw) };
+	float below[3] = { at[0], at[1] - FISH_BELOW * g_up, at[2] };
+	int kind = col_surface(at[0], at[1], at[2]);
+
+	if (kind != -2 && (kind != COL_WATER || col_ray(from, at, 0) < 1.0f ||
+			   col_ray(at, below, 0) >= 1.0f)) {
+		say_long("You cannot fish here.");
+		log_line("fishing: no water ahead (%d)\n", kind);
+		return;
+	}
+	xi_zone_act(&g_zone, g_login.character, g_zone.self_index, XI_FISH);
+	log_line("fishing: cast\n");
 }
 
 static void fish_game(void)

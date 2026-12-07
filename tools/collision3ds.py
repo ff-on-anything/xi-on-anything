@@ -24,19 +24,22 @@ the camera sees through its walls). The transform's word at +0xA4
 holds which of the zone's maps the mesh is on: bits 3-5, and 26-27 above
 them (the client's map reads it there). A triangle is four 16-bit words: its
 three vertices in their low 14 bits, then its normal; bit 0x4000 of its
-third word is the game's wall bit.
+third word is the game's wall bit. The top bits of the four words are
+the surface's kind, the fourth's highest (FFXiMain 0x101684be): 9 is
+water, where the client lets us fish.
 
 Written for the 3DS, in cells CELL units square:
 
   <out>/zones/<zone>.col
-    "XC3C0001", x and z of the first cell's corner (floats), CELL
+    "XC3C0002", x and z of the first cell's corner (floats), CELL
     (float), cells across and down (16 bits each), the triangles in all
     (32 bits); then each cell, row by row: where its triangles start
     (32 bits, from the file's start) and how many (32 bits); then each
     cell's triangles: the cell's height (float) and then its triangles,
     nine 16-bit numbers (x, y, z three times, in 1/32 units from the
     cell's corner and height) and a 16-bit flag word (1: the camera
-    sees through it; bits 8-12: the zone's map it is on)
+    sees through it; bits 4-7: the surface's kind; bits 8-12: the
+    zone's map it is on)
 
 A triangle goes in each cell its box covers.
 
@@ -61,7 +64,7 @@ KEY_SIG = bytes([0xE2, 0xE5, 0x06, 0xA9, 0xED, 0x26, 0xF4, 0x42,
                  0x15, 0xF4, 0x81, 0x7F])
 CELL = 16.0
 UNIT = 32.0
-MAGIC = b'XC3C0001'
+MAGIC = b'XC3C0002'
 ZONES = 300
 # The Mog House rooms' files: 100 + the room for the towns' rooms
 ROOM_FILES = {room: 100 + room for room in
@@ -69,6 +72,7 @@ ROOM_FILES = {room: 100 + room for room in
 ROOM_FILES.update({615: 83806, 616: 83807, 617: 83808, 618: 83809,
                    745: 83936})
 CAMERA_SEES_THROUGH = 1
+KIND_SHIFT = 4
 MAP_SHIFT = 8
 
 
@@ -128,8 +132,10 @@ def mesh_triangles(b, transform, mesh):
         if max(idx) >= nverts:
             continue
         see_through = flags & 1 and w[2] & 0x4000
+        kind = sum((w[k] >> 15) << k for k in range(4))
         out.append((tuple(points[k] for k in idx),
-                    (CAMERA_SEES_THROUGH if see_through else 0) | on_map))
+                    (CAMERA_SEES_THROUGH if see_through else 0) |
+                    kind << KIND_SHIFT | on_map))
     return out
 
 

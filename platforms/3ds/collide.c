@@ -18,12 +18,16 @@
 #define SEE_THROUGH 1
 #define MAP_SHIFT 8 /* a triangle's map, in its flags */
 #define MAP_MASK 0x1F
+#define KIND_SHIFT 4 /* its surface's kind (XC3C0002) */
+#define KIND_MASK 0xF
 #define MAP_ABOVE 10.0f /* how far above a point the game looks down from */
 /* the least a floor's normal points up: steeper is a wall, not a floor */
 #define WALKABLE 0.6f
 
 static FILE *g_file;
 static float g_x0, g_z0, g_cell, g_up = 1.0f;
+/* the file's version: 2 keeps the surfaces' kinds */
+static int g_version;
 static unsigned int g_across, g_down;
 /* where each cell's triangles are, and how many */
 static unsigned int *g_index;
@@ -75,10 +79,11 @@ int col_file(const char *path, float up)
 	if (!g_file)
 		return 0;
 	if (fread(head, sizeof(head), 1, g_file) != 1 ||
-	    memcmp(head, "XC3C0001", 8)) {
+	    memcmp(head, "XC3C000", 7) || head[7] < '1' || head[7] > '2') {
 		forget();
 		return 0;
 	}
+	g_version = head[7] - '0';
 	memcpy(&g_x0, head + 8, 4);
 	memcpy(&g_z0, head + 12, 4);
 	memcpy(&g_cell, head + 16, 4);
@@ -221,6 +226,31 @@ int col_floor(float x, float y, float z, float step, int steep, float *h)
 		}
 	}
 	return found;
+}
+
+int col_surface(float x, float y, float z)
+{
+	int k = col_ready() ? cell_of(x, z) : -1;
+	struct cell *c = k >= 0 ? cell(k) : NULL;
+	float best = 0.0f;
+	int kind = -1;
+
+	if (g_version < 2)
+		return -2;
+	for (unsigned int i = 0; c && i < c->count; ++i) {
+		float p[3][3], at, rise;
+		unsigned int flags;
+
+		corners(c, k, i, p, &flags);
+		if (!over(p, x, z, &at))
+			continue;
+		rise = (at - y) * g_up;
+		if (rise <= 0.0f && (kind < 0 || rise > best)) {
+			best = rise;
+			kind = (flags >> KIND_SHIFT) & KIND_MASK;
+		}
+	}
+	return kind;
 }
 
 int col_map(float x, float y, float z)

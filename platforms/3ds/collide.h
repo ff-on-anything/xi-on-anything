@@ -34,5 +34,13 @@ float col_ray(const float a[3], const float b[3], int camera);
  */
 int col_map(float x, float y, float z);
 
+/*
+ * The kind of the highest surface no higher than x, y, z (collision3ds.py:
+ * 9 water): -1 where there is none, -2 when the zone's collision is from
+ * before it kept them.
+ */
+#define COL_WATER 9
+int col_surface(float x, float y, float z);
+
 /* How many cells were read from the card since the last call. */
 int col_reads(void);

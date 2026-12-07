@@ -160,6 +160,17 @@ int gear_busy(u32 id);
 /* Hides a character, or shows it again */
 void gear_hide(u32 id, int hidden);
 /*
+ * Whether id's motion plays once and stays on its last frame, rather
+ * than over and over (fishing's end, as the client holds it)
+ */
+void gear_hold_end(u32 id, int on);
+/*
+ * The motion id plays now, played once or not, and how far into it (in
+ * frames) in *time: -1 when id is not drawn. gear_time() puts it there.
+ */
+int gear_now(u32 id, float *time);
+void gear_time(u32 id, float time);
+/*
  * The body a Look's race gives, for gear_set: the race itself (1 to 8),
  * 9 to 11 for a child's (29 to 31); 0 for none drawn
  */
