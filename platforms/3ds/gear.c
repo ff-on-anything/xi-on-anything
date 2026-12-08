@@ -387,6 +387,13 @@ enum {
 	FROM_PAK_ACTION
 };
 #define READS 48
+/*
+ * A piece's or a model's entry is read into linear memory, where most of
+ * it is copied, so the heap need not hold it whole: its blob is
+ * linearAlloc()ed by ask(), on the main thread, and LINEAR_READS at most
+ * are under way at once
+ */
+#define LINEAR_READS 2
 struct read {
 	u32 state; /* __atomic */
 	int from, race;
@@ -442,6 +449,22 @@ static int read_extra_index(struct read *r)
 	return fread(r->blob + 12, g_set_entry[set], n, f) == n;
 }
 
+/* 1 when from's entries are read into linear memory */
+static int in_linear(int from)
+{
+	return from == FROM_PIECES || from == FROM_MODELS ||
+	       from == FROM_MOUNTS;
+}
+
+/* a read's blob freed, from where it was taken */
+static void free_blob(int from, u8 *blob)
+{
+	if (blob && in_linear(from))
+		linearFree(blob);
+	else
+		free(blob);
+}
+
 static void do_read(struct read *r)
 {
 	FILE *f = r->from == FROM_PIECES ? g_pak :
@@ -456,7 +479,8 @@ static void do_read(struct read *r)
 		r->ok = read_extra_index(r);
 		return;
 	}
-	r->blob = malloc(r->bytes);
+	if (!in_linear(r->from))
+		r->blob = malloc(r->bytes);
 	r->ok = f && r->blob && !fseek(f, r->at, SEEK_SET) &&
 		fread(r->blob, 1, r->bytes, f) == r->bytes;
 	if (!r->ok)
@@ -464,7 +488,7 @@ static void do_read(struct read *r)
 			 r->from, (unsigned long)r->number,
 			 (unsigned long)(r->bytes >> 10),
 			 !f	  ? "no file" :
-			 !r->blob ? "no heap" :
+			 !r->blob ? "no memory" :
 				    "not read",
 			 (unsigned long)(heap_free() >> 10));
 }
@@ -494,6 +518,7 @@ static void do_reads(void)
 static struct read *ask(int from, int race, u32 number, u32 at, u32 bytes)
 {
 	struct read *free_read = NULL;
+	int linear = 0;
 
 	for (int i = 0; i < READS; ++i) {
 		struct read *r = &g_reads[i];
@@ -502,14 +527,20 @@ static struct read *ask(int from, int race, u32 number, u32 at, u32 bytes)
 		if (state == READ_FREE) {
 			if (!free_read)
 				free_read = r;
-		} else if (r->from == from && r->race == race &&
-			   r->number == number) {
-			return r;
+			continue;
 		}
+		if (r->from == from && r->race == race && r->number == number)
+			return r;
+		linear += in_linear(r->from);
 	}
-	if (!free_read)
+	if (!free_read || (in_linear(from) && linear >= LINEAR_READS))
 		return NULL;
 	memset(free_read, 0, sizeof(*free_read));
+	if (in_linear(from)) {
+		free_read->blob = linearAlloc(bytes);
+		if (!free_read->blob)
+			return NULL;
+	}
 	free_read->from = from;
 	free_read->race = race;
 	free_read->number = number;
@@ -536,7 +567,7 @@ static u8 *taken(struct read *r)
 	u8 *blob = r->blob;
 
 	if (!r->ok) {
-		free(blob);
+		free_blob(r->from, blob);
 		blob = NULL;
 	}
 	r->blob = NULL;
@@ -1108,7 +1139,7 @@ static struct piece *load_piece(u32 number)
 	entry = taken(r);
 	p = entry ? calloc(1, sizeof(*p)) : NULL;
 	blob = p ? split_piece(entry, e[2], p) : NULL;
-	free(entry);
+	free_blob(FROM_PIECES, entry);
 	if (!blob) {
 		free(p);
 		return NULL;
@@ -1200,12 +1231,6 @@ static void free_model(struct model *m)
 	free(m);
 }
 
-/*
- * An NPC's or a monster's model (tools/model3ds.py), read the first time
- * it is needed: one piece, and a race file. The reader reads its entry
- * whole into the heap, and split_piece() copies what the piece keeps to
- * linear memory from there.
- */
 /* why a model has no kind, once a model, with the heap then */
 static void kind_failed(int model, const char *why, u32 bytes)
 {
@@ -1223,6 +1248,41 @@ static void kind_failed(int model, const char *why, u32 bytes)
 		 (unsigned long)(heap_largest() >> 10));
 }
 
+/*
+ * A model that failed to be made waits MODEL_RETRY_MS before it is read
+ * again, rather than being read every frame
+ */
+#define MODEL_RETRY_MS 2000
+#define MODEL_FAILS 16
+static struct {
+	u32 number;
+	u64 until;
+} g_failed[MODEL_FAILS];
+static u32 g_nfailed;
+
+static void model_failed(u32 number)
+{
+	g_failed[g_nfailed % MODEL_FAILS].number = number;
+	g_failed[g_nfailed % MODEL_FAILS].until = osGetTime() + MODEL_RETRY_MS;
+	++g_nfailed;
+}
+
+static int model_failed_now(u32 number)
+{
+	u64 now = osGetTime();
+
+	for (int i = 0; i < MODEL_FAILS; ++i)
+		if (g_failed[i].number == number && g_failed[i].until > now)
+			return 1;
+	return 0;
+}
+
+/*
+ * An NPC's or a monster's model (tools/model3ds.py), read the first time
+ * it is needed: one piece, and a race file. The reader reads its entry
+ * whole into linear memory, split_piece() keeps the piece there, and the
+ * race file is copied to the heap.
+ */
 static struct model *load_model(u32 number)
 {
 	const u32 *e;
@@ -1250,13 +1310,15 @@ static struct model *load_model(u32 number)
 	entry = taken(r);
 	m = entry ? calloc(1, sizeof(*m)) : NULL;
 	ok = m && read_model(m, entry, e[2]);
-	free(entry);
+	free_blob(FROM_MODELS, entry);
 	if (!m) {
 		kind_failed((int)number, "its entry not read", e[2]);
+		model_failed(number);
 		return NULL;
 	}
 	if (!ok) {
 		kind_failed((int)number, "not made from its entry", e[2]);
+		model_failed(number);
 		free_model(m);
 		return NULL;
 	}
@@ -1769,9 +1831,11 @@ static struct kind *free_kind(void)
  * The linear memory a new kind of character leaves free; the zone's
  * cells stream in what is left, and would be dropped where they show
  * (zone_main.c's make_room). Past it, what no one shows is freed, then
- * the characters farther from g_focus than the new one are let go.
+ * the characters farther from g_focus than the new one are let go. It
+ * is 2 MB above the cells' own reserve (zone_main.c's GEO_RESERVE), with
+ * room for a model's entry while it is read.
  */
-#define KIND_FLOOR (10u << 20)
+#define KIND_FLOOR (8u << 20)
 /*
  * The heap a new kind leaves free: the reader reads a model's entry
  * whole into it, up to about 600 KB, and its motions are composed there.
@@ -2082,6 +2146,8 @@ static struct kind *model_kind(int model, const float *at)
 	for (int i = 0; i < KINDS; ++i)
 		if (g_kind[i].used && g_kind[i].model == model)
 			return &g_kind[i];
+	if (model >= 0 && model_failed_now((u32)model))
+		return NULL;
 	if (!room_for_kind(at)) {
 		if (!g_waiting)
 			kind_failed(model, "no room, none farther to let go",
