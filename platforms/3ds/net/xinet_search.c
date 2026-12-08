@@ -18,6 +18,7 @@
 
 #define TRAILER 0x14 /* the MD5 and the key word */
 #define WAIT_MS 4000
+#define UNITY_SHIFT 22 /* the Unity in /sea's second flags */
 
 static const uint8_t base_key[16] = { 0x30, 0x73, 0x3D, 0x6D, 0x3C, 0x31,
 				      0x49, 0x5A, 0x32, 0x7A, 0x42, 0x43,
@@ -257,11 +258,12 @@ static int take_players(const uint8_t *p, size_t n, void *to)
 /*
  * /sea (type 3): how many bytes of fields +0x10, then the fields from
  * +0x11: each its kind, a sort bit and a bit that it is set, then its
- * value
+ * value. The second flags (SEA_FLAGS2) have neither bit: 32 bits, the
+ * Unity's leader in bits 22 to 27 (LandSandBoat's unityMask).
  */
 int xi_search_players(const struct xi_login *l, const char *name, int zone,
-		      struct xi_seek *out, int max, int *total, char *err,
-		      size_t errn)
+		      int unity, struct xi_seek *out, int max, int *total,
+		      char *err, size_t errn)
 {
 	uint8_t p[0x40 + TRAILER] = { 0 };
 	struct seek_to t = { out, max, 0, 0 };
@@ -283,6 +285,11 @@ int xi_search_players(const struct xi_login *l, const char *name, int zone,
 		put_bits(p + 0x11, &at, 0, 1);
 		put_bits(p + 0x11, &at, 1, 1);
 		put_bits(p + 0x11, &at, (uint32_t)zone, 10);
+	}
+	if (unity > 0) {
+		put_bits(p + 0x11, &at, SEA_FLAGS2, 5);
+		put_bits(p + 0x11, &at, ((uint32_t)unity & 0x3F) << UNITY_SHIFT,
+			 32);
 	}
 	p[0x10] = (uint8_t)((at + 7) / 8);
 	if (!ask(l, p, sizeof(p), take_players, &t, err, errn))

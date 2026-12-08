@@ -11206,6 +11206,7 @@ static void page_mounts(void);
 static void mount_call(void);
 static void mount_named(const char *name);
 static void search_players(const char *what);
+static void search_unity(const char *what, int unity);
 static void page_sets(void);
 static void sets_pad(u32 down);
 
@@ -13469,7 +13470,7 @@ static void unity_row(int k, struct row *r)
 	switch (g_unity_view) {
 	case UNITY_MENU:
 		snprintf(r->left, sizeof(r->left), "%s", menu[k]);
-		if (k == UNITY_ROW_LISTS)
+		if (k == UNITY_ROW_LISTS && !z->unity)
 			r->colour = UI_GREY;
 		break;
 	case UNITY_INFO:
@@ -13545,7 +13546,10 @@ static int unity_pad(u32 down)
 	switch (g_unity_view) {
 	case UNITY_MENU:
 		if (g_main_at == UNITY_ROW_LISTS) {
-			say_long("Not on the 3DS yet.");
+			if (g_zone.unity)
+				search_unity("", g_zone.unity);
+			else
+				say_long("You are not in a Unity.");
 			return 1;
 		}
 		g_unity_view = g_main_at == UNITY_ROW_INFO ? UNITY_INFO :
@@ -21496,13 +21500,21 @@ static void mount_call(void)
  */
 static void search_players(const char *what)
 {
+	search_unity(what, 0);
+}
+
+/* the search, of a Unity's members when unity is its leader (Unity Lists) */
+static void search_unity(const char *what, int unity)
+{
 	char err[96];
-	int all = !strcmp(what, "all");
+	int all = unity || !strcmp(what, "all");
 
 	g_nsea = xi_search_players(&g_login, all || !what[0] ? NULL : what,
-				   all || what[0] ? -1 : g_zone.zone, g_sea,
-				   SEA_MOST, &g_sea_total, err, sizeof(err));
-	log_line("sea %s: %d of %d\n", what, g_nsea, g_sea_total);
+				   all || what[0] ? -1 : g_zone.zone, unity,
+				   g_sea, SEA_MOST, &g_sea_total, err,
+				   sizeof(err));
+	log_line("sea %s (unity %d): %d of %d\n", what, unity, g_nsea,
+		 g_sea_total);
 	if (g_nsea < 0) {
 		g_nsea = 0;
 		say_long(err);

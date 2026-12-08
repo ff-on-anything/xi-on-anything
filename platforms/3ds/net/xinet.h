@@ -1244,12 +1244,13 @@ struct xi_seek {
 
 /*
  * The players /sea finds: by a name's start (NULL for any), in a zone
- * (-1 for any), at most max into out; how many, or -1 with err. *total
- * is how many the server found, which may be more.
+ * (-1 for any), of a Unity (its leader, 0 for any: Unity Lists), at most
+ * max into out; how many, or -1 with err. *total is how many the server
+ * found, which may be more.
  */
 int xi_search_players(const struct xi_login *l, const char *name, int zone,
-		      struct xi_seek *out, int max, int *total, char *err,
-		      size_t errn);
+		      int unity, struct xi_seek *out, int max, int *total,
+		      char *err, size_t errn);
 
 /* --- the platform (xinet_sock.c) --- */
 

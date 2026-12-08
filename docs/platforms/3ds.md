@@ -2478,7 +2478,7 @@ session, **medium** for something regular, **low** for something rare.
 | Merits | done | medium | the points and categories show; A raises a merit and Y lowers it in a Mog House; A on Earn chooses experience or limit points |
 | Job points | done | low | Status → Job Points: each job's points, then A on a job its job points with the game's names (jobpoints.bin from table 55694); A raises one in a Mog House (0x0BF) |
 | Records of Eminence | done | medium | set and drop objectives; A claims one at its goal (0x10E) |
-| Unity | partial | low | Status → Unity: Unity Info (our Unity, results, evaluation, accolades, Unity chat on or off, kept and sent at each zone-in) and both weeks' rankings, by the client's rules; Unity Lists (a search) not done |
+| Unity | done | low | Status → Unity: Unity Info (our Unity, results, evaluation, accolades, Unity chat on or off, kept and sent at each zone-in), both weeks' rankings, by the client's rules, and Unity Lists: our Unity's members online, a search whose second flags hold the Unity (bits 22 to 27, LandSandBoat's unityMask) |
 | Currencies | done | low | read only, as on the PC |
 | Mounts, chocobos | partial | medium | on ourselves the target menu offers Mount, a list of the mounts we know (0x0AE), or Dismount (0x01A 0x1A, 0x12); `/mount` and `/dismount` too. Riders are drawn on their mounts (see Mounts), placed and sized as the PC client does |
 | Home points | done | high | travel and setting; Raise missing |
