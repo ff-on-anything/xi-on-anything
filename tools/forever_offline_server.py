@@ -388,7 +388,9 @@ def main():
         print('Press Enter here to stop the server.')
         input()
         return 0
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
+        # EOF: the input closed, as when another program runs this one
+        # and ends it by closing the pipe. It stops as Enter does.
         return 0
     finally:
         print('Stopping the servers...')
