@@ -9,5 +9,12 @@
 
 void io_lock(void);
 void io_unlock(void);
+/*
+ * The lock for a read the player waits on (a spell's effect): the
+ * readers that take io_lock_after() let it go first.
+ */
+void io_lock_first(void);
+/* The lock, once no io_lock_first() waits for it (the models' reads) */
+void io_lock_after(void);
 
 #endif

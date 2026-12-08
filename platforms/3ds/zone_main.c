@@ -2891,7 +2891,7 @@ static void rfx_reader(void *arg)
 					    __ATOMIC_ACQUIRE) != RFX_WANTED)
 				continue;
 			rfx_path(g_rfx_ask[i].number, path, sizeof(path));
-			io_lock();
+			io_lock_first();
 			locked = osGetTime();
 			g_rfx_ask[i].file = read_rfx(path, &g_rfx_ask[i].size);
 			io_unlock();

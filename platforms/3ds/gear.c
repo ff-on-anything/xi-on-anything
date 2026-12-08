@@ -504,7 +504,7 @@ static void do_reads(void)
 			    &r->state, &asked, READ_READING, false,
 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 			continue;
-		io_lock();
+		io_lock_after();
 		do_read(r);
 		io_unlock();
 		__atomic_store_n(&r->state, READ_DONE, __ATOMIC_RELEASE);
@@ -614,7 +614,7 @@ static void battle_reader(void *arg)
 				snprintf(path, sizeof(path),
 					 "%s/battle/%d/%d.xr", g_dir, race,
 					 kind);
-				io_lock();
+				io_lock_after();
 				g_battle_file[race][kind] = read_all(
 					path, &g_battle_size[race][kind], 0);
 				io_unlock();
