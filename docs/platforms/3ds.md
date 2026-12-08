@@ -1924,8 +1924,22 @@ player's own Windows PC. The 3DS signs in to it over the home network.
    can reach the zone servers. It also lets the server through Windows
    Firewall for the local network. Note the address it shows, such as
    `192.168.1.20`.
-3. Press PLAY, or start the server alone. The map server takes two to
-   three minutes to load before anyone can enter.
+3. Press PLAY. The map server takes a minute or two to load before
+   anyone can enter.
+
+The launcher starts the server only with the game. To run the server
+alone, press PLAY once so the launcher writes its settings, close the
+game, then run:
+
+```
+py -3.12 tools/forever_offline_server.py --lan
+```
+
+It starts MariaDB, the five servers and the auction house simulator as
+PLAY does, and stops them when Enter is pressed. `--lan` gives the zones
+the PC's LAN address while it runs, in place of co-op hosting, and puts
+the old address back when it stops. `--kit` names the XI: Forever Offline
+folder if it isn't `D:\Games\XI Forever Offline`.
 
 Without co-op, the world gives out `127.0.0.1`. The 3DS then signs in
 and lists the characters, but can't enter the zone.
