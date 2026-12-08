@@ -358,6 +358,61 @@ static int make_room(u32 size, float d)
 	return 1;
 }
 
+/*
+ * Characters first (a setting, off at first): a new kind of character
+ * short of linear memory shrinks g_cell_cap, the reach of the cells
+ * drawn and read, and the cells past it are dropped once the GPU is done
+ * with them. It grows back while CAP_ROOM is free, more than the kinds
+ * keep (gear.c's KIND_FLOOR), so the two do not trade memory back and
+ * forth. Off, the cells reach the draw distance.
+ */
+#define CAP_LEAST 60.0f
+#define CAP_ROOM (13u << 20)
+#define NO_CAP 1e9f
+static int g_chars_first;
+static float g_cell_cap = NO_CAP;
+
+/* 1 when cells past a smaller reach were dropped, or will be */
+static int cap_cells(void)
+{
+	float far = 0.0f;
+	int held = 0;
+
+	if (!g_chars_first)
+		return 0;
+	/* those past the reach already go first, once the GPU is done */
+	for (u32 i = 0; i < g_head->ncell; ++i) {
+		struct cell_geo *c = &g_geo[i];
+
+		if (state_of(c) != GEO_IN || c->d <= g_cell_cap)
+			continue;
+		if (c->used + 2 <= g_frame)
+			drop_cell(c);
+		else
+			held = 1;
+	}
+	if (held)
+		return 1;
+	for (u32 i = 0; i < g_head->ncell; ++i)
+		if (state_of(&g_geo[i]) == GEO_IN)
+			far = fmaxf(far, g_geo[i].d);
+	if (far * 0.9f < CAP_LEAST)
+		return 0;
+	g_cell_cap = far * 0.9f;
+	log_line("cells reach %.0f for the characters\n", g_cell_cap);
+	return 1;
+}
+
+/* the reach grown back while there is room */
+static void uncap_cells(void)
+{
+	if (!g_chars_first || linearSpaceFree() < CAP_ROOM)
+		return;
+	g_cell_cap *= 1.01f;
+	if (g_cell_cap > g_far + PRELOAD)
+		g_cell_cap = NO_CAP;
+}
+
 /* cell i for the reader; 0 when there is no room for it yet */
 static int ask(u32 i)
 {
@@ -1614,7 +1669,8 @@ static void stream_cells(void)
 		int k;
 
 		c->d = box_distance(&g_cells[i]);
-		if (state_of(c) != GEO_OUT || c->d > g_far + PRELOAD)
+		if (state_of(c) != GEO_OUT ||
+		    c->d > fminf(g_far + PRELOAD, g_cell_cap))
 			continue;
 		for (k = n; k > 0 && g_geo[want[k - 1]].d > c->d; --k)
 			if (k < ASK_MAX)
@@ -2928,7 +2984,7 @@ static int rfx_make_room(void)
 		if (g_fx_grave[i].used)
 			return 1;
 	if (!idle)
-		return 0;
+		return cap_cells();
 	log_line("recorded effect %d let go for a character\n", idle->number);
 	rfx_forget(idle);
 	return 1;
@@ -4531,7 +4587,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		   const C3D_Mtx *pview, u32 *cells, u32 *batches, u32 *tris)
 {
 	C3D_Mtx proj = *pproj, view = *pview, vp;
-	float lod = g_lod * g_scale, draw = g_far * g_scale;
+	float lod = g_lod * g_scale, draw = fminf(g_far * g_scale, g_cell_cap);
 
 	Mtx_Multiply(&vp, &proj, &view);
 
@@ -11537,6 +11593,7 @@ static int item_wear(int slot)
 enum {
 	CFG_FAR,
 	CFG_CHAR_FAR,
+	CFG_CHARS_FIRST,
 	CFG_LOD,
 	CFG_MUSIC,
 	CFG_EFFECTS,
@@ -11556,6 +11613,7 @@ enum {
 static const char *const cfg_label[CONFIGS] = {
 	"Draw distance",
 	"Character distance",
+	"Characters first",
 	"Far model detail",
 	"Music volume",
 	"Effects volume",
@@ -11617,7 +11675,8 @@ static void config_save(void)
 		g_log_compact);
 	if (g_time_speed > 1)
 		fprintf(f, "time_speed=%d\n", g_time_speed);
-	fprintf(f, "char_far=%d\n", (int)g_char_far);
+	fprintf(f, "char_far=%d\nchars_first=%d\n", (int)g_char_far,
+		g_chars_first);
 	fprintf(f, "fps=%d\ncrossbar=%d\nunity_chat=%d\n", g_fps, g_xb_shown,
 		g_unity_chat);
 	logchan_save(f);
@@ -11663,6 +11722,8 @@ static void config_load(void)
 				g_lod = (float)v;
 			else if (!strcmp(line, "char_far") && v > 0)
 				g_char_far = (float)v;
+			else if (!strcmp(line, "chars_first"))
+				g_chars_first = !!v;
 			else if (!strcmp(line, "music"))
 				g_music_level = v < 0 ? 0 : v > 10 ? 10 : v;
 			else if (!strcmp(line, "effects"))
@@ -11703,6 +11764,10 @@ static void config_row(int k, struct row *r)
 		break;
 	case CFG_CHAR_FAR:
 		snprintf(r->right, sizeof(r->right), "< %d >", (int)g_char_far);
+		break;
+	case CFG_CHARS_FIRST:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_chars_first ? "On" : "Off");
 		break;
 	case CFG_LOD:
 		snprintf(r->right, sizeof(r->right), "< %d >", (int)g_lod);
@@ -11799,6 +11864,10 @@ static void config_pad(u32 down)
 		n = (int)ARRAY_SIZE(g_far_steps);
 		g_far = g_far_steps[step(step_of(g_far_steps, n, g_far), n,
 					 dir)];
+		break;
+	case CFG_CHARS_FIRST:
+		g_chars_first = !g_chars_first;
+		g_cell_cap = NO_CAP;
 		break;
 	case CFG_CHAR_FAR:
 		n = (int)ARRAY_SIZE(g_char_far_steps);
@@ -24717,6 +24786,7 @@ int main(void)
 			g_comb = -1;
 		}
 		fit_budget(tris + g_ctris, perf_need_ms());
+		uncap_cells();
 		perf_count(batches);
 		u64 t3 = svcGetSystemTick();
 
