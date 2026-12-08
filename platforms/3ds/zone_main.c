@@ -4701,64 +4701,76 @@ static void sky_extras(const C3D_Mtx *view)
 
 /*
  * Weather's particles (tools/weather3ds.py's zones/<zone>.wx): the zone's
- * generators for each weather, which make its rain, snow, dust and mist
- * while the weather is theirs. A generator makes its particles, then
- * waits; each starts at a random place about a point, moves by its
- * velocity and acceleration a tick (60 a second) and is drawn as its
- * quad, facing the camera, till its life is out. The point is by the
- * camera, in the world's axes (rain) or ahead of it as it faces
- * (WX_CAMERA: snow), or a place in the zone (WX_IN_ZONE: mist about a
- * jungle's trees), whose generator makes nothing while the camera is
- * out of its reach. A particle may show its quad's frames in turn, fade
- * in and out by its curves and with its distance, grow, lie flat (a
- * ripple) and be lit by the zone's light; its light is added, blended or
- * darkens what is behind, as its generator says.
+ * generators for each weather, which make its rain, snow, dust, mist,
+ * lightning and auroras while the weather is theirs. A generator makes
+ * its particles, then waits; each starts at a random place about a
+ * point, moves by its velocity and acceleration a tick (60 a second)
+ * and is drawn till its life is out. The point is by the camera, in the
+ * world's axes (rain) or ahead of it as it faces (WX_CAMERA: snow), or a
+ * place in the zone (WX_IN_ZONE: mist about a jungle's trees), whose
+ * generator makes nothing while the camera is out of its reach.
+ *
+ * Most particles are quads facing the camera: they may show their
+ * quad's frames in turn, grow and lie flat (a ripple). Lightning and
+ * auroras are meshes, turned and sized as their generators say, their
+ * textures moving across them; one in the sky (WX_SKY) is drawn nearer,
+ * and smaller as much, to fall short of the world's edge. Each fades in
+ * and out by its curves (over its life, or by the time of day, as are
+ * its colours) and with its distance, and may be lit by the zone's
+ * light; its light is added, blended or darkens what is behind.
  *
  * The game keeps about a thousand drops in a storm. WX_MOST are kept
  * here, in a pool of their own: each generator makes its share of them,
- * and fewer while the frame is short of time (g_scale). Their quads are
+ * and fewer while the frame is short of time (g_scale). The quads are
  * written each frame into one of two buffers in linear memory, the other
- * being drawn, a draw for each texture, blend and light. The file is
- * read at zone-in: its generators are kept on the heap, the rest let go
- * once its textures are on the GPU.
+ * being drawn, a draw for each texture, blend and light; a mesh is kept
+ * in linear memory once and drawn for each of its particles. The file is
+ * read at zone-in: its generators, curves and meshes' places are kept
+ * on the heap, the rest let go once on the GPU.
  */
 #define WX_GENS 192
-#define WX_TEXTURES 4
+#define WX_TEXTURES 8
 #define WX_GROUPS 8
 #define WX_MOST 320
+#define WX_MESHES 48 /* mesh particles drawn a frame */
 #define WX_TICKS 60.0f
 #define WX_UNIT 256.0f /* quad positions' steps a unit, in 16 bits */
 #define WX_QUAD 64 /* bytes: 4 vertices */
 #define WX_IN_ZONE 0 /* a generator's frame: a place in the zone */
 #define WX_CAMERA 2 /* the camera's axes */
 #define WX_KEYS 8
+#define WX_NONE 255 /* no mesh, no curve */
+#define WX_SKY_NEAR 0.8f /* a sky mesh's farthest, a share of the reach */
 enum { WX_ADD, WX_BLEND, WX_DARKEN };
+enum { WX_ALPHA, WX_FADES, WX_RED, WX_GREEN, WX_BLUE, WX_CURVES };
 struct wx_curve {
 	u32 n;
 	float keys[WX_KEYS][2];
 };
 struct wx_gen {
 	char folder[4];
-	u32 tex;
-	float quad[8];
+	u8 tex, mesh, nmesh, frame, sky, blend, lit, pick, flat;
+	u8 curve[WX_CURVES], group, pad;
 	u16 count, wait, rnd, life;
-	float at[3], vel[3], acc[3], ball[2], size[2];
+	float quad[8], at[3], vel[3], acc[3], ball[2], stretch[3], size[3];
+	float grow[3];
 	u8 colour[4];
-	float stretch[3];
-	u32 frame;
-	struct wx_curve alpha;
 	u16 frames, cols;
-	float cell[2];
-	u8 blend, lit, pick, group;
-	float fade[2], damp, turn;
-	struct wx_curve fades;
-	float grow[2];
-	u8 flat, pad[3];
+	float cell[2], fade[2], damp, turn[3], spin[3], rate[3], scroll[2];
 };
-_Static_assert(sizeof(struct wx_gen) == 300, "a .wx generator");
+_Static_assert(sizeof(struct wx_gen) == 212, "a .wx generator");
+/* a mesh's piece: its place in g_wx_mesh, then as pack_batch has it */
+struct wx_piece {
+	u16 tex, verts, indices, pad;
+	float org[3], scale, uvs[2], uvo[2];
+};
+_Static_assert(sizeof(struct wx_piece) == 40, "a .wx mesh piece");
 static struct wx_gen *g_wx_gen;
+static struct wx_curve *g_wx_curve;
+static struct wx_piece *g_wx_piece;
+static u32 *g_wx_at; /* each piece's place in g_wx_mesh */
 static float *g_wx_wait, *g_wx_owed;
-static u32 g_nwx_gens, g_nwx_tex, g_nwx_groups;
+static u32 g_nwx_gens, g_nwx_tex, g_nwx_groups, g_nwx_curves, g_nwx_pieces;
 static C3D_Tex g_wx_tex[WX_TEXTURES];
 /* each draw's texture, blend and light */
 static struct wx_group {
@@ -4766,11 +4778,11 @@ static struct wx_group {
 } g_wx_group[WX_GROUPS];
 static struct wx_drop {
 	float at[3], vel[3], age;
-	u8 gen, live, cell;
+	u8 gen, live, cell, seed;
 } g_wx_drop[WX_MOST];
 static u32 g_wx_next;
 /* two buffers of WX_MOST quads, then the indices both use */
-static u8 *g_wx_geo;
+static u8 *g_wx_geo, *g_wx_mesh;
 static u32 g_wx_side, g_wx_quads[WX_GROUPS];
 
 static void free_weather(void)
@@ -4778,10 +4790,12 @@ static void free_weather(void)
 	for (u32 i = 0; i < g_nwx_tex; ++i)
 		C3D_TexDelete(&g_wx_tex[i]);
 	linearFree(g_wx_geo);
+	linearFree(g_wx_mesh);
 	free(g_wx_gen);
-	g_wx_geo = NULL;
+	g_wx_geo = g_wx_mesh = NULL;
 	g_wx_gen = NULL;
 	g_nwx_gens = g_nwx_tex = g_nwx_groups = 0;
+	g_nwx_curves = g_nwx_pieces = 0;
 	memset(g_wx_drop, 0, sizeof(g_wx_drop));
 }
 
@@ -4798,7 +4812,7 @@ static int wx_group(struct wx_gen *g)
 	if (i == WX_GROUPS)
 		return 0;
 	if (i == g_nwx_groups) {
-		g_wx_group[i].tex = (u8)g->tex;
+		g_wx_group[i].tex = g->tex;
 		g_wx_group[i].blend = g->blend;
 		g_wx_group[i].lit = g->lit;
 		++g_nwx_groups;
@@ -4831,49 +4845,106 @@ static u32 wx_textures(const u8 *f, size_t size, size_t *at, u32 n)
 	return 1;
 }
 
+/* a piece's vertices and indices in bytes, as the file has them */
+static size_t wx_piece_bytes(const struct wx_piece *p)
+{
+	return 16u * p->verts + ((2u * p->indices + 3u) & ~3u);
+}
+
+/* the meshes' pieces: their places on the heap, their data in linear */
+static int wx_meshes(const u8 *f, size_t size, size_t *at)
+{
+	size_t start = *at, total = 0;
+
+	for (u32 i = 0; i < g_nwx_pieces; ++i) {
+		struct wx_piece *p = &g_wx_piece[i];
+
+		if (*at + sizeof(*p) > size)
+			return 0;
+		memcpy(p, f + *at, sizeof(*p));
+		*at += sizeof(*p);
+		g_wx_at[i] = (u32)total;
+		total += wx_piece_bytes(p);
+		*at += wx_piece_bytes(p);
+		if (*at > size || p->tex >= g_nwx_tex)
+			return 0;
+	}
+	if (!total)
+		return 1;
+	g_wx_mesh = linearAlloc(total);
+	if (!g_wx_mesh)
+		return 0;
+	*at = start;
+	for (u32 i = 0; i < g_nwx_pieces; ++i) {
+		*at += sizeof(struct wx_piece);
+		memcpy(g_wx_mesh + g_wx_at[i], f + *at,
+		       wx_piece_bytes(&g_wx_piece[i]));
+		*at += wx_piece_bytes(&g_wx_piece[i]);
+	}
+	GSPGPU_FlushDataCache(g_wx_mesh, total);
+	return 1;
+}
+
 static int load_weather(int zone)
 {
 	char path[64];
-	size_t size = 0, at = 12;
-	u16 n[2];
+	size_t size = 0, at = 16, heap;
+	u16 n[4];
 	u8 *f;
 	u16 *index;
 
 	free_weather();
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/%d.wx", zone);
 	f = read_all(path, &size, 0);
-	if (!f || size < 12 || memcmp(f, "XW3W0004", 8)) {
+	if (!f || size < 16 || memcmp(f, "XW3W0005", 8)) {
 		free(f);
 		return 0;
 	}
-	memcpy(n, f + 8, 4);
-	n[1] = n[1] < WX_GENS ? n[1] : WX_GENS;
-	g_wx_gen = malloc(n[1] * (sizeof(*g_wx_gen) + 2 * sizeof(float)));
-	if (!g_wx_gen || !wx_textures(f, size, &at, n[0])) {
-		free(f);
-		free_weather();
-		return 0;
-	}
-	g_wx_wait = (float *)(g_wx_gen + n[1]);
-	g_wx_owed = g_wx_wait + n[1];
-	for (u32 i = 0; i < n[1] && at + sizeof(struct wx_gen) <= size; ++i) {
+	memcpy(n, f + 8, 8);
+	n[3] = n[3] < WX_GENS ? n[3] : WX_GENS;
+	g_nwx_curves = n[1];
+	g_nwx_pieces = n[2];
+	/* one block: generators, curves, pieces, their places, waits */
+	heap = n[3] * sizeof(struct wx_gen) + n[1] * sizeof(struct wx_curve) +
+	       n[2] * (sizeof(struct wx_piece) + sizeof(u32)) +
+	       2 * n[3] * sizeof(float);
+	g_wx_gen = malloc(heap);
+	if (!g_wx_gen || !wx_textures(f, size, &at, n[0]) ||
+	    at + n[1] * sizeof(struct wx_curve) > size)
+		goto fail;
+	g_wx_curve = (struct wx_curve *)(g_wx_gen + n[3]);
+	g_wx_piece = (struct wx_piece *)(g_wx_curve + n[1]);
+	g_wx_at = (u32 *)(g_wx_piece + n[2]);
+	g_wx_wait = (float *)(g_wx_at + n[2]);
+	g_wx_owed = g_wx_wait + n[3];
+	memcpy(g_wx_curve, f + at, n[1] * sizeof(struct wx_curve));
+	at += n[1] * sizeof(struct wx_curve);
+	if (!wx_meshes(f, size, &at))
+		goto fail;
+	for (u32 i = 0; i < n[3] && at + sizeof(struct wx_gen) <= size; ++i) {
 		struct wx_gen *g = &g_wx_gen[g_nwx_gens];
+		int ok;
 
 		memcpy(g, f + at, sizeof(*g));
 		at += sizeof(*g);
 		g->frames = g->frames ? g->frames : 1;
 		g->cols = g->cols ? g->cols : 1;
-		if (g->tex < g_nwx_tex && g->life && wx_group(g))
+		ok = g->life &&
+		     (g->mesh == WX_NONE ? g->tex < g_nwx_tex && wx_group(g) :
+					   g->mesh + g->nmesh <= g_nwx_pieces);
+		for (int c = 0; c < WX_CURVES; ++c)
+			ok = ok && (g->curve[c] == WX_NONE ||
+				    g->curve[c] < g_nwx_curves);
+		if (ok)
 			++g_nwx_gens;
 	}
 	free(f);
+	f = NULL;
 	if (g_nwx_gens)
 		g_wx_geo = linearAlloc(2 * WX_MOST * WX_QUAD +
 				       6 * WX_MOST * sizeof(u16));
-	if (!g_wx_geo) {
-		free_weather();
-		return 0;
-	}
+	if (!g_wx_geo)
+		goto fail;
 	index = (u16 *)(g_wx_geo + 2 * WX_MOST * WX_QUAD);
 	for (u16 q = 0; q < WX_MOST; ++q) {
 		static const u16 corner[6] = { 0, 1, 2, 0, 2, 3 };
@@ -4885,6 +4956,10 @@ static int load_weather(int zone)
 	for (u32 i = 0; i < g_nwx_gens; ++i)
 		g_wx_wait[i] = g_wx_owed[i] = 0.0f;
 	return 1;
+fail:
+	free(f);
+	free_weather();
+	return 0;
 }
 
 static float wx_rand(void)
@@ -4969,6 +5044,7 @@ static void wx_drop(u32 k)
 		p->age = 0.0f;
 		p->gen = (u8)k;
 		p->cell = (u8)(g->pick ? rand() % g->frames : 0);
+		p->seed = (u8)rand();
 		p->live = 1;
 		return;
 	}
@@ -4983,7 +5059,8 @@ static void wx_step(float dt)
 
 	for (u32 k = 0; k < g_nwx_gens; ++k) {
 		making[k] = (u8)wx_making(&g_wx_gen[k], now);
-		if (making[k])
+		/* meshes are few, and their quads are not in the buffers */
+		if (making[k] && g_wx_gen[k].mesh == WX_NONE)
 			alive += wx_alive(&g_wx_gen[k]);
 	}
 	share = alive > 0.0f ? fminf(1.0f, WX_MOST / alive) * g_scale : 0.0f;
@@ -4994,7 +5071,8 @@ static void wx_step(float dt)
 			continue;
 		g_wx_wait[k] -= ticks;
 		while (g_wx_wait[k] <= 0.0f) {
-			g_wx_owed[k] += g->count * share;
+			g_wx_owed[k] +=
+				g->count * (g->mesh == WX_NONE ? share : 1.0f);
 			for (; g_wx_owed[k] >= 1.0f; g_wx_owed[k] -= 1.0f)
 				wx_drop(k);
 			g_wx_wait[k] += g->wait + 1 + rand() % (g->rnd + 1);
@@ -5021,11 +5099,11 @@ static void wx_step(float dt)
 	}
 }
 
-/* curve c's value at t, from 0 to 1 of the drop's life */
-static float wx_curve(const struct wx_curve *c, float t)
+/* curve c's value at t, from 0 to 1 */
+static float wx_curve(u8 c, float t)
 {
-	const float (*k)[2] = c->keys;
-	u32 n = c->n < WX_KEYS ? c->n : WX_KEYS, i = 1;
+	const float (*k)[2] = g_wx_curve[c].keys;
+	u32 n = g_wx_curve[c].n < WX_KEYS ? g_wx_curve[c].n : WX_KEYS, i = 1;
 
 	while (i < n - 1 && k[i][0] < t)
 		++i;
@@ -5037,15 +5115,35 @@ static float wx_curve(const struct wx_curve *c, float t)
 				     (k[i][0] - k[i - 1][0]);
 }
 
-/* how much of a drop's alpha shows: g's fading curve and its distance d */
-static float wx_shown(const struct wx_gen *g, float life, float d)
+static u8 wx_byte(float v)
 {
-	float shown = g->fades.n ? wx_curve(&g->fades, life) : 1.0f;
+	return (u8)fmaxf(0.0f, fminf(255.0f, v));
+}
 
+/*
+ * drop p's colour (0x80 whole), d from the camera: its alpha by its
+ * curve over its life, times its curve by the time of day and its fade
+ * with distance; its red, green and blue by their curves
+ */
+static void wx_colour(const struct wx_drop *p, float d, u8 *rgba)
+{
+	const struct wx_gen *g = &g_wx_gen[p->gen];
+	float life = p->age / g->life, day = vana_hour() / 24.0f;
+	float alpha = g->curve[WX_ALPHA] != WX_NONE ?
+			      wx_curve(g->curve[WX_ALPHA], life) * 255.0f :
+			      g->colour[3];
+
+	memcpy(rgba, g->colour, 4);
+	for (int c = 0; c < 3; ++c)
+		if (g->curve[WX_RED + c] != WX_NONE)
+			rgba[c] = wx_byte(wx_curve(g->curve[WX_RED + c], day) *
+					  255.0f);
+	if (g->curve[WX_FADES] != WX_NONE)
+		alpha *= wx_curve(g->curve[WX_FADES], day);
 	if (g->fade[1] > g->fade[0] && d > g->fade[0])
-		shown *= fmaxf(0.0f,
+		alpha *= fmaxf(0.0f,
 			       (g->fade[1] - d) / (g->fade[1] - g->fade[0]));
-	return shown;
+	rgba[3] = wx_byte(alpha);
 }
 
 static s16 wx_s16(float v)
@@ -5071,8 +5169,8 @@ static void wx_quad(const struct wx_drop *p, const C3D_Mtx *view, C3D_FVec v,
 		    u8 *q)
 {
 	const struct wx_gen *g = &g_wx_gen[p->gen];
-	float life = p->age / g->life, cell[2], alpha;
-	float c = cosf(g->turn), s = sinf(g->turn);
+	float life = p->age / g->life, cell[2];
+	float c = cosf(g->turn[2]), s = sinf(g->turn[2]);
 	float size[2] = { g->size[0] + g->grow[0] * p->age,
 			  g->size[1] + g->grow[1] * p->age };
 	u32 at = g->pick ? p->cell : (u32)(life * g->frames);
@@ -5081,10 +5179,7 @@ static void wx_quad(const struct wx_drop *p, const C3D_Mtx *view, C3D_FVec v,
 	at = at < g->frames ? at : g->frames - 1u;
 	cell[0] = (float)(at % g->cols) * g->cell[0];
 	cell[1] = (float)(at / g->cols) * g->cell[1];
-	memcpy(colour, g->colour, 4);
-	alpha = g->alpha.n ? wx_curve(&g->alpha, life) * 255.0f : colour[3];
-	alpha *= wx_shown(g, life, sqrtf(v.x * v.x + v.y * v.y + v.z * v.z));
-	colour[3] = (u8)fmaxf(0.0f, fminf(255.0f, alpha));
+	wx_colour(p, sqrtf(v.x * v.x + v.y * v.y + v.z * v.z), colour);
 	for (int k = 0; k < 4; ++k) {
 		int hi_x = k == 1 || k == 2, hi_y = k >= 2;
 		s16 *w = (s16 *)(q + 16 * k);
@@ -5111,9 +5206,10 @@ static u32 wx_quads(const C3D_Mtx *view, u32 t, u8 *q, u32 room)
 
 	for (u32 i = 0; i < WX_MOST && n < room; ++i) {
 		const struct wx_drop *p = &g_wx_drop[i];
+		const struct wx_gen *g = &g_wx_gen[p->gen];
 		C3D_FVec v;
 
-		if (!p->live || g_wx_gen[p->gen].group != t)
+		if (!p->live || g->mesh != WX_NONE || g->group != t)
 			continue;
 		v = Mtx_MultiplyFVec4(view, FVec4_New(p->at[0], p->at[1],
 						      p->at[2], 1.0f));
@@ -5141,9 +5237,110 @@ static void wx_blend(int blend)
 			       GPU_ONE_MINUS_SRC_ALPHA);
 }
 
+/* the second stage: what is drawn times rgba (0x80 whole), twice over */
+static void wx_stage(const u8 *rgba)
+{
+	C3D_TexEnv *e = C3D_GetTexEnv(1);
+
+	C3D_TexEnvInit(e);
+	C3D_TexEnvSrc(e, C3D_Both, GPU_PREVIOUS, GPU_CONSTANT, 0);
+	C3D_TexEnvFunc(e, C3D_Both, GPU_MODULATE);
+	C3D_TexEnvScale(e, C3D_Both, GPU_TEVSCALE_2);
+	C3D_TexEnvColor(e, (u32)rgba[0] | (u32)rgba[1] << 8 |
+				   (u32)rgba[2] << 16 | (u32)rgba[3] << 24);
+}
+
 /*
- * The weather's drops, moved and drawn, a draw for each group. The
- * second eye draws what the first wrote, as it moves nothing on (g_dt 0).
+ * drop p's mesh: where it is, turned (as it was made, at random by its
+ * seed and as it turns) and sized, the game's y down along -g_up; in the
+ * sky, nearer and smaller as much
+ */
+static void wx_place(const struct wx_drop *p, const C3D_Mtx *view, C3D_Mtx *mv,
+		     float *d)
+{
+	const struct wx_gen *g = &g_wx_gen[p->gen];
+	float at[3], size[3], turn[3], k = 1.0f;
+
+	*d = 0.0f;
+	for (int c = 0; c < 3; ++c) {
+		at[c] = p->at[c] - g_pos[c];
+		*d += at[c] * at[c];
+	}
+	*d = sqrtf(*d);
+	if (g->sky && *d > WX_SKY_NEAR * world_reach())
+		k = WX_SKY_NEAR * world_reach() / *d;
+	for (int c = 0; c < 3; ++c) {
+		float r = (float)((p->seed * (c * 2 + 3)) & 0xFF) / 255.0f;
+
+		at[c] = g_pos[c] + at[c] * k;
+		size[c] = (g->size[c] + g->grow[c] * p->age) * k;
+		turn[c] = g->turn[c] + g->spin[c] * r + g->rate[c] * p->age;
+	}
+	*mv = *view;
+	Mtx_Translate(mv, at[0], at[1], at[2], true);
+	Mtx_Scale(mv, 1.0f, -g_up, 1.0f);
+	Mtx_RotateY(mv, turn[1], true);
+	Mtx_RotateX(mv, turn[0], true);
+	Mtx_RotateZ(mv, turn[2], true);
+	Mtx_Scale(mv, size[0], size[1], size[2]);
+}
+
+/* the live drops' meshes, a draw for each piece */
+static void wx_draw_meshes(const C3D_Mtx *view, u32 *tris)
+{
+	u32 drawn = 0;
+
+	for (u32 i = 0; i < WX_MOST && drawn < WX_MESHES; ++i) {
+		const struct wx_drop *p = &g_wx_drop[i];
+		const struct wx_gen *g = &g_wx_gen[p->gen];
+		u8 rgba[4];
+		C3D_Mtx mv;
+		float d;
+
+		if (!p->live || g->mesh == WX_NONE)
+			continue;
+		wx_place(p, view, &mv, &d);
+		wx_colour(p, d, rgba);
+		if (!rgba[3] && g->blend != WX_DARKEN)
+			continue;
+		if (g->lit && g_lit)
+			for (int c = 0; c < 3; ++c)
+				rgba[c] = wx_byte(
+					rgba[c] *
+					(float)(g_light.world >> (16 - 8 * c) &
+						0xFF) /
+					128.0f);
+		wx_blend(g->blend);
+		wx_stage(rgba);
+		if (g->sky)
+			fog(0);
+		for (u32 k = g->mesh; k < (u32)g->mesh + g->nmesh; ++k) {
+			const struct wx_piece *pc = &g_wx_piece[k];
+			struct pack_batch b = {
+				.flags = B_VALPHA | B_ALPHA2X,
+				.verts = pc->verts,
+				.indices = pc->indices,
+				.voff = g_wx_at[k],
+				.ioff = g_wx_at[k] + 16u * pc->verts,
+				.org = { pc->org[0], pc->org[1], pc->org[2] },
+				.scale = pc->scale,
+				.uvs = { pc->uvs[0], pc->uvs[1] },
+				.uvo = { pc->uvo[0] + g->scroll[0] * p->age,
+					 pc->uvo[1] + g->scroll[1] * p->age },
+			};
+
+			draw_with(&b, g_wx_mesh, &mv, &g_wx_tex[pc->tex], tris);
+		}
+		if (g->sky)
+			fog(1);
+		++drawn;
+	}
+}
+
+/*
+ * The weather's drops, moved and drawn: the meshes, then the quads, a
+ * draw for each group. The second eye draws what the first wrote, as it
+ * moves nothing on (g_dt 0).
  */
 static void draw_weather(const C3D_Mtx *view, u32 *tris)
 {
@@ -5169,6 +5366,8 @@ static void draw_weather(const C3D_Mtx *view, u32 *tris)
 		GSPGPU_FlushDataCache(g_wx_geo + g_wx_side * WX_MOST * WX_QUAD,
 				      at * WX_QUAD);
 	}
+	if (g_wx_mesh)
+		wx_draw_meshes(view, tris);
 	Mtx_Identity(&eye);
 	at = 0;
 	for (u32 t = 0; t < g_nwx_groups; ++t) {
