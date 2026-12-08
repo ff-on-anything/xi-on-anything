@@ -2837,6 +2837,8 @@ static struct rfx_wait {
 } g_rfx_wait[RFX_PLAYS];
 /* one asked for longer ago than this is not started when it comes */
 #define RFX_LATE_MS 1500
+/* a read longer than this is logged, with how long the card was busy */
+#define RFX_SLOW_MS 200
 
 static void rfx_reader(void *arg)
 {
@@ -2846,14 +2848,22 @@ static void rfx_reader(void *arg)
 		for (int i = 0; i < RFX_ASKS; ++i) {
 			char path[64];
 			u32 state = RFX_MISSING;
+			u64 asked = osGetTime(), locked;
 
 			if (__atomic_load_n(&g_rfx_ask[i].state,
 					    __ATOMIC_ACQUIRE) != RFX_WANTED)
 				continue;
 			rfx_path(g_rfx_ask[i].number, path, sizeof(path));
 			io_lock();
+			locked = osGetTime();
 			g_rfx_ask[i].file = read_rfx(path, &g_rfx_ask[i].size);
 			io_unlock();
+			if (osGetTime() - asked >= RFX_SLOW_MS)
+				log_line(
+					"effect %d: card free in %lu ms, read in %lu ms\n",
+					g_rfx_ask[i].number,
+					(unsigned long)(locked - asked),
+					(unsigned long)(osGetTime() - locked));
 			if (g_rfx_ask[i].file)
 				state = RFX_READ;
 			else if (g_rfx_ask[i].size)
@@ -10395,6 +10405,21 @@ static void sets_pad(u32 down);
 #define SLOW_MS 30
 /* net_frame's last: the poll, the entities, battle(), the rest */
 static u64 g_net_part[4];
+
+/*
+ * The top screen's part of a frame, when slow: the pages kept up to date,
+ * the HUD laid out, its drawing, the map. top[] marks where each ends.
+ */
+static void slow_top(u64 from, const u64 top[3], u64 to)
+{
+	const float tick_ms = 1000.0f / SYSCLOCK_ARM11;
+
+	if ((to - from) * tick_ms < SLOW_MS)
+		return;
+	log_line("slow top: pages %.1f, hud %.1f, drawn %.1f, map %.1f ms\n",
+		 (top[0] - from) * tick_ms, (top[1] - top[0]) * tick_ms,
+		 (top[2] - top[1]) * tick_ms, (to - top[2]) * tick_ms);
+}
 
 static void slow_frame(const u64 mark[6])
 {
@@ -24627,7 +24652,7 @@ int main(void)
 	 */
 	u64 part[4] = { 0 };
 	/* the draw's: the world, names, the tab's page, top, bottom */
-	u64 dpart[5] = { 0 };
+	u64 dpart[5] = { 0 }, top[3];
 	C3D_Mtx proj, view;
 
 	gfxInitDefault();
@@ -24918,8 +24943,10 @@ int main(void)
 			g_bags_shown = g_zone.bag_changes;
 			show_main();
 		}
+		top[0] = top[1] = svcGetSystemTick();
 		if (g_ui && g_net && g_placed) {
 			hud();
+			top[1] = svcGetSystemTick();
 			ui_render_top(target);
 			if (stereo)
 				ui_render_top(g_right);
@@ -24936,11 +24963,13 @@ int main(void)
 		}
 		if (g_tab == TAB_MAP && page_is_open())
 			leave_map_for_page();
+		top[2] = svcGetSystemTick();
 		if (g_map && g_frame % MAP_EVERY == 0)
 			render_map();
 		u64 d3 = svcGetSystemTick();
 
 		dpart[3] += d3 - d2;
+		slow_top(d2, top, d3);
 		if (ui_shown()) {
 			ui_render();
 			g_comb = -1;
