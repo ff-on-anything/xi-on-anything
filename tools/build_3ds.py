@@ -183,6 +183,7 @@ def zone(pack=None, chars=None, char=None):
     lib, inc = net_tls()
     flags = ARCH + ['-O2', '-g', '-Wall'] + OWN
     net_flags = flags + inc + [f.replace('"', '') for f in TLS_3DS]
+    quirc_flags = ARCH + ['-O2', '-g'] + OWN
     commit, id_src = build_id()
     objs = compile_all(cc, [(id_src, flags),
                             ('platforms/3ds/zone_main.c', net_flags),
@@ -208,11 +209,15 @@ def zone(pack=None, chars=None, char=None):
                             ('platforms/3ds/fish.c', flags),
                             ('platforms/3ds/logchan.c', flags),
                             ('platforms/3ds/tabslots.c', flags),
+                            ('platforms/3ds/qrscan.c', flags),
                             ('platforms/3ds/strip.c', flags),
                             ('platforms/3ds/notice.c', net_flags),
                             ('platforms/3ds/way.c', flags),
                             ('platforms/3ds/waygrid.c', flags),
                             ('host/ui/datui.c', flags)] +
+                       [('third_party/quirc/' + s, quirc_flags) for s in
+                        ('decode.c', 'identify.c', 'quirc.c',
+                         'version_db.c')] +
                        [(s, net_flags) for s in NET + NET_3DS],
                        os.path.join(OUT, 'obj-zone'))
     elf = os.path.join(OUT, 'xizone.elf')

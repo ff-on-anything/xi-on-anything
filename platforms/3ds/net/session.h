@@ -46,6 +46,14 @@ int net_profiles(struct net_profile *p, int most);
 void net_profiles_save(const struct net_profile *p, int n);
 /* A new profile's name and server, typed in; 0 when cancelled */
 int net_profile_new(struct net_profile *p);
+/*
+ * A profile from a sign-in code's text (tools/forever_offline_server.py's
+ * sign_in_line): "XI3DS1|label|server|version|a.b.c|name|password", the
+ * password last so it may hold a "|". 1, with the name and password, or
+ * 0 when the text is not one.
+ */
+int net_profile_from_code(const char *text, struct net_profile *p, char *user,
+			  size_t usern, char *password, size_t passwordn);
 /* Profile p's versions, typed in over what it has; 0 when cancelled */
 int net_profile_versions(struct net_profile *p);
 /* Profile k's sign-in file */

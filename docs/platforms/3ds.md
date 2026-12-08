@@ -1907,6 +1907,40 @@ password are in `account.bin`, the others' in `account<k>.bin`.
 - X twice forgets a profile.
 - New profile asks for a name and a server; Play offline shows the
   zone pack without a server. START quits.
+- Scan QR code turns on the outer camera. A sign-in code, such as the
+  one the XI: Forever Offline server window shows, becomes a new profile
+  with its sign-in, and the 3DS signs in at once. B cancels.
+
+## Config
+
+Config's first page lists its sections. A opens one, and B goes back.
+The settings are kept in `sdmc:/3ds/xinet/xizone.cfg`.
+
+- **Display:** draw distance, character distance, characters first, far
+  model detail, frame rate, characters shown, and the map.
+- **Names:** the size of the names over heads, and for players, our
+  party, NPCs, monsters and our own: shown, shown on the target only, or
+  hidden (`name_size=`, `names_<group>=`).
+- **Controls:** swap L/R with ZL/ZR (`swap_shoulders=`); invert the
+  C-stick's camera left and right or up and down (`invert_x=`,
+  `invert_y=`); the battle camera; the keyboard. With the swap on, the
+  hints and the crossbar name the swapped keys.
+- **Sound:** music and effects volume.
+- **Log:** the log style, each Main log channel, and the debug log.
+- **Other:** the Wayfinder and the performance test.
+
+## Photo mode
+
+Photo Mode in the Main Menu frees the camera, with no HUD, names or
+cursor on the top screen. Our character stands still.
+
+- The circle pad moves the camera, the C-stick turns it, and L and R
+  take it down and up. It stays within 20 units of us, out of walls and
+  above the ground.
+- A saves the top screen in `sdmc:/3ds/xinet/photos/` as a BMP named by
+  the date and time, and each eye's with 3D on.
+- X picks an emote, sent as the Emotes page sends it.
+- Y hides the bottom screen's text. START leaves.
 
 ## XI: Forever Offline
 
@@ -1932,11 +1966,22 @@ alone, press PLAY once so the launcher writes its settings, close the
 game, then run:
 
 ```
-py -3.12 tools/forever_offline_server.py --lan
+py -3.12 tools/forever_offline_server.py
+py -3.12 tools/forever_offline_server.py --cli --lan
 ```
 
-It starts MariaDB, the five servers and the auction house simulator as
-PLAY does, and stops them when Enter is pressed. `--lan` gives the zones
+With no arguments it opens a window instead. Start gives the zones the
+PC's LAN address and starts the server. Once the world is ready, the
+window shows a QR code for the 3DS's Scan QR code: the address, the
+client and loader versions, and the launcher's account name and
+password. The code holds the password as plain text, so show it only to
+your own 3DS; Hide code covers it. The window needs `pip install qrcode`.
+Stop, or closing the window, stops the server and puts the zones'
+address back.
+
+`--cli` keeps it in the console. It starts MariaDB, the five servers and
+the auction house simulator as PLAY does, and stops them when Enter is
+pressed. `--lan` gives the zones
 the PC's LAN address while it runs, in place of co-op hosting, and puts
 the old address back when it stops. `--kit` names the XI: Forever Offline
 folder if it isn't `D:\Games\XI Forever Offline`.
@@ -1944,7 +1989,8 @@ folder if it isn't `D:\Games\XI Forever Offline`.
 Without co-op, the world gives out `127.0.0.1`. The 3DS then signs in
 and lists the characters, but can't enter the zone.
 
-**On the 3DS:**
+**On the 3DS:** Scan QR code on the title screen, pointed at the
+window's code, does all of this. By hand:
 
 1. New profile: any name, and the PC's address as the server.
 2. Y on the profile: client version `30261102_0`, loader `3.0.0`.

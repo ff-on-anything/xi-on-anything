@@ -1,7 +1,8 @@
 """Runs XI: Forever Offline's server alone, without its game.
 
-  py -3.12 tools/forever_offline_server.py [--kit <folder>] [--lan [<address>]]
-                                           [--no-ah]
+  py -3.12 tools/forever_offline_server.py [--kit <folder>]
+  py -3.12 tools/forever_offline_server.py --cli [--kit <folder>]
+                                           [--lan [<address>]] [--no-ah]
 
 The launcher starts the server only with the game. This starts what its
 PLAY starts before the game: MariaDB, then xi_connect, xi_world,
@@ -17,6 +18,13 @@ the launcher.
 --lan gives the zones this PC's LAN address while the server runs (the
 address the 3DS signs in to; the default is the one Windows would use to
 reach the internet) and puts the old one back when it stops.
+
+With no --cli, a window does the same with the LAN address, and once the
+world is ready shows a QR code that the 3DS's "Scan QR code" reads: the
+address, the game and loader versions, and the sign-in the launcher keeps
+(game_user and game_pass in its config.json). The code holds the password
+as plain text, for a server only this LAN reaches; "Hide code" covers it.
+It needs the qrcode package (pip install qrcode).
 """
 import argparse
 import json
@@ -30,6 +38,8 @@ DEFAULT_KIT = r'D:\Games\XI Forever Offline'
 SERVERS = ['xi_connect', 'xi_world', 'xi_search', 'xi_profile', 'xi_map']
 NO_WINDOW = 0x08000000
 READY_SECONDS = 600
+GAME_VERSION = '30261102_0'
+LOADER = '3.0.0'
 
 
 def load_kit(kit):
@@ -177,6 +187,153 @@ def stop(procs, ah):
             p.kill()
 
 
+def sign_in_line(address, user, password):
+    """What the 3DS's Scan QR code reads: the password last, so it may
+    hold a "|"."""
+    return '|'.join(('XI3DS1', 'XI Forever Offline', address, GAME_VERSION,
+                     LOADER, user, password))
+
+
+class Window:
+    """The server started and stopped from a window, and the QR code."""
+
+    def __init__(self, kit):
+        # pylint: disable=import-outside-toplevel
+        import queue
+        import tkinter as tk
+        self.tk, self.kit = tk, kit
+        self.cfg, self.mdb, self.port = load_kit(kit)
+        self.events = queue.Queue()
+        self.procs, self.files, self.ah, self.before = [], [], None, None
+        self.image = None
+        self.root = tk.Tk()
+        self.root.title('XI: Forever Offline server')
+        self.root.protocol('WM_DELETE_WINDOW', self.close)
+        self.user = self.field('Name', self.cfg.get('game_user', ''), 0)
+        self.password = self.field('Password', self.cfg.get('game_pass', ''),
+                                   1, secret=True)
+        self.address = self.field('LAN address', lan_address(), 2)
+        row = tk.Frame(self.root)
+        row.grid(row=3, column=0, columnspan=2, pady=6)
+        self.start_button = tk.Button(row, text='Start', width=10,
+                                      command=self.start)
+        self.start_button.pack(side='left', padx=4)
+        self.stop_button = tk.Button(row, text='Stop', width=10,
+                                     state='disabled', command=self.stop)
+        self.stop_button.pack(side='left', padx=4)
+        self.hide_button = tk.Button(row, text='Hide code', width=10,
+                                     state='disabled', command=self.hide)
+        self.hide_button.pack(side='left', padx=4)
+        self.status = tk.Label(self.root, text='Stopped.', anchor='w',
+                               justify='left', wraplength=360)
+        self.status.grid(row=4, column=0, columnspan=2, sticky='we', padx=8)
+        self.code = tk.Label(self.root)
+        self.code.grid(row=5, column=0, columnspan=2, pady=8)
+        self.root.after(200, self.poll)
+
+    def field(self, label, value, row, secret=False):
+        self.tk.Label(self.root, text=label).grid(row=row, column=0,
+                                                  sticky='e', padx=8, pady=2)
+        entry = self.tk.Entry(self.root, width=32, show='*' if secret else '')
+        entry.insert(0, value)
+        entry.grid(row=row, column=1, sticky='w', padx=8, pady=2)
+        return entry
+
+    def say(self, text):
+        self.events.put(('say', text))
+
+    def start(self):
+        # pylint: disable=import-outside-toplevel
+        import threading
+        self.start_button['state'] = 'disabled'
+        threading.Thread(target=self.run, args=(self.address.get().strip(),),
+                         daemon=True).start()
+
+    def run(self, address):
+        """The CLI's start, step by step, off the window's thread."""
+        try:
+            if any(running(n) for n in SERVERS):
+                raise SystemExit('A server is already running: close the '
+                                 "launcher's game or stop it first.")
+            self.say('Starting MariaDB...')
+            start_mariadb(self.mdb, self.port)
+            self.before = zone_address(self.cfg, self.mdb, self.port)
+            set_zone_address(self.cfg, self.mdb, self.port, address)
+            clear_half_certificate(self.cfg['server_dir'])
+            logs = os.path.join(self.kit, 'logs')
+            os.makedirs(logs, exist_ok=True)
+            self.say('Starting the servers...')
+            self.procs, self.files = start_servers(self.cfg, logs)
+            self.events.put(('started', None))
+            self.say('Loading the world (a minute or two)...')
+            problem = wait_ready(self.procs, logs)
+            if problem:
+                raise SystemExit(problem)
+            self.ah = start_ah(self.kit, self.cfg, logs)
+            self.events.put(('ready', address))
+        except SystemExit as e:
+            self.events.put(('failed', str(e)))
+
+    def poll(self):
+        while not self.events.empty():
+            kind, value = self.events.get()
+            if kind == 'say':
+                self.status['text'] = value
+            elif kind == 'started':
+                self.stop_button['state'] = 'normal'
+            elif kind == 'ready':
+                self.ready(value)
+            elif kind == 'failed':
+                self.status['text'] = 'Stopped: ' + value
+                self.stop()
+        self.root.after(200, self.poll)
+
+    def ready(self, address):
+        line = sign_in_line(address, self.user.get().strip(),
+                           self.password.get())
+        self.status['text'] = (f'The world is ready on {address}. On the '
+                               '3DS, choose Scan QR code and point the '
+                               'camera at this code.')
+        try:
+            # pylint: disable=import-outside-toplevel
+            import qrcode
+            from PIL import ImageTk
+        except ImportError:
+            self.code['text'] = ('No qrcode package (pip install qrcode). '
+                                 'Profile: ' + line.rsplit('|', 1)[0])
+            return
+        picture = qrcode.make(line, box_size=8, border=2).get_image()
+        self.image = ImageTk.PhotoImage(picture)
+        self.code['image'] = self.image
+        self.hide_button['state'] = 'normal'
+
+    def hide(self):
+        shown = self.code['image'] != ''
+        self.code['image'] = '' if shown else self.image
+        self.hide_button['text'] = 'Show code' if shown else 'Hide code'
+
+    def stop(self):
+        stop(self.procs, self.ah)
+        for f in self.files:
+            f.close()
+        if self.before:
+            set_zone_address(self.cfg, self.mdb, self.port, self.before)
+        self.procs, self.files, self.ah, self.before = [], [], None, None
+        self.code['image'] = ''
+        self.image = None
+        self.hide_button['state'] = 'disabled'
+        self.stop_button['state'] = 'disabled'
+        self.start_button['state'] = 'normal'
+        if not self.status['text'].startswith('Stopped'):
+            self.status['text'] = ('Stopped. MariaDB is still running, as '
+                                   'the launcher leaves it.')
+
+    def close(self):
+        if self.procs:
+            self.stop()
+        self.root.destroy()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n', maxsplit=1)[0])
     ap.add_argument('--kit', default=DEFAULT_KIT,
@@ -185,7 +342,12 @@ def main():
                     help='zones on this LAN address while running')
     ap.add_argument('--no-ah', action='store_true',
                     help='without the auction house simulator')
+    ap.add_argument('--cli', action='store_true',
+                    help='in this console, without the window')
     a = ap.parse_args()
+    if not a.cli:
+        Window(a.kit).root.mainloop()
+        return 0
 
     cfg, mdb, port = load_kit(a.kit)
     logs = os.path.join(a.kit, 'logs')
@@ -218,7 +380,7 @@ def main():
             ah = start_ah(a.kit, cfg, logs)
         where = address or 'this PC'
         print(f'\nThe world is ready. Sign in to {where} '
-              '(client 30261102_0, loader 3.0.0).')
+              f'(client {GAME_VERSION}, loader {LOADER}).')
         print('Press Enter here to stop the server.')
         input()
         return 0

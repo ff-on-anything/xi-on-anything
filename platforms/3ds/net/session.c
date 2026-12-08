@@ -210,6 +210,41 @@ int net_profile_new(struct net_profile *p)
 	return 1;
 }
 
+int net_profile_from_code(const char *text, struct net_profile *p, char *user,
+			  size_t usern, char *password, size_t passwordn)
+{
+	const char *f[7];
+	size_t len[7];
+	int n = 0;
+
+	f[0] = text;
+	for (const char *c = text; *c && n < 6; ++c)
+		if (*c == '|')
+			f[++n] = c + 1;
+	if (n != 6)
+		return 0;
+	for (int i = 0; i < 6; ++i)
+		len[i] = (size_t)(f[i + 1] - f[i] - 1);
+	len[6] = strlen(f[6]);
+	if (len[0] != 6 || strncmp(f[0], "XI3DS1", 6) || !len[2] ||
+	    len[1] >= sizeof(p->label) || len[2] >= sizeof(p->server) ||
+	    len[3] >= sizeof(p->version) || len[5] >= usern ||
+	    len[6] >= passwordn)
+		return 0;
+	memset(p, 0, sizeof(*p));
+	memcpy(p->label, f[1], len[1]);
+	memcpy(p->server, f[2], len[2]);
+	memcpy(p->version, f[3], len[3]);
+	if (sscanf(f[4], "%d.%d.%d", &p->loader[0], &p->loader[1],
+		   &p->loader[2]) != 3)
+		return 0;
+	memcpy(user, f[5], len[5]);
+	user[len[5]] = 0;
+	memcpy(password, f[6], len[6]);
+	password[len[6]] = 0;
+	return 1;
+}
+
 int net_profile_versions(struct net_profile *p)
 {
 	struct net_settings st;

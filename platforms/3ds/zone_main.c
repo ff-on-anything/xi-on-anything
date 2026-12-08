@@ -51,6 +51,7 @@
 #include "event.h"
 #include "gear.h"
 #include "homepoint.h"
+#include "net/account.h"
 #include "net/session.h"
 #include "iolock.h"
 #include "hotbar.h"
@@ -63,6 +64,7 @@
 #include "emote.h"
 #include "fish.h"
 #include "logchan.h"
+#include "qrscan.h"
 #include "tabslots.h"
 #include "strip.h"
 #include "notice.h"
@@ -25748,7 +25750,9 @@ static void title_row(int k, struct row *r)
 		r->colour = k == g_forget ? BAD_COLOUR : UI_WHITE;
 	} else {
 		snprintf(r->left, sizeof(r->left), "%s",
-			 k == g_nprofiles ? "New profile" : "Play offline");
+			 k == g_nprofiles     ? "New profile" :
+			 k == g_nprofiles + 1 ? "Scan QR code" :
+						"Play offline");
 		r->colour = UI_GREY;
 	}
 }
@@ -25803,7 +25807,7 @@ static void title_draw(const char *doing)
 	}
 	page_list(g_title_page ? "Characters" : "Sign in",
 		  g_title_page ? g_profiles[g_profile].label : corner,
-		  g_title_page ? g_login.ncharacters : g_nprofiles + 2,
+		  g_title_page ? g_login.ncharacters : g_nprofiles + 3,
 		  g_title_at, g_title_top, title_row, "No characters.",
 		  keys[g_title_page]);
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
@@ -25830,6 +25834,44 @@ static void forget_profile(int k)
 	net_profiles_save(g_profiles, g_nprofiles);
 }
 
+/*
+ * Scan QR code: a profile and its sign-in from the code the PC's server
+ * window shows (tools/forever_offline_server.py), kept as a new profile
+ * and signed in to at once
+ */
+static int g_title_auto;
+
+static void title_scan(void)
+{
+	char text[300], user[64], password[64], path[64];
+	struct net_profile p;
+
+	g_title_said[0] = 0;
+	if (g_nprofiles >= NET_PROFILES) {
+		snprintf(g_title_said, sizeof(g_title_said),
+			 "No room for another profile: X twice forgets one.");
+		return;
+	}
+	title_draw("Point the outer camera at the code.  B: cancel");
+	if (!qr_scan(text, sizeof(text)))
+		return;
+	if (!net_profile_from_code(text, &p, user, sizeof(user), password,
+				   sizeof(password))) {
+		snprintf(g_title_said, sizeof(g_title_said),
+			 "That is not a sign-in code.");
+		return;
+	}
+	net_account_path(g_nprofiles, path, sizeof(path));
+	account_save(path, user, password);
+	memset(password, 0, sizeof(password));
+	memset(text, 0, sizeof(text));
+	g_profiles[g_nprofiles] = p;
+	g_title_at = g_nprofiles++;
+	net_profiles_save(g_profiles, g_nprofiles);
+	log_line("profile %s from a code, for %s\n", p.label, p.server);
+	g_title_auto = 1;
+}
+
 static int title_screen(void)
 {
 	char err[300];
@@ -25838,10 +25880,15 @@ static int title_screen(void)
 	g_title_page = g_title_at = g_title_top = 0;
 	while (aptMainLoop()) {
 		u32 down;
-		int n = g_title_page ? g_login.ncharacters : g_nprofiles + 2;
+		int n = g_title_page ? g_login.ncharacters : g_nprofiles + 3;
 
 		hidScanInput();
 		down = keys_down();
+		/* a profile just scanned, signed in to as A would */
+		if (g_title_auto) {
+			down = KEY_A;
+			g_title_auto = 0;
+		}
 		if (down & KEY_START)
 			return -1;
 		list_move(down, n, PAGE_ROWS, &g_title_at, &g_title_top);
@@ -25886,6 +25933,9 @@ static int title_screen(void)
 				g_profiles[g_nprofiles++] = p;
 				net_profiles_save(g_profiles, g_nprofiles);
 			}
+		} else if (!g_title_page && down & KEY_A &&
+			   g_title_at == g_nprofiles + 1) {
+			title_scan();
 		} else if (!g_title_page && down & KEY_A) {
 			return 0;
 		} else if (!g_title_page && down & KEY_X &&
