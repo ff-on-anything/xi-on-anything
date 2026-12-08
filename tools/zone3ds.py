@@ -39,8 +39,9 @@ Pack layout, little-endian:
     then each one's tag (4 letters), hinge (x, y, z), which way it
     turns (1 or -1), its first batch and how many (batches no cell
     lists, whose geometry is the last, together). A lift (its tag
-    starts with "@") is kept the same way: where it rests, and in place
-    of the turn how far up or down its other floor is.
+    starts with "@") is kept the same way: the middle of its platform
+    where it rests, and in place of the turn how far up or down its
+    other floor is.
   then the texture data and the geometry. A vertex is 16 bytes: x, y, z
   and an unused fourth, then u, v, as 16-bit integers (origin plus scale
   times them), then RGBA bytes. Offsets are from the start of their
@@ -552,20 +553,33 @@ def leaf_turns(doors, leaves):
     return turns
 
 
-def leaf_size(keyed):
-    """The longest side of a leaf's box."""
+def sides(keyed):
+    """The sides of a leaf's box: x, y, z."""
     p = [v[0] for runs in keyed.values() for b in runs for v in b.verts]
     if not p:
-        return 0.0
-    return max(max(v[i] for v in p) - min(v[i] for v in p)
-               for i in range(3))
+        return (0.0, 0.0, 0.0)
+    return tuple(max(v[i] for v in p) - min(v[i] for v in p)
+                 for i in range(3))
+
+
+def leaf_size(keyed):
+    """The longest side of a leaf's box."""
+    return max(sides(keyed))
+
+
+def flat(keyed):
+    """Whether a piece is a platform: no taller than half its width."""
+    x, y, z = sides(keyed)
+    return y <= max(x, z) / 2
 
 
 def pick_leaves(instances, vbs, leaves):
     """Each leaf's batches, and the instances left for the zone.
 
     A room piece can have its origin where a leaf's node is. Of the
-    instances there, the smallest is the leaf.
+    instances there, the smallest is the leaf. A lift is every flat one
+    there (Palborough Mines' is a cage and a floor apart), as a shaft's
+    walls can stand there too.
     """
     found = {}
     for i, inst in enumerate(instances):
@@ -575,11 +589,25 @@ def pick_leaves(instances, vbs, leaves):
             found.setdefault(k, []).append((leaf_size(keyed), i, keyed))
     doors, taken = {}, set()
     for k, matches in found.items():
-        _, i, keyed = min(matches, key=lambda m: m[:2])
-        doors[k] = keyed
-        taken.add(i)
+        lift = [m for m in matches if flat(m[2])]
+        if leaves[k][0][:1] != b'@' or not lift:
+            matches = [min(matches, key=lambda m: m[:2])]
+        else:
+            matches = lift
+        doors[k] = {}
+        for _, i, keyed in matches:
+            for key, runs in keyed.items():
+                doors[k].setdefault(key, []).extend(runs)
+            taken.add(i)
     return doors, [inst for i, inst in enumerate(instances)
                    if i not in taken]
+
+
+def middle(keyed):
+    """The x and z of the middle of a lift's box."""
+    p = [v[0] for runs in keyed.values() for b in runs for v in b.verts]
+    return ((min(v[0] for v in p) + max(v[0] for v in p)) / 2,
+            (min(v[2] for v in p) + max(v[2] for v in p)) / 2)
 
 
 def convert(dump, out, cell_size, leaves=(), zone_number=None):
@@ -643,6 +671,7 @@ def convert(dump, out, cell_size, leaves=(), zone_number=None):
                 del batch_table[first:]
                 continue
             tag, y, turn = lift
+            x, z = middle(doors[k])
         else:
             turn = turns[k]
         door_table.append((tag, x, y, z, turn, first,
