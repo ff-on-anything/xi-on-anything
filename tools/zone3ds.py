@@ -48,6 +48,7 @@ Pack layout, little-endian:
   data.
 """
 import argparse
+import math
 import os
 import struct
 import sys
@@ -278,6 +279,33 @@ def quantize(x, origin, scale):
     return max(-32767, min(32767, round((x - origin) / scale)))
 
 
+def step_over(need):
+    """The power of two at or over need."""
+    return 2.0 ** math.ceil(math.log2(max(need, 1e-6)))
+
+
+def cell_grids(boxes):
+    """Each cell's (org, scale), shared by its batches.
+
+    The 3DS draws each batch with its own transform. Where two batches
+    meet, their edges round apart by a fraction of a pixel, and the sky
+    shows through the gap as a flickering dot. Batches that share a
+    transform round the same, so a cell's batches share one. The step
+    is a power of two and each origin a whole number of steps, so cells
+    of the same step put a vertex at the same place. Most cells take the
+    zone's usual step; a cell too large for it takes a larger one.
+    """
+    need = {c: max(h - l for l, h in zip(*box)) / 2 / 32000
+            for c, box in boxes.items()}
+    usual = step_over(sorted(need.values())[len(need) // 2]) if need else 1
+    grids = {}
+    for c, (lo, hi) in boxes.items():
+        scale = max(usual, step_over(need[c]))
+        grids[c] = ([round((a + b) / 2 / scale) * scale
+                     for a, b in zip(lo, hi)], scale)
+    return grids
+
+
 class Batch:
     """Triangles of one cell, texture and material, with shared vertices."""
 
@@ -299,12 +327,17 @@ class Batch:
             ids.append(i)
         self.tris.append(ids)
 
-    def pack(self):
-        """Vertex and index bytes, and the quantization: org, scale, uv."""
-        lo = [min(v[0][i] for v in self.verts) for i in range(3)]
-        hi = [max(v[0][i] for v in self.verts) for i in range(3)]
-        org = [(a + b) / 2 for a, b in zip(lo, hi)]
-        scale = max(max(b - a for a, b in zip(lo, hi)) / 2 / 32767, 1e-6)
+    def pack(self, grid=None):
+        """Vertex and index bytes, and the quantization: org, scale, uv.
+        grid: the cell's (org, scale), shared by its batches, or None for
+        the batch's own."""
+        if grid:
+            org, scale = grid
+        else:
+            lo = [min(v[0][i] for v in self.verts) for i in range(3)]
+            hi = [max(v[0][i] for v in self.verts) for i in range(3)]
+            org = [(a + b) / 2 for a, b in zip(lo, hi)]
+            scale = max(max(b - a for a, b in zip(lo, hi)) / 2 / 32767, 1e-6)
         ulo = [min(v[i + 1] for v in self.verts) for i in range(2)]
         uhi = [max(v[i + 1] for v in self.verts) for i in range(2)]
         uvo = [(a + b) / 2 for a, b in zip(ulo, uhi)]
@@ -624,6 +657,7 @@ def convert(dump, out, cell_size, leaves=(), zone_number=None):
         tex_blob += data
         tex_blob += bytes(-len(tex_blob) % 128)
     geo, cell_table, batch_table = bytearray(), [], []
+    grids = cell_grids(zone.boxes)
     for cell in sorted(zone.boxes):
         starts = []
         for part in (NEAR, BOTH, FAR):
@@ -632,7 +666,7 @@ def convert(dump, out, cell_size, leaves=(), zone_number=None):
             # opaque first, blended last
             for key in sorted(keyed, key=lambda k: (k[1] & 2, k[0])):
                 for b in keyed[key]:
-                    vb, ib, org, scale, uvs, uvo = b.pack()
+                    vb, ib, org, scale, uvs, uvo = b.pack(grids[cell])
                     voff = len(geo)
                     geo += vb
                     geo += bytes(-len(geo) % 16)
