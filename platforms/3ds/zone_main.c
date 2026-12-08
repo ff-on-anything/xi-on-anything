@@ -7418,15 +7418,17 @@ static int far_entry(struct far_names *t, u32 k, u16 *number, u32 *at)
 static const char *far_name(struct far_names *t, u16 id)
 {
 	u32 lo = 0, hi = t->n;
+	char *s;
 
 	for (int i = 0; i < FAR_CACHED; ++i)
 		if (t->cache[i].used && t->cache[i].id == id)
 			return t->cache[i].s;
+	/* one not found is kept too, so it is not looked for each frame */
+	strcpy(t->cache[t->next].s, "?");
 	while (t->f && lo < hi) {
 		u32 mid = (lo + hi) / 2, at;
 		u16 number;
 		size_t got;
-		char *s;
 
 		if (!far_entry(t, mid, &number, &at))
 			break;
@@ -7443,12 +7445,13 @@ static const char *far_name(struct far_names *t, u16 id)
 			break;
 		got = fread(s, 1, FAR_LONGEST - 1, t->f);
 		s[got] = 0;
-		t->cache[t->next].id = id;
-		t->cache[t->next].used = 1;
-		t->next = (t->next + 1) % FAR_CACHED;
-		return s;
+		break;
 	}
-	return "?";
+	t->cache[t->next].id = id;
+	t->cache[t->next].used = 1;
+	s = t->cache[t->next].s;
+	t->next = (t->next + 1) % FAR_CACHED;
+	return s;
 }
 
 static const char *name_in(const struct names *t, u16 id)
@@ -23799,13 +23802,13 @@ static void badges(u16 id, float x, float y)
 static int item_window(u16 id, float y)
 {
 	char text[512], jobs[160] = "";
-	const char *desc = far_name(&g_item_descs, id);
-
+	const char *desc;
 	u16 races, level;
 	u32 job_bits;
 
 	if (!id || id == 0xFFFF)
 		return 0;
+	desc = far_name(&g_item_descs, id);
 	if (gear_slots(id, &races, &level, &job_bits)) {
 		int all = 1, at;
 
