@@ -29,6 +29,7 @@
 #include <citro2d.h>
 #include <citro3d.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <sys/stat.h>
@@ -165,6 +166,82 @@ static int g_chars_on = 1;
 static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
 static float g_dt; /* this frame's seconds, for the animated characters */
+
+/*
+ * Config's Controls: L and R swapped with ZL and ZR, and the C-stick's
+ * camera turned the other way on either axis. Every key the viewer reads
+ * goes through keys_down(), keys_held() and keys_up().
+ */
+static int g_swap_lr, g_invert_x, g_invert_y;
+
+static u32 swap_lr(u32 k)
+{
+	u32 l = k & KEY_L, r = k & KEY_R, zl = k & KEY_ZL, zr = k & KEY_ZR;
+
+	if (!g_swap_lr)
+		return k;
+	k &= ~(u32)(KEY_L | KEY_R | KEY_ZL | KEY_ZR);
+	return k | (l ? KEY_ZL : 0) | (r ? KEY_ZR : 0) | (zl ? KEY_L : 0) |
+	       (zr ? KEY_R : 0);
+}
+
+static u32 keys_down(void)
+{
+	return swap_lr(hidKeysDown());
+}
+
+static u32 keys_held(void)
+{
+	return swap_lr(hidKeysHeld());
+}
+
+static u32 keys_up(void)
+{
+	return swap_lr(hidKeysUp());
+}
+
+/*
+ * s with the shoulder keys' names swapped as g_swap_lr swaps the keys:
+ * ZL for L, R for ZR and so on, for the hints. Four results are kept,
+ * so a few may be used at once.
+ */
+static const char *keys_named(const char *s)
+{
+	static char buf[4][128];
+	static int next;
+	char *out = buf[next];
+	size_t n = 0;
+
+	if (!g_swap_lr || !s)
+		return s;
+	next = (next + 1) % 4;
+	for (size_t i = 0; s[i] && n + 3 < sizeof(buf[0]); ++i) {
+		int before = i > 0 && isalpha((unsigned char)s[i - 1]);
+
+		if (s[i] == 'Z' && (s[i + 1] == 'L' || s[i + 1] == 'R') &&
+		    !before && !isalpha((unsigned char)s[i + 2])) {
+			out[n++] = s[++i];
+		} else if ((s[i] == 'L' || s[i] == 'R') && !before &&
+			   !isalpha((unsigned char)s[i + 1])) {
+			out[n++] = 'Z';
+			out[n++] = s[i];
+		} else {
+			out[n++] = s[i];
+		}
+	}
+	out[n] = 0;
+	return out;
+}
+
+/* the C-stick, as the camera turns with it */
+static void cstick_read(circlePosition *cs)
+{
+	hidCstickRead(cs);
+	if (g_invert_x)
+		cs->dx = -cs->dx;
+	if (g_invert_y)
+		cs->dy = -cs->dy;
+}
 
 /* a file read whole into the heap from this size on is logged */
 #define BIG_READ (64 << 10)
@@ -694,11 +771,11 @@ static void forward(float *f)
 static void move(float dt)
 {
 	circlePosition cp, cs;
-	u32 held = hidKeysHeld();
+	u32 held = keys_held();
 	float f[3], step = g_speed * dt, look = 1.6f * dt;
 
 	hidCircleRead(&cp);
-	hidCstickRead(&cs);
+	cstick_read(&cs);
 	if (abs(cs.dx) > 15)
 		g_yaw += look * cs.dx / 150.0f;
 	if (abs(cs.dy) > 15)
@@ -1507,8 +1584,8 @@ static void walk(float dt)
 	float f[3], look = 1.6f * dt;
 
 	hidCircleRead(&cp);
-	hidCstickRead(&cs);
-	if (hidKeysHeld() & KEY_L) {
+	cstick_read(&cs);
+	if (keys_held() & KEY_L) {
 		if (abs(cs.dy) > 15) {
 			g_follow -= 6.0f * dt * cs.dy / 150.0f;
 			g_follow = fmaxf(NEAREST, fminf(FARTHEST, g_follow));
@@ -5468,6 +5545,24 @@ static void draw_weather(const C3D_Mtx *view, u32 *tris)
 	set_pass(1);
 }
 
+/*
+ * A near cell drawn the frame before and not this one is a hole in the
+ * ground for a frame: logged with why, at most once a second.
+ */
+#define NEAR_GONE 30.0f
+static void near_gone(u32 i, float d, float draw, const C3D_Mtx *vp)
+{
+	static u64 last;
+	u64 now = osGetTime();
+
+	if (now - last < 1000)
+		return;
+	last = now;
+	log_line("near cell %lu gone: d %.1f reach %.1f state %lu seen %d\n",
+		 (unsigned long)i, d, draw, (unsigned long)state_of(&g_geo[i]),
+		 visible(vp, &g_cells[i]));
+}
+
 static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		   const C3D_Mtx *pview, u32 *cells, u32 *batches, u32 *tris)
 {
@@ -5508,8 +5603,11 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 			first = g->far ? c->far_first : c->near_first;
 			count = g->far ? c->far_count : c->near_count;
 			if (d > (was ? draw * CELL_KEEP : draw) ||
-			    state_of(g) != GEO_IN || !visible(&vp, c))
+			    state_of(g) != GEO_IN || !visible(&vp, c)) {
+				if (!pass && was && d < NEAR_GONE)
+					near_gone(i, d, draw, &vp);
 				continue;
+			}
 			*cells += !pass;
 			g_geo[i].used = g_frame;
 			for (u32 k = 0; k < count; ++k) {
@@ -5701,6 +5799,33 @@ static void standins(const C3D_Mtx *view)
 #define TAG_PX_LEAST 6.0f
 #define TAG_PX_MOST 10.0f
 #define TAG_LETTER 11.0f /* the letters' height in their texture */
+/*
+ * Config's Names: each group's names shown, shown only on the target, or
+ * hidden (NAME_SHOWN...), and their size (0 small, 1 as the game's, 2
+ * large)
+ */
+enum {
+	NAMES_PLAYERS,
+	NAMES_PARTY,
+	NAMES_NPCS,
+	NAMES_MONSTERS,
+	NAMES_OURS,
+	NAME_GROUPS
+};
+enum { NAME_SHOWN, NAME_TARGET, NAME_HIDDEN };
+static const char *const name_label[NAME_GROUPS] = { "Players", "Party", "NPCs",
+						     "Monsters", "Our own" };
+static const char *const name_key[NAME_GROUPS] = { "players", "party", "npcs",
+						   "monsters", "ours" };
+static const float name_scale[3] = { 0.8f, 1.0f, 1.3f };
+static int g_name_show[NAME_GROUPS], g_name_size = 1;
+
+static void names_load(const char *key, int v)
+{
+	for (int k = 0; k < NAME_GROUPS; ++k)
+		if (!strcmp(key, name_key[k]))
+			g_name_show[k] = v < 0 ? 0 : v > 2 ? 2 : v;
+}
 #define TAGS 96
 struct tag {
 	float x, y, px, depth; /* on the screen, for the cursor */
@@ -5784,6 +5909,19 @@ static void fence_dots(const C3D_Mtx *vp)
 	}
 }
 
+/* whether Config's Names show entity i's name */
+static int name_shown(const struct xi_entity *e, int i)
+{
+	int group = i == g_zone.self_index ? NAMES_OURS :
+		    in_party(i)		   ? NAMES_PARTY :
+		    e->is_player	   ? NAMES_PLAYERS :
+		    e->monster		   ? NAMES_MONSTERS :
+					     NAMES_NPCS;
+
+	return g_name_show[group] == NAME_SHOWN ||
+	       (g_name_show[group] == NAME_TARGET && i == g_target);
+}
+
 static void names(const C3D_Mtx *view)
 {
 	C3D_Mtx proj, vp;
@@ -5819,6 +5957,8 @@ static void names(const C3D_Mtx *view)
 		name = listed && listed[0] ? listed : e->name;
 		if (!name || e->kind == XI_OTHER)
 			name = "";
+		if (!name_shown(e, i))
+			name = "";
 		if (!name[0] && i != g_target)
 			continue;
 		top = gear_top(e->id);
@@ -5843,7 +5983,8 @@ static void names(const C3D_Mtx *view)
 		t->head[0] = h.x;
 		t->head[1] = h.y;
 		t->head[2] = h.z;
-		t->px = fminf(TAG_PX_MOST,
+		t->px = name_scale[g_name_size] *
+			fminf(TAG_PX_MOST,
 			      fmaxf(TAG_PX_LEAST,
 				    TAG_PX * powf(TAG_NEAR / p.w, 0.7f)));
 		fade = (g_far - sqrtf(far)) / (g_far * NAME_FADE);
@@ -7059,7 +7200,7 @@ static void gmap_touch(void)
 	static int held, moved, sx, sy, lx, ly, drawing;
 	touchPosition t;
 
-	if (!(hidKeysHeld() & KEY_TOUCH)) {
+	if (!(keys_held() & KEY_TOUCH)) {
 		if (held && !moved && !drawing)
 			gmap_tap(sx, sy);
 		if (drawing)
@@ -9175,7 +9316,7 @@ void page_list(const char *title, const char *corner, int n, int at, int top,
 		ui_fill(x, y + bar_h * top / n, x + 4,
 			y + bar_h * (top + PAGE_ROWS) / n, UI_GOLD);
 	}
-	ui_print(12, 218, keys, UI_GREY);
+	ui_print(12, 218, keys_named(keys), UI_GREY);
 	ui_show(1);
 }
 
@@ -12002,22 +12143,25 @@ enum {
 	CMD_CONFIG,
 	CMD_WIDESCAN, /* the last ones, as the tabs keep buttons' numbers */
 	CMD_BAZAAR,
+	CMD_PHOTO,
 	CMDS
 };
+static void photo_begin(void);
 static const char *const g_cmd_name[CMDS] = {
-	"Status",   "Equipment", "Items",	"Magic",	"Abilities",
-	"Hotbar",   "Party",	 "Linkshell",	"Map",		"Quests",
-	"Missions", "Key Items", "Region Info", "Current Time", "Synthesis",
-	"Emotes",   "Trade",	 "Config",	"Widescan",	"Bazaar",
+	"Status",     "Equipment", "Items",	  "Magic",	  "Abilities",
+	"Hotbar",     "Party",	   "Linkshell",	  "Map",	  "Quests",
+	"Missions",   "Key Items", "Region Info", "Current Time", "Synthesis",
+	"Emotes",     "Trade",	   "Config",	  "Widescan",	  "Bazaar",
+	"Photo Mode",
 };
 #define CMD_COLS 2
 #define CMD_ROWS ((CMDS + CMD_COLS - 1) / CMD_COLS)
 #define CMD_X 10
 #define CMD_Y 26
 #define CMD_W 146
-#define CMD_H 18
+#define CMD_H 16
 #define CMD_STEP_X 154
-#define CMD_STEP_Y 19
+#define CMD_STEP_Y 17
 static int g_cmd;
 static void open_list(int magic);
 static void main_trade(void);
@@ -12653,6 +12797,12 @@ enum {
 	CFG_WAY,
 	CFG_FPS,
 	CFG_TEST,
+	CFG_SWAP_LR,
+	CFG_INVERT_X,
+	CFG_INVERT_Y,
+	CFG_NAME_SIZE,
+	CFG_NAMES, /* a row for each of the NAMES_ groups */
+	CFG_NAMES_END = CFG_NAMES + NAME_GROUPS,
 	/* a row for each of the Main log's channels (logchan.h) */
 	CFG_LOG,
 	CFG_DEBUG = CFG_LOG + LOG_CHANNELS,
@@ -12673,8 +12823,69 @@ static const char *const cfg_label[CONFIGS] = {
 	"Wayfinder",
 	"Frame rate",
 	"Performance test",
+	"Swap L/R and ZL/ZR",
+	"Invert camera X",
+	"Invert camera Y",
+	"Name size",
 	[CFG_DEBUG] = "Debug log",
 };
+
+/*
+ * Config's first page is its sections. A section's rows are CFG_ rows;
+ * the Log section's are worked out (cfg_at()), as the channels are many.
+ */
+enum {
+	SEC_DISPLAY,
+	SEC_NAMES,
+	SEC_CONTROLS,
+	SEC_SOUND,
+	SEC_LOG,
+	SEC_OTHER,
+	SECTIONS
+};
+static const char *const sec_name[SECTIONS] = { "Display", "Names", "Controls",
+						"Sound",   "Log",   "Other" };
+static const u8 sec_display[] = { CFG_FAR,	CFG_CHAR_FAR, CFG_CHARS_FIRST,
+				  CFG_LOD,	CFG_FPS,      CFG_CHARS,
+				  CFG_MAP_CLOSE };
+static const u8 sec_names[] = { CFG_NAME_SIZE,
+				CFG_NAMES + NAMES_PLAYERS,
+				CFG_NAMES + NAMES_PARTY,
+				CFG_NAMES + NAMES_NPCS,
+				CFG_NAMES + NAMES_MONSTERS,
+				CFG_NAMES + NAMES_OURS };
+static const u8 sec_controls[] = { CFG_SWAP_LR, CFG_INVERT_X, CFG_INVERT_Y,
+				   CFG_BATTLE_CAM, CFG_KEYBOARD };
+static const u8 sec_sound[] = { CFG_MUSIC, CFG_EFFECTS };
+static const u8 sec_other[] = { CFG_WAY, CFG_TEST };
+static const struct {
+	const u8 *rows;
+	int n;
+} g_sec[SECTIONS] = {
+	[SEC_DISPLAY] = { sec_display, ARRAY_SIZE(sec_display) },
+	[SEC_NAMES] = { sec_names, ARRAY_SIZE(sec_names) },
+	[SEC_CONTROLS] = { sec_controls, ARRAY_SIZE(sec_controls) },
+	[SEC_SOUND] = { sec_sound, ARRAY_SIZE(sec_sound) },
+	/* the style, each channel, the debug log */
+	[SEC_LOG] = { NULL, LOG_CHANNELS + 2 },
+	[SEC_OTHER] = { sec_other, ARRAY_SIZE(sec_other) },
+};
+static int g_cfg_section = -1; /* the section open, -1 for the list */
+
+static int cfg_rows(void)
+{
+	return g_cfg_section < 0 ? SECTIONS : g_sec[g_cfg_section].n;
+}
+
+/* the open section's row at, as a CFG_ row */
+static int cfg_at(int at)
+{
+	if (g_cfg_section != SEC_LOG)
+		return g_sec[g_cfg_section].rows[at];
+	return !at		  ? CFG_LOG_STYLE :
+	       at <= LOG_CHANNELS ? CFG_LOG + at - 1 :
+				    CFG_DEBUG;
+}
 /*
  * the most frames a second: 30 keeps the console cooler and steady, as
  * most zones' frames take longer than 60's allow; 60 no cap
@@ -12730,6 +12941,11 @@ static void config_save(void)
 		g_chars_first);
 	fprintf(f, "fps=%d\ncrossbar=%d\nunity_chat=%d\n", g_fps, g_xb_shown,
 		g_unity_chat);
+	fprintf(f, "swap_shoulders=%d\ninvert_x=%d\ninvert_y=%d\n", g_swap_lr,
+		g_invert_x, g_invert_y);
+	fprintf(f, "name_size=%d\n", g_name_size);
+	for (int k = 0; k < NAME_GROUPS; ++k)
+		fprintf(f, "names_%s=%d\n", name_key[k], g_name_show[k]);
 	logchan_save(f);
 	fprintf(f, "tab_version=%d\n", TAB_VERSION);
 	tabslots_save(f);
@@ -12793,6 +13009,16 @@ static void config_load(void)
 				g_xb_shown = !!v;
 			else if (!strcmp(line, "unity_chat"))
 				g_unity_chat = !!v;
+			else if (!strcmp(line, "swap_shoulders"))
+				g_swap_lr = !!v;
+			else if (!strcmp(line, "invert_x"))
+				g_invert_x = !!v;
+			else if (!strcmp(line, "invert_y"))
+				g_invert_y = !!v;
+			else if (!strcmp(line, "name_size"))
+				g_name_size = v < 0 ? 0 : v > 2 ? 2 : v;
+			else if (!strncmp(line, "names_", 6))
+				names_load(line + 6, v);
 		}
 		fclose(f);
 	}
@@ -12801,6 +13027,16 @@ static void config_load(void)
 
 static void config_row(int k, struct row *r)
 {
+	static const char *const shown[] = { "Shown", "Target only", "Hidden" };
+	static const char *const size[] = { "Small", "Normal", "Large" };
+
+	if (k >= CFG_NAMES && k < CFG_NAMES_END) {
+		snprintf(r->left, sizeof(r->left), "%s",
+			 name_label[k - CFG_NAMES]);
+		snprintf(r->right, sizeof(r->right), "< %s >",
+			 shown[g_name_show[k - CFG_NAMES]]);
+		return;
+	}
 	snprintf(r->left, sizeof(r->left), "%s", cfg_label[k]);
 	if (k >= CFG_LOG && k < CFG_DEBUG) {
 		snprintf(r->left, sizeof(r->left), "Main log: %s",
@@ -12860,6 +13096,22 @@ static void config_row(int k, struct row *r)
 	case CFG_TEST:
 		snprintf(r->right, sizeof(r->right), "< %s >", perf_name());
 		break;
+	case CFG_SWAP_LR:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_swap_lr ? "Swapped" : "Off");
+		break;
+	case CFG_INVERT_X:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_invert_x ? "On" : "Off");
+		break;
+	case CFG_INVERT_Y:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_invert_y ? "On" : "Off");
+		break;
+	case CFG_NAME_SIZE:
+		snprintf(r->right, sizeof(r->right), "< %s >",
+			 size[g_name_size]);
+		break;
 	default:
 		snprintf(r->right, sizeof(r->right), "A: open");
 		break;
@@ -12868,11 +13120,28 @@ static void config_row(int k, struct row *r)
 
 static void draw_tab_row(void);
 
+static void config_row_at(int at, struct row *r)
+{
+	if (g_cfg_section >= 0) {
+		config_row(cfg_at(at), r);
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "%s", sec_name[at]);
+	snprintf(r->right, sizeof(r->right), "A: open");
+}
+
 /* opened by its tab, the tabs stay under it, to leave it by */
 static void page_config(void)
 {
-	page_list("Config", "", CONFIGS, g_main_at, g_main_top, config_row, "",
-		  g_config_tab ? "" : "Left, right or A: change  B: back");
+	char title[32];
+
+	snprintf(title, sizeof(title), "Config%s%s",
+		 g_cfg_section < 0 ? "" : ": ",
+		 g_cfg_section < 0 ? "" : sec_name[g_cfg_section]);
+	page_list(title, "", cfg_rows(), g_main_at, g_main_top, config_row_at,
+		  "",
+		  g_cfg_section < 0 ? (g_config_tab ? "" : "A: open  B: back") :
+				      "Left, right or A: change  B: back");
 	if (g_config_tab)
 		draw_tab_row();
 }
@@ -12888,8 +13157,24 @@ static int step(int at, int n, int dir)
 static void config_pad(u32 down)
 {
 	int dir = down & KEY_DLEFT ? -1 : down & (KEY_DRIGHT | KEY_A) ? 1 : 0;
-	int n;
+	int n, k;
 
+	if (down & KEY_B && g_cfg_section >= 0) {
+		g_main_at = g_cfg_section;
+		g_main_top = 0;
+		g_cfg_section = -1;
+		return;
+	}
+	if (g_cfg_section < 0) {
+		if (down & KEY_A) {
+			g_cfg_section = g_main_at;
+			g_main_at = 0;
+			g_main_top = 0;
+			return;
+		}
+		if (!(down & KEY_B))
+			return;
+	}
 	if (down & KEY_B && g_config_tab) {
 		g_config_tab = 0;
 		shut_main();
@@ -12900,17 +13185,24 @@ static void config_pad(u32 down)
 		page_enter(MAIN_TOP);
 		return;
 	}
+	k = cfg_at(g_main_at);
 	/* the debug log: the old Debug tab's text */
-	if (down & KEY_A && g_main_at == CFG_DEBUG) {
+	if (down & KEY_A && k == CFG_DEBUG) {
 		g_config_tab = 0;
 		page_leave();
 		g_main = MAIN_SHUT;
 		set_tab(TAB_DEBUG);
 		return;
 	}
-	if (!dir || g_main_at == CFG_DEBUG)
+	if (!dir || k == CFG_DEBUG)
 		return;
-	switch (g_main_at) {
+	if (k >= CFG_NAMES && k < CFG_NAMES_END) {
+		g_name_show[k - CFG_NAMES] =
+			(g_name_show[k - CFG_NAMES] + 3 + dir) % 3;
+		config_save();
+		return;
+	}
+	switch (k) {
 	case CFG_FAR:
 		n = (int)ARRAY_SIZE(g_far_steps);
 		g_far = g_far_steps[step(step_of(g_far_steps, n, g_far), n,
@@ -12968,8 +13260,20 @@ static void config_pad(u32 down)
 	case CFG_WAY:
 		way_set_mode(way_mode() + dir);
 		break;
+	case CFG_SWAP_LR:
+		g_swap_lr = !g_swap_lr;
+		break;
+	case CFG_INVERT_X:
+		g_invert_x = !g_invert_x;
+		break;
+	case CFG_INVERT_Y:
+		g_invert_y = !g_invert_y;
+		break;
+	case CFG_NAME_SIZE:
+		g_name_size = step(g_name_size, 3, dir);
+		break;
 	default:
-		logchan_toggle(g_main_at - CFG_LOG);
+		logchan_toggle(k - CFG_LOG);
 		break;
 	}
 	config_apply();
@@ -14507,7 +14811,7 @@ static int log_page_rows(void)
 	       g_main == MAIN_STAT_ROWS	  ? stat_rows() :
 	       g_main == MAIN_SYNTH	  ? synth_rows() :
 	       g_main == MAIN_EMOTE	  ? emote_count() :
-	       g_main == MAIN_CONFIG	  ? CONFIGS :
+	       g_main == MAIN_CONFIG	  ? cfg_rows() :
 	       hotbar_page(g_main)	  ? hotbar_rows() :
 					    0;
 }
@@ -16694,6 +16998,7 @@ static void open_config(void)
 	g_menu = 0;
 	page_enter(MAIN_CONFIG);
 	g_config_tab = 1;
+	g_cfg_section = -1;
 	show_main();
 }
 
@@ -16729,6 +17034,7 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_CONFIG) {
 		page_leave();
 		page_enter(MAIN_CONFIG);
+		g_cfg_section = -1;
 	} else if (g_cmd == CMD_HOTBAR) {
 		page_leave();
 		page_enter(MAIN_HOTBAR);
@@ -16753,6 +17059,9 @@ static void cmd_open(void)
 		page_leave();
 		page_enter(MAIN_BAZAAR);
 		g_main_at = g_main_top = 0;
+	} else if (g_cmd == CMD_PHOTO) {
+		shut_main();
+		photo_begin();
 	} else if (g_cmd == CMD_WIDESCAN) {
 		xi_zone_widescan(&g_zone);
 		page_leave();
@@ -18559,7 +18868,8 @@ static int hotbar_press(u32 down)
 		*hb_slot(&g_hb, g_hb_layer, slot) = s;
 		hotbar_save();
 		snprintf(line, sizeof(line), "%s set to %s+%s.", slot_name(&s),
-			 hb_layer_name(g_hb_layer), hb_button_name(slot));
+			 keys_named(hb_layer_name(g_hb_layer)),
+			 hb_button_name(slot));
 		say_long(line);
 		effect(EFFECT_CONFIRM);
 		if (g_main)
@@ -18762,7 +19072,8 @@ static void page_lib_text(void)
 			ui_print(LIST_X + 16, y, l->line[i], UI_GOLD);
 			y += 17;
 		}
-	ui_print(12, 218, "Y: add  ZL/ZR+button: set  B: back", UI_GREY);
+	ui_print(12, 218, keys_named("Y: add  ZL/ZR+button: set  B: back"),
+		 UI_GREY);
 	ui_show(1);
 }
 
@@ -19056,7 +19367,7 @@ static void page_hotbar(void)
 	corner[0] = 0;
 	if (g_hb_tab == HB_TAB_BARS)
 		snprintf(corner, sizeof(corner), "< %s >",
-			 hb_layer_name(g_hb_bar));
+			 keys_named(hb_layer_name(g_hb_bar)));
 	else if (g_hb_tab == HB_TAB_PRESETS)
 		snprintf(corner, sizeof(corner), "%d of %d", g_hb.npresets,
 			 HB_PRESETS);
@@ -22622,7 +22933,7 @@ static void fish_game(void)
 			 p.time);
 	}
 	if (fish_fighting()) {
-		u32 down = hidKeysDown();
+		u32 down = keys_down();
 
 		ask = fish_step(!!(down & KEY_DLEFT), !!(down & KEY_DRIGHT),
 				!!(down & KEY_A), !!(down & KEY_B), &para,
@@ -22749,7 +23060,7 @@ static void show_tabs(void)
 static const char *const g_tab_label[CMDS] = {
 	"Status", "Equip", "Items",  "Magic",  "Abils",	 "Hotbar", "Party",
 	"LS",	  "Map",   "Quests", "Missn",  "KeyItm", "Region", "Time",
-	"Synth",  "Emote", "Trade",  "Config", "Scan",	 "Bazaar",
+	"Synth",  "Emote", "Trade",  "Config", "Scan",	 "Bazaar", "Photo",
 };
 
 /* what the slot whose button is at px holds */
@@ -23460,7 +23771,7 @@ static int held_b(void)
 	static u64 since;
 	static int done;
 
-	if (!(hidKeysHeld() & KEY_B)) {
+	if (!(keys_held() & KEY_B)) {
 		since = 0;
 		done = 0;
 		return 0;
@@ -23600,7 +23911,7 @@ static void pad(u32 down)
 	if (!paged && g_tab == TAB_MAP && g_map && g_gmap && g_hb_layer < 0) {
 		int list = g_gmap_list || g_wf;
 
-		if (gmap_pad(down, hidKeysHeld()))
+		if (gmap_pad(down, keys_held()))
 			down &= ~(u32)(KEY_DUP | KEY_DDOWN | KEY_DLEFT |
 				       KEY_DRIGHT | (list ? KEY_A | KEY_B : 0));
 	}
@@ -23726,7 +24037,7 @@ static void pad(u32 down)
 	if ((down & (KEY_DUP | KEY_DDOWN)) && !g_engaged)
 		step_party(down & KEY_DDOWN ? 1 : -1);
 	/* L let go, when it was not held to zoom: autorun */
-	if (hidKeysUp() & KEY_L) {
+	if (keys_up() & KEY_L) {
 		if (!g_zoomed)
 			g_autorun = !g_autorun;
 		g_zoomed = 0;
@@ -23884,7 +24195,7 @@ static int kb_touches(u32 down)
 	static int touching;
 	static touchPosition last;
 	struct card c[CARDS];
-	int held = !!(hidKeysHeld() & KEY_TOUCH);
+	int held = !!(keys_held() & KEY_TOUCH);
 
 	/* Find's keys are over the map, which is not the UI's page */
 	if (!kb_is_open() || (!ui_shown() && !g_wf) ||
@@ -23954,11 +24265,11 @@ static void keys(u32 down)
 		   !g_bags && !g_mog && ev_state() != EV_ASK && !kb_is_open() &&
 		   !g_gmap_list && !g_wf && !g_st_open;
 
-	g_hb_layer = hotbar ? hb_layer(hidKeysHeld(), down, osGetTime(), r_ok) :
+	g_hb_layer = hotbar ? hb_layer(keys_held(), down, osGetTime(), r_ok) :
 			      -1;
 	if (hotbar)
 		pad(down);
-	if (g_touch_held && !(hidKeysHeld() & KEY_TOUCH))
+	if (g_touch_held && !(keys_held() & KEY_TOUCH))
 		g_touch_held = 0;
 	cmd_press();
 	if (!g_touch_held && kb_touches(down))
@@ -24243,7 +24554,7 @@ static void crossbar(void)
 		int layer = held == side + 2 ? held : side;
 		int lit = held == layer;
 		float x = XB_X + side * (XB_PAIR + 4);
-		const char *name = hb_layer_name(layer);
+		const char *name = keys_named(hb_layer_name(layer));
 
 		if (held >= 0 && !lit) {
 			xb_names(held, x, XB_Y);
@@ -24268,7 +24579,7 @@ static void crossbar(void)
 static void rbar(void)
 {
 	float x = UI_TOP_W - 4 - XB_PAIR, y = XB_Y - 17 - XB_DIAMOND;
-	const char *name = hb_layer_name(g_hb_layer);
+	const char *name = keys_named(hb_layer_name(g_hb_layer));
 
 	if (g_hb_layer < 4)
 		return;
@@ -25530,7 +25841,7 @@ static int title_screen(void)
 		int n = g_title_page ? g_login.ncharacters : g_nprofiles + 2;
 
 		hidScanInput();
-		down = hidKeysDown();
+		down = keys_down();
 		if (down & KEY_START)
 			return -1;
 		list_move(down, n, PAGE_ROWS, &g_title_at, &g_title_top);
@@ -25614,6 +25925,189 @@ static int title_screen(void)
 	return -1;
 }
 
+/*
+ * Photo mode (the Main Menu's): a free camera within PHOTO_REACH of us,
+ * kept out of walls, and the top screen without the HUD, names or
+ * cursor. A saves the top screen as a BMP in PHOTO_DIR (each eye's with
+ * 3D on), X sends an emote, Y hides the bottom screen's text, START
+ * leaves. Our character stands still, and nothing is sent as the camera
+ * moves.
+ */
+#define PHOTO_REACH 20.0f
+#define PHOTO_SPEED 4.0f
+#define PHOTO_DIR "sdmc:/3ds/xinet/photos"
+enum { PHOTO_OFF, PHOTO_ON, PHOTO_BARE };
+static int g_photo, g_photo_list, g_photo_at, g_photo_top;
+static int g_photo_shot; /* a picture asked for, taken next frame */
+static char g_photo_said[64];
+
+static void photo_show(void)
+{
+	char keys[64];
+	float y = 40;
+
+	if (!g_ui)
+		return;
+	if (g_photo_list) {
+		page_list("Emotes", "", emote_count(), g_photo_at, g_photo_top,
+			  emote_row, "", "A: at the target  B: back");
+		ui_show(1);
+		return;
+	}
+	backdrop(g_photo == PHOTO_BARE ? "" : "Photo Mode", "");
+	if (g_photo == PHOTO_ON) {
+		static const char *const lines[] = {
+			"Circle pad: move  C-stick: turn",
+			"L: down  R: up",
+			"A: take a picture",
+			"X: emotes  Y: hide this",
+			"START: leave",
+		};
+
+		for (size_t i = 0; i < ARRAY_SIZE(lines); ++i, y += 18) {
+			snprintf(keys, sizeof(keys), "%s",
+				 keys_named(lines[i]));
+			ui_print(12, y, keys, UI_WHITE);
+		}
+		ui_print(12, y + 10, g_photo_said, UI_GOLD);
+	}
+	ui_show(1);
+}
+
+static void photo_begin(void)
+{
+	g_photo = PHOTO_ON;
+	g_photo_list = 0;
+	g_photo_said[0] = 0;
+	log_line("photo mode\n");
+	photo_show();
+}
+
+static void photo_end(void)
+{
+	g_photo = PHOTO_OFF;
+	g_photo_shot = 0;
+	g_tab_dirty = 1;
+	log_line("photo mode left\n");
+}
+
+/* the free camera, as move() moves it, kept near us and out of walls */
+static void photo_move(float dt)
+{
+	circlePosition cp, cs;
+	u32 held = keys_held();
+	float f[3], to[3], step = PHOTO_SPEED * dt, look = 1.6f * dt, d2 = 0;
+
+	hidCircleRead(&cp);
+	cstick_read(&cs);
+	if (abs(cs.dx) > 15)
+		g_yaw += look * cs.dx / 150.0f;
+	if (abs(cs.dy) > 15)
+		g_pitch += look * cs.dy / 150.0f;
+	g_pitch = fmaxf(-1.5f, fminf(1.5f, g_pitch));
+	forward(f);
+	memcpy(to, g_pos, sizeof(to));
+	if (abs(cp.dy) > 15)
+		for (int i = 0; i < 3; ++i)
+			to[i] += f[i] * step * cp.dy / 150.0f;
+	if (abs(cp.dx) > 15) {
+		to[0] += cosf(g_yaw) * step * cp.dx / 150.0f;
+		to[2] -= sinf(g_yaw) * step * cp.dx / 150.0f;
+	}
+	if (held & KEY_R)
+		to[1] += g_up * step;
+	if (held & KEY_L)
+		to[1] -= g_up * step;
+	for (int i = 0; i < 3; ++i)
+		d2 += (to[i] - g_me[i]) * (to[i] - g_me[i]);
+	if (d2 > PHOTO_REACH * PHOTO_REACH ||
+	    (col_ready() && col_ray(g_pos, to, 1) < 1.0f) ||
+	    (to[1] - ground(to[0], to[1], to[2])) * g_up < CLEAR)
+		return;
+	memcpy(g_pos, to, sizeof(to));
+}
+
+/*
+ * fb, a top screen as the display transfer writes it (240 high columns
+ * of BGR, from the bottom up, left to right), as a 400x240 BMP
+ */
+static int photo_write(const u8 *fb, const char *path)
+{
+	static const u8 head[54] = {
+		'B', 'M', 0x36, 0x65, 0x04, 0, 0, 0,   0, 0, 54, 0, 0, 0,  40,
+		0,   0,	  0,	0x90, 0x01, 0, 0, 240, 0, 0, 0,	 1, 0, 24, 0,
+	};
+	u8 row[400 * 3];
+	FILE *f = fopen(path, "wb");
+	int ok;
+
+	if (!f)
+		return 0;
+	ok = fwrite(head, 1, sizeof(head), f) == sizeof(head);
+	for (int y = 0; ok && y < 240; ++y) {
+		for (int x = 0; x < 400; ++x)
+			memcpy(row + x * 3, fb + (x * 240 + y) * 3, 3);
+		ok = fwrite(row, 1, sizeof(row), f) == sizeof(row);
+	}
+	return fclose(f) == 0 && ok;
+}
+
+/*
+ * The top screen as it shows (a frame of photo mode, so without the
+ * HUD), from its framebuffer: each eye's with 3D on. The GPU's own copy
+ * of the render target came back empty in Azahar.
+ */
+static void photo_take(int stereo)
+{
+	char path[96], stamp[32];
+	time_t now = time(NULL);
+	int saved = 0;
+
+	g_photo_shot = 0;
+	mkdir(PHOTO_DIR, 0777);
+	strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", localtime(&now));
+	for (int k = 0; k <= stereo; ++k) {
+		const u8 *fb = gfxGetFramebuffer(
+			GFX_TOP, k ? GFX_RIGHT : GFX_LEFT, NULL, NULL);
+
+		snprintf(path, sizeof(path), "%s/%s%s.bmp", PHOTO_DIR, stamp,
+			 k ? "_right" : "");
+		saved += fb && photo_write(fb, path);
+	}
+	snprintf(g_photo_said, sizeof(g_photo_said), "%s %s.bmp",
+		 saved ? "Saved" : "Could not save", stamp);
+	log_line("photo %s: %d saved\n", stamp, saved);
+	photo_show();
+}
+
+static void photo_keys(u32 down)
+{
+	if (g_photo_list) {
+		int t = g_target >= 0 ? g_target : g_zone.self_index;
+		u32 id = g_target >= 0 ? g_zone.entity[t].id :
+					 g_login.character;
+
+		list_move(down, emote_count(), PAGE_ROWS, &g_photo_at,
+			  &g_photo_top);
+		if (down & KEY_A)
+			emote_send(&g_zone, g_photo_at, id, (u16)t,
+				   g_zone.stats.job);
+		if (down & (KEY_A | KEY_B))
+			g_photo_list = 0;
+		if (down)
+			photo_show();
+		return;
+	}
+	if (down & KEY_A)
+		g_photo_shot = 1;
+	if (down & KEY_X)
+		g_photo_list = 1;
+	if (down & KEY_Y)
+		g_photo = g_photo == PHOTO_ON ? PHOTO_BARE : PHOTO_ON;
+	if (down & (KEY_X | KEY_Y))
+		photo_show();
+}
+
 int main(void)
 {
 	bool fast = false;
@@ -25674,7 +26168,7 @@ int main(void)
 		printf("START quits\n");
 		while (aptMainLoop()) {
 			hidScanInput();
-			if (hidKeysDown() & KEY_START)
+			if (keys_down() & KEY_START)
 				break;
 			gspWaitForVBlank();
 		}
@@ -25755,11 +26249,15 @@ int main(void)
 
 		last = now;
 		hidScanInput();
-		down = hidKeysDown();
+		down = keys_down();
 		/*
 		 * START logs out first, and a second START, or a server
 		 * that does not answer, quits at once
 		 */
+		if (g_photo && down & KEY_START) {
+			photo_end();
+			down &= ~(u32)KEY_START;
+		}
 		if (down & KEY_START) {
 			if (!g_net || !g_zone.logged_in || g_logout_ms)
 				break;
@@ -25784,11 +26282,16 @@ int main(void)
 		u64 mark[6];
 
 		mark[0] = svcGetSystemTick();
-		keys(down);
+		if (g_photo)
+			photo_keys(down);
+		else
+			keys(down);
 		g_dt = dt > 0.1f ? 0.1f : dt;
 		play_due_sounds();
 		hits_due();
-		if (g_walking)
+		if (g_photo)
+			photo_move(g_dt);
+		else if (g_walking)
 			walk(g_dt);
 		else
 			move(g_dt);
@@ -25829,7 +26332,7 @@ int main(void)
 		u64 d0 = svcGetSystemTick();
 
 		dpart[0] += d0 - t2;
-		if (g_net && g_chars_on && !ev_camera_held()) {
+		if (g_net && g_chars_on && !ev_camera_held() && !g_photo) {
 			names(&view);
 			draw_names(stereo ? &left : &proj, 0);
 		} else {
@@ -25867,7 +26370,7 @@ int main(void)
 		if (g_ui && g_net && g_tab_dirty && tab_page(g_tab) &&
 		    !g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
 		    !g_bags && !g_mog && !g_trade_prompt && !g_invite_prompt &&
-		    !g_res_prompt)
+		    !g_res_prompt && !g_photo)
 			show_tab_page();
 		u64 d2 = svcGetSystemTick();
 
@@ -25920,7 +26423,7 @@ int main(void)
 			show_main();
 		}
 		top[0] = top[1] = svcGetSystemTick();
-		if (g_ui && g_net && g_placed) {
+		if (g_ui && g_net && g_placed && !g_photo) {
 			hud();
 			top[1] = svcGetSystemTick();
 			ui_render_top(target);
@@ -25957,6 +26460,9 @@ int main(void)
 
 		dpart[4] += t3 - d3;
 
+		/* after the frame's drawing, which waits for it */
+		if (g_photo_shot)
+			photo_take(g_3d_on);
 		perf_end();
 		part[3] += t1 - t0;
 		part[0] += t2 - t1;
