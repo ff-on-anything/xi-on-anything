@@ -12273,42 +12273,62 @@ static void item_row(int k, struct row *r)
 		r->colour = WORN_COLOUR;
 }
 
+/* the item asked to be thrown away (-1 none), and how many */
+static int g_drop_slot = -1;
+static u32 g_drop_count;
+
 static void page_items(void)
 {
 	u8 slots[XI_BAG_SLOTS];
 	int n = inventory(slots);
-	char count[16];
+	char count[16], keys[80];
 
 	snprintf(count, sizeof(count), "%d/%d", n,
 		 g_zone.bag_size[0] ? g_zone.bag_size[0] - 1 : 80);
+	if (g_drop_slot >= 0)
+		snprintf(keys, sizeof(keys),
+			 "Throw away %lu?  Left/Right: how many  A: yes  B: no",
+			 (unsigned long)g_drop_count);
+	else
+		snprintf(keys, sizeof(keys), "%s",
+			 "A: use  Y: on target  Right: drop  SELECT: sort");
 	page_list("Items", count, n, g_main_at, g_main_top, item_row,
-		  "No items.", "A: use  Y: on target  ZR: drop  SELECT: sort");
+		  "No items.", keys);
 }
 
-/*
- * ZR throws an item away (0x028), all of a stack, once ZR comes again on
- * it within DROP_MS: there is no getting it back
- */
-#define DROP_MS 3000
-static void item_drop(int slot)
-{
-	static int armed = -1;
-	static u64 when;
-	const struct xi_item *it = &g_zone.bag[0][slot];
-	char line[96];
+u32 count_step(u32 count, int up);
 
-	if (armed != slot || osGetTime() - when > DROP_MS) {
-		armed = slot;
-		when = osGetTime();
-		snprintf(line, sizeof(line), "ZR again to throw away %s (%lu).",
-			 item_name(it->id), (unsigned long)it->count);
-		say_long(line);
-		return;
+/*
+ * Right asks to throw an item away (0x028), as the shop asks a sale:
+ * Left and Right how many, A throws them, B keeps them. There is no
+ * getting them back. 1 when the press was the prompt's.
+ */
+static int item_drop_pad(u32 down, int slot)
+{
+	const struct xi_item *it;
+
+	if (g_drop_slot < 0) {
+		if (!(down & KEY_DRIGHT) || slot < 0)
+			return 0;
+		g_drop_slot = slot;
+		g_drop_count = g_zone.bag[0][slot].count;
+		return 1;
 	}
-	armed = -1;
-	xi_zone_drop(&g_zone, 0, (u8)slot, it->count);
-	log_line("drop %u x%lu from slot %d\n", it->id,
-		 (unsigned long)it->count, slot);
+	it = &g_zone.bag[0][g_drop_slot];
+	if (down & KEY_DRIGHT && g_drop_count < it->count)
+		g_drop_count += count_step(g_drop_count, 1);
+	else if (down & KEY_DLEFT && g_drop_count > 1)
+		g_drop_count -= count_step(g_drop_count, 0);
+	if (g_drop_count > it->count)
+		g_drop_count = it->count;
+	if (down & KEY_A && it->id && g_drop_count) {
+		xi_zone_drop(&g_zone, 0, (u8)g_drop_slot, g_drop_count);
+		log_line("drop %u x%lu from slot %d\n", it->id,
+			 (unsigned long)g_drop_count, g_drop_slot);
+	}
+	if (down & (KEY_A | KEY_B))
+		g_drop_slot = -1;
+	return 1;
 }
 
 /*
@@ -16651,6 +16671,7 @@ static void shut_main(void)
 	page_leave();
 	g_main = MAIN_SHUT;
 	g_emote_tab = 0;
+	g_drop_slot = -1;
 	set_tab(g_tab);
 }
 
@@ -16874,6 +16895,11 @@ static void main_pad(u32 down)
 		show_main();
 		return;
 	}
+	if (g_main == MAIN_ITEMS &&
+	    item_drop_pad(down, g_main_at < n ? slots[g_main_at] : -1)) {
+		show_main();
+		return;
+	}
 	list_move(down, n, g_ui ? PAGE_ROWS : MAIN_ROWS, &g_main_at,
 		  &g_main_top);
 	if (g_main == MAIN_CONFIG) {
@@ -16926,8 +16952,6 @@ static void main_pad(u32 down)
 			item_use(slots[g_main_at], !!(down & KEY_Y));
 	} else if (down & KEY_SELECT && g_main == MAIN_ITEMS) {
 		xi_zone_sort(&g_zone, 0);
-	} else if (down & KEY_ZR && g_main == MAIN_ITEMS && g_main_at < n) {
-		item_drop(slots[g_main_at]);
 	} else if (down & KEY_B && g_main == MAIN_PICK) {
 		page_enter(MAIN_WORN);
 	} else if (down & KEY_B && g_main == MAIN_TOP) {

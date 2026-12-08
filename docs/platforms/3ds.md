@@ -2421,10 +2421,10 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 Attack, Magic, Disengage, Weapon skill, Job ability, Ranged attack, the
 home point, Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
 
-Since 2026-12-08 it also sends 0x028 (Items: ZR twice throws a stack
-away) and 0x0F1 (Status → Effects: A cancels an effect, as a right-click
-on its icon on the PC; LandSandBoat keeps those it flags NoCancel, such
-as Protect).
+Since 2026-12-08 it also sends 0x028 (Items: Right asks how many to throw
+away, as the shop asks) and 0x0F1 (Status → Effects: A cancels an
+effect, as a right-click on its icon on the PC; LandSandBoat keeps those
+it flags NoCancel, such as Protect).
 
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
