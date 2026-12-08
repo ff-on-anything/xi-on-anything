@@ -5,6 +5,7 @@
  * in eight directions, not across a corner; the path is then pulled
  * straight between squares that see each other.
  */
+#include "datadir.h"
 #include "waygrid.h"
 
 #include <math.h>
@@ -63,7 +64,7 @@ static void load(u16 zone)
 	free(g_walk);
 	g_walk = NULL;
 	g_zone = zone;
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/walk/%u.wg", zone);
+	data_path(path, sizeof(path), "walk/%u.wg", zone);
 	f = fopen(path, "rb");
 	if (!f)
 		return;

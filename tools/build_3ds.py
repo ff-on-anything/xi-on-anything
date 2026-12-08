@@ -214,6 +214,7 @@ def zone(pack=None, chars=None, char=None):
                             ('platforms/3ds/notice.c', net_flags),
                             ('platforms/3ds/way.c', flags),
                             ('platforms/3ds/waygrid.c', flags),
+                            ('platforms/3ds/datadir.c', flags),
                             ('host/ui/datui.c', flags)] +
                        [('third_party/quirc/' + s, quirc_flags) for s in
                         ('decode.c', 'identify.c', 'quirc.c',

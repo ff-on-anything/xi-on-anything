@@ -25,6 +25,7 @@
  * Posing and drawing are anim.c's: a far version past 10 units and a
  * farther one past 20, the nearest MAX_DRAWN, posing before the frame.
  */
+#include "datadir.h"
 #include "gear.h"
 #include "iolock.h"
 #include "page.h"
@@ -238,7 +239,6 @@ static struct race *g_battle[BODIES + 1][256];
 static struct piece *g_pieces;
 static struct kind g_kind[KINDS];
 static struct gchar g_char[CHARS];
-static char g_dir[128];
 static DVLB_s *g_dvlb;
 static shaderProgram_s g_prog;
 static int g_u_proj, g_u_view, g_u_bones, g_open;
@@ -421,8 +421,8 @@ static FILE *extra_file(int set, int race)
 	char path[160];
 
 	if (!g_extra_file[set][race]) {
-		snprintf(path, sizeof(path), "%s/race/%d.%s", g_dir, race,
-			 g_set_tail[set]);
+		data_path(path, sizeof(path), "race/%d.%s", race,
+			  g_set_tail[set]);
 		g_extra_file[set][race] = fopen(path, "rb");
 	}
 	return g_extra_file[set][race];
@@ -611,9 +611,8 @@ static void battle_reader(void *arg)
 						    __ATOMIC_ACQUIRE) !=
 				    BATTLE_ASKED)
 					continue;
-				snprintf(path, sizeof(path),
-					 "%s/battle/%d/%d.xr", g_dir, race,
-					 kind);
+				data_path(path, sizeof(path), "battle/%d/%d.xr",
+					  race, kind);
 				io_lock_after();
 				g_battle_file[race][kind] = read_all(
 					path, &g_battle_size[race][kind], 0);
@@ -646,8 +645,7 @@ static const struct race *load_battle(int race, int kind)
 	if (state == BATTLE_NONE) {
 		char path[160];
 
-		snprintf(path, sizeof(path), "%s/battle/%d/%d.xr", g_dir, race,
-			 kind);
+		data_path(path, sizeof(path), "battle/%d/%d.xr", race, kind);
 		g_battle_file[race][kind] =
 			read_all(path, &g_battle_size[race][kind], 0);
 	}
@@ -716,14 +714,14 @@ static int load_race(int race)
 
 	if (r->blob)
 		return 1;
-	snprintf(path, sizeof(path), "%s/race/%d.xr", g_dir, race);
+	data_path(path, sizeof(path), "race/%d.xr", race);
 	r->blob = read_all(path, &size, 0);
 	if (!r->blob || size < 20 || memcmp(r->blob, RACE_MAGIC, 8)) {
 		free(r->blob);
 		r->blob = NULL;
 		return 0;
 	}
-	snprintf(path, sizeof(path), "%s/battle/%d.xk", g_dir, race);
+	data_path(path, sizeof(path), "battle/%d.xk", race);
 	g_bkinds[race] = read_all(path, &g_nbkinds[race], 0);
 	return parse_race(r, r->blob + 8);
 }
@@ -2312,14 +2310,13 @@ static FILE *open_models(const char *path, u32 **index, u32 *count)
 	return f;
 }
 
-int gear_open(const char *dir)
+int gear_open(void)
 {
 	char path[160];
 	u8 *t, head[16];
 	size_t size = 0, n;
 	u32 *bin;
 
-	snprintf(g_dir, sizeof(g_dir), "%s", dir);
 	if (!g_battle_reader) {
 		s32 prio = 0x30;
 
@@ -2336,7 +2333,7 @@ int gear_open(const char *dir)
 						       32 * 1024, prio - 1, -2,
 						       false);
 	}
-	snprintf(path, sizeof(path), "%s/tables.bin", dir);
+	data_path(path, sizeof(path), "tables.bin");
 	t = read_all(path, &size, 0);
 	/* "XT3T0001" has the eight races, "XT3T0002" the children's too */
 	n = t && size >= 8 && !memcmp(t, "XT3T0002", 8) ? BODIES : RACES;
@@ -2348,7 +2345,7 @@ int gear_open(const char *dir)
 	memcpy(g_race_files, t + 8, 4 * (n + 1));
 	memcpy(g_gear, t + 8 + 4 * (n + 1), n * sizeof(g_gear[0]));
 	free(t);
-	snprintf(path, sizeof(path), "%s/gear.pak", dir);
+	data_path(path, sizeof(path), "gear.pak");
 	g_pak = fopen(path, "rb");
 	if (!g_pak || fread(head, 1, 16, g_pak) != 16 ||
 	    memcmp(head, "XGPK0001", 8))
@@ -2361,12 +2358,12 @@ int gear_open(const char *dir)
 	 * the models and mounts are there when tools/model3ds.py and
 	 * tools/mounts3ds.py have made them
 	 */
-	snprintf(path, sizeof(path), "%s/model.pak", dir);
+	data_path(path, sizeof(path), "model.pak");
 	g_mpak = open_models(path, &g_mindex, &g_nmodels);
-	snprintf(path, sizeof(path), "%s/mounts.pak", dir);
+	data_path(path, sizeof(path), "mounts.pak");
 	g_upak = open_models(path, &g_uindex, &g_nmounts);
 	/* which models share a race file (tools/families3ds.py) */
-	snprintf(path, sizeof(path), "%s/families.bin", dir);
+	data_path(path, sizeof(path), "families.bin");
 	free(g_family);
 	g_family = read_all(path, &size, 0);
 	g_nfamily = 0;
@@ -2375,7 +2372,7 @@ int gear_open(const char *dir)
 		if (12 + 2 * (size_t)g_nfamily > size)
 			g_nfamily = 0;
 	}
-	snprintf(path, sizeof(path), "%s/evactions.pak", dir);
+	data_path(path, sizeof(path), "evactions.pak");
 	g_apak = fopen(path, "rb");
 	if (g_apak && fread(head, 1, 12, g_apak) == 12 &&
 	    !memcmp(head, "XEAP0001", 8)) {
@@ -2388,7 +2385,7 @@ int gear_open(const char *dir)
 			g_nactions = 0;
 		}
 	}
-	snprintf(path, sizeof(path), "%s/mounts.bin", dir);
+	data_path(path, sizeof(path), "mounts.bin");
 	t = read_all(path, &size, 0);
 	if (t && size >= 12 && !memcmp(t, "XM3S0003", 8)) {
 		memcpy(&g_seats, t + 8, 4);

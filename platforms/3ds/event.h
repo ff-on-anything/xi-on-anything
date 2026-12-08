@@ -20,8 +20,8 @@ enum ev_state {
 	EV_STRING, /* text is asked for: a password, a partner's name */
 };
 
-/* The zone's files, from dir: 1 when its scripts are there. */
-int ev_zone(const char *dir, int zone);
+/* The zone's files: 1 when its scripts are there. */
+int ev_zone(int zone);
 
 /*
  * Who we are, for the scripts that ask: our id, name, main job and

@@ -44,6 +44,7 @@
 #include "anim.h"
 #include "chars.h"
 #include "collide.h"
+#include "datadir.h"
 #include "audio.h"
 #include "sky.h"
 #include "chronicle.h"
@@ -1204,7 +1205,7 @@ static void cut_start(int file, const char name[4])
 	int v2, v3, v4;
 	u32 key_size;
 
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/cut%d.bin", file);
+	data_path(path, sizeof(path), "zones/cut%d.bin", file);
 	u8 *cut = read_all(path, &size, 0);
 
 	v4 = cut && size >= 12 && !memcmp(cut, "XC3T0004", 8);
@@ -1961,7 +1962,7 @@ static int load_flocks(int zone)
 	u32 n;
 
 	free_flocks();
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/%d.fx", zone);
+	data_path(path, sizeof(path), "zones/%d.fx", zone);
 	g_fx = read_all(path, &g_fx_size, 0);
 	if (!g_fx || g_fx_size < 12 || memcmp(g_fx, "XF3X0001", 8))
 		return 0;
@@ -2071,7 +2072,7 @@ static int g_dust_side;
 static void load_dust(void)
 {
 	size_t size = 0;
-	u8 *d = read_all("sdmc:/3ds/xinet/dust.bin", &size, 0);
+	u8 *d = read_all(DATA_FILE("dust.bin"), &size, 0);
 	u32 t[5], n;
 	bool ok;
 
@@ -2367,7 +2368,7 @@ static int fx_load(struct fx_spell *s, int number)
 	const u8 *p;
 	u32 n;
 
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/spells/%d.sfx", number);
+	data_path(path, sizeof(path), "spells/%d.sfx", number);
 	s->file = read_all(path, &size, 0);
 	if (!s->file || size < 12 || memcmp(s->file, "XS3F0001", 8))
 		return 0;
@@ -2846,10 +2847,9 @@ static u8 *read_rfx(const char *path, size_t *size)
 static void rfx_path(int number, char *path, size_t size)
 {
 	if (number >= WORLD_RFX)
-		snprintf(path, size, "sdmc:/3ds/xinet/world/%d.rfx",
-			 number - WORLD_RFX);
+		data_path(path, size, "world/%d.rfx", number - WORLD_RFX);
 	else
-		snprintf(path, size, "sdmc:/3ds/xinet/spells/%d.rfx", number);
+		data_path(path, size, "spells/%d.rfx", number);
 }
 
 /* effect number made from its file's bytes f, which stay the caller's */
@@ -3406,8 +3406,7 @@ static void monster_sound(u16 model, int action)
 
 	if (!loaded) {
 		loaded = 1;
-		table = read_all("sdmc:/3ds/xinet/monster_sounds.bin", &size,
-				 0);
+		table = read_all(DATA_FILE("monster_sounds.bin"), &size, 0);
 		if (table && (size < 12 || memcmp(table, "XM3S0001", 8))) {
 			free(table);
 			table = NULL;
@@ -3488,7 +3487,7 @@ static void spell_sounds(int number)
 
 	if (!loaded) {
 		loaded = 1;
-		table = read_all("sdmc:/3ds/xinet/spells/sounds.bin", &size, 0);
+		table = read_all(DATA_FILE("spells/sounds.bin"), &size, 0);
 		if (table && (size < 12 || memcmp(table, "XS3S0001", 8))) {
 			free(table);
 			table = NULL;
@@ -3563,8 +3562,7 @@ static int world_fx(u16 model)
 	if (model >= WORLD_MODELS)
 		return 0;
 	if (!g_world_fx[model]) {
-		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/world/%u.rfx",
-			 model);
+		data_path(path, sizeof(path), "world/%u.rfx", model);
 		f = fopen(path, "rb");
 		g_world_fx[model] = f ? 1 : 2;
 		if (f)
@@ -3754,7 +3752,7 @@ static void draw_flocks(const C3D_Mtx *view, u32 *tris)
  * The models stay until the room changes, as the GPU may be drawing
  * them: past FURN_MODELS, more pieces are not drawn.
  */
-#define FURN_PAK "sdmc:/3ds/xinet/furniture.pak"
+#define FURN_PAK DATA_FILE("furniture.pak")
 #define FURN_MODELS 48
 #define FURN_TEXTURES 8
 #define FURN_CELL 0.6f
@@ -4510,7 +4508,7 @@ static void sky_images_zone(int zone)
 		g_sky_have[i] = 0;
 	}
 	g_nmoon_cells = 0;
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/%d.skx", zone);
+	data_path(path, sizeof(path), "zones/%d.skx", zone);
 	f = read_all(path, &size, 0);
 	if (!f || size < 8 || memcmp(f, "XK3S0001", 8)) {
 		free(f);
@@ -5038,7 +5036,7 @@ static int load_weather(int zone)
 	u16 *index;
 
 	free_weather();
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/%d.wx", zone);
+	data_path(path, sizeof(path), "zones/%d.wx", zone);
 	f = read_all(path, &size, 0);
 	if (!f || size < 16 || memcmp(f, "XW3W0005", 8)) {
 		free(f);
@@ -6108,7 +6106,7 @@ static const struct game_map *game_map(int zone, int number)
 
 	if (!loaded) {
 		size_t size = 0;
-		u8 *f = read_all("sdmc:/3ds/xinet/maps/maps.bin", &size, 0);
+		u8 *f = read_all(DATA_FILE("maps/maps.bin"), &size, 0);
 		u32 n;
 
 		loaded = 1;
@@ -6176,8 +6174,7 @@ static int game_map_load(const struct game_map *m)
 		ui_texture(GMAP_NAME, NULL, 0, 0);
 		g_gmap = NULL;
 	}
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/maps/%u_%u.tex", m->zone,
-		 m->number);
+	data_path(path, sizeof(path), "maps/%u_%u.tex", m->zone, m->number);
 	io_lock();
 	f = fopen(path, "rb");
 	if (!f || fread(t, 4, 5, f) != 5)
@@ -8092,9 +8089,8 @@ static u8 *load_boxes(const char *path, const char *magic)
 
 static void load_lines(void)
 {
-	g_lines_bin = load_boxes("sdmc:/3ds/xinet/zones/lines.bin", "XL3L0001");
-	g_submaps_bin =
-		load_boxes("sdmc:/3ds/xinet/zones/submaps.bin", "XS3B0001");
+	g_lines_bin = load_boxes(DATA_FILE("zones/lines.bin"), "XL3L0001");
+	g_submaps_bin = load_boxes(DATA_FILE("zones/submaps.bin"), "XS3B0001");
 }
 
 /* a zone's boxes in a table of them, and how many */
@@ -8210,7 +8206,7 @@ static void loading_screen(u16 zone)
 
 static void mog_door(u16 room)
 {
-	FILE *f = fopen("sdmc:/3ds/xinet/zones/mhdoors.bin", "rb");
+	FILE *f = fopen(DATA_FILE("zones/mhdoors.bin"), "rb");
 	struct xi_entity *e = &g_zone.entity[MH_DOOR];
 	u8 head[12], d[20];
 	u32 n = 0;
@@ -8255,14 +8251,12 @@ static void zone_pack(u16 zone, u16 room)
 		g_gmap_follow = 1;
 		g_gmap_list = 0;
 		log_line("zone %u: %s, %lu KB heap free\n", zone,
-			 ev_zone("sdmc:/3ds/xinet", zone) ? "events" :
-							    "no events",
+			 ev_zone(zone) ? "events" : "no events",
 			 heap_free_kb());
 	}
 	g_pack_room = room;
 	if (room) {
-		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/mh%u.xz3",
-			 room);
+		data_path(path, sizeof(path), "zones/mh%u.xz3", room);
 		f = fopen(path, "rb");
 		if (f)
 			fclose(f);
@@ -8284,8 +8278,7 @@ static void zone_pack(u16 zone, u16 room)
 		}
 		if (g_room_in) {
 			read_near(g_zone.pos[0], g_zone.pos[2]);
-			snprintf(path, sizeof(path),
-				 "sdmc:/3ds/xinet/zones/mh%u.col", room);
+			data_path(path, sizeof(path), "zones/mh%u.col", room);
 			log_line("mog house room %u: %s\n", room,
 				 col_file(path, g_up) ? "collision" :
 							"no collision");
@@ -8298,7 +8291,7 @@ static void zone_pack(u16 zone, u16 room)
 		/* the town's pack is gone, or never read: read, not drawn */
 	}
 	g_room_in = 0;
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/z%u.xz3", zone);
+	data_path(path, sizeof(path), "zones/z%u.xz3", zone);
 	f = fopen(path, "rb");
 	if (f)
 		fclose(f);
@@ -8322,13 +8315,10 @@ static void zone_pack(u16 zone, u16 room)
 		log_line("zone %u: pack, %lu KB heap free\n", zone,
 			 heap_free_kb());
 		log_line("zone %u: %s, %lu KB heap free\n", zone,
-			 col_zone("sdmc:/3ds/xinet", zone, g_up) ?
-				 "collision" :
-				 "no collision",
+			 col_zone(zone, g_up) ? "collision" : "no collision",
 			 heap_free_kb());
 		log_line("zone %u: %s, %lu KB heap free\n", zone,
-			 sky_zone("sdmc:/3ds/xinet", zone) ? "sky" : "no sky",
-			 heap_free_kb());
+			 sky_zone(zone) ? "sky" : "no sky", heap_free_kb());
 		sky_images_zone(zone);
 		if (load_flocks(zone))
 			log_line("zone %u: %lu flocks\n", zone,
@@ -8726,7 +8716,7 @@ static void load_npc_names(u16 zone)
 	free(g_npc_names);
 	g_npc_names = NULL;
 	g_nnpc_names = 0;
-	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/%u.npc", zone);
+	data_path(path, sizeof(path), "zones/%u.npc", zone);
 	f = fopen(path, "rb");
 	if (!f)
 		return;
@@ -14476,11 +14466,9 @@ static const struct names *log_names(int file, int texts)
 		return NULL;
 	if (!tried[file]) {
 		tried[file] = 1;
-		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/logs/%d.bin",
-			 file);
+		data_path(path, sizeof(path), "logs/%d.bin", file);
 		load_names(&g_log_names[file], path);
-		snprintf(path, sizeof(path), "sdmc:/3ds/xinet/logs/%dd.bin",
-			 file);
+		data_path(path, sizeof(path), "logs/%dd.bin", file);
 		load_names(&g_log_texts[file], path);
 	}
 	return texts ? &g_log_texts[file] : &g_log_names[file];
@@ -14906,10 +14894,10 @@ static void log_pad(u32 down)
  * an entry's guide, scrolled with the D-pad. Y turns the home page's tab
  * and an area's filter.
  */
-#define CHR_PATH "sdmc:/3ds/xinet/chronicle.bin"
+#define CHR_PATH DATA_FILE("chronicle.bin")
 #define CHR_ROWS 2048
 #define CHR_NOWS 256
-#define CHR_PAGES "sdmc:/3ds/xinet/chronicle_pages.bin"
+#define CHR_PAGES DATA_FILE("chronicle_pages.bin")
 #define CHR_LINES 4000
 #define CHR_PAGE_W (LIST_W - 30)
 #define CHR_ICON_W 17.0f /* an item's icon in a line, and a gap */
@@ -15064,7 +15052,7 @@ static int g_chr_nrows;
  * Chronicle's crests (tools/chronicle3ds.py's chronicle_crests.bin): a
  * cell for each story and quest area, and the Records', 0xFF none
  */
-#define CHR_CRESTS "sdmc:/3ds/xinet/chronicle_crests.bin"
+#define CHR_CRESTS DATA_FILE("chronicle_crests.bin")
 static C3D_Tex g_crest_tex;
 static u8 g_crest_cell[33];
 
@@ -15106,7 +15094,7 @@ static int chr_ready(void)
 	if (!chr_loaded() && chr_load(CHR_PATH)) {
 		memset(g_crest_cell, 0xFF, sizeof(g_crest_cell));
 		crests_load();
-		chr_short_load("sdmc:/3ds/xinet/chronicle_short.bin");
+		chr_short_load(DATA_FILE("chronicle_short.bin"));
 		way_ready();
 	}
 	return chr_loaded();
@@ -15119,8 +15107,8 @@ static void way_ready(void)
 	if (loaded)
 		return;
 	loaded = 1;
-	way_load("sdmc:/3ds/xinet/way.bin");
-	way_places_load("sdmc:/3ds/xinet/places.bin");
+	way_load(DATA_FILE("way.bin"));
+	way_places_load(DATA_FILE("places.bin"));
 }
 
 /* an area list's search: what is typed, and the keyboard open for it */
@@ -15142,7 +15130,7 @@ static int chr_matches(const char *name)
  * The step tracker, from sign-in: what the game shows us is kept even
  * while no page of Chronicle's is open
  */
-#define CHR_STEPS "sdmc:/3ds/xinet/chronicle_steps.bin"
+#define CHR_STEPS DATA_FILE("chronicle_steps.bin")
 static void chr_watch(void)
 {
 	static int tried;
@@ -15831,7 +15819,7 @@ static void chr_draw_line(const struct chr_line *l, float y)
  * hidden by a gate: a record to have done, a byte of 0x110, our Unity.
  * A on an objective's page sets it (0x10C), Y takes it off (0x10D).
  */
-#define ROE_PATH "sdmc:/3ds/xinet/chronicle_roe.bin"
+#define ROE_PATH DATA_FILE("chronicle_roe.bin")
 #define ROE_RECORDS 4096
 #define ROE_RECORD 40
 #define ROE_NODE 16
@@ -26210,9 +26198,8 @@ int main(void)
 		osSetSpeedupEnable(true);
 	romfsInit();
 	log_line("build %s\n", xi_build_id);
-	log_line("audio: %s\n", audio_open("sdmc:/3ds/xinet") ?
-					"on" :
-					"off (no sdmc:/3ds/dspfirm.cdc?)");
+	log_line("audio: %s\n",
+		 audio_open() ? "on" : "off (no sdmc:/3ds/dspfirm.cdc?)");
 	log_line("sound effects: %s\n", audio_effects_queued() ?
 						"on their own thread" :
 						"played at once");
@@ -26249,7 +26236,7 @@ int main(void)
 	}
 	chars_load();
 	anim_load();
-	geared = gear_open("sdmc:/3ds/xinet");
+	geared = gear_open();
 	gear_room_hook(rfx_make_room);
 	gear_kept_hook(kept_char);
 	way_key_items(have_key_item);
@@ -26260,8 +26247,7 @@ int main(void)
 		 (unsigned long)(linearSpaceFree() / 1024), heap_free_kb());
 	if (geared) {
 		/* the title screen in the game's art, or signing in at once */
-		g_ui = ui_open("sdmc:/3ds/xinet/ui.pak", g_u_proj, g_u_view,
-			       g_u_uv);
+		g_ui = ui_open(DATA_FILE("ui.pak"), g_u_proj, g_u_view, g_u_uv);
 		log_line("ui %s, %lu KB heap free\n",
 			 g_ui ? "open" : "not open", heap_free_kb());
 		if (g_ui && !tags_open(g_u_view, g_u_uv))
@@ -26274,36 +26260,35 @@ int main(void)
 			g_leave = 1;
 		}
 		load_lines();
-		load_names(&g_item_names, "sdmc:/3ds/xinet/items.bin");
-		open_far_names(&g_item_one, "sdmc:/3ds/xinet/items_one.bin");
-		open_far_names(&g_item_many, "sdmc:/3ds/xinet/items_many.bin");
-		load_names(&g_spell_names, "sdmc:/3ds/xinet/spells.bin");
-		load_names(&g_ability_names, "sdmc:/3ds/xinet/abilities.bin");
-		load_names(&g_key_item_names, "sdmc:/3ds/xinet/keyitems.bin");
-		load_names(&g_title_names, "sdmc:/3ds/xinet/titles.bin");
-		load_names(&g_zone_names, "sdmc:/3ds/xinet/zones.bin");
-		open_far_names(&g_item_descs, "sdmc:/3ds/xinet/descs.bin");
-		load_names(&g_messages, "sdmc:/3ds/xinet/messages.bin");
-		load_names(&g_sysmes, "sdmc:/3ds/xinet/sysmes.bin");
-		load_names(&g_words, "sdmc:/3ds/xinet/words.bin");
-		load_names(&g_statuses, "sdmc:/3ds/xinet/statuses.bin");
+		load_names(&g_item_names, DATA_FILE("items.bin"));
+		open_far_names(&g_item_one, DATA_FILE("items_one.bin"));
+		open_far_names(&g_item_many, DATA_FILE("items_many.bin"));
+		load_names(&g_spell_names, DATA_FILE("spells.bin"));
+		load_names(&g_ability_names, DATA_FILE("abilities.bin"));
+		load_names(&g_key_item_names, DATA_FILE("keyitems.bin"));
+		load_names(&g_title_names, DATA_FILE("titles.bin"));
+		load_names(&g_zone_names, DATA_FILE("zones.bin"));
+		open_far_names(&g_item_descs, DATA_FILE("descs.bin"));
+		load_names(&g_messages, DATA_FILE("messages.bin"));
+		load_names(&g_sysmes, DATA_FILE("sysmes.bin"));
+		load_names(&g_words, DATA_FILE("words.bin"));
+		load_names(&g_statuses, DATA_FILE("statuses.bin"));
 		/* after the reads, the GPU long done with the title's frames */
 		ui_image_free(TITLE_LOGO);
 		load_dust();
-		load_names(&g_spell_descs, "sdmc:/3ds/xinet/spelldescs.bin");
-		load_names(&g_merit_names, "sdmc:/3ds/xinet/merits.bin");
-		load_names(&g_jp_names, "sdmc:/3ds/xinet/jobpoints.bin");
-		load_names(&g_ability_descs,
-			   "sdmc:/3ds/xinet/abilitydescs.bin");
-		g_spell_info = read_all("sdmc:/3ds/xinet/spellinfo.bin",
+		load_names(&g_spell_descs, DATA_FILE("spelldescs.bin"));
+		load_names(&g_merit_names, DATA_FILE("merits.bin"));
+		load_names(&g_jp_names, DATA_FILE("jobpoints.bin"));
+		load_names(&g_ability_descs, DATA_FILE("abilitydescs.bin"));
+		g_spell_info = read_all(DATA_FILE("spellinfo.bin"),
 					&g_spell_info_size, 0);
-		g_ability_info = read_all("sdmc:/3ds/xinet/abilityinfo.bin",
+		g_ability_info = read_all(DATA_FILE("abilityinfo.bin"),
 					  &g_ability_info_size, 0);
-		load_gear("sdmc:/3ds/xinet/equip.bin");
-		load_effect_icons("sdmc:/3ds/xinet/status_icons.bin");
-		load_item_icons("sdmc:/3ds/xinet/item_icons.bin");
-		load_job_icons("sdmc:/3ds/xinet/jobicons.bin");
-		g_nlib = hb_lib_load("sdmc:/3ds/xinet/macrolib.txt", g_lib,
+		load_gear(DATA_FILE("equip.bin"));
+		load_effect_icons(DATA_FILE("status_icons.bin"));
+		load_item_icons(DATA_FILE("item_icons.bin"));
+		load_job_icons(DATA_FILE("jobicons.bin"));
+		g_nlib = hb_lib_load(DATA_FILE("macrolib.txt"), g_lib,
 				     HB_LIB_MOST);
 		lib_commands();
 		log_line("tables read, %lu KB heap free\n", heap_free_kb());

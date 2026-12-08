@@ -6,8 +6,8 @@
 
 #include <3ds.h>
 
-/* The DSP, and the music in dir/music; 0 without the DSP's firmware. */
-int audio_open(const char *dir);
+/* The DSP, and the music in music/; 0 without the DSP's firmware. */
+int audio_open(void);
 
 /*
  * Plays music number from its start, looping as the file says; the one
@@ -16,7 +16,7 @@ int audio_open(const char *dir);
 void audio_music(int number);
 
 /*
- * Plays sound effect number (dir/se/<number>.spw) once, beside the music
+ * Plays sound effect number (se/<number>.spw) once, beside the music
  * and the other effects playing. It is read and decoded on a thread of
  * its own, so the caller never waits on the card: 0 when it is asked
  * for, else why not: the AUDIO_ values.

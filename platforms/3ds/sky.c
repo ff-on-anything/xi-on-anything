@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "datadir.h"
 #include "sky.h"
 
 #define RECORD_1 76
@@ -18,7 +19,7 @@
 static unsigned char *g_sky;
 static unsigned int g_count, g_record = RECORD_1;
 
-int sky_zone(const char *dir, int zone)
+int sky_zone(int zone)
 {
 	char path[160];
 	unsigned char head[12];
@@ -27,7 +28,7 @@ int sky_zone(const char *dir, int zone)
 	free(g_sky);
 	g_sky = NULL;
 	g_count = 0;
-	snprintf(path, sizeof(path), "%s/zones/%d.sky", dir, zone);
+	data_path(path, sizeof(path), "zones/%d.sky", zone);
 	f = fopen(path, "rb");
 	if (!f)
 		return 0;

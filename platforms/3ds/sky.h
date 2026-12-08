@@ -7,8 +7,8 @@
 
 #define SKY_COLOURS 8
 
-/* The zone's skies, from dir: 1 when it has them. */
-int sky_zone(const char *dir, int zone);
+/* The zone's skies: 1 when it has them. */
+int sky_zone(int zone);
 
 /*
  * The sky at hour (0 to 24, with fractions) in weather (four letters,

@@ -8,10 +8,10 @@
 #include <citro3d.h>
 
 /*
- * Opens dir's tables.bin, gear.pak and race files, model.pak when it is
+ * Opens tables.bin, gear.pak and race files, model.pak when it is
  * there, and the character shader; 1, or 0 with nothing done
  */
-int gear_open(const char *dir);
+int gear_open(void);
 /*
  * The motions a character plays: a model's, as tools/model3ds.py keeps
  * them, a player race's (tools/gear3ds.py's race files) with its battle
@@ -111,13 +111,13 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 	     int motion, float rate);
 /*
  * As gear_set, for an NPC or a monster of one model (0x00E's model
- * number), from dir's model.pak
+ * number), from model.pak
  */
 int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 		   float rate);
 /*
  * As gear_set_model, for a mount (0x00D's mount number, 0 the chocobo),
- * from dir's mounts.pak, drawn size times as large
+ * from mounts.pak, drawn size times as large
  */
 int gear_set_mount(u32 id, int mount, const float at[3], float yaw, int motion,
 		   float rate, float size);

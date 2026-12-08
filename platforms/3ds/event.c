@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "datadir.h"
 #include "event.h"
 
 #define ZONE_ACTOR 0x7FFFFFF0u
@@ -288,19 +289,19 @@ static int read_lines(void)
 }
 
 /* set k from <zone><tail>.evt and .msg: 1 when both read */
-static int open_set(const char *dir, int zone, const char *tail, int k)
+static int open_set(int zone, const char *tail, int k)
 {
 	char path[160];
 
 	use_set(k);
 	g_nsets = k + 1;
-	snprintf(path, sizeof(path), "%s/zones/%d%s.msg", dir, zone, tail);
+	data_path(path, sizeof(path), "zones/%d%s.msg", zone, tail);
 	g_msg = fopen(path, "rb");
 	if (g_msg && !read_lines()) {
 		fclose(g_msg);
 		g_msg = NULL;
 	}
-	snprintf(path, sizeof(path), "%s/zones/%d%s.evt", dir, zone, tail);
+	data_path(path, sizeof(path), "zones/%d%s.evt", zone, tail);
 	g_evt = fopen(path, "rb");
 	if (g_evt && !read_blocks()) {
 		fclose(g_evt);
@@ -309,7 +310,7 @@ static int open_set(const char *dir, int zone, const char *tail, int k)
 	return g_evt && g_msg;
 }
 
-int ev_zone(const char *dir, int zone)
+int ev_zone(int zone)
 {
 	int ok;
 
@@ -318,9 +319,9 @@ int ev_zone(const char *dir, int zone)
 	memset(g_memo, 0, sizeof(g_memo));
 	memset(g_z1700, 0, sizeof(g_z1700));
 	g_ev.state = EV_OFF;
-	ok = open_set(dir, zone, "", 0);
+	ok = open_set(zone, "", 0);
 	/* a zone with no second set: what was opened of it is let go */
-	if (ok && !open_set(dir, zone, "_2", 1)) {
+	if (ok && !open_set(zone, "_2", 1)) {
 		if (g_evt)
 			fclose(g_evt);
 		if (g_msg)

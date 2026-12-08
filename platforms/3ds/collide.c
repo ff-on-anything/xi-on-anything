@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "collide.h"
+#include "datadir.h"
 
 #define CACHED 24
 #define UNIT (1.0f / 32.0f)
@@ -60,11 +61,11 @@ static void forget(void)
 	g_file = NULL;
 }
 
-int col_zone(const char *dir, int zone, float up)
+int col_zone(int zone, float up)
 {
 	char path[160];
 
-	snprintf(path, sizeof(path), "%s/zones/%d.col", dir, zone);
+	data_path(path, sizeof(path), "zones/%d.col", zone);
 	return col_file(path, up);
 }
 

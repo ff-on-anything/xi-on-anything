@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "audio.h"
+#include "datadir.h"
 #include "iolock.h"
 
 /*
@@ -29,7 +30,6 @@
 #define VOLUME 0.7f
 static float g_music_volume = VOLUME;
 
-static char g_dir[128];
 static int g_open;
 static Thread g_thread;
 static int g_quit;
@@ -74,7 +74,7 @@ static int start_file(int number)
 	stop_file();
 	if (!number)
 		return 0;
-	snprintf(path, sizeof(path), "%s/music/%d.bgw", g_dir, number);
+	data_path(path, sizeof(path), "music/%d.bgw", number);
 	g_file = fopen(path, "rb");
 	if (g_file)
 		setvbuf(g_file, g_read_ahead, _IOFBF, READ_AHEAD);
@@ -214,7 +214,7 @@ static void run(void *arg)
 	}
 }
 
-int audio_open(const char *dir)
+int audio_open(void)
 {
 	s32 prio = 0x30;
 
@@ -222,7 +222,6 @@ int audio_open(const char *dir)
 		return 1;
 	if (R_FAILED(ndspInit()))
 		return 0;
-	snprintf(g_dir, sizeof(g_dir), "%s", dir);
 	g_pcm = linearAlloc(BUFFERS * BUFFER_SAMPLES * MAX_CHANNELS *
 			    sizeof(s16));
 	if (!g_pcm) {
@@ -372,7 +371,7 @@ static struct effect *effect_of(int number, int *why)
 		if (g_effect[i].used < old->used)
 			old = &g_effect[i];
 	}
-	snprintf(path, sizeof(path), "%s/se/%d.spw", g_dir, number);
+	data_path(path, sizeof(path), "se/%d.spw", number);
 	io_lock();
 	f = fopen(path, "rb");
 	*why = AUDIO_NO_FILE;
