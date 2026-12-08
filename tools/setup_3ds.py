@@ -129,6 +129,7 @@ CONVERTERS = [
     ('cutscenes3ds', 'zones/cut*.bin', 'cutscenes'),
     ('effects3ds', 'dust.bin', 'zone effects'),
     ('sky3ds', 'zones/*.sky', 'skies'),
+    ('weather3ds', 'zones/*.wx', 'rain'),
     ('sounds3ds', 'monster_sounds.bin', 'monster sounds'),
     ('audio3ds', 'music/*', 'music and sound effects'),
     ('gear3ds', 'gear.pak', 'gear and races (about 2 GB, a few minutes)'),
