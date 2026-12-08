@@ -12282,7 +12282,33 @@ static void page_items(void)
 	snprintf(count, sizeof(count), "%d/%d", n,
 		 g_zone.bag_size[0] ? g_zone.bag_size[0] - 1 : 80);
 	page_list("Items", count, n, g_main_at, g_main_top, item_row,
-		  "No items.", "A: use  Y: on target  SELECT: sort");
+		  "No items.", "A: use  Y: on target  ZR: drop  SELECT: sort");
+}
+
+/*
+ * ZR throws an item away (0x028), all of a stack, once ZR comes again on
+ * it within DROP_MS: there is no getting it back
+ */
+#define DROP_MS 3000
+static void item_drop(int slot)
+{
+	static int armed = -1;
+	static u64 when;
+	const struct xi_item *it = &g_zone.bag[0][slot];
+	char line[96];
+
+	if (armed != slot || osGetTime() - when > DROP_MS) {
+		armed = slot;
+		when = osGetTime();
+		snprintf(line, sizeof(line), "ZR again to throw away %s (%lu).",
+			 item_name(it->id), (unsigned long)it->count);
+		say_long(line);
+		return;
+	}
+	armed = -1;
+	xi_zone_drop(&g_zone, 0, (u8)slot, it->count);
+	log_line("drop %u x%lu from slot %d\n", it->id,
+		 (unsigned long)it->count, slot);
 }
 
 /*
@@ -13166,12 +13192,13 @@ enum {
 	STAT_JOB_POINTS,
 	STAT_CURRENCIES,
 	STAT_UNITY,
+	STAT_EFFECTS,
 	STAT_PAGES
 };
 static const char *const stat_page[STAT_PAGES] = {
 	"Profile",	"Details",	"Job Levels", "Combat Skills",
 	"Magic Skills", "Craft Skills", "Merits",     "Job Points",
-	"Currencies",	"Unity",
+	"Currencies",	"Unity",	"Effects",
 };
 #define DETAILS 13
 static const struct {
@@ -13618,6 +13645,51 @@ static int unity_pad(u32 down)
 	return 1;
 }
 
+/* our effects (0x063 kind 9's icons) into e: how many */
+static int our_effects(int *e)
+{
+	int n = 0;
+
+	for (int i = 0; i < XI_EFFECTS; ++i)
+		if (g_zone.effects[i] && g_zone.effects[i] != 0x0FF)
+			e[n++] = g_zone.effects[i];
+	return n;
+}
+
+static int effect_left(u16 e, u32 *used);
+
+/* Status → Effects: an effect of ours and how long it has left */
+static void our_effect_row(int k, struct row *r)
+{
+	int e[XI_EFFECTS], left = -1;
+	u32 used = 0;
+
+	if (k >= our_effects(e))
+		return;
+	snprintf(r->left, sizeof(r->left), "%s",
+		 name_in(&g_statuses, (u16)e[k]));
+	for (int j = 0; j <= k; ++j)
+		if (e[j] == e[k])
+			left = effect_left((u16)e[k], &used);
+	if (left >= 0)
+		snprintf(r->right, sizeof(r->right), "%d:%02d", left / 60,
+			 left % 60);
+}
+
+/*
+ * A on an effect cancels it, as a right-click on its icon does on the
+ * PC (0x0F1); the server says which it lets go
+ */
+static void cancel_effect(int k)
+{
+	int e[XI_EFFECTS];
+
+	if (k >= our_effects(e))
+		return;
+	xi_zone_cancel_buff(&g_zone, (u16)e[k]);
+	log_line("cancel effect %d\n", e[k]);
+}
+
 static int stat_rows(void)
 {
 	int c[64];
@@ -13637,6 +13709,8 @@ static int stat_rows(void)
 		return CURRENCIES;
 	case STAT_UNITY:
 		return unity_rows();
+	case STAT_EFFECTS:
+		return our_effects(k);
 	default:
 		return skills_of(g_stat_page, k);
 	}
@@ -13796,6 +13870,9 @@ static void stat_row(int k, struct row *r)
 	case STAT_UNITY:
 		unity_row(k, r);
 		break;
+	case STAT_EFFECTS:
+		our_effect_row(k, r);
+		break;
 	case STAT_CURRENCIES: {
 		const u8 *m = g_currency[k].which == 1 ? z->currency :
 							 z->currency2;
@@ -13862,6 +13939,10 @@ static void page_stats(void)
 		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
 			  g_main_top, stat_row, "Not sent yet",
 			  "A: open  B: back  X: close");
+	else if (g_stat_page == STAT_EFFECTS)
+		page_list(stat_page[g_stat_page], "", stat_rows(), g_main_at,
+			  g_main_top, stat_row, "None",
+			  "A: cancel  B: back  X: close");
 	else if (g_stat_page == STAT_UNITY)
 		page_list(g_unity_view == UNITY_INFO ?
 				  "Unity Information" :
@@ -13952,6 +14033,11 @@ static void stats_pad(u32 down)
 	if (g_main == MAIN_STAT_ROWS && g_stat_page == STAT_UNITY &&
 	    unity_pad(down))
 		return;
+	if (g_main == MAIN_STAT_ROWS && g_stat_page == STAT_EFFECTS &&
+	    down & KEY_A) {
+		cancel_effect(g_main_at);
+		return;
+	}
 	if (down & KEY_A && g_main == MAIN_STATUS_MENU) {
 		g_stat_page = g_main_at;
 		g_merit_cat = g_jp_job = 0;
@@ -16840,6 +16926,8 @@ static void main_pad(u32 down)
 			item_use(slots[g_main_at], !!(down & KEY_Y));
 	} else if (down & KEY_SELECT && g_main == MAIN_ITEMS) {
 		xi_zone_sort(&g_zone, 0);
+	} else if (down & KEY_ZR && g_main == MAIN_ITEMS && g_main_at < n) {
+		item_drop(slots[g_main_at]);
 	} else if (down & KEY_B && g_main == MAIN_PICK) {
 		page_enter(MAIN_WORN);
 	} else if (down & KEY_B && g_main == MAIN_TOP) {

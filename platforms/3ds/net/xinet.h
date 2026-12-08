@@ -971,6 +971,10 @@ void xi_zone_pass(struct xi_zone *z, uint8_t slot);
  */
 void xi_zone_unity_ask(struct xi_zone *z, int week);
 void xi_zone_unity_chat(struct xi_zone *z, int on);
+/* Cancels a status effect of ours, by its icon (0x0F1) */
+void xi_zone_cancel_buff(struct xi_zone *z, uint16_t buff);
+/* Throws away count of the item in bag's slot (0x028) */
+void xi_zone_drop(struct xi_zone *z, uint8_t bag, uint8_t slot, uint32_t count);
 /* Changes jobs at the Moogle (0x100): main or support, 0 to keep it */
 void xi_zone_job(struct xi_zone *z, uint8_t main, uint8_t sub);
 /*

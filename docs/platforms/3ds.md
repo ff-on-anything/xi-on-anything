@@ -2349,7 +2349,7 @@ player does not get.
 | 0x012, 0x013 | GM | | none |
 | 0x026 | an item's sub-container | | none |
 | 0x031 | a recipe's skills, for guild support | | lost |
-| 0x038 | an entity's animation (a monster fading out, NPC motions) | yes | cosmetic |
+| 0x038 | an entity's scheduler run by name (LandSandBoat's GP_SERV_COMMAND_SCHEDULOR): "kesu" fades it out, read since 2026-12-08 and the entity hidden; the others (casting, "hitl", scripts' own) not | yes | cosmetic |
 | 0x039, 0x03A | a zone's or a spell's animation | | cosmetic |
 | 0x03B | a formatted message from the DAT files | | lost |
 | 0x041, 0x042 | the blacklist | yes | yes |
@@ -2407,6 +2407,11 @@ The viewer sends 0x00A, 0x00C, 0x015, 0x016, 0x01A, 0x029, 0x032 to
 Attack, Magic, Disengage, Weapon skill, Job ability, Ranged attack, the
 home point, Raise, Tractor, Mount, Dismount, Dig and SendResRdy.
 
+Since 2026-12-08 it also sends 0x028 (Items: ZR twice throws a stack
+away) and 0x0F1 (Status → Effects: A cancels an effect, as a right-click
+on its icon on the PC; LandSandBoat keeps those it flags NoCancel, such
+as Protect).
+
 None of the others is one the server waits for, as it waited for
 SendResRdy in the Mog House. LandSandBoat's handlers for 0x00D, 0x00F
 and 0x011 do nothing, and 0x112 is not written yet. These are the ones a player misses:
@@ -2415,7 +2420,6 @@ and 0x011 do nothing, and 0x112 is not written yet. These are the ones a player 
 |---|---|---|
 | 0x01A 0x11 | chocobo digging | can't |
 | 0x01A 0x05, 0x0F | call for help, change target in a fight | can't |
-| 0x028 | drop an item | can't |
 | 0x03B | a sub-container | none |
 | 0x03C | ask for the blacklist again | none: it comes at zone-in |
 | 0x052 | ask the server to check a set's items | none |
@@ -2432,7 +2436,6 @@ and 0x011 do nothing, and 0x112 is not written yet. These are the ones a player 
 | 0x0DE, 0x0E0 | set our bazaar and search messages | can't |
 | 0x0E2 with rights, 0x0E4 | who may set the message | can't |
 | 0x0EA, 0x113 | /sit, /sitchair | can't (emotes still play) |
-| 0x0F1 | cancel a buff | can't |
 | 0x102 | set BLU spells, the automaton | can't |
 | 0x104 | leave another's bazaar | none |
 | 0x11C | ask to join a party | can't |

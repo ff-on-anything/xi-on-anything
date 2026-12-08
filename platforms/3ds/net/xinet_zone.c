@@ -304,6 +304,25 @@ static void ask_entity(struct xi_zone *z, uint16_t index)
 	queue(m, sizeof(m));
 }
 
+/*
+ * An entity's own scheduler run (0x038, LandSandBoat's
+ * GP_SERV_COMMAND_SCHEDULOR): its id +4, a target's +8, the scheduler's
+ * four letters +0x0C, its index +0x10. "kesu" fades it out and away:
+ * hidden here, as the server lets it go after. The others (casting,
+ * "hitl", a script's own) play models' motions not drawn here.
+ */
+static void read_scheduler(struct xi_zone *z, const uint8_t *m, size_t n)
+{
+	uint16_t index;
+
+	if (n < 0x14)
+		return;
+	index = rd16(m + 0x10);
+	if (index < XI_ENTITIES && !memcmp(m + 0x0C, "kesu", 4) &&
+	    z->entity[index].id == rd32(m + 4))
+		z->entity[index].hidden = 1;
+}
+
 /* another player (0x00D, XiPackets world/server/0x000D) */
 /*
  * The head 0x00D and 0x00E share (GP_SERV_POS_HEAD): the place when
@@ -2213,6 +2232,8 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			read_health(z, body + o, size);
 		else if (type == 0x028)
 			read_action(z, body + o, size);
+		else if (type == 0x038)
+			read_scheduler(z, body + o, size);
 		else if (type == 0x032 || type == 0x034 || type == 0x033)
 			read_event(z, body + o, size, type);
 		else if (type == 0x05C || type == 0x05D)
@@ -3314,6 +3335,35 @@ void xi_zone_unity_chat(struct xi_zone *z, int on)
 	memset(m, 0, sizeof(m));
 	message(m, 0x118, sizeof(m), 0);
 	m[4] = on ? 1 : 0;
+	queue(m, sizeof(m));
+}
+
+/* cancels a status effect of ours by its icon (0x0F1: the buff at +4) */
+void xi_zone_cancel_buff(struct xi_zone *z, uint16_t buff)
+{
+	uint8_t m[8];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x0F1, sizeof(m), 0);
+	wr16(m + 4, buff);
+	queue(m, sizeof(m));
+}
+
+/*
+ * throws away how many of an item (0x028: how many, 32 bits at +4, then
+ * its bag and slot)
+ */
+void xi_zone_drop(struct xi_zone *z, uint8_t bag, uint8_t slot, uint32_t count)
+{
+	uint8_t m[12];
+
+	(void)z;
+	memset(m, 0, sizeof(m));
+	message(m, 0x028, sizeof(m), 0);
+	wr32(m + 4, count);
+	m[8] = bag;
+	m[9] = slot;
 	queue(m, sizeof(m));
 }
 
