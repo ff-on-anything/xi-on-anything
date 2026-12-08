@@ -130,11 +130,11 @@ static int default_profile(struct net_profile *p, const struct net_settings *st,
 int net_profiles(struct net_profile *p, int most)
 {
 	FILE *f = fopen(NET_DIR "/profiles.txt", "r");
-	char line[200];
+	char line[256];
 	int n = 0;
 
 	while (f && n < most && fgets(line, sizeof(line), f)) {
-		char *server, *character, *version, *loader;
+		char *server, *character, *version, *loader, *set;
 
 		line[strcspn(line, "\r\n")] = 0;
 		server = strchr(line, '|');
@@ -147,9 +147,12 @@ int net_profiles(struct net_profile *p, int most)
 		snprintf(p[n].label, sizeof(p[n].label), "%.31s", line);
 		snprintf(p[n].server, sizeof(p[n].server), "%.127s", server);
 		p[n].character = atoi(character);
-		/* the versions came later: older lines have none */
+		/* the versions came later, then the set: old lines lack them */
 		version = strchr(character, '|');
 		loader = version ? strchr(version + 1, '|') : NULL;
+		set = loader ? strchr(loader + 1, '|') : NULL;
+		if (set)
+			snprintf(p[n].set, sizeof(p[n].set), "%.15s", set + 1);
 		if (version && loader) {
 			*loader++ = 0;
 			snprintf(p[n].version, sizeof(p[n].version), "%.15s",
@@ -187,9 +190,9 @@ void net_profiles_save(const struct net_profile *p, int n)
 	if (!f)
 		return;
 	for (int i = 0; i < n; ++i)
-		fprintf(f, "%s|%s|%d|%s|%d.%d.%d\n", p[i].label, p[i].server,
+		fprintf(f, "%s|%s|%d|%s|%d.%d.%d|%s\n", p[i].label, p[i].server,
 			p[i].character, p[i].version, p[i].loader[0],
-			p[i].loader[1], p[i].loader[2]);
+			p[i].loader[1], p[i].loader[2], p[i].set);
 	fclose(f);
 }
 
@@ -213,42 +216,52 @@ int net_profile_new(struct net_profile *p)
 int net_profile_from_code(const char *text, struct net_profile *p, char *user,
 			  size_t usern, char *password, size_t passwordn)
 {
-	const char *f[7];
-	size_t len[7];
-	int n = 0;
+	const char *f[8];
+	size_t len[8];
+	int n = 0, last, set;
 
+	if (!strncmp(text, "XI3DS1|", 7))
+		last = 6;
+	else if (!strncmp(text, "XI3DS2|", 7))
+		last = 7;
+	else
+		return 0;
+	/* XI3DS2 has the set before the name */
+	set = last == 7 ? 5 : 0;
 	f[0] = text;
-	for (const char *c = text; *c && n < 6; ++c)
+	for (const char *c = text; *c && n < last; ++c)
 		if (*c == '|')
 			f[++n] = c + 1;
-	if (n != 6)
+	if (n != last)
 		return 0;
-	for (int i = 0; i < 6; ++i)
+	for (int i = 0; i < last; ++i)
 		len[i] = (size_t)(f[i + 1] - f[i] - 1);
-	len[6] = strlen(f[6]);
-	if (len[0] != 6 || strncmp(f[0], "XI3DS1", 6) || !len[2] ||
-	    len[1] >= sizeof(p->label) || len[2] >= sizeof(p->server) ||
-	    len[3] >= sizeof(p->version) || len[5] >= usern ||
-	    len[6] >= passwordn)
+	len[last] = strlen(f[last]);
+	if (!len[2] || len[1] >= sizeof(p->label) ||
+	    len[2] >= sizeof(p->server) || len[3] >= sizeof(p->version) ||
+	    (set && len[set] >= sizeof(p->set)) || len[last - 1] >= usern ||
+	    len[last] >= passwordn)
 		return 0;
 	memset(p, 0, sizeof(*p));
 	memcpy(p->label, f[1], len[1]);
 	memcpy(p->server, f[2], len[2]);
 	memcpy(p->version, f[3], len[3]);
+	if (set)
+		memcpy(p->set, f[set], len[set]);
 	if (sscanf(f[4], "%d.%d.%d", &p->loader[0], &p->loader[1],
 		   &p->loader[2]) != 3)
 		return 0;
-	memcpy(user, f[5], len[5]);
-	user[len[5]] = 0;
-	memcpy(password, f[6], len[6]);
-	password[len[6]] = 0;
+	memcpy(user, f[last - 1], len[last - 1]);
+	user[len[last - 1]] = 0;
+	memcpy(password, f[last], len[last]);
+	password[len[last]] = 0;
 	return 1;
 }
 
 int net_profile_versions(struct net_profile *p)
 {
 	struct net_settings st;
-	char version[16], loader[16];
+	char version[16], loader[16], set[16];
 	int v[3];
 
 	net_settings(&st);
@@ -258,14 +271,17 @@ int net_profile_versions(struct net_profile *p)
 		memcpy(p->loader, st.loader, sizeof(p->loader));
 	snprintf(loader, sizeof(loader), "%d.%d.%d", p->loader[0], p->loader[1],
 		 p->loader[2]);
+	snprintf(set, sizeof(set), "%s", p->set);
 	if (!type_in("Game version, as 30251227_0", 0, version,
 		     sizeof(version)) ||
-	    !type_in("Loader version, as 2.0.0", 0, loader, sizeof(loader)))
+	    !type_in("Loader version, as 2.0.0", 0, loader, sizeof(loader)) ||
+	    !type_in("Data set, empty for the main one", 0, set, sizeof(set)))
 		return 0;
 	if (sscanf(loader, "%d.%d.%d", &v[0], &v[1], &v[2]) != 3)
 		return 0;
 	snprintf(p->version, sizeof(p->version), "%s", version);
 	memcpy(p->loader, v, sizeof(v));
+	snprintf(p->set, sizeof(p->set), "%s", set);
 	return 1;
 }
 

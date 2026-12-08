@@ -187,21 +187,22 @@ def stop(procs, ah):
             p.kill()
 
 
-def sign_in_line(address, user, password):
+def sign_in_line(address, user, password, data_set=''):
     """What the 3DS's Scan QR code reads: the password last, so it may
-    hold a "|"."""
-    return '|'.join(('XI3DS1', 'XI Forever Offline', address, GAME_VERSION,
-                     LOADER, user, password))
+    hold a "|". data_set names the card's set of this game build's files
+    (setup_3ds.py --set), empty for the main one."""
+    return '|'.join(('XI3DS2', 'XI Forever Offline', address, GAME_VERSION,
+                     LOADER, data_set, user, password))
 
 
 class Window:
     """The server started and stopped from a window, and the QR code."""
 
-    def __init__(self, kit):
+    def __init__(self, kit, data_set=''):
         # pylint: disable=import-outside-toplevel
         import queue
         import tkinter as tk
-        self.tk, self.kit = tk, kit
+        self.tk, self.kit, self.data_set = tk, kit, data_set
         self.cfg, self.mdb, self.port = load_kit(kit)
         self.events = queue.Queue()
         self.procs, self.files, self.ah, self.before = [], [], None, None
@@ -290,7 +291,7 @@ class Window:
 
     def ready(self, address):
         line = sign_in_line(address, self.user.get().strip(),
-                           self.password.get())
+                            self.password.get(), self.data_set)
         self.status['text'] = (f'The world is ready on {address}. On the '
                                '3DS, choose Scan QR code and point the '
                                'camera at this code.')
@@ -342,11 +343,14 @@ def main():
                     help='zones on this LAN address while running')
     ap.add_argument('--no-ah', action='store_true',
                     help='without the auction house simulator')
+    ap.add_argument('--set', default='', metavar='NAME',
+                    help="the 3DS's data set for this server, in the "
+                    'sign-in code')
     ap.add_argument('--cli', action='store_true',
                     help='in this console, without the window')
     a = ap.parse_args()
     if not a.cli:
-        Window(a.kit).root.mainloop()
+        Window(a.kit, a.set).root.mainloop()
         return 0
 
     cfg, mdb, port = load_kit(a.kit)

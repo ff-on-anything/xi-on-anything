@@ -2310,29 +2310,13 @@ static FILE *open_models(const char *path, u32 **index, u32 *count)
 	return f;
 }
 
-int gear_open(void)
+/* the data set's tables and archives */
+static int open_data(void)
 {
 	char path[160];
 	u8 *t, head[16];
 	size_t size = 0, n;
-	u32 *bin;
 
-	if (!g_battle_reader) {
-		s32 prio = 0x30;
-
-		LightEvent_Init(&g_battle_event, RESET_ONESHOT);
-		svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-		/*
-		 * on the New 3DS's third core, else above the main thread on
-		 * its own: it mostly waits on the card
-		 */
-		g_battle_reader = threadCreate(battle_reader, NULL, 32 * 1024,
-					       prio - 1, 2, false);
-		if (!g_battle_reader)
-			g_battle_reader = threadCreate(battle_reader, NULL,
-						       32 * 1024, prio - 1, -2,
-						       false);
-	}
 	data_path(path, sizeof(path), "tables.bin");
 	t = read_all(path, &size, 0);
 	/* "XT3T0001" has the eight races, "XT3T0002" the children's too */
@@ -2396,6 +2380,66 @@ int gear_open(void)
 		memcpy(g_seat, t + 12, g_seats * sizeof(g_seat[0]));
 	}
 	free(t);
+	return 1;
+}
+
+static void shut(FILE **f)
+{
+	if (*f)
+		fclose(*f);
+	*f = NULL;
+}
+
+static void close_data(void)
+{
+	shut(&g_pak);
+	shut(&g_mpak);
+	shut(&g_upak);
+	shut(&g_apak);
+	free(g_index);
+	g_index = NULL;
+	free(g_mindex);
+	g_mindex = NULL;
+	free(g_uindex);
+	g_uindex = NULL;
+	free(g_aindex);
+	g_aindex = NULL;
+	g_npieces = 0;
+	g_nmodels = 0;
+	g_nmounts = 0;
+	g_nactions = 0;
+	g_seats = 0;
+}
+
+int gear_reopen(void)
+{
+	close_data();
+	return open_data();
+}
+
+int gear_open(void)
+{
+	size_t size = 0;
+	u32 *bin;
+
+	if (!g_battle_reader) {
+		s32 prio = 0x30;
+
+		LightEvent_Init(&g_battle_event, RESET_ONESHOT);
+		svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+		/*
+		 * on the New 3DS's third core, else above the main thread on
+		 * its own: it mostly waits on the card
+		 */
+		g_battle_reader = threadCreate(battle_reader, NULL, 32 * 1024,
+					       prio - 1, 2, false);
+		if (!g_battle_reader)
+			g_battle_reader = threadCreate(battle_reader, NULL,
+						       32 * 1024, prio - 1, -2,
+						       false);
+	}
+	if (!open_data())
+		return 0;
 	bin = read_all("romfs:/chars.shbin", &size, 0);
 	if (!bin)
 		return 0;

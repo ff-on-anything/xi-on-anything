@@ -13,6 +13,11 @@
  */
 int gear_open(void);
 /*
+ * The tables and archives again, for another data set (datadir.h), before
+ * any character is drawn: 1, or 0 when they are not there
+ */
+int gear_reopen(void);
+/*
  * The motions a character plays: a model's, as tools/model3ds.py keeps
  * them, a player race's (tools/gear3ds.py's race files) with its battle
  * motions from its weapon's battle file. A motion a kind does not have

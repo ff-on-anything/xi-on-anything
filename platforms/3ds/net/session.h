@@ -23,10 +23,12 @@ int net_huffman(struct xi_huffman *h);
 
 /*
  * A profile: its name, its server, the character it enters with (its
- * place in the account's list), and the game's and the loader's versions
- * it signs in with (net.txt's when empty or 0). Kept in
- * NET_DIR/profiles.txt as label|server|character|version|loader lines;
- * profile k's sign-in is account.bin for the first, account<k>.bin after.
+ * place in the account's list), the game's and the loader's versions it
+ * signs in with (net.txt's when empty or 0), and the data set its game
+ * build's files are in (datadir.h; empty for the main set). Kept in
+ * NET_DIR/profiles.txt as label|server|character|version|loader|set
+ * lines; profile k's sign-in is account.bin for the first, account<k>.bin
+ * after.
  */
 #define NET_PROFILES 8
 struct net_profile {
@@ -35,6 +37,7 @@ struct net_profile {
 	int character;
 	char version[16];
 	int loader[3];
+	char set[16];
 };
 
 /*
@@ -48,13 +51,14 @@ void net_profiles_save(const struct net_profile *p, int n);
 int net_profile_new(struct net_profile *p);
 /*
  * A profile from a sign-in code's text (tools/forever_offline_server.py's
- * sign_in_line): "XI3DS1|label|server|version|a.b.c|name|password", the
- * password last so it may hold a "|". 1, with the name and password, or
- * 0 when the text is not one.
+ * sign_in_line): "XI3DS2|label|server|version|a.b.c|set|name|password",
+ * or "XI3DS1|label|server|version|a.b.c|name|password" with no set. The
+ * password is last so it may hold a "|". 1, with the name and password,
+ * or 0 when the text is not one.
  */
 int net_profile_from_code(const char *text, struct net_profile *p, char *user,
 			  size_t usern, char *password, size_t passwordn);
-/* Profile p's versions, typed in over what it has; 0 when cancelled */
+/* Profile p's versions and set, typed over its own; 0 when cancelled */
 int net_profile_versions(struct net_profile *p);
 /* Profile k's sign-in file */
 void net_account_path(int k, char *path, size_t n);

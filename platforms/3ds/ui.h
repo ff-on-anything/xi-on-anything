@@ -26,6 +26,11 @@ enum { UI_BOTTOM, UI_TOP, UI_MAP };
  */
 int ui_open(const char *path, int u_proj, int u_view, int u_uv);
 /*
+ * ui.pak again from path, for another data set: the images it drew are
+ * read afresh, and ui_texture()'s are kept. 0 when path is no ui.pak.
+ */
+int ui_reopen(const char *path);
+/*
  * Which picture the calls after it make: UI_BOTTOM at first. UI_MAP is
  * one the size of the bottom screen, drawn into a target of the
  * caller's (ui_render_map()).

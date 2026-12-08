@@ -91,20 +91,15 @@ static u32 rd32(const u8 *p)
 	return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24;
 }
 
-int ui_open(const char *path, int u_proj, int u_view, int u_uv)
+/* the font, the image table and the sheets' DAT of g_file */
+static int read_pak(void)
 {
 	u8 head[HEAD + FONT_WIDTHS], row[24];
 	u32 dat_at, dat_size, n;
 
-	g_u_proj = u_proj;
-	g_u_view = u_view;
-	g_u_uv = u_uv;
-	g_file = fopen(path, "rb");
-	if (!g_file)
-		return 0;
 	if (fread(head, 1, sizeof(head), g_file) != sizeof(head) ||
 	    memcmp(head, UI_MAGIC, 8))
-		goto fail;
+		return 0;
 	dat_at = rd32(head + 8);
 	dat_size = rd32(head + 12);
 	n = rd32(head + 16);
@@ -115,7 +110,8 @@ int ui_open(const char *path, int u_proj, int u_view, int u_uv)
 		struct image *im = &g_image[g_nimages++];
 
 		if (fread(row, 1, sizeof(row), g_file) != sizeof(row))
-			goto fail;
+			return 0;
+		memset(im, 0, sizeof(*im));
 		memcpy(im->name, row, 8);
 		im->name[8] = 0;
 		im->format = rd16(row + 8);
@@ -126,8 +122,19 @@ int ui_open(const char *path, int u_proj, int u_view, int u_uv)
 	}
 	g_dat.data = malloc(dat_size);
 	g_dat.size = dat_size;
-	if (!g_dat.data || fseek(g_file, dat_at, SEEK_SET) ||
-	    fread(g_dat.data, 1, dat_size, g_file) != dat_size)
+	return g_dat.data && !fseek(g_file, dat_at, SEEK_SET) &&
+	       fread(g_dat.data, 1, dat_size, g_file) == dat_size;
+}
+
+int ui_open(const char *path, int u_proj, int u_view, int u_uv)
+{
+	g_u_proj = u_proj;
+	g_u_view = u_view;
+	g_u_uv = u_uv;
+	g_file = fopen(path, "rb");
+	if (!g_file)
+		return 0;
+	if (!read_pak())
 		goto fail;
 	for (int i = 0; i < 3; ++i)
 		g_pic[i].vbuf = linearAlloc(g_pic[i].max * 6 * VERTEX);
@@ -142,6 +149,43 @@ fail:
 	free(g_dat.data);
 	g_dat.data = NULL;
 	g_nimages = 0;
+	return 0;
+}
+
+int ui_reopen(const char *path)
+{
+	u32 kept = 0;
+
+	for (u32 i = 0; i < g_nimages; ++i) {
+		struct image *im = &g_image[i];
+
+		if (im->outside) {
+			g_image[kept++] = *im;
+		} else if (im->tex) {
+			C3D_TexDelete(im->tex);
+			free(im->tex);
+		}
+	}
+	g_nimages = kept;
+	for (u32 i = 0; i < g_nsheets; ++i)
+		if (g_sheet[i].ok)
+			dat_sheet_free(&g_sheet[i].sheet);
+	g_nsheets = 0;
+	for (int i = 0; i < 3; ++i)
+		g_pic[i].n = 0;
+	if (g_file)
+		fclose(g_file);
+	free(g_dat.data);
+	g_dat.data = NULL;
+	g_file = fopen(path, "rb");
+	if (g_file && read_pak())
+		return 1;
+	if (g_file)
+		fclose(g_file);
+	g_file = NULL;
+	free(g_dat.data);
+	g_dat.data = NULL;
+	g_nimages = kept;
 	return 0;
 }
 

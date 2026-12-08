@@ -8011,6 +8011,8 @@ static int net_ready(void)
 /* Unity chat as we want it, on unless turned off (the client's 0xB2) */
 static int g_unity_chat = 1;
 
+static int use_set(const char *name, char *err, size_t errn);
+
 /* signs in again with the profile and character last used */
 static int net_start(void)
 {
@@ -8021,7 +8023,8 @@ static int net_start(void)
 	if (!g_nprofiles)
 		g_nprofiles = net_profiles(g_profiles, NET_PROFILES);
 	printf("signing in...\n");
-	if (!net_signin(&g_login, &g_profiles[g_profile], g_profile, err,
+	if (!use_set(g_profiles[g_profile].set, err, sizeof(err)) ||
+	    !net_signin(&g_login, &g_profiles[g_profile], g_profile, err,
 			sizeof(err)) ||
 	    !net_enter(&g_login, &g_zone, &g_huffman,
 		       g_profiles[g_profile].character, err, sizeof(err))) {
@@ -25883,6 +25886,63 @@ static void title_scan(void)
 	g_title_auto = 1;
 }
 
+/* the data set last played with (datadir.h), the player's own file */
+#define SET_FILE "sdmc:/3ds/xinet/set.txt"
+
+static void set_log(void)
+{
+	log_line("data set %s (%d files)\n",
+		 data_set_name()[0] ? data_set_name() : "main",
+		 data_set_files());
+}
+
+/* at the start: the set last played with, so a switch is seldom needed */
+static void set_start(void)
+{
+	char name[32] = { 0 };
+	FILE *f = fopen(SET_FILE, "r");
+
+	if (f) {
+		if (fgets(name, sizeof(name), f))
+			name[strcspn(name, "\r\n")] = 0;
+		fclose(f);
+	}
+	if (!data_set(name))
+		log_line("data set %s: no files.txt\n", name);
+	set_log();
+}
+
+/*
+ * Plays with a profile's data set. The models and ui.pak are opened
+ * again when it changes, so this runs before any character is drawn.
+ * 0, with a message in err, when the card does not have the set.
+ */
+static int use_set(const char *name, char *err, size_t errn)
+{
+	FILE *f;
+
+	if (!strcmp(name, data_set_name()))
+		return 1;
+	if (!data_set(name)) {
+		snprintf(err, errn, "No data set %s on the card (%s/sets/%s)",
+			 name, DATA_DIR, name);
+		return 0;
+	}
+	f = fopen(SET_FILE, "w");
+	if (f) {
+		fprintf(f, "%s\n", name);
+		fclose(f);
+	}
+	set_log();
+	if (!gear_reopen())
+		log_line("gear: not open in this set\n");
+	if (g_ui && !ui_reopen(DATA_FILE("ui.pak")))
+		log_line("ui: not open in this set\n");
+	tags_forget();
+	log_line("%lu KB heap free\n", heap_free_kb());
+	return 1;
+}
+
 static int title_screen(void)
 {
 	char err[300];
@@ -25913,7 +25973,9 @@ static int title_screen(void)
 				 g_profiles[g_profile].server);
 			title_draw(doing);
 			g_title_said[0] = 0;
-			if (!net_ready() ||
+			if (!use_set(g_profiles[g_profile].set, err,
+				     sizeof(err)) ||
+			    !net_ready() ||
 			    !net_signin(&g_login, &g_profiles[g_profile],
 					g_profile, err, sizeof(err))) {
 				snprintf(g_title_said, sizeof(g_title_said),
@@ -26198,6 +26260,7 @@ int main(void)
 		osSetSpeedupEnable(true);
 	romfsInit();
 	log_line("build %s\n", xi_build_id);
+	set_start();
 	log_line("audio: %s\n",
 		 audio_open() ? "on" : "off (no sdmc:/3ds/dspfirm.cdc?)");
 	log_line("sound effects: %s\n", audio_effects_queued() ?

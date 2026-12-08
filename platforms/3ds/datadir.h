@@ -19,7 +19,7 @@
 
 /*
  * Plays with set name ("" for the main set alone). 1 when its files.txt
- * was read or name is empty; 0 leaves the main set. Call it while no
+ * was read or name is empty; 0 keeps the set there was. Call it while no
  * file is being opened: the list it replaces may be in use.
  */
 int data_set(const char *name);
