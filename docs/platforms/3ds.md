@@ -1929,8 +1929,26 @@ and lists the characters, but can't enter the zone.
 3. Sign in with the launcher's account name and password.
 
 **The game data:** make the 3DS data from the game folder the launcher
-plays. That folder has Phoenix's Era-DATs, whose text and menus match the
-server. The launcher's `config.json` names it (`ffxi_client_dir`).
+plays. The launcher's `config.json` names it (`ffxi_client_dir`). That
+folder must be:
+
+- **The current retail game**, from September 2026 on. The launcher asks
+  for the same. The server numbers each zone's dialogue lines for this
+  version.
+- **With Phoenix's Era-DATs in it.** The launcher copies them in. They
+  replace the dialogue of the zones the 75 era changes.
+
+An older game signs in and fights well, but most zones' dialogue is off.
+Checked on 2026-12-08 with a December 2025 game, against the server's
+`IDs.lua` line numbers:
+
+- The 26 zones whose dialogue the Era-DATs replace matched.
+- The other zones kept the old game's files. There the server's lines
+  fell 4 to 6 lines later than the old files have them, as the 2026
+  updates added lines. Port Bastok's "Obtained:" is line 6391 in the old
+  file, and the server sends 6395, the old file's "Lost key item".
+
+So NPCs, shops, rewards and digging can show a neighbouring line.
 
 ```
 py -3.12 tools/setup_3ds.py --game "<ffxi_client_dir>" --server <PC address>
@@ -1942,7 +1960,7 @@ with no profiles yet, the first profile takes them. Data made from the
 same folder before the launcher installed the Era-DATs is out of date:
 run it again with `--redo-data`.
 
-**What works** (Azahar, 2026-12-08, on the December 2025 game data):
+**What works** (Azahar, 2026-12-08, on a December 2025 game):
 
 - Sign-in, zone-in, and walking in towns and the field.
 - Targeting, the command menu, and attacking.
@@ -1955,8 +1973,9 @@ run it again with `--redo-data`.
 - The project's Ashita add-ons don't exist on the 3DS: the Gambits and
   squad editors, the server menu, Tetra Master, Crystal Boy and the rest.
   Their chat commands still work when typed.
-- At zone-in the log shows "Lost key item: ?.", a key item the 3DS has
-  no name for.
+- With a game older than the server's, the dialogue of most zones (see
+  above). At zone-in in Port Bastok the log showed "Lost key item: ?."
+  in place of the server's "Obtained:".
 - Not yet tried on a console.
 
 ## The auction house and the search server
