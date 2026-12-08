@@ -261,6 +261,9 @@ static void *read_all(const char *path, size_t *size, int linear)
 	n = ftell(f);
 	fseek(f, 0, SEEK_SET);
 	p = linear ? linearAlloc(n) : malloc(n);
+	/* no dirty cache lines left to land on the file later */
+	if (p && linear)
+		GSPGPU_FlushDataCache(p, n);
 	if (p && fread(p, 1, n, f) != (size_t)n) {
 		if (linear)
 			linearFree(p);
@@ -372,6 +375,13 @@ static void reader(void *arg)
 			LightLock_Unlock(&g_ask_lock);
 			if (!c)
 				break;
+			/*
+			 * The memory may still have dirty cache lines from what
+			 * held it before. Written back after the read, they
+			 * would punch holes in the geometry. The console has
+			 * this cache. Azahar does not.
+			 */
+			GSPGPU_FlushDataCache(c->mem, c->size);
 			ok = !fseek(g_geo_file, g_head->geo_start + c->lo,
 				    SEEK_SET) &&
 			     fread(c->mem, 1, c->size, g_geo_file) == c->size;

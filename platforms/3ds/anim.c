@@ -102,6 +102,9 @@ static void *read_all(const char *path, size_t *size, int linear)
 	n = ftell(f);
 	fseek(f, 0, SEEK_SET);
 	p = linear ? linearAlloc(n) : malloc(n);
+	/* no dirty cache lines left to land on the file later */
+	if (p && linear)
+		GSPGPU_FlushDataCache(p, n);
 	if (p && fread(p, 1, n, f) != (size_t)n) {
 		if (linear)
 			linearFree(p);
