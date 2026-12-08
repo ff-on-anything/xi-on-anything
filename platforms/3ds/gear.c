@@ -134,11 +134,11 @@ struct kind {
 	struct piece *piece[SLOTS];
 	u32 hidden;
 	/*
-	 * each motion's frames x bones x 10, made when it first plays: own,
+	 * each motion's frames (compose()), made when it first plays: own,
 	 * or for a model its shared race's
 	 */
-	float **frames;
-	float *own[GEAR_MOTIONS];
+	s16 **frames;
+	s16 *own[GEAR_MOTIONS];
 	u32 weapon[4]; /* the bones whose scaled elements are kept */
 	int armed;
 	const struct race *battle; /* a player's battle motions, or NULL */
@@ -186,13 +186,14 @@ struct gchar {
 /*
  * A model's race file, which only the CPU reads. Models with the same
  * one share it and the frames composed from it: 2820 models have 976
- * race files, and a monster's composed motions take up to a megabyte.
+ * race files, and a monster's composed motions take up to half a
+ * megabyte.
  */
 struct shared_race {
 	u8 *blob;
 	u32 bytes, refs;
 	struct race race;
-	float *frames[GEAR_MOTIONS];
+	s16 *frames[GEAR_MOTIONS];
 	struct shared_race *next;
 };
 
@@ -1397,18 +1398,55 @@ static const struct layer *layer_of(const struct motion *mo,
 	return from;
 }
 
-static float *compose(const struct race *r, const struct motion *mo,
-		      const u32 weapon[4], int armed)
-{
-	float *frames = malloc(mo->frames * r->nbones * 10 * sizeof(float));
+/*
+ * A motion's frames for every bone, composed once, in 16 bits, half what
+ * floats take: first each bone's two steps (floats), for its offset and
+ * for its scale, as large as they need be; then each frame's bones, 10
+ * numbers each: the rotation in steps of Q_STEP, the offset and the
+ * scale in the bone's.
+ */
+#define Q_STEP (1.0f / 32767.0f)
+#define STEPS(nb) (4 * (nb)) /* where the frames start, in s16s */
 
-	if (!frames)
+static s16 to_s16(float v, float step)
+{
+	return (s16)lrintf(fmaxf(-32767.0f, fminf(32767.0f, v / step)));
+}
+
+/* bone b at frame f of composed frames, as 10 floats in out */
+static const float *unpack(const s16 *frames, u32 nb, u32 f, u32 b, float *out)
+{
+	const float *step = (const float *)frames + 2 * b;
+	const s16 *v = frames + STEPS(nb) + 10 * (f * nb + b);
+
+	for (int i = 0; i < 4; ++i)
+		out[i] = v[i] * Q_STEP;
+	for (int i = 4; i < 7; ++i)
+		out[i] = v[i] * step[0];
+	for (int i = 7; i < 10; ++i)
+		out[i] = v[i] * step[1];
+	return out;
+}
+
+static s16 *compose(const struct race *r, const struct motion *mo,
+		    const u32 weapon[4], int armed)
+{
+	u32 nb = r->nbones;
+	s16 *frames = malloc((STEPS(nb) + 10 * mo->frames * nb) * sizeof(s16));
+	float *one = malloc(10 * mo->frames * sizeof(float)), *steps;
+
+	if (!frames || !one) {
+		free(frames);
+		free(one);
 		return NULL;
-	for (u32 b = 0; b < r->nbones; ++b) {
+	}
+	steps = (float *)frames;
+	for (u32 b = 0; b < nb; ++b) {
 		const struct layer *from = layer_of(mo, weapon, armed, b);
+		float most[2] = { 0.0f, 0.0f };
 
 		for (u32 f = 0; f < mo->frames; ++f) {
-			float *to = frames + 10 * (f * r->nbones + b);
+			float *to = one + 10 * f;
 			u32 ff = from && f >= from->frames ? from->frames - 1 :
 							     f;
 
@@ -1418,9 +1456,35 @@ static float *compose(const struct race *r, const struct motion *mo,
 			else
 				memcpy(to, r->rest + 10 * b,
 				       10 * sizeof(float));
+			for (int i = 4; i < 10; ++i)
+				most[i >= 7] =
+					fmaxf(most[i >= 7], fabsf(to[i]));
+		}
+		for (int k = 0; k < 2; ++k)
+			steps[2 * b + k] = most[k] > 0.0f ? most[k] / 32767.0f :
+							    1.0f;
+		for (u32 f = 0; f < mo->frames; ++f) {
+			s16 *v = frames + STEPS(nb) + 10 * (f * nb + b);
+			const float *from_f = one + 10 * f;
+
+			for (int i = 0; i < 4; ++i)
+				v[i] = to_s16(from_f[i], Q_STEP);
+			for (int i = 4; i < 10; ++i)
+				v[i] = to_s16(from_f[i],
+					      steps[2 * b + (i >= 7)]);
 		}
 	}
+	free(one);
 	return frames;
+}
+
+/* k's unrest, from bone 0 of its idle's first frame */
+static void unrest_from(struct kind *k)
+{
+	float first[10];
+
+	unrest_of(k->unrest,
+		  unpack(k->frames[GEAR_IDLE], k->r->nbones, 0, 0, first));
 }
 
 /* each motion's place in a player's battle file, plus one; 0 if not */
@@ -1602,7 +1666,7 @@ static u32 race_bytes(const struct race *r)
 	return n;
 }
 
-static int frames_in_use(float *const *frames, int m)
+static int frames_in_use(s16 *const *frames, int m)
 {
 	for (int i = 0; i < CHARS; ++i) {
 		const struct gchar *c = &g_char[i];
@@ -1626,16 +1690,16 @@ struct pooled {
 	u32 weapon[4];
 	int armed;
 	u32 refs;
-	float *frames;
+	s16 *frames;
 	struct pooled *next;
 };
 static struct pooled *g_pool;
 
-static float *take_frames(const struct race *r, const struct motion *mo,
-			  const u32 weapon[4], int armed)
+static s16 *take_frames(const struct race *r, const struct motion *mo,
+			const u32 weapon[4], int armed)
 {
 	struct pooled *p;
-	float *f;
+	s16 *f;
 
 	for (p = g_pool; p; p = p->next)
 		if (p->r == r && p->mo == mo && p->armed == armed &&
@@ -1660,7 +1724,7 @@ static float *take_frames(const struct race *r, const struct motion *mo,
 	return f;
 }
 
-static void give_frames(float *f)
+static void give_frames(s16 *f)
 {
 	for (struct pooled **at = &g_pool; f && *at; at = &(*at)->next)
 		if ((*at)->frames == f) {
@@ -1676,7 +1740,7 @@ static void give_frames(float *f)
 }
 
 /* frames no character plays let go: a kind's own (pooled) or a race's */
-static u32 trim(float **frames, int pooled)
+static u32 trim(s16 **frames, int pooled)
 {
 	u32 freed = 0;
 
@@ -1713,8 +1777,58 @@ void gear_heap(struct gear_heap *h)
 }
 
 /*
+ * The players' race and battle files no kind uses freed, when the heap is
+ * short: read again when a character of the race comes. 1 when any were.
+ */
+static int let_go_files(void)
+{
+	int used[BODIES + 1] = { 0 }, freed = 0;
+	u32 was = heap_free();
+
+	for (int i = 0; i < KINDS; ++i)
+		if (g_kind[i].used && g_kind[i].race >= 1 &&
+		    g_kind[i].race <= BODIES)
+			used[g_kind[i].race] = 1;
+	for (int race = 1; race <= BODIES; ++race) {
+		for (int kind = 0; kind < 256; ++kind) {
+			struct race *b = g_battle[race][kind];
+			int held = 0;
+
+			if (!b ||
+			    __atomic_load_n(&g_battle_state[race][kind],
+					    __ATOMIC_ACQUIRE) != BATTLE_MADE)
+				continue;
+			for (int i = 0; i < KINDS && !held; ++i)
+				held = g_kind[i].used && g_kind[i].battle == b;
+			if (held)
+				continue;
+			free_layers(b);
+			free(b->blob);
+			free(b);
+			g_battle[race][kind] = NULL;
+			__atomic_store_n(&g_battle_state[race][kind],
+					 BATTLE_NONE, __ATOMIC_RELEASE);
+			freed = 1;
+		}
+		if (used[race] || !g_race[race].blob)
+			continue;
+		free_layers(&g_race[race]);
+		free(g_race[race].blob);
+		memset(&g_race[race], 0, sizeof(g_race[race]));
+		free(g_bkinds[race]);
+		g_bkinds[race] = NULL;
+		g_nbkinds[race] = 0;
+		freed = 1;
+	}
+	if (freed)
+		log_line("players' files no one uses freed: %lu KB of heap\n",
+			 (unsigned long)((heap_free() - was) >> 10));
+	return freed;
+}
+
+/*
  * The composed frames no character plays freed, but the idles: made again
- * when next played. The heap holds them, and a kind's take up to a
+ * when next played. The heap holds them, and a kind's take up to half a
  * megabyte. 1 when any were freed.
  */
 static int trim_frames(void)
@@ -1736,7 +1850,7 @@ static int trim_frames(void)
  * A motion's frames, made the first time; NULL when the kind has none.
  * A player's battle motions have one last layer, the weapon's.
  */
-static const float *frames_of(struct kind *k, int m)
+static const s16 *frames_of(struct kind *k, int m)
 {
 	const struct motion *mo = m >= 0 && m < GEAR_MOTIONS ? motion_of(k, m) :
 							       NULL;
@@ -1837,9 +1951,10 @@ static struct kind *free_kind(void)
  */
 #define KIND_FLOOR (8u << 20)
 /*
- * The heap a new kind leaves free: the reader reads a model's entry
- * whole into it, up to about 600 KB, and its motions are composed there.
- * Under it, the motions no one plays are freed first (trim_frames).
+ * The heap a new kind leaves free: a model's race file is copied into it,
+ * up to about 400 KB, and its motions are composed there. Under it, the
+ * motions no one plays are freed first (trim_frames), then the players'
+ * files no kind uses (let_go_files).
  */
 #define HEAP_FLOOR (3u << 19)
 /* frames the GPU may still be drawing a piece in after it is let go */
@@ -2011,8 +2126,10 @@ static int room_for_kind(const float *at)
 	float d = far_from_focus(at);
 
 	sweep();
-	if (heap_free() < HEAP_FLOOR)
+	if (heap_free() < HEAP_FLOOR) {
 		trim_frames();
+		let_go_files();
+	}
 	if (linearSpaceFree() < KIND_FLOOR && g_room_hook && g_room_hook()) {
 		g_waiting = 1;
 		return 0;
@@ -2128,7 +2245,7 @@ static struct kind *make_kind(int race, const u16 look[SLOTS], const float *at)
 	memcpy(k->weapon, weapon, sizeof(weapon));
 	if (!frames_of(k, GEAR_IDLE))
 		return NULL;
-	unrest_of(k->unrest, k->frames[GEAR_IDLE]);
+	unrest_from(k);
 	k->scale = race == 8 ? GALKA_SCALE : 1.0f;
 	k->used = 1;
 	return k;
@@ -2171,7 +2288,7 @@ static struct kind *model_kind(int model, const float *at)
 		kind_failed(model, "its idle not made", 0);
 		return NULL;
 	}
-	unrest_of(k->unrest, k->frames[GEAR_IDLE]);
+	unrest_from(k);
 	k->scale = 1.0f;
 	k->used = 1;
 	return k;
@@ -2782,7 +2899,7 @@ static const float *bone_at(const struct kind *k, int m,
 	if (m < GEAR_MOTIONS && !k->frames[m])
 		return k->r->rest + 10 * b;
 	if (m < GEAR_MOTIONS)
-		return k->frames[m] + 10 * (f * k->r->nbones + b);
+		return unpack(k->frames[m], k->r->nbones, f, b, buf);
 	y = layer_of(mo, k->weapon, k->armed, b);
 	if (!y)
 		return k->r->rest + 10 * b;
