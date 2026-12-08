@@ -1975,6 +1975,15 @@ Checked on 2026-12-08 with a December 2025 game, against the server's
 
 So NPCs, shops, rewards and digging can show a neighbouring line.
 
+With the November 2026 game and the Era-DATs (the same day), 7,393 of
+the server's lines matched in 292 zones. The exceptions:
+
+- Temenos and Apollyon: about six lines each, where the server's own
+  numbers are off. The PC game reads the same files, so it shows the
+  same lines.
+- The Residential Areas: two login campaign lines, in zones without a
+  dialogue file.
+
 ```
 py -3.12 tools/setup_3ds.py --game "<ffxi_client_dir>" --server <PC address>
     --version 30261102_0 --loader 3.0.0
