@@ -40,6 +40,8 @@ In the zone, chat commands (say them, e.g. "!zone 245"):
   !sys <n> [a [b]]           standard message n with two numbers (0x053)
   !hp <k> <hp> [mp tp]       party member k's HP line (0x0DF)
   !leave <k>                 party member k leaves (0x0C8 without them)
+  !trustgone <k>             trust k despawns (0x00E flag 0x20, then 0x0C8)
+  !trustback <k>             trust k called again, with a new id
   !pos <x> <y> <z> [rot]     move within the zone (re-enters the zone at that position)
   !wpos <x> <y> <z> [mode]   move within the zone as setPos does (0x05B)
   !where                     print the zone and position
@@ -1300,6 +1302,25 @@ class ZoneSession:
                 most = max(p.get('hp_max', 1000), 1)
                 p['hpp'] = min(100, p['hp'] * 100 // most)
                 self.queue.append(self.party_attr(k, other))
+            elif words and words[0] == 'trustgone' and len(words) >= 2:
+                # trust k despawns (0x00E's flag 0x20), and the party
+                # list comes with us alone, as LandSandBoat's may
+                t = self.srv.char['trusts'][int(words[1], 0)]
+                index = t.get('index', 0x700 + int(words[1], 0))
+                self.queue.append(npc_packet(
+                    index, 0, tuple(self.pos[:3]), flags=0x20, name='',
+                    ident=0x01000000 | (self.zone << 12) | index))
+                table = bytearray(4 + 20 * 12)
+                struct.pack_into('<IH', table, 4, self.srv.char['char_id'],
+                                 TARGID)
+                struct.pack_into('<H', table, 12, self.zone)
+                self.queue.append(sub(0x0C8, table))
+            elif words and words[0] == 'trustback' and len(words) >= 2:
+                # trust k called again: a new entity, so a new id
+                k = int(words[1], 0)
+                t = self.srv.char['trusts'][k]
+                t['index'] = t.get('index', 0x700 + k) + 0x10
+                self.queue += self.trust_packets()
             elif words and words[0] == 'leave' and len(words) >= 2:
                 self.srv.char['others'][int(words[1], 0)]['party'] = None
                 self.queue.append(self.group_table())

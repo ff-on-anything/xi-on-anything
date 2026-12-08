@@ -345,6 +345,29 @@ static void read_name(struct xi_entity *e, const uint8_t *m, size_t n,
 	e->name[len] = 0;
 }
 
+/* a trust's id is an NPC's: players' are lower */
+#define TRUST_FIRST 0x01000000u
+
+#define TRUST_ALL 0xFFFFFFFFu
+
+/*
+ * A trust leaves the party when its entity despawns, as the party list
+ * (0x0C8) may leave trusts out while they stay (read_group). TRUST_ALL
+ * drops every one.
+ */
+static void drop_trust(struct xi_zone *z, uint32_t id)
+{
+	int kept = 0;
+
+	if (id < TRUST_FIRST)
+		return;
+	for (int i = 0; i < z->nmembers; ++i)
+		if (z->member[i].id < TRUST_FIRST ||
+		    (id != TRUST_ALL && z->member[i].id != id))
+			z->member[kept++] = z->member[i];
+	z->nmembers = kept;
+}
+
 /*
  * An NPC or monster (0x00E, XiPackets world/server/0x000E): after the
  * head, its SubKind (3 bits at +48), then for SubKind 1 the Look it
@@ -363,6 +386,8 @@ static void read_npc(struct xi_zone *z, const uint8_t *m, size_t n)
 		return;
 	e = &z->entity[index];
 	if (flags & 0x20) {
+		drop_trust(z, rd32(m + 4));
+		drop_trust(z, e->id);
 		e->seen = 0;
 		return;
 	}
@@ -484,6 +509,8 @@ static int change_zone(struct xi_zone *z)
 	z->port = z->next_port ? z->next_port : z->port;
 	z->sent = z->got = 0;
 	z->logged_in = z->answered = z->owe_ack = z->changing = 0;
+	/* the game dismisses trusts as we change zones */
+	drop_trust(z, TRUST_ALL);
 	memset(z->entity, 0, sizeof(z->entity));
 	g_queued = 0;
 	++z->changes;
@@ -1286,7 +1313,7 @@ static void read_group(struct xi_zone *z, const uint8_t *m, size_t n)
 		any |= rd32(m + at) != 0;
 	for (int i = 0; i < z->nmembers; ++i) {
 		uint32_t id = z->member[i].id;
-		int listed = id >= 0x01000000 && any;
+		int listed = id >= TRUST_FIRST && any;
 
 		for (size_t at = 8; at + 7 <= n && at < 8 + 20 * 12; at += 12)
 			if (rd32(m + at) == id) {
@@ -1367,7 +1394,10 @@ static void read_message(struct xi_zone *z, const uint8_t *m, size_t n)
 	}
 }
 
-/* a party member (0x0DD): kept by id, a new one at the end */
+/*
+ * a party member (0x0DD): kept by id, a new one at the end. A trust
+ * called again comes with a new id, and takes its old place.
+ */
 static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 {
 	struct xi_member *p;
@@ -1377,6 +1407,10 @@ static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 		return;
 	id = rd32(m + 4);
 	p = member_of(z, id);
+	for (int i = 0; !p && id >= TRUST_FIRST && i < z->nmembers; ++i)
+		if (z->member[i].id >= TRUST_FIRST &&
+		    !strncmp(z->member[i].name, (const char *)m + 40, 16))
+			p = &z->member[i];
 	if (!p && z->nmembers == XI_MEMBERS)
 		return;
 	if (!p) {
