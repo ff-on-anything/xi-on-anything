@@ -1896,20 +1896,51 @@ the console or in Azahar.
 The title screen lists the sign-in profiles, each a name, a server and
 the character it enters with. They are kept in
 `sdmc:/3ds/xinet/profiles.txt`, a line each:
-`label|server|character|version|loader`. The first profile's name and
+`label|server|character|version|loader|set`. The first profile's name and
 password are in `account.bin`, the others' in `account<k>.bin`.
 
 - A signs in with the lit profile, then enters with a character.
 - On the character list, Y makes the lit character the profile's own,
   so A enters with it next time.
-- Y on a profile types its client version and loader in. Left empty, a
-  profile takes `net.txt`'s.
+- Y on a profile types its client version, loader and data set in.
+  Left empty, the versions are `net.txt`'s and the set is the main one.
 - X twice forgets a profile.
 - New profile asks for a name and a server; Play offline shows the
   zone pack without a server. START quits.
 - Scan QR code turns on the outer camera. A sign-in code, such as the
   one the XI: Forever Offline server window shows, becomes a new profile
-  with its sign-in, and the 3DS signs in at once. B cancels.
+  with its sign-in, and the 3DS signs in at once. B cancels. The code
+  is `XI3DS2|label|server|version|loader|set|name|password` (the older
+  `XI3DS1` has no set).
+
+### Data sets: two game builds on one card
+
+Each server numbers its NPCs' dialogue for one version of the game, so
+the 3DS data must come from that version. A card can hold the data of
+two or more versions. The main set is in `sdmc:/3ds/xinet/`. Each other
+set keeps only the files that differ from it, in
+`sdmc:/3ds/xinet/sets/<name>/`, with `files.txt` listing them. Zone packs
+are shared.
+
+A profile names its set. Signing in with it opens that set's models,
+menus, text and zone files, and keeps the main set's for the rest. The
+3DS remembers the last set in `set.txt` and opens it at the next start.
+Profiles, sign-ins, settings, notes and photos are shared by every set.
+
+To make a set, build the main set first, then run the setup again with
+the other game folder and a name:
+
+```
+py -3.12 tools/setup_3ds.py --game "<other game folder>" --set xifo
+    --server <address> --version <client version> --loader <loader>
+```
+
+In the setup window, type the name in **Data set**. The set builds into
+`build/3ds/sets/<name>/xinet`. Only its files that differ from the main
+set go on the card, about 4.8 GB for a November 2026 game over a
+December 2025 one. With `--server`, the card's profile for that server
+names the set, or a profile is added for it. Leave the name empty to
+build the main set.
 
 ## Config
 
@@ -1992,10 +2023,13 @@ Without co-op, the world gives out `127.0.0.1`. The 3DS then signs in
 and lists the characters, but can't enter the zone.
 
 **On the 3DS:** Scan QR code on the title screen, pointed at the
-window's code, does all of this. By hand:
+window's code, does all of this. Start the server with `--set <name>`
+when its game data is a data set (see "Data sets" above), so the code
+names it. By hand:
 
 1. New profile: any name, and the PC's address as the server.
-2. Y on the profile: client version `30261102_0`, loader `3.0.0`.
+2. Y on the profile: client version `30261102_0`, loader `3.0.0`, and
+   the data set's name if the data is one.
    - The server refuses older clients with "The game's data has been
      updated."
    - A profile left at loader 2.0.0 moves to 3.0 by itself.
@@ -2041,6 +2075,10 @@ py -3.12 tools/setup_3ds.py --game "<ffxi_client_dir>" --server <PC address>
 with no profiles yet, the first profile takes them. Data made from the
 same folder before the launcher installed the Era-DATs is out of date:
 run it again with `--redo-data`.
+
+To keep another server's data on the same card, such as CatsEyeXI's
+December 2025 game, make this one a data set: add `--set xifo` to the
+command above. The profile for the PC's address then plays with it.
 
 **What works** (Azahar, 2026-12-08, on a December 2025 game):
 
