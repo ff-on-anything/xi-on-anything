@@ -240,6 +240,7 @@ struct cell_geo {
 	u32 state; /* shared with the reader: state_of(), set_state() */
 	u32 used; /* the frame it was last drawn in */
 	float d; /* how far from the camera, this frame */
+	u8 far; /* drawn with its far models (render()) */
 };
 
 #define ASK_MAX 8
@@ -4035,22 +4036,32 @@ static int eyes(C3D_Mtx *left, C3D_Mtx *right)
  * (perf_need_ms()) and so would miss 30 a second, the far models'
  * distance and the draw distance shrink by g_scale. The characters'
  * distance (g_char_far) shrinks with it, to CHAR_SCALE_MIN, and never
- * below GEAR_ALWAYS. All grow back when there is room. The cells are
- * still read out to the full distance.
+ * below GEAR_ALWAYS. All grow back slowly, once every frame for
+ * SCALE_CALM_MS has had room: growing as soon as there was room made the
+ * edge of the world come and go every few frames. The cells are still
+ * read out to the full distance.
  */
 #define TRI_BUDGET 110000
 #define FRAME_LATE 32.0f
 #define FRAME_ROOM 28.0f
 #define SCALE_MIN 0.3f
 #define CHAR_SCALE_MIN 0.6f
+#define SCALE_CALM_MS 2000
 static float g_scale = 1.0f;
 
 static void fit_budget(u32 tris, float need)
 {
-	if (tris > TRI_BUDGET || need > FRAME_LATE)
+	static u64 calm_from;
+	u64 now = osGetTime();
+
+	if (tris > TRI_BUDGET || need > FRAME_LATE) {
 		g_scale = fmaxf(SCALE_MIN, g_scale * 0.93f);
-	else if (tris < TRI_BUDGET * 4 / 5 && need < FRAME_ROOM)
-		g_scale = fminf(1.0f, g_scale * 1.02f);
+		calm_from = now;
+	} else if (tris >= TRI_BUDGET * 4 / 5 || need >= FRAME_ROOM) {
+		calm_from = now;
+	} else if (now - calm_from >= SCALE_CALM_MS) {
+		g_scale = fminf(1.0f, g_scale * 1.01f);
+	}
 	gear_reach(fmaxf(CHAR_SCALE_MIN, g_scale), g_char_far);
 }
 
@@ -4542,11 +4553,28 @@ static void sky_sprite(const float at[3], float size, C3D_Tex *tex, float u0,
  * distance to its end, where the world stops being drawn.
  */
 #define FOG_EDGE 0.8f
+/*
+ * A cell drawn last frame is drawn until CELL_KEEP times the draw
+ * distance, and one is drawn with its far models until it comes within
+ * the far models' distance, so that a cell at either edge does not flip
+ * from frame to frame
+ */
+#define CELL_KEEP 1.1f
 #define NO_TINT 0xFFFFFFu
 static struct sky_light g_light;
 static int g_lit; /* g_light is this frame's */
 static C3D_FogLut g_fog_lut;
-static float g_fog_made[3] = { -1.0f, -1.0f, -1.0f }; /* start, end, far */
+/* the fog's start, end and the reach it fades at */
+static float g_fog_made[3] = { -1.0f, -1.0f, -1.0f };
+
+/*
+ * The draw distance (render()): the fog is whole there, so a cell that
+ * comes or goes at it shows only as the fog's colour
+ */
+static float world_reach(void)
+{
+	return fminf(g_far * g_scale, g_cell_cap);
+}
 
 /* 0xRRGGBB as the GPU's constants take it, 0xAABBGGRR */
 static u32 abgr_of(u32 rgb)
@@ -4573,13 +4601,15 @@ static void tint(u32 rgb)
 static void fog(int on)
 {
 	float start = g_light.fog_start, end = g_light.fog_end;
+	float reach = world_reach();
 
 	if (!on || !g_lit) {
 		C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
 		return;
 	}
 	if (fabsf(start - g_fog_made[0]) > 0.5f ||
-	    fabsf(end - g_fog_made[1]) > 0.5f || g_far != g_fog_made[2]) {
+	    fabsf(end - g_fog_made[1]) > 0.5f ||
+	    fabsf(reach - g_fog_made[2]) > 0.5f) {
 		float data[256];
 
 		/* as citro3d's FogLut_Exp, by distance: 1 clear, 0 fog */
@@ -4587,7 +4617,7 @@ static void fog(int on)
 			float x = FogLut_CalcZ(i / 128.0f, 0.5f, g_far);
 			float game = end > start ? (end - x) / (end - start) :
 						   1.0f;
-			float edge = (g_far - x) / (g_far * (1.0f - FOG_EDGE));
+			float edge = (reach - x) / (reach * (1.0f - FOG_EDGE));
 			float v = fminf(1.0f, fmaxf(0.0f, fminf(game, edge)));
 
 			if (i < 128)
@@ -4598,7 +4628,7 @@ static void fog(int on)
 		FogLut_FromArray(&g_fog_lut, data);
 		g_fog_made[0] = start;
 		g_fog_made[1] = end;
-		g_fog_made[2] = g_far;
+		g_fog_made[2] = reach;
 	}
 	C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
 	C3D_FogColor(abgr_of(g_light.fog));
@@ -4673,7 +4703,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		   const C3D_Mtx *pview, u32 *cells, u32 *batches, u32 *tris)
 {
 	C3D_Mtx proj = *pproj, view = *pview, vp;
-	float lod = g_lod * g_scale, draw = fminf(g_far * g_scale, g_cell_cap);
+	float lod = g_lod * g_scale, draw = world_reach();
 
 	Mtx_Multiply(&vp, &proj, &view);
 
@@ -4697,12 +4727,19 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		fog(1);
 		for (u32 i = 0; !town_hidden() && i < g_head->ncell; ++i) {
 			const struct pack_cell *c = &g_cells[i];
-			float d = g_geo[i].d;
-			u32 first = d > lod ? c->far_first : c->near_first;
-			u32 count = d > lod ? c->far_count : c->near_count;
+			struct cell_geo *g = &g_geo[i];
+			float d = g->d;
+			int was = g->used + 1 >= g_frame;
+			u32 first, count;
 
-			if (d > draw || state_of(&g_geo[i]) != GEO_IN ||
-			    !visible(&vp, c))
+			if (!pass && d > lod * CELL_KEEP)
+				g->far = 1;
+			else if (!pass && d < lod)
+				g->far = 0;
+			first = g->far ? c->far_first : c->near_first;
+			count = g->far ? c->far_count : c->near_count;
+			if (d > (was ? draw * CELL_KEEP : draw) ||
+			    state_of(g) != GEO_IN || !visible(&vp, c))
 				continue;
 			*cells += !pass;
 			g_geo[i].used = g_frame;
