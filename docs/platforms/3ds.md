@@ -1897,6 +1897,68 @@ password are in `account.bin`, the others' in `account<k>.bin`.
 - New profile asks for a name and a server; Play offline shows the
   zone pack without a server. START quits.
 
+## XI: Forever Offline
+
+[XI: Forever Offline](https://github.com/Hurami89/xi-forever-offline) runs
+a 75-era server (a fork of Phoenix, itself a fork of LandSandBoat) on the
+player's own Windows PC. The 3DS signs in to it over the home network.
+
+**On the PC:**
+
+1. Install XI: Forever Offline and play once on the PC, so the server,
+   the account and a character exist. The 3DS can't make an account or
+   a character.
+2. In the launcher's CO-OP page, turn co-op on and host in "Same network
+   (LAN / Wi-Fi)". This gives the world the PC's LAN address, so the 3DS
+   can reach the zone servers. It also lets the server through Windows
+   Firewall for the local network. Note the address it shows, such as
+   `192.168.1.20`.
+3. Press PLAY, or start the server alone. The map server takes two to
+   three minutes to load before anyone can enter.
+
+Without co-op, the world gives out `127.0.0.1`. The 3DS then signs in
+and lists the characters, but can't enter the zone.
+
+**On the 3DS:**
+
+1. New profile: any name, and the PC's address as the server.
+2. Y on the profile: client version `30261102_0`, loader `3.0.0`.
+   - The server refuses older clients with "The game's data has been
+     updated."
+   - A profile left at loader 2.0.0 moves to 3.0 by itself.
+3. Sign in with the launcher's account name and password.
+
+**The game data:** make the 3DS data from the game folder the launcher
+plays. That folder has Phoenix's Era-DATs, whose text and menus match the
+server. The launcher's `config.json` names it (`ffxi_client_dir`).
+
+```
+py -3.12 tools/setup_3ds.py --game "<ffxi_client_dir>" --server <PC address>
+    --version 30261102_0 --loader 3.0.0
+```
+
+`--server`, `--version` and `--loader` go into `net.txt`. On a card
+with no profiles yet, the first profile takes them. Data made from the
+same folder before the launcher installed the Era-DATs is out of date:
+run it again with `--redo-data`.
+
+**What works** (Azahar, 2026-12-08, on the December 2025 game data):
+
+- Sign-in, zone-in, and walking in towns and the field.
+- Targeting, the command menu, and attacking.
+- The server's chat commands. Type `!help`, `!squad new`, `!squad call`
+  and the rest on the soft keyboard. The answers come back in the log.
+- Squad mates appear and speak in party chat.
+
+**What doesn't:**
+
+- The project's Ashita add-ons don't exist on the 3DS: the Gambits and
+  squad editors, the server menu, Tetra Master, Crystal Boy and the rest.
+  Their chat commands still work when typed.
+- At zone-in the log shows "Lost key item: ?.", a key item the 3DS has
+  no name for.
+- Not yet tried on a console.
+
 ## The auction house and the search server
 
 An auction house counter opens with the zone's 0x04C. Its lists come

@@ -118,13 +118,18 @@ static int json_str(const char *j, const char *key, char *out, size_t n)
 }
 
 /*
- * The version a refusal names: the first number after "version" ("Please
- * update to version '2.0.x'"), x as 0
+ * The version a refusal asks for, x as 0. LandSandBoat names the client's
+ * version first ("Unsupported xiloader version 2.0.0. This server requires
+ * version 3.0.x."), so the number after "requires" wins. CatsEyeXI says
+ * "Please update to version '2.0.x'".
  */
 static int wanted_version(const char *msg, int out[3])
 {
-	const char *p = strstr(msg, "version");
+	const char *p = strstr(msg, "requires");
 	int a, b;
+
+	if (!p)
+		p = strstr(msg, "version");
 
 	if (!p)
 		return 0;
