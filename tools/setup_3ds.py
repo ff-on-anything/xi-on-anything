@@ -43,9 +43,11 @@ and console. Never share it.
 """
 
 import argparse
+import filecmp
 import fnmatch
 import json
 import os
+import re
 import shutil
 import string
 import subprocess
@@ -66,7 +68,9 @@ import switch_toolchain  # noqa: E402  pylint: disable=wrong-import-position
 msys_roots = switch_toolchain._msys_roots  # pylint: disable=protected-access
 
 OUT = ROOT / 'build' / '3ds'
-DATA = OUT / 'xinet'
+# The main set's data. A named set (--set) has its own, in
+# OUT/sets/<name>/xinet, and main() points DATA and MADE there.
+MAIN = DATA = OUT / 'xinet'
 TOOLS = OUT / 'tools'
 LOG = OUT / 'setup.log'
 SAVED = OUT / 'setup.json'
@@ -437,19 +441,112 @@ def net_txt(server, version, loader):
     return f'server={server}\nversion={version}\nloader={loader}\n'
 
 
+def differing(cache_path):
+    """The set's files that the main set lacks or has otherwise, as paths
+    below DATA. A file's answer is kept in cache_path while neither copy
+    changes, so a run reads only what changed."""
+    try:
+        cache = json.loads(cache_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        cache = {}
+    kept, out = {}, []
+    files = [p for p in sorted(DATA.rglob('*')) if p.is_file() and p != MADE]
+    for n, src in enumerate(files, 1):
+        rel = src.relative_to(DATA).as_posix()
+        base = MAIN / rel
+        st = src.stat()
+        key = [st.st_size, int(st.st_mtime)]
+        if base.exists():
+            mst = base.stat()
+            key += [mst.st_size, int(mst.st_mtime)]
+        old = cache.get(rel)
+        if old and old[:-1] == key:
+            differs = old[-1]
+        else:
+            differs = (not base.exists() or base.stat().st_size != st.st_size
+                       or not filecmp.cmp(src, base, shallow=False))
+        kept[rel] = key + [differs]
+        if differs:
+            out.append(rel)
+        if n % 2000 == 0:
+            progress(n, len(files), 'comparing with the main set')
+    cache_path.write_text(json.dumps(kept), encoding='utf-8')
+    return out
+
+
+def set_on_card(root, name):
+    """The set's files that differ from the main set, in
+    3ds/xinet/sets/<name>, with files.txt listing them. Files an earlier
+    files.txt listed that the set no longer has are removed."""
+    if not any(MAIN.glob('*.pak')):
+        raise Failure('Build the main set first (without --set): a set '
+                      'keeps only the files that differ from it.')
+    rels = differing(DATA.parent / 'same.json')
+    folder = root / '3ds/xinet/sets' / name
+    listed = folder / 'files.txt'
+    try:
+        before = set(listed.read_text(encoding='utf-8').split())
+    except OSError:
+        before = set()
+    for rel in before - set(rels):
+        (folder / rel).unlink(missing_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
+    listed.write_text(''.join(r + '\n' for r in rels), encoding='utf-8')
+    total = sum((DATA / r).stat().st_size for r in rels)
+    note(f'set {name}: {len(rels)} files differ from the main set '
+         f'({total >> 20} MB)')
+    return [(DATA / r, folder / r) for r in rels]
+
+
+def profile_line(root, a):
+    """A profile for a.server that plays with set a.set, in the card's
+    profiles.txt: the line for that server is updated, or one is added.
+    With no profiles.txt yet, net.txt's server comes first, as the 3DS
+    would make it."""
+    path = root / '3ds/xinet/profiles.txt'
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except OSError:
+        lines = []
+        net = root / '3ds/xinet/net.txt'
+        if net.exists():
+            kv = dict(line.split('=', 1) for line in
+                      net.read_text(encoding='ascii').splitlines()
+                      if '=' in line)
+            if kv.get('server'):
+                lines.append('|'.join((kv['server'], kv['server'], '0',
+                                       kv.get('version', ''),
+                                       kv.get('loader', ''), '')))
+    for n, line in enumerate(lines):
+        f = line.split('|')
+        if len(f) >= 3 and f[1] == a.server:
+            lines[n] = '|'.join(f[:3] + [a.version, a.loader, a.set])
+            break
+    else:
+        lines.append('|'.join((f'{a.server} ({a.set})'[:31], a.server, '0',
+                               a.version, a.loader, a.set)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(line + '\n' for line in lines), encoding='utf-8')
+    note(f'profiles.txt: {a.server} plays with set {a.set}')
+
+
 def put_on_card(card, a):
     root = Path(card)
     pairs = []
-    for src in sorted(DATA.rglob('*')):
-        if src.is_file() and src.name != MADE.name:
-            pairs.append((src, root / '3ds/xinet' / src.relative_to(DATA)))
+    if a.set:
+        pairs += set_on_card(root, a.set)
+    else:
+        for src in sorted(DATA.rglob('*')):
+            if src.is_file() and src.name != MADE.name:
+                pairs.append((src, root / '3ds/xinet' /
+                              src.relative_to(DATA)))
     pairs.append((OUT / 'xizone.3dsx', root / '3ds/xizone.3dsx'))
     pairs.append((compress_dat(), root / '3ds/xinet/compress.dat'))
     if (OUT / 'xizone.cia').exists() and not a.no_cia:
         pairs.append((OUT / 'xizone.cia', root / 'cias/xizone.cia'))
     for z in START_ZONES + sorted(int(p.stem[1:]) for p in
-                                  (DATA / 'zones').glob('z*.xz3')):
-        pack = DATA / 'zones' / f'z{z}.xz3'
+                                  (MAIN / 'zones').glob('z*.xz3')):
+        pack = MAIN / 'zones' / f'z{z}.xz3'
         if pack.exists():
             pairs.append((pack, root / '3ds/xizone/zone.xz3'))
             break
@@ -457,7 +554,9 @@ def put_on_card(card, a):
         note('no zone pack yet: the viewer needs at least one to start')
     n = copy_tree(pairs)
     note(f'{n} files copied' if n else 'the card was up to date')
-    if a.server:
+    if a.set and a.server:
+        profile_line(root, a)
+    elif a.server:
         (root / '3ds/xinet').mkdir(parents=True, exist_ok=True)
         (root / '3ds/xinet/net.txt').write_text(
             net_txt(a.server, a.version, a.loader), encoding='ascii')
@@ -643,6 +742,9 @@ def compress_dat():
 
 
 def zone_packs(game, a):
+    if a.set:
+        note("a set plays in the main set's zone packs")
+        return
     if a.zones == 'none':
         note('left out (--zones none)')
         return
@@ -690,11 +792,21 @@ def main():
     ap.add_argument('--wayfinder', action='store_true',
                     help="the Wayfinder's routes and Find's places, from "
                     "LandSandBoat's files")
+    ap.add_argument('--set', default='', metavar='NAME',
+                    help="another game build's data, kept beside the main "
+                    'set and named in the profile for --server')
     ap.add_argument('--install', action='store_true',
                     help='install what this PC is missing, then go on')
     ap.add_argument('--check', action='store_true',
                     help='check this PC and stop')
     a = ap.parse_args()
+    global DATA, MADE  # pylint: disable=global-statement
+    if a.set:
+        if not re.fullmatch(r'[a-z0-9_-]{1,15}', a.set):
+            raise Failure('A set\'s name is up to 15 small letters, '
+                          'digits, "-" or "_".')
+        DATA = OUT / 'sets' / a.set / 'xinet'
+        MADE = DATA / 'made.json'
     saved = load_saved()
     a.zones = (a.zones or saved.get('zones') or 'missing').strip()
     a.version = a.version or saved.get('version') or '30251227_0'
@@ -736,7 +848,7 @@ def main():
                       'the PC).')
     a.server = a.server if a.server is not None else saved.get('server', '')
     save({'game': game, 'sd': card, 'server': a.server, 'zones': a.zones,
-          'version': a.version, 'loader': a.loader,
+          'set': a.set, 'version': a.version, 'loader': a.loader,
           'dump_windows': a.dump_windows, 'dump_hidden': a.dump_hidden})
 
     step(2)

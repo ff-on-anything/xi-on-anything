@@ -127,6 +127,18 @@ class App:  # pylint: disable=too-many-instance-attributes
             side='left', padx=4)
         row += 1
 
+        ttk.Label(frm, text='Data set').grid(row=row, column=0, sticky='w',
+                                              **pad)
+        self.data_set = tk.StringVar(value=self.saved.get('set', ''))
+        ttk.Entry(frm, textvariable=self.data_set, width=16).grid(
+            row=row, column=1, sticky='w', **pad)
+        row += 1
+        ttk.Label(frm, text='empty for the main set; a name (as xifo) keeps '
+                  "another game build's files beside it, for this server",
+                  foreground='gray').grid(row=row, column=1, columnspan=2,
+                                          sticky='w', padx=10)
+        row += 1
+
         ttk.Label(frm, text='Zone packs').grid(row=row, column=0,
                                                 sticky='nw', **pad)
         zones = ttk.Frame(frm)
@@ -399,6 +411,8 @@ class App:  # pylint: disable=too-many-instance-attributes
                '--version', self.version.get().strip(),
                '--loader', self.loader.get().strip(),
                '--zones', self.zones()]
+        if self.data_set.get().strip():
+            cmd += ['--set', self.data_set.get().strip()]
         if not self.cia.get():
             cmd.append('--no-cia')
         if self.redo.get():
