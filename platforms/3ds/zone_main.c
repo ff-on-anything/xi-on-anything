@@ -7339,9 +7339,26 @@ struct names {
 };
 
 static struct names g_item_names, g_spell_names, g_ability_names;
-/* the log's names for one of an item and for more (items3ds.py) */
-static struct names g_item_one, g_item_many;
-static struct names g_key_item_names, g_zone_names, g_item_descs;
+static struct names g_key_item_names, g_zone_names;
+
+/*
+ * A table of names read on the card when one is asked for, as few are:
+ * the heap keeps none of it, but the last FAR_CACHED found
+ */
+#define FAR_CACHED 4
+#define FAR_LONGEST 384
+struct far_names {
+	FILE *f;
+	u32 n, next;
+	struct {
+		u16 id;
+		u8 used;
+		char s[FAR_LONGEST];
+	} cache[FAR_CACHED];
+};
+
+/* the log's names for one of an item and for more, and descriptions */
+static struct far_names g_item_one, g_item_many, g_item_descs;
 static struct names g_spell_descs, g_ability_descs, g_title_names;
 /* merits' and their categories' names and descriptions (skills3ds.py) */
 static struct names g_merit_names, g_jp_names;
@@ -7369,6 +7386,69 @@ static void load_names(struct names *t, const char *path)
 		memcpy(&t->n, t->bin + 8, 4);
 	if (size >= BIG_READ)
 		log_line("%s: %ld KB of heap\n", path, size >> 10);
+}
+
+static void open_far_names(struct far_names *t, const char *path)
+{
+	u8 head[12];
+
+	t->f = fopen(path, "rb");
+	if (t->f &&
+	    (fread(head, 1, 12, t->f) != 12 || memcmp(head, "XI3I0001", 8))) {
+		fclose(t->f);
+		t->f = NULL;
+	}
+	if (t->f)
+		memcpy(&t->n, head + 8, 4);
+}
+
+/* the index's entry k: its number and where its name starts */
+static int far_entry(struct far_names *t, u32 k, u16 *number, u32 *at)
+{
+	u8 e[8];
+
+	if (fseek(t->f, 12 + 8 * k, SEEK_SET) || fread(e, 1, 8, t->f) != 8)
+		return 0;
+	memcpy(number, e, 2);
+	memcpy(at, e + 4, 4);
+	return 1;
+}
+
+/* as name_in(), the name kept until FAR_CACHED more are asked for */
+static const char *far_name(struct far_names *t, u16 id)
+{
+	u32 lo = 0, hi = t->n;
+
+	for (int i = 0; i < FAR_CACHED; ++i)
+		if (t->cache[i].used && t->cache[i].id == id)
+			return t->cache[i].s;
+	while (t->f && lo < hi) {
+		u32 mid = (lo + hi) / 2, at;
+		u16 number;
+		size_t got;
+		char *s;
+
+		if (!far_entry(t, mid, &number, &at))
+			break;
+		if (number < id) {
+			lo = mid + 1;
+			continue;
+		}
+		if (number > id) {
+			hi = mid;
+			continue;
+		}
+		s = t->cache[t->next].s;
+		if (fseek(t->f, 12 + 8 * t->n + at, SEEK_SET))
+			break;
+		got = fread(s, 1, FAR_LONGEST - 1, t->f);
+		s[got] = 0;
+		t->cache[t->next].id = id;
+		t->cache[t->next].used = 1;
+		t->next = (t->next + 1) % FAR_CACHED;
+		return s;
+	}
+	return "?";
 }
 
 static const char *name_in(const struct names *t, u16 id)
@@ -8699,7 +8779,7 @@ const char *ev_item_counted(long item, long count)
 
 	if (item <= 0 || item >= 0x10000)
 		return "";
-	name = name_in(count == 1 ? &g_item_one : &g_item_many, (u16)item);
+	name = far_name(count == 1 ? &g_item_one : &g_item_many, (u16)item);
 	return name[0] && strcmp(name, "?") ? name :
 					      name_in(&g_item_names, (u16)item);
 }
@@ -23719,7 +23799,7 @@ static void badges(u16 id, float x, float y)
 static int item_window(u16 id, float y)
 {
 	char text[512], jobs[160] = "";
-	const char *desc = name_in(&g_item_descs, id);
+	const char *desc = far_name(&g_item_descs, id);
 
 	u16 races, level;
 	u32 job_bits;
@@ -24624,14 +24704,14 @@ int main(void)
 		}
 		load_lines();
 		load_names(&g_item_names, "sdmc:/3ds/xinet/items.bin");
-		load_names(&g_item_one, "sdmc:/3ds/xinet/items_one.bin");
-		load_names(&g_item_many, "sdmc:/3ds/xinet/items_many.bin");
+		open_far_names(&g_item_one, "sdmc:/3ds/xinet/items_one.bin");
+		open_far_names(&g_item_many, "sdmc:/3ds/xinet/items_many.bin");
 		load_names(&g_spell_names, "sdmc:/3ds/xinet/spells.bin");
 		load_names(&g_ability_names, "sdmc:/3ds/xinet/abilities.bin");
 		load_names(&g_key_item_names, "sdmc:/3ds/xinet/keyitems.bin");
 		load_names(&g_title_names, "sdmc:/3ds/xinet/titles.bin");
 		load_names(&g_zone_names, "sdmc:/3ds/xinet/zones.bin");
-		load_names(&g_item_descs, "sdmc:/3ds/xinet/descs.bin");
+		open_far_names(&g_item_descs, "sdmc:/3ds/xinet/descs.bin");
 		load_names(&g_messages, "sdmc:/3ds/xinet/messages.bin");
 		load_names(&g_sysmes, "sdmc:/3ds/xinet/sysmes.bin");
 		load_names(&g_words, "sdmc:/3ds/xinet/words.bin");
