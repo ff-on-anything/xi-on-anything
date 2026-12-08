@@ -160,7 +160,7 @@ static int g_u_proj, g_u_view, g_u_uv;
 static float g_pos[3], g_yaw, g_pitch, g_up; /* g_up: +1 or -1 on y */
 static float g_far = 240.0f, g_lod = 64.0f, g_speed = 8.0f;
 /* the characters' draw distance, apart from the zone's */
-static float g_char_far = 80.0f;
+static float g_char_far = 30.0f;
 static int g_chars_on = 1;
 static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
@@ -377,7 +377,7 @@ static int make_room(u32 size, float d)
 #define CAP_LEAST 60.0f
 #define CAP_ROOM (13u << 20)
 #define NO_CAP 1e9f
-static int g_chars_first;
+static int g_chars_first = 1;
 static float g_cell_cap = NO_CAP;
 
 /* 1 when cells past a smaller reach were dropped, or will be */
@@ -12548,8 +12548,11 @@ static const char *const cfg_label[CONFIGS] = {
 	"Performance test",
 	[CFG_DEBUG] = "Debug log",
 };
-/* the most frames a second: 30 keeps the console cooler, 60 no cap */
-static int g_fps = 60;
+/*
+ * the most frames a second: 30 keeps the console cooler and steady, as
+ * most zones' frames take longer than 60's allow; 60 no cap
+ */
+static int g_fps = 30;
 /* Config opened by its tab: B shuts it, as the tab is not the Main Menu */
 static int g_config_tab;
 static const float g_far_steps[] = { 60, 120, 180, 240, 320, 400 };
