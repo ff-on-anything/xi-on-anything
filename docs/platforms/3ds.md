@@ -1189,14 +1189,25 @@ fog and the light come from the folder of the weather the server says
 Forest's rain is a grey sky and thick fog, as on the PC.
 
 Each weather folder also has effect generators (type 0x05) with their
-meshes (0x2E), quads (0x21, a texture's cell) and curves (0x19). Rain
-there is a dome of clouds (the "rain" mesh, drawn six times its size
-round the camera) and about 900 falling quads of the "rain" cell of
-rain_b01 (8 by 4, falling about 27 units a second), added onto the
-scene, in a box of 40 units round the camera, with drifting mist
-(recorded on the PC with FFXI_FXREC). These are not drawn yet: the
-generators' ops for where and how often they make particles are not
-known.
+meshes (0x2E), quads (0x21, a texture's cell) and curves (0x19). The
+viewer runs them as the client's generator VM does (tools/weather3ds.py
+says which ops and where in FFXiMain): rain, squalls, snow, blizzards,
+dust and sand storms, wind, mist, ripples, lightning and auroras, as
+quads facing the camera or as meshes, each faded, coloured and blended
+as its generator says. Curves bound with 0x60-0x63 follow the time of
+day. They share a pool of 320 particles, thinned while the frame is
+short of time. The zones' own cloud domes and sky walls (generators
+that live as long as the weather) are left to the sky.
+
+The zone's water is drawn by the same generators, from its effects'
+folders (inside "effe": rivers, ponds, waterfalls, fountains, the
+sea's waves), always and whatever the weather, while the camera is
+near: meshes that last as long as the zone, often without a texture,
+their colours by the time of day. Bastok Mines' basin is the dark green
+water the PC shows. The water's reflection (op 0x55, a sphere map) is
+not drawn, so Windurst's canals, whose look is mostly that, are as dark
+as their floor. A zone's pack does not hold these meshes: the dump reads
+only the zone's own models.
 
 The sea is a mesh the game builds itself, with no texture and colours
 of their own, not 0x80 for full: Selbina's (36, 97, 90). The PC client
@@ -2479,7 +2490,7 @@ session, **medium** for something regular, **low** for something rare.
 | Key items | done | medium | |
 | Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); waits and other actors' scripts (see Event timing); the actors' actions (0x66, 0x5B, 0x2C; see Actions in events) |
 | Cutscenes | partial | medium | camera paths with their field of view, fades, marks (ours too), the actors' actions, and actors hidden or shown, at the script's pace; sound and effects in schedules not done |
-| Weather | partial | low | its element's icon and name after the time (0x00A at zone-in, 0x057); the sky, fog and light of the weather's own folder (see Weather and water); no rain, snow or other effects in the world |
+| Weather | done | low | its element's icon and name after the time (0x00A at zone-in, 0x057); the sky, fog and light of the weather's own folder; its particles (rain, snow, dust, lightning, auroras) and the zone's water (see Weather and water). No water reflections, and the zones' own cloud domes are not drawn |
 | Time, day | done | low | |
 | Music | done | low | |
 | Maps | done | high | no party places |

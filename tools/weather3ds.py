@@ -1,5 +1,6 @@
-"""Each zone's weather particles (rain, snow, dust, lightning, auroras...),
-for the 3DS client.
+"""Each zone's weather particles (rain, snow, dust, lightning, auroras...)
+and water (rivers, ponds, waterfalls, the sea's waves), for the 3DS
+client.
 
   py -3.12 tools/weather3ds.py <game folder> --out <folder> [--zones N...]
 
@@ -99,6 +100,16 @@ furniture does (furniture3ds.pieces()), each its texture (the second 8
 characters of its name) and a triangle strip. A mesh that is one flat
 square is read as a quad.
 
+A zone's water is drawn by the same generators, in its effects' folders
+(inside "effe") named in WATER (rivers "kawa", water "mizu", waterfalls
+"taki", the sea's waves "umi", ponds "ike", fountains "funs" ...;
+not "sea", whose sea the zone's pack has): they are not a
+weather's but the zone's, always (the folder ZONE here), and their
+meshes, often without a texture (the water's own colours, lit by the
+time of day's curves), last as long as the zone (a life of 0). 0x55, the
+water's reflection (a texture named "!sp" and its colour: 0x10051645), is
+not drawn.
+
 A quad, mesh or texture not in the zone's file comes from file 0, which
 holds the effects every zone shares (its folder "effe"). Generators that
 draw the clouds, sun, moon and stars (SKY_DRAWN) are left to the sky
@@ -107,7 +118,8 @@ draw the clouds, sun, moon and stars (SKY_DRAWN) are left to the sky
 
   <out>/zones/<zone>.wx   "XW3W0005", how many textures, curves, mesh
     pieces and generators (16 bits each), then each texture: its format
-    (0 RGB565, 1 RGBA4), width, height and texel bytes (32 bits each)
+    (0 RGB565, 1 RGBA4), width, height and texel bytes (32 bits each;
+    halved till no side is over SIDE)
     and its texels (tools/ui3ds.py's texture()); each curve: how many
     pairs (32 bits) and CURVE of them (time, value); each mesh piece:
     its texture, how many vertices and indices (16 bits each, then 16
@@ -158,8 +170,8 @@ IN_ZONE, WORLD_AXES, CAMERA_AXES = 0, 1, 2
 # the commands a generator here may hold (see the docstring), as made
 # and each tick
 KNOWN = {0x01, 0x02, 0x03, 0x06, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0F, 0x12,
-         0x16, 0x1B, 0x1D, 0x1E, 0x1F, 0x2D, 0x30, 0x3C, 0x45, 0x50, 0x56,
-         0x60, 0x61, 0x62, 0x63, 0x90, 0x91}
+         0x16, 0x1B, 0x1D, 0x1E, 0x1F, 0x2D, 0x30, 0x3C, 0x45, 0x50, 0x55,
+         0x56, 0x60, 0x61, 0x62, 0x63, 0x90, 0x91}
 TICK = {0x00, 0x02, 0x03, 0x05, 0x08, 0x0D, 0x1B, 0x27, 0x28, 0x2C, 0x2E,
         0x3C, 0x3D, 0x3E, 0x3F, 0x45, 0x50, 0x69}
 QUARTER = 1.5708
@@ -176,6 +188,16 @@ SKY_DRAWN = ('clod', 'clo', 'suny', 'fine', 'star', 'moon', 'sun', 'kumo',
              'km', 'ikkm', 'katn')
 # the weathers whose meshes are drawn: lightning, auroras and light
 MESH_WEATHERS = ('bolt', 'thdr', 'aura', 'ligt')
+# the zone's own effects drawn: its water's, by their folders' starts
+EFFECTS = 'effe'
+WATER = ('mizu', 'miz', 'kawa', 'kaw', 'umi', 'taki', 'ike', 'z_wa', 'funs',
+         'wmod', 'suim', 'izum', 'muzu', 'suis', 'hasu', 'hamo', 'nami')
+ZONE = '~zon'
+# a particle's generator is a byte
+MOST = 255
+UNTEXTURED = 0xFFFF
+# a texture's widest and tallest: larger ones are halved till they fit
+SIDE = 128
 # the curves a generator binds, in the order written
 CURVES = ('alpha', 'fades', 'red', 'green', 'blue')
 GEN_FORMAT = '<4s16B4H8f3f3f3f2f3f3f3f4s2H2f3f3f3f3f2f'
@@ -259,9 +281,10 @@ def tick_op(g, op, arg):
         g['lit'] = 1
 
 
-def generator(b):
+def generator(b, lasting=False):
     """A generator's settings as a dict, or None when it holds a command
-    not read here."""
+    not read here. lasting: one that lives as long as the zone (life 0)
+    is kept."""
     if len(b) < 0x90:
         return None
     rnd, wait = struct.unpack_from('<2H', b, 0x64)
@@ -301,7 +324,7 @@ def generator(b):
     for name, op in (('grow', 0x08), ('rate', 0x05)):
         if op not in g['uses']:
             g[name] = (0.0,) * 3
-    if not g['quad'] or not g['count'] or not g['life']:
+    if not g['quad'] or not g['count'] or not (g['life'] or lasting):
         return None
     return g
 
@@ -381,9 +404,9 @@ def mesh(b, keys):
             if a == c or c == d or a == d or max(a, c, d) >= len(verts):
                 continue
             tris.append((a, c, d) if i % 2 == 0 else (c, a, d))
-        if texture and tris:
+        if tris:
             out.append((texture, verts, tris))
-    if len(out) == 1 and len(out[0][1]) == 4 and not any(
+    if len(out) == 1 and out[0][0] and len(out[0][1]) == 4 and not any(
             v[2] for v in out[0][1]):
         verts = out[0][1]
         lo = min(verts, key=lambda v: (v[0], v[1]))
@@ -427,9 +450,13 @@ def weather(data, common, keys):
             if path:
                 path.pop()
             continue
-        if WEATHER not in path or path.index(WEATHER) + 1 >= len(path):
+        top = (WEATHER if WEATHER in path else EFFECTS if EFFECTS in path
+               else None)
+        if not top or path.index(top) + 1 >= len(path):
             continue
-        folder = path[path.index(WEATHER) + 1][:4].ljust(4)
+        folder = path[path.index(top) + 1][:4].ljust(4)
+        if top == EFFECTS and not folder.startswith(WATER):
+            continue
         b = data[at + 16:at + size]
         if kind == QUAD:
             quads[(folder, name)] = quad(b)
@@ -442,25 +469,25 @@ def weather(data, common, keys):
             if got and got[1]:
                 images.setdefault(got[0], got[1])
         elif kind == GENERATOR:
-            g = generator(b)
+            g = generator(b, top == EFFECTS)
             if g:
-                g['folder'] = folder
+                g['folder'], g['zone'] = folder, top == EFFECTS
                 found.append(g)
     out, used, bound = [], {}, {}
     for g in found:
         q = quads.get((g['folder'], g['quad'])) or common[0].get(g['quad'])
         names = ([q[0]] if q and isinstance(q, tuple) else
-                 [p[0] for p in q] if q else [])
+                 [p[0] for p in q if p[0] or not g['zone']] if q else [])
         for name in names:
             if name not in images and name in common[1]:
                 images[name] = common[1][name]
         keys_of = {c: curves.get((g['folder'], g[c])) for c in CURVES
                    if g.get(c)}
-        if not names or any(n not in images or n.startswith(SKY_DRAWN)
-                            for n in names) or None in keys_of.values():
+        if not q or any(n not in images or n.startswith(SKY_DRAWN)
+                        for n in names) or None in keys_of.values():
             continue
-        if not isinstance(q, tuple) and (g['folder'].strip() not in
-                                         MESH_WEATHERS):
+        if not isinstance(q, tuple) and not g['zone'] and (
+                g['folder'].strip() not in MESH_WEATHERS):
             continue
         g['shape'], g['curves'] = q, {}
         for c, k in keys_of.items():
@@ -468,8 +495,10 @@ def weather(data, common, keys):
                                               (len(bound), k))[0]
         for name in names:
             used[name] = images[name]
+        if g['zone']:
+            g['folder'] = ZONE
         out.append(g)
-    return out, used, [k for _, k in sorted(bound.values())]
+    return out[:MOST], used, [k for _, k in sorted(bound.values())]
 
 
 def pack_curve(keys):
@@ -483,8 +512,10 @@ def pack_piece(tex, verts, tris):
     """A mesh piece as the 3DS draws it (see the docstring)."""
     batch = zone3ds.Batch()
     for t in tris:
+        # a vertex's colour is Direct3D's: blue, green, red, alpha
         batch.add(tuple(((verts[k][0], verts[k][1], verts[k][2]),
-                         verts[k][10], verts[k][11], verts[k][6:10])
+                         verts[k][10], verts[k][11],
+                         (verts[k][8], verts[k][7], verts[k][6], verts[k][9]))
                         for k in t))
     vb, ib, org, scale, uvs, uvo = batch.pack()
     out = struct.pack('<4H8f', tex, len(batch.verts), len(ib) // 2, 0, *org,
@@ -494,9 +525,13 @@ def pack_piece(tex, verts, tris):
 
 def write(path, gens, images, curves):
     names = sorted(images)
-    body, pieces = b'', []
+    body, pieces, placed = b'', [], {}
     for name in names:
-        fmt, w, h, texels = ui3ds.texture(images[name])
+        rows = images[name]
+        while len(rows) > SIDE or len(rows[0]) > SIDE:
+            rows = zone3ds.resize(rows, max(1, len(rows[0]) // 2),
+                                  max(1, len(rows) // 2))
+        fmt, w, h, texels = ui3ds.texture(rows)
         body += struct.pack('<4I', fmt, w, h, len(texels)) + texels
     for keys in curves:
         body += pack_curve(keys)
@@ -506,13 +541,16 @@ def write(path, gens, images, curves):
         if isinstance(shape, tuple):
             tex, first, count = names.index(shape[0]), NONE, 0
             corners_, frames = shape[1], shape[2]
-        elif len(pieces) + len(shape) >= NONE:
+        elif id(shape) not in placed and len(pieces) + len(shape) >= NONE:
             continue
         else:
-            tex, first, count = 0, len(pieces), len(shape)
+            if id(shape) not in placed:
+                placed[id(shape)] = len(pieces)
+                pieces += [pack_piece(names.index(p[0]) if p[0]
+                                      else UNTEXTURED, p[1], p[2])
+                           for p in shape]
+            tex, first, count = 0, placed[id(shape)], len(shape)
             corners_, frames = (0.0,) * 8, (1, 1, 0.0, 0.0)
-            pieces += [pack_piece(names.index(p[0]), p[1], p[2])
-                       for p in shape]
         ids = [g['curves'].get(c, NONE) for c in CURVES]
         records += struct.pack(
             GEN_FORMAT, g['folder'].encode('latin-1'), tex, first, count,

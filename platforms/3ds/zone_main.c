@@ -4702,7 +4702,9 @@ static void sky_extras(const C3D_Mtx *view)
 /*
  * Weather's particles (tools/weather3ds.py's zones/<zone>.wx): the zone's
  * generators for each weather, which make its rain, snow, dust, mist,
- * lightning and auroras while the weather is theirs. A generator makes
+ * lightning and auroras while the weather is theirs, and for its water
+ * (WX_ZONE: rivers, ponds, waterfalls, whatever the weather), whose
+ * meshes last as long as the zone (a life of 0) while near. A generator makes
  * its particles, then waits; each starts at a random place about a
  * point, moves by its velocity and acceleration a tick (60 a second)
  * and is drawn till its life is out. The point is by the camera, in the
@@ -4728,11 +4730,11 @@ static void sky_extras(const C3D_Mtx *view)
  * read at zone-in: its generators, curves and meshes' places are kept
  * on the heap, the rest let go once on the GPU.
  */
-#define WX_GENS 192
+#define WX_GENS 256
 #define WX_TEXTURES 8
 #define WX_GROUPS 8
 #define WX_MOST 320
-#define WX_MESHES 48 /* mesh particles drawn a frame */
+#define WX_MESHES 96 /* mesh particles drawn a frame */
 #define WX_TICKS 60.0f
 #define WX_UNIT 256.0f /* quad positions' steps a unit, in 16 bits */
 #define WX_QUAD 64 /* bytes: 4 vertices */
@@ -4740,6 +4742,8 @@ static void sky_extras(const C3D_Mtx *view)
 #define WX_CAMERA 2 /* the camera's axes */
 #define WX_KEYS 8
 #define WX_NONE 255 /* no mesh, no curve */
+#define WX_UNTEXTURED 0xFFFF /* a mesh piece's texture: none */
+#define WX_ZONE "~zon" /* the folder of the zone's own, always made */
 #define WX_SKY_NEAR 0.8f /* a sky mesh's farthest, a share of the reach */
 enum { WX_ADD, WX_BLEND, WX_DARKEN };
 enum { WX_ALPHA, WX_FADES, WX_RED, WX_GREEN, WX_BLUE, WX_CURVES };
@@ -4866,7 +4870,8 @@ static int wx_meshes(const u8 *f, size_t size, size_t *at)
 		g_wx_at[i] = (u32)total;
 		total += wx_piece_bytes(p);
 		*at += wx_piece_bytes(p);
-		if (*at > size || p->tex >= g_nwx_tex)
+		if (*at > size ||
+		    (p->tex >= g_nwx_tex && p->tex != WX_UNTEXTURED))
 			return 0;
 	}
 	if (!total)
@@ -4929,7 +4934,8 @@ static int load_weather(int zone)
 		at += sizeof(*g);
 		g->frames = g->frames ? g->frames : 1;
 		g->cols = g->cols ? g->cols : 1;
-		ok = g->life &&
+		/* only a mesh lasts as long as the zone */
+		ok = (g->life || g->mesh != WX_NONE) &&
 		     (g->mesh == WX_NONE ? g->tex < g_nwx_tex && wx_group(g) :
 					   g->mesh + g->nmesh <= g_nwx_pieces);
 		for (int c = 0; c < WX_CURVES; ++c)
@@ -4970,7 +4976,8 @@ static float wx_rand(void)
 /* about how many of generator g live at once, as the game makes them */
 static float wx_alive(const struct wx_gen *g)
 {
-	return g->count * ceilf(g->life / (float)(g->wait + 1));
+	return g->life ? g->count * ceilf(g->life / (float)(g->wait + 1)) :
+			 g->count;
 }
 
 /* v (x, z) from the camera's axes to the world's, as the camera faces */
@@ -4982,23 +4989,42 @@ static void wx_turn(float *v)
 	v[2] = z * cosf(g_yaw) - x * sinf(g_yaw);
 }
 
+/* how far a mesh of generator g reaches from where it is */
+static float wx_mesh_reach(const struct wx_gen *g)
+{
+	float r = 0.0f;
+
+	for (u32 k = g->mesh; g->mesh != WX_NONE && k < (u32)g->mesh + g->nmesh;
+	     ++k) {
+		const struct wx_piece *pc = &g_wx_piece[k];
+
+		r = fmaxf(r, sqrtf(pc->org[0] * pc->org[0] +
+				   pc->org[1] * pc->org[1] +
+				   pc->org[2] * pc->org[2]) +
+				     1.8f * 32767.0f * pc->scale);
+	}
+	return r * fmaxf(g->size[0], fmaxf(g->size[1], g->size[2]));
+}
+
 /*
- * Whether generator g makes its particles now: its weather's, and, in
- * the zone, the camera within its reach (its fade's, or the world's
- * drawn) and the farthest its particles start from it
+ * Whether generator g makes its particles now: its weather's (or the
+ * zone's), and, in the zone, the camera within its reach (its fade's,
+ * or the world's drawn) and the farthest its particles start or its mesh
+ * reaches from it
  */
 static int wx_making(const struct wx_gen *g, const char *now)
 {
 	float reach, d = 0.0f;
 
-	if (memcmp(g->folder, now, 4))
+	if (memcmp(g->folder, now, 4) && memcmp(g->folder, WX_ZONE, 4))
 		return 0;
 	if (g->frame != WX_IN_ZONE)
 		return 1;
 	reach = (g->fade[1] > 0.0f ? g->fade[1] : world_reach()) +
 		(g->ball[0] + g->ball[1]) *
 			fmaxf(g->stretch[0],
-			      fmaxf(g->stretch[1], g->stretch[2]));
+			      fmaxf(g->stretch[1], g->stretch[2])) +
+		wx_mesh_reach(g);
 	for (int c = 0; c < 3; ++c) {
 		float e = (c == 1 ? -g_up * g->at[c] : g->at[c]) - g_pos[c];
 
@@ -5007,8 +5033,8 @@ static int wx_making(const struct wx_gen *g, const char *now)
 	return d < reach * reach;
 }
 
-/* one of generator k's drops, or none when the pool is full */
-static void wx_drop(u32 k)
+/* one of generator k's drops, or none when the pool is full: 1 if made */
+static int wx_drop(u32 k)
 {
 	const struct wx_gen *g = &g_wx_gen[k];
 	/* the game's y is down: here it is down along -g_up */
@@ -5046,8 +5072,9 @@ static void wx_drop(u32 k)
 		p->cell = (u8)(g->pick ? rand() % g->frames : 0);
 		p->seed = (u8)rand();
 		p->live = 1;
-		return;
+		return 1;
 	}
+	return 0;
 }
 
 /* the generators of the weather now make their drops; all drops move */
@@ -5065,10 +5092,16 @@ static void wx_step(float dt)
 	}
 	share = alive > 0.0f ? fminf(1.0f, WX_MOST / alive) * g_scale : 0.0f;
 	for (u32 k = 0; k < g_nwx_gens; ++k) {
-		const struct wx_gen *g = &g_wx_gen[k];
+		struct wx_gen *g = &g_wx_gen[k];
 
 		if (!making[k])
 			continue;
+		/* one that lasts as long as the zone: made once (pad: made) */
+		if (!g->life) {
+			if (!g->pad)
+				g->pad = (u8)wx_drop(k);
+			continue;
+		}
 		g_wx_wait[k] -= ticks;
 		while (g_wx_wait[k] <= 0.0f) {
 			g_wx_owed[k] +=
@@ -5080,14 +5113,15 @@ static void wx_step(float dt)
 	}
 	for (u32 i = 0; i < WX_MOST; ++i) {
 		struct wx_drop *p = &g_wx_drop[i];
-		const struct wx_gen *g = &g_wx_gen[p->gen];
+		struct wx_gen *g = &g_wx_gen[p->gen];
 		float damp;
 
 		if (!p->live)
 			continue;
 		p->age += ticks;
-		if (p->age >= g->life) {
+		if (g->life ? p->age >= g->life : !making[p->gen]) {
 			p->live = 0;
+			g->pad = 0;
 			continue;
 		}
 		damp = g->damp != 1.0f ? powf(g->damp, ticks) : 1.0f;
@@ -5128,7 +5162,8 @@ static u8 wx_byte(float v)
 static void wx_colour(const struct wx_drop *p, float d, u8 *rgba)
 {
 	const struct wx_gen *g = &g_wx_gen[p->gen];
-	float life = p->age / g->life, day = vana_hour() / 24.0f;
+	float life = g->life ? p->age / g->life : 0.0f;
+	float day = vana_hour() / 24.0f;
 	float alpha = g->curve[WX_ALPHA] != WX_NONE ?
 			      wx_curve(g->curve[WX_ALPHA], life) * 255.0f :
 			      g->colour[3];
@@ -5169,7 +5204,7 @@ static void wx_quad(const struct wx_drop *p, const C3D_Mtx *view, C3D_FVec v,
 		    u8 *q)
 {
 	const struct wx_gen *g = &g_wx_gen[p->gen];
-	float life = p->age / g->life, cell[2];
+	float life = g->life ? p->age / g->life : 0.0f, cell[2];
 	float c = cosf(g->turn[2]), s = sinf(g->turn[2]);
 	float size[2] = { g->size[0] + g->grow[0] * p->age,
 			  g->size[1] + g->grow[1] * p->age };
@@ -5329,7 +5364,10 @@ static void wx_draw_meshes(const C3D_Mtx *view, u32 *tris)
 					 pc->uvo[1] + g->scroll[1] * p->age },
 			};
 
-			draw_with(&b, g_wx_mesh, &mv, &g_wx_tex[pc->tex], tris);
+			draw_with(&b, g_wx_mesh, &mv,
+				  pc->tex == WX_UNTEXTURED ? NULL :
+							     &g_wx_tex[pc->tex],
+				  tris);
 		}
 		if (g->sky)
 			fog(1);
