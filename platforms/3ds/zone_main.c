@@ -10243,7 +10243,7 @@ static int actor_part(const struct xi_action *a, u32 me)
 	    spell_row((u16)a->arg))
 		g_spell_ready[a->arg] =
 			osGetTime() + spell_row((u16)a->arg)[5] * 250u;
-	else if (a->category == 4 && casting(a->actor, 0) >= 0)
+	if (a->category == 4 && casting(a->actor, 0) >= 0)
 		played = gear_play(a->actor, GEAR_CAST_END);
 	return played;
 }
