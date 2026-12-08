@@ -4711,6 +4711,13 @@ static void sky_sprite(const float at[3], float size, C3D_Tex *tex, float u0,
 static struct sky_light g_light;
 static int g_lit; /* g_light is this frame's */
 static C3D_FogLut g_fog_lut;
+/*
+ * 1 once g_fog_lut is in the GPU. Each bind writes the whole table into
+ * the GPU, and on the console the triangles still being drawn then read
+ * it half written and come out wholly fogged. So it is written once a
+ * frame, at its first fog, while only the sky is being drawn.
+ */
+static int g_fog_sent;
 /* the fog's start, end and the reach it fades at */
 static float g_fog_made[3] = { -1.0f, -1.0f, -1.0f };
 
@@ -4776,10 +4783,13 @@ static void fog(int on)
 		g_fog_made[0] = start;
 		g_fog_made[1] = end;
 		g_fog_made[2] = reach;
+		g_fog_sent = 0;
 	}
 	C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
 	C3D_FogColor(abgr_of(g_light.fog));
-	C3D_FogLutBind(&g_fog_lut);
+	if (!g_fog_sent)
+		C3D_FogLutBind(&g_fog_lut);
+	g_fog_sent = 1;
 }
 
 #define CLOUD_SPEED 3.0
@@ -26458,6 +26468,7 @@ int main(void)
 		C3D_Mtx left, right;
 		int stereo = eyes(&left, &right);
 
+		g_fog_sent = 0;
 		render(target, stereo ? &left : &proj, &view, &cells, &batches,
 		       &tris);
 		u64 d0 = svcGetSystemTick();
