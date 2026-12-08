@@ -1537,11 +1537,17 @@ static void chr_watch(void);
 #define EYE 1.5f
 static int g_lock, g_first;
 /*
- * the battle camera (Config): while we fight, the camera eases back
- * BATTLE_PULL further, BATTLE_EASE a second, to show us and the foe
+ * the battle camera (Config). Pulls back: while we fight, the camera
+ * eases back BATTLE_PULL further, BATTLE_EASE a second, to show us and
+ * the foe. Game: as the PC client, it keeps its distance and turns
+ * BATTLE_TURN radians a second until it is behind us facing the foe.
  */
 #define BATTLE_PULL 3.0f
 #define BATTLE_EASE 2.0f
+#define BATTLE_TURN 1.5f
+#define BATTLE_OFF 0
+#define BATTLE_BACK 1
+#define BATTLE_GAME 2
 static int g_battle_cam = 1;
 static float g_pull;
 
@@ -1703,6 +1709,16 @@ static void walk(float dt)
 				g_zone.yaw = g_me_yaw;
 			}
 		}
+	} else if (g_battle_cam == BATTLE_GAME && g_engaged && g_target >= 0) {
+		const float *t = g_zone.entity[g_target].pos;
+		float dx = t[0] - g_me[0], dz = t[2] - g_me[2];
+
+		if (dx * dx + dz * dz > 0.01f) {
+			float d = remainderf(atan2f(dx, dz) - g_yaw, 2 * M_PI);
+			float step = BATTLE_TURN * dt;
+
+			g_yaw += fmaxf(-step, fminf(step, d));
+		}
 	}
 	if (g_first) {
 		g_pos[0] = g_me[0];
@@ -1711,7 +1727,9 @@ static void walk(float dt)
 		return;
 	}
 	{
-		float want = g_battle_cam && g_engaged ? BATTLE_PULL : 0.0f;
+		float want = g_battle_cam == BATTLE_BACK && g_engaged ?
+				     BATTLE_PULL :
+				     0.0f;
 		float ease = BATTLE_EASE * dt;
 
 		g_pull = g_pull < want ? fminf(want, g_pull + ease) :
@@ -13004,7 +13022,10 @@ static void config_load(void)
 			else if (!strcmp(line, "keyboard"))
 				g_kb_full = !!v;
 			else if (!strcmp(line, "battle_camera"))
-				g_battle_cam = !!v;
+				g_battle_cam =
+					v >= BATTLE_OFF && v <= BATTLE_GAME ?
+						v :
+						BATTLE_BACK;
 			else if (!strcmp(line, "log_compact"))
 				g_log_compact = !!v;
 			else if (!strcmp(line, "crossbar"))
@@ -13077,7 +13098,9 @@ static void config_row(int k, struct row *r)
 		break;
 	case CFG_BATTLE_CAM:
 		snprintf(r->right, sizeof(r->right), "%s",
-			 g_battle_cam ? "Pulls back" : "Off");
+			 g_battle_cam == BATTLE_GAME ? "Game" :
+			 g_battle_cam == BATTLE_BACK ? "Pulls back" :
+						       "Off");
 		break;
 	case CFG_LOG_STYLE:
 		snprintf(r->right, sizeof(r->right), "%s",
@@ -13238,7 +13261,7 @@ static void config_pad(u32 down)
 		g_gmap_zoom = -1;
 		break;
 	case CFG_BATTLE_CAM:
-		g_battle_cam = !g_battle_cam;
+		g_battle_cam = (g_battle_cam + 1) % (BATTLE_GAME + 1);
 		break;
 	case CFG_LOG_STYLE:
 		g_log_compact = !g_log_compact;

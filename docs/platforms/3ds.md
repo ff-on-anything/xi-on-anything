@@ -1923,8 +1923,10 @@ The settings are kept in `sdmc:/3ds/xinet/xizone.cfg`.
   hidden (`name_size=`, `names_<group>=`).
 - **Controls:** swap L/R with ZL/ZR (`swap_shoulders=`); invert the
   C-stick's camera left and right or up and down (`invert_x=`,
-  `invert_y=`); the battle camera; the keyboard. With the swap on, the
-  hints and the crossbar name the swapped keys.
+  `invert_y=`); the battle camera (`battle_camera=`: Off, Pulls back, which
+  eases back while we fight, or Game, which turns behind us to face the
+  foe as the PC client does); the keyboard. With the swap on, the hints
+  and the crossbar name the swapped keys.
 - **Sound:** music and effects volume.
 - **Log:** the log style, each Main log channel, and the debug log.
 - **Other:** the Wayfinder and the performance test.
