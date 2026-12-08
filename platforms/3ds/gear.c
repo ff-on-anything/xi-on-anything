@@ -2689,14 +2689,20 @@ static void pose(struct gchar *c, int blend)
 	}
 }
 
+/* where characters stop being drawn */
+static float cut(void)
+{
+	return fmaxf(GEAR_ALWAYS, g_far * g_reach);
+}
+
 static int in_view(const C3D_Mtx *pv, const struct gchar *c, float *w)
 {
 	C3D_FVec p = Mtx_MultiplyFVec4(pv, FVec4_New(c->root[12], c->root[13],
 						     c->root[14], 1.0f));
 
 	*w = p.w;
-	if (p.w <= -REACH || p.w >= fmaxf(GEAR_ALWAYS, g_far * g_reach) ||
-	    fabsf(p.x) >= p.w + REACH || fabsf(p.y) >= p.w + REACH)
+	if (p.w <= -REACH || p.w >= cut() || fabsf(p.x) >= p.w + REACH ||
+	    fabsf(p.y) >= p.w + REACH)
 		return OUT;
 	if (p.w <= AFAR * g_reach * c->big)
 		return NEAR;
@@ -2924,9 +2930,47 @@ static void draw_piece(const struct gchar *c, struct piece *p, int version,
 	}
 }
 
+/*
+ * A character past FADE_FROM of the cut fades out to it, so it does not
+ * pop in and out at the edge. The GPU's fog can't do this: it blends to
+ * the fog's colour, which shows as a flat shape wherever the ground
+ * behind is clearer than the characters' cut.
+ */
+#define FADE_FROM 0.8f
+
+/* how opaque a character is drawn, 0 to 255 */
+static u32 opacity(const struct gchar *c)
+{
+	float far = cut(), from = FADE_FROM * far;
+
+	if (c->depth <= from)
+		return 255;
+	return (u32)(255.0f * fmaxf(0.0f, (far - c->depth) / (far - from)));
+}
+
+/* the combiner's stage 2: the alpha times a (255 drawn as it is) */
+static void fade_to(u32 a)
+{
+	C3D_TexEnv *env = C3D_GetTexEnv(2);
+
+	C3D_TexEnvInit(env);
+	if (a < 255) {
+		C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT, 0);
+		C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+		C3D_TexEnvColor(env, a << 24);
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA,
+			       GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA,
+			       GPU_ONE_MINUS_SRC_ALPHA);
+	} else {
+		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO,
+			       GPU_ONE, GPU_ZERO);
+	}
+}
+
 void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 {
 	C3D_AttrInfo *a;
+	u32 fade = 255;
 
 	if (!g_open)
 		return;
@@ -2947,6 +2991,10 @@ void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 
 		if (!c->used || c->seen == OUT || !c->posed)
 			continue;
+		if (opacity(c) != fade) {
+			fade = opacity(c);
+			fade_to(fade);
+		}
 		{
 			/* the casting glow: light added after the texture */
 			C3D_TexEnv *env = C3D_GetTexEnv(1);
@@ -2965,6 +3013,8 @@ void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris)
 					   draws, tris);
 	}
 	C3D_TexEnvInit(C3D_GetTexEnv(1));
+	if (fade != 255)
+		fade_to(255);
 }
 
 void gear_stop(void)
