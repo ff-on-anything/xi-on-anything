@@ -180,6 +180,7 @@ struct gchar {
 	/* its motion plays once and stays on its last frame (gear_hold_end) */
 	u8 to_end;
 	float size; /* times its kind's scale: a mount's for its rider */
+	u8 stood_in; /* drawn as another kind while its own has no room */
 };
 
 /*
@@ -220,6 +221,8 @@ static struct seat g_seat[MOUNTS][RACES];
 static u32 g_seats;
 static struct model *g_models;
 static struct shared_race *g_shared;
+static u16 *g_family; /* families.bin, read whole: its head, then each's */
+static u32 g_nfamily;
 static u32 g_race_files[BODIES + 1];
 static u32 g_gear[BODIES][SLOTS][GROUPS][2];
 static struct race g_race[BODIES + 1];
@@ -1488,13 +1491,77 @@ static int frames_in_use(float *const *frames, int m)
 	return 0;
 }
 
-static u32 trim(float **frames)
+/*
+ * A player's or a dressed NPC's frames, which kinds of one race share:
+ * the same motion with the same weapon bones makes the same frames,
+ * whatever else is worn. Each is freed when no kind holds it.
+ */
+struct pooled {
+	const struct race *r;
+	const struct motion *mo;
+	u32 weapon[4];
+	int armed;
+	u32 refs;
+	float *frames;
+	struct pooled *next;
+};
+static struct pooled *g_pool;
+
+static float *take_frames(const struct race *r, const struct motion *mo,
+			  const u32 weapon[4], int armed)
+{
+	struct pooled *p;
+	float *f;
+
+	for (p = g_pool; p; p = p->next)
+		if (p->r == r && p->mo == mo && p->armed == armed &&
+		    !memcmp(p->weapon, weapon, sizeof(p->weapon))) {
+			++p->refs;
+			return p->frames;
+		}
+	p = malloc(sizeof(*p));
+	f = p ? compose(r, mo, weapon, armed) : NULL;
+	if (!f) {
+		free(p);
+		return NULL;
+	}
+	p->r = r;
+	p->mo = mo;
+	memcpy(p->weapon, weapon, sizeof(p->weapon));
+	p->armed = armed;
+	p->refs = 1;
+	p->frames = f;
+	p->next = g_pool;
+	g_pool = p;
+	return f;
+}
+
+static void give_frames(float *f)
+{
+	for (struct pooled **at = &g_pool; f && *at; at = &(*at)->next)
+		if ((*at)->frames == f) {
+			struct pooled *p = *at;
+
+			if (--p->refs)
+				return;
+			*at = p->next;
+			free(p->frames);
+			free(p);
+			return;
+		}
+}
+
+/* frames no character plays let go: a kind's own (pooled) or a race's */
+static u32 trim(float **frames, int pooled)
 {
 	u32 freed = 0;
 
 	for (int m = GEAR_IDLE + 1; m < GEAR_MOTIONS; ++m)
 		if (frames[m] && !frames_in_use(frames, m)) {
-			free(frames[m]);
+			if (pooled)
+				give_frames(frames[m]);
+			else
+				free(frames[m]);
 			frames[m] = NULL;
 			++freed;
 		}
@@ -1512,9 +1579,9 @@ static int trim_frames(void)
 
 	for (int i = 0; i < KINDS; ++i)
 		if (g_kind[i].used && g_kind[i].race)
-			freed += trim(g_kind[i].own);
+			freed += trim(g_kind[i].own, 1);
 	for (struct shared_race *sr = g_shared; sr; sr = sr->next)
-		freed += trim(sr->frames);
+		freed += trim(sr->frames, 0);
 	if (freed)
 		log_line("motions no one plays freed: %lu KB of heap\n",
 			 (unsigned long)((heap_free() - was) >> 10));
@@ -1533,10 +1600,13 @@ static const float *frames_of(struct kind *k, int m)
 
 	if (!mo)
 		return NULL;
-	if (!k->frames[m])
-		k->frames[m] = compose(k->r, mo, k->weapon, armed);
-	if (!k->frames[m] && trim_frames())
-		k->frames[m] = compose(k->r, mo, k->weapon, armed);
+	for (int tries = 0; !k->frames[m] && tries < 2; ++tries) {
+		if (tries && !trim_frames())
+			break;
+		k->frames[m] = k->race ?
+				       take_frames(k->r, mo, k->weapon, armed) :
+				       compose(k->r, mo, k->weapon, armed);
+	}
 	return k->frames[m];
 }
 
@@ -1686,7 +1756,7 @@ static void sweep(void)
 		if (!k->used || kind_in_use(k))
 			continue;
 		for (int m = 0; m < GEAR_MOTIONS; ++m)
-			free(k->own[m]);
+			give_frames(k->own[m]);
 		memset(k, 0, sizeof(*k));
 	}
 	for (struct piece **at = &g_pieces; *at;) {
@@ -2024,6 +2094,16 @@ int gear_open(const char *dir)
 	g_mpak = open_models(path, &g_mindex, &g_nmodels);
 	snprintf(path, sizeof(path), "%s/mounts.pak", dir);
 	g_upak = open_models(path, &g_uindex, &g_nmounts);
+	/* which models share a race file (tools/families3ds.py) */
+	snprintf(path, sizeof(path), "%s/families.bin", dir);
+	free(g_family);
+	g_family = read_all(path, &size, 0);
+	g_nfamily = 0;
+	if (g_family && size >= 12 && !memcmp(g_family, "XMFA0001", 8)) {
+		memcpy(&g_nfamily, (u8 *)g_family + 8, 4);
+		if (12 + 2 * (size_t)g_nfamily > size)
+			g_nfamily = 0;
+	}
 	snprintf(path, sizeof(path), "%s/evactions.pak", dir);
 	g_apak = fopen(path, "rb");
 	if (g_apak && fread(head, 1, 12, g_apak) == 12 &&
@@ -2190,6 +2270,53 @@ static int place(struct gchar *c, struct kind *k, const float at[3], float yaw,
 	return 1;
 }
 
+/* a model's family (families.bin): 0 for none */
+static u16 family_of(int model)
+{
+	return model >= 0 && (u32)model < g_nfamily ? g_family[6 + model] : 0;
+}
+
+/*
+ * A kind made already that stands in for one with no room: a model of
+ * the same family, whose skeleton and motions are the same (a Quadav of
+ * another colour), or for gear one of the same race in other clothes.
+ * NULL for none.
+ */
+static struct kind *stand_in(int race, int model)
+{
+	u16 family = race ? 0 : family_of(model);
+
+	if (!race && !family)
+		return NULL;
+	for (int i = 0; i < KINDS; ++i) {
+		struct kind *k = &g_kind[i];
+		int same = race ? k->race == race :
+				  !k->race && family_of(k->model) == family;
+
+		if (k->used && same)
+			return k;
+	}
+	return NULL;
+}
+
+/* c's kind, k, or one standing in for it while k has no room */
+static int place_or_stand_in(struct gchar *c, struct kind *k, int race,
+			     int model, const float at[3], float yaw,
+			     int motion, float rate)
+{
+	int standing = !k;
+
+	if (!k)
+		k = stand_in(race, model);
+	if (!k)
+		return 0;
+	if (standing && !c->stood_in)
+		log_line("%lu: stands in for %s %d\n", (unsigned long)c->id,
+			 race ? "race" : "model", race ? race : model);
+	c->stood_in = (u8)standing;
+	return place(c, k, at, yaw, motion, rate);
+}
+
 int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 	     int motion, float rate)
 {
@@ -2208,7 +2335,7 @@ int gear_set(u32 id, int race, const u16 look[9], const float at[3], float yaw,
 					       rate) :
 					 1;
 	}
-	return place(c, k, at, yaw, motion, rate);
+	return place_or_stand_in(c, k, race, -1, at, yaw, motion, rate);
 }
 
 int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
@@ -2228,7 +2355,7 @@ int gear_set_model(u32 id, int model, const float at[3], float yaw, int motion,
 					       rate) :
 					 1;
 	}
-	return place(c, k, at, yaw, motion, rate);
+	return place_or_stand_in(c, k, 0, model, at, yaw, motion, rate);
 }
 
 int gear_set_mount(u32 id, int mount, const float at[3], float yaw, int motion,
@@ -2397,7 +2524,7 @@ void gear_clear(void)
 	}
 	for (int i = 0; i < KINDS; ++i) {
 		for (int m = 0; m < GEAR_MOTIONS; ++m)
-			free(g_kind[i].own[m]);
+			give_frames(g_kind[i].own[m]);
 		memset(&g_kind[i], 0, sizeof(g_kind[i]));
 	}
 	while (g_models) {
