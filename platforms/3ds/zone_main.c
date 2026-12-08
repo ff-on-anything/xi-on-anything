@@ -981,6 +981,7 @@ static const float *place_of(u32 id)
 #define CUT_HALF_HEIGHT 240.0f
 static float g_fov = FOV_DEGREES;
 #define CUT_FADE 8 /* bytes: start, ticks (16 bits each), colour */
+#define CUT_SOUND 8 /* bytes: start, 0 (16 bits each), the sound (32) */
 static u8 *g_cut;
 static const u8 *g_cut_paths; /* the schedule's, in g_cut */
 static u32 g_cut_npaths;
@@ -1005,6 +1006,31 @@ static float g_fade_time; /* ticks since the fades' schedule began */
 /* the fade under way: from, to, its ticks and how far it has gone */
 static float g_fade_from[3], g_fade_to[3], g_fade_len, g_fade_gone;
 static float g_fade_now[3] = { 128.0f, 128.0f, 128.0f };
+/*
+ * The schedule's sounds (cut<n>.bin's, since "XC3T0004"), played when
+ * the fades' clock reaches their start: SOUNDS_KEPT at the most
+ */
+#define SOUNDS_KEPT 16
+static struct {
+	float start;
+	int number;
+} g_cut_sound[SOUNDS_KEPT];
+static int g_ncut_sounds;
+
+static void cut_sounds(const u8 *f, u32 n)
+{
+	g_ncut_sounds = 0;
+	for (u32 k = 0; k < n && k < SOUNDS_KEPT; ++k, f += CUT_SOUND) {
+		u16 start;
+		u32 number;
+
+		memcpy(&start, f, 2);
+		memcpy(&number, f + 4, 4);
+		g_cut_sound[k].start = start;
+		g_cut_sound[k].number = (int)number;
+		g_ncut_sounds = (int)k + 1;
+	}
+}
 
 static void cut_fades(const u8 *f, u32 n)
 {
@@ -1036,11 +1062,21 @@ static void fade_to(const float to[3], float ticks, float gone)
  * is over, a picture left faded comes back over FADE_BACK ticks.
  */
 #define FADE_BACK 30.0f
+static void effect(int number);
+
 static void fade_step(float dt, int running)
 {
 	static const float as_is[3] = { 128.0f, 128.0f, 128.0f };
 
 	g_fade_time += dt * CUT_TICKS;
+	for (int k = 0; k < g_ncut_sounds;) {
+		if (g_cut_sound[k].start > g_fade_time) {
+			++k;
+			continue;
+		}
+		effect(g_cut_sound[k].number);
+		g_cut_sound[k] = g_cut_sound[--g_ncut_sounds];
+	}
 	for (int k = 0; k < g_nfades;) {
 		float to[3];
 
@@ -1086,13 +1122,14 @@ static void cut_start(int file, const char name[4])
 	char path[64];
 	size_t size = 0;
 	u32 n, at = 12;
-	int v2, v3;
+	int v2, v3, v4;
 	u32 key_size;
 
 	snprintf(path, sizeof(path), "sdmc:/3ds/xinet/zones/cut%d.bin", file);
 	u8 *cut = read_all(path, &size, 0);
 
-	v3 = cut && size >= 12 && !memcmp(cut, "XC3T0003", 8);
+	v4 = cut && size >= 12 && !memcmp(cut, "XC3T0004", 8);
+	v3 = v4 || (cut && size >= 12 && !memcmp(cut, "XC3T0003", 8));
 	v2 = v3 || (cut && size >= 12 && !memcmp(cut, "XC3T0002", 8));
 	key_size = v3 ? CUT_KEY3 : CUT_KEY;
 	if (!cut || size < 12 || (!v2 && memcmp(cut, "XC3T0001", 8))) {
@@ -1102,11 +1139,14 @@ static void cut_start(int file, const char name[4])
 	}
 	memcpy(&n, cut + 8, 4);
 	for (u32 i = 0; i < n && at + 8 <= size; ++i) {
-		u32 paths, fades = 0, end = at + (v2 ? 12 : 8), first;
+		u32 paths, fades = 0, sounds = 0, first;
+		u32 end = at + (v4 ? 16 : v2 ? 12 : 8);
 
 		memcpy(&paths, cut + at + 4, 4);
 		if (v2)
 			memcpy(&fades, cut + at + 8, 4);
+		if (v4)
+			memcpy(&sounds, cut + at + 12, 4);
 		first = end;
 		for (u32 k = 0; k < paths && end + 4 <= size; ++k) {
 			u16 keys;
@@ -1114,15 +1154,17 @@ static void cut_start(int file, const char name[4])
 			memcpy(&keys, cut + end + 2, 2);
 			end += 4 + key_size * keys;
 		}
-		if (end + CUT_FADE * fades > size)
+		if (end + CUT_FADE * fades + CUT_SOUND * sounds > size)
 			break;
 		if (memcmp(cut + at, name, 4)) {
-			at = end + CUT_FADE * fades;
+			at = end + CUT_FADE * fades + CUT_SOUND * sounds;
 			continue;
 		}
-		log_line("cutscene %d %.4s: %lu paths, %lu fades\n", file, name,
-			 (unsigned long)paths, (unsigned long)fades);
+		log_line("cutscene %d %.4s: %lu paths, %lu fades, %lu sounds\n",
+			 file, name, (unsigned long)paths, (unsigned long)fades,
+			 (unsigned long)sounds);
 		cut_fades(cut + end, fades);
+		cut_sounds(cut + end + CUT_FADE * fades, sounds);
 		/* a schedule of fades alone leaves the camera's playing */
 		if (!paths) {
 			free(cut);

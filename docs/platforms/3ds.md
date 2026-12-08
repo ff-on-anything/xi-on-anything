@@ -2489,7 +2489,7 @@ session, **medium** for something regular, **low** for something rare.
 | Missions, quests | done | high | logs and walkthroughs |
 | Key items | done | medium | |
 | Events | partial | high | talk, choices, numbers and typed text; events with strings; the scripts' emotes on actors (0x63, 0x6E); waits and other actors' scripts (see Event timing); the actors' actions (0x66, 0x5B, 0x2C; see Actions in events) |
-| Cutscenes | partial | medium | camera paths with their field of view, fades, marks (ours too), the actors' actions, and actors hidden or shown, at the script's pace; sound and effects in schedules not done |
+| Cutscenes | partial | medium | camera paths with their field of view, fades, marks (ours too), the actors' actions, and actors hidden or shown, at the script's pace; the schedules' sounds (0x0A, 0x57, 0x60: tools/cutscenes3ds.py), with those of the schedules they play; their effects not done |
 | Weather | done | low | its element's icon and name after the time (0x00A at zone-in, 0x057); the sky, fog and light of the weather's own folder; its particles (rain, snow, dust, lightning, auroras) and the zone's water (see Weather and water). No water reflections, and the zones' own cloud domes are not drawn |
 | Time, day | done | low | |
 | Music | done | low | |
