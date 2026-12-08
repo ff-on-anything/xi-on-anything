@@ -2625,6 +2625,44 @@ static void rfx_forget(struct rfx_spell *r)
 static int g_rfx_short;
 
 /*
+ * A compressed effect is read whole when the heap keeps RFX_WHOLE_FLOOR
+ * free besides, and decompressed from memory: the card is read in one go
+ * rather than a little at a time. The packed copy is taken after the
+ * unpacked one and freed at once, so it leaves no hole.
+ */
+#define RFX_WHOLE_FLOOR (3u << 20)
+/* the reader's last read: whole or not, and how long it decompressed */
+static int g_rfx_whole;
+static u32 g_rfx_unpack_ms;
+
+/* f's n packed bytes decompressed into out: 1 when they were */
+static int unpack_rfx(FILE *f, u8 *out, size_t n)
+{
+	long packed = fseek(f, 0, SEEK_END) ? 0 : ftell(f);
+	u8 *in = NULL;
+	u64 from;
+	int ok;
+
+	g_rfx_whole = 0;
+	if (packed > 0 &&
+	    heap_free_kb() >= (RFX_WHOLE_FLOOR + (u32)packed) >> 10)
+		in = malloc(packed);
+	rewind(f);
+	if (in && fread(in, 1, packed, f) == (size_t)packed) {
+		g_rfx_whole = 1;
+		from = osGetTime();
+		ok = decompress(out, n, NULL, in, packed);
+	} else {
+		rewind(f);
+		from = osGetTime();
+		ok = decompress(out, n, decompressCallback_Stdio, f, 0);
+	}
+	g_rfx_unpack_ms = (u32)(osGetTime() - from);
+	free(in);
+	return ok;
+}
+
+/*
  * An effect's file: compressed (tools/lz11.py, its first byte 0x11) it is
  * decompressed as it is read, so that only what it makes is held. NULL
  * with *size 0 when there is none, or not 0 when the heap had no room.
@@ -2654,10 +2692,8 @@ static u8 *read_rfx(const char *path, size_t *size)
 	}
 	if (decompressHeader(&type, &n, decompressCallback_Stdio, f, 0) >= 0 &&
 	    type == DECOMPRESS_LZ11 && n) {
-		rewind(f);
 		out = malloc(n);
-		if (out &&
-		    !decompress(out, n, decompressCallback_Stdio, f, 0)) {
+		if (out && !unpack_rfx(f, out, n)) {
 			free(out);
 			out = NULL;
 		}
@@ -2858,12 +2894,15 @@ static void rfx_reader(void *arg)
 			locked = osGetTime();
 			g_rfx_ask[i].file = read_rfx(path, &g_rfx_ask[i].size);
 			io_unlock();
-			if (osGetTime() - asked >= RFX_SLOW_MS)
-				log_line(
-					"effect %d: card free in %lu ms, read in %lu ms\n",
-					g_rfx_ask[i].number,
-					(unsigned long)(locked - asked),
-					(unsigned long)(osGetTime() - locked));
+			if (osGetTime() - asked >= RFX_SLOW_MS) {
+				log_line("effect %d: card free in %lu ms, ",
+					 g_rfx_ask[i].number,
+					 (unsigned long)(locked - asked));
+				log_line("read in %lu ms (%s, %lu unpacking)\n",
+					 (unsigned long)(osGetTime() - locked),
+					 g_rfx_whole ? "whole" : "streamed",
+					 (unsigned long)g_rfx_unpack_ms);
+			}
 			if (g_rfx_ask[i].file)
 				state = RFX_READ;
 			else if (g_rfx_ask[i].size)
