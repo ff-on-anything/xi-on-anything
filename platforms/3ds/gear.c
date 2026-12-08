@@ -245,6 +245,8 @@ static u32 g_tick;
 static u32 g_posed; /* how many gear_pose() posed */
 static float g_reach = 1.0f, g_far = 80.0f; /* gear_reach() */
 
+static u32 heap_free(void);
+
 /* the shared textures, by the hash of their texels */
 static struct {
 	u32 hash;
@@ -457,6 +459,14 @@ static void do_read(struct read *r)
 	r->blob = malloc(r->bytes);
 	r->ok = f && r->blob && !fseek(f, r->at, SEEK_SET) &&
 		fread(r->blob, 1, r->bytes, f) == r->bytes;
+	if (!r->ok)
+		log_line("read %d %lu (%lu KB): %s, %lu KB heap free\n",
+			 r->from, (unsigned long)r->number,
+			 (unsigned long)(r->bytes >> 10),
+			 !f	  ? "no file" :
+			 !r->blob ? "no heap" :
+				    "not read",
+			 (unsigned long)(heap_free() >> 10));
 }
 
 static void do_reads(void)
@@ -1196,6 +1206,23 @@ static void free_model(struct model *m)
  * whole into the heap, and split_piece() copies what the piece keeps to
  * linear memory from there.
  */
+/* why a model has no kind, once a model, with the heap then */
+static void kind_failed(int model, const char *why, u32 bytes)
+{
+	static int said[32];
+	static u32 n;
+
+	for (u32 i = 0; i < n && i < ARRAY_SIZE(said); ++i)
+		if (said[i] == model)
+			return;
+	said[n++ % ARRAY_SIZE(said)] = model;
+	log_line("model %d: no kind, %s (%lu KB), %lu KB heap free, ", model,
+		 why, (unsigned long)(bytes >> 10),
+		 (unsigned long)(heap_free() >> 10));
+	log_line("%lu KB at most in a block\n",
+		 (unsigned long)(heap_largest() >> 10));
+}
+
 static struct model *load_model(u32 number)
 {
 	const u32 *e;
@@ -1212,8 +1239,10 @@ static struct model *load_model(u32 number)
 			     NULL;
 	else
 		e = g_mpak ? find(g_mindex, g_nmodels, number) : NULL;
-	if (!e)
+	if (!e) {
+		kind_failed((int)number, "not in the pak", 0);
 		return NULL;
+	}
 	r = ask(number >= MOUNT_MODEL ? FROM_MOUNTS : FROM_MODELS, 0, number,
 		e[1], e[2]);
 	if (!r || !read_done(r))
@@ -1222,9 +1251,12 @@ static struct model *load_model(u32 number)
 	m = entry ? calloc(1, sizeof(*m)) : NULL;
 	ok = m && read_model(m, entry, e[2]);
 	free(entry);
-	if (!m)
+	if (!m) {
+		kind_failed((int)number, "its entry not read", e[2]);
 		return NULL;
+	}
 	if (!ok) {
+		kind_failed((int)number, "not made from its entry", e[2]);
 		free_model(m);
 		return NULL;
 	}
@@ -1478,6 +1510,36 @@ static u32 heap_free(void)
 }
 
 /* whether a character whose kind has frames plays or eases out of m */
+u32 heap_largest(void)
+{
+	u32 lo = 0, hi = heap_free();
+
+	while (hi - lo > (16u << 10)) {
+		u32 mid = lo + (hi - lo) / 2;
+		void *p = malloc(mid);
+
+		if (p)
+			lo = mid;
+		else
+			hi = mid;
+		free(p);
+	}
+	return lo;
+}
+
+/* a race's blob and its tracks' tables */
+static u32 race_bytes(const struct race *r)
+{
+	u32 n = r->blob ? malloc_usable_size(r->blob) : 0;
+
+	for (u32 m = 0; m < r->nmotions; ++m)
+		for (int l = 0; l < LAYERS; ++l)
+			if (r->motion[m].layer[l].bone)
+				n += malloc_usable_size(
+					r->motion[m].layer[l].bone);
+	return n;
+}
+
 static int frames_in_use(float *const *frames, int m)
 {
 	for (int i = 0; i < CHARS; ++i) {
@@ -1566,6 +1628,26 @@ static u32 trim(float **frames, int pooled)
 			++freed;
 		}
 	return freed;
+}
+
+void gear_heap(struct gear_heap *h)
+{
+	memset(h, 0, sizeof(*h));
+	for (struct pooled *p = g_pool; p; p = p->next)
+		h->frames += malloc_usable_size(p->frames);
+	for (struct shared_race *sr = g_shared; sr; sr = sr->next) {
+		++h->nmodels;
+		h->models += race_bytes(&sr->race);
+		for (int m = 0; m < GEAR_MOTIONS; ++m)
+			if (sr->frames[m])
+				h->frames += malloc_usable_size(sr->frames[m]);
+	}
+	for (int race = 1; race <= BODIES; ++race) {
+		h->players += race_bytes(&g_race[race]);
+		for (int kind = 0; kind < 256; ++kind)
+			if (g_battle[race][kind])
+				h->players += race_bytes(g_battle[race][kind]);
+	}
 }
 
 /*
@@ -2000,8 +2082,12 @@ static struct kind *model_kind(int model, const float *at)
 	for (int i = 0; i < KINDS; ++i)
 		if (g_kind[i].used && g_kind[i].model == model)
 			return &g_kind[i];
-	if (!room_for_kind(at))
+	if (!room_for_kind(at)) {
+		if (!g_waiting)
+			kind_failed(model, "no room, none farther to let go",
+				    0);
 		return NULL;
+	}
 	m = load_model((u32)model);
 	if (m == &g_wait_model) {
 		g_waiting = 1;
@@ -2015,8 +2101,10 @@ static struct kind *model_kind(int model, const float *at)
 	k->frames = m->sr->frames;
 	k->piece[0] = &m->piece;
 	memset(k->weapon, 0xff, sizeof(k->weapon));
-	if (!frames_of(k, GEAR_IDLE))
+	if (!frames_of(k, GEAR_IDLE)) {
+		kind_failed(model, "its idle not made", 0);
 		return NULL;
+	}
 	unrest_of(k->unrest, k->frames[GEAR_IDLE]);
 	k->scale = 1.0f;
 	k->used = 1;

@@ -29,6 +29,7 @@
 #include <citro2d.h>
 #include <citro3d.h>
 
+#include <errno.h>
 #include <math.h>
 #include <sys/stat.h>
 #include <stdarg.h>
@@ -165,6 +166,9 @@ static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
 static float g_dt; /* this frame's seconds, for the animated characters */
 
+/* a file read whole into the heap from this size on is logged */
+#define BIG_READ (64 << 10)
+
 static void *read_all(const char *path, size_t *size, int linear)
 {
 	FILE *f = fopen(path, "rb");
@@ -186,6 +190,9 @@ static void *read_all(const char *path, size_t *size, int linear)
 	}
 	fclose(f);
 	*size = n;
+	if (!linear && n >= BIG_READ)
+		log_line("%s: %ld KB of heap%s\n", path, n >> 10,
+			 p ? "" : ", none free");
 	return p;
 }
 
@@ -2631,8 +2638,11 @@ static u8 *read_rfx(const char *path, size_t *size)
 	int c;
 
 	*size = 0;
-	if (!f)
+	if (!f) {
+		/* not there, or not opened now: tried again later */
+		*size = errno != ENOENT;
 		return NULL;
+	}
 	c = fgetc(f);
 	rewind(f);
 	if (c != DECOMPRESS_LZ11) {
@@ -2991,6 +3001,26 @@ static int rfx_make_room(void)
 }
 
 /*
+ * Effect number's file there but not read for want of the heap (size
+ * bytes of it): every effect waits RFX_RETRY_MS. Said once an effect.
+ */
+static void rfx_short(int number, size_t size)
+{
+	static int said[32];
+	static u32 n;
+
+	g_rfx_retry = osGetTime() + RFX_RETRY_MS;
+	for (u32 i = 0; i < n && i < ARRAY_SIZE(said); ++i)
+		if (said[i] == number)
+			return;
+	said[n++ % ARRAY_SIZE(said)] = number;
+	log_line("recorded effect %d: not read (%lu KB), %lu KB heap free, ",
+		 number, (unsigned long)(size >> 10), heap_free_kb());
+	log_line("%lu KB at most in a block\n",
+		 (unsigned long)(heap_largest() >> 10));
+}
+
+/*
  * Effect number when it is made, else NULL: then its file is asked for,
  * once, unless it has none
  */
@@ -3013,6 +3043,8 @@ static struct rfx_spell *rfx_spell(int number)
 		f = read_rfx(path, &size);
 		if (!f && !size)
 			g_rfx_none[g_rfx_nones++ % RFX_NONE] = number;
+		else if (!f)
+			rfx_short(number, size);
 		if (!f)
 			return NULL;
 		r = rfx_make(number, f, size);
@@ -3108,7 +3140,7 @@ static void rfx_take(void)
 		else if (state == RFX_MISSING)
 			g_rfx_none[g_rfx_nones++ % RFX_NONE] = number;
 		else
-			g_rfx_retry = now + RFX_RETRY_MS;
+			rfx_short(number, g_rfx_ask[i].size);
 		free(g_rfx_ask[i].file);
 		g_rfx_ask[i].file = NULL;
 		__atomic_store_n(&g_rfx_ask[i].state, RFX_FREE,
@@ -3119,6 +3151,11 @@ static void rfx_take(void)
 			if (w->number != number)
 				continue;
 			w->number = 0;
+			if (r && now - w->asked >= RFX_LATE_MS)
+				log_line(
+					"recorded effect %d: read %lu ms late, not played\n",
+					number,
+					(unsigned long)(now - w->asked));
 			if (r && now - w->asked < RFX_LATE_MS) {
 				rfx_start(r, w->caster, w->id, w->at,
 					  (now - w->asked) / 1000.0f);
@@ -7200,9 +7237,10 @@ static void zone_pack(u16 zone, u16 room)
 		g_gmap_zone = -1;
 		g_gmap_follow = 1;
 		g_gmap_list = 0;
-		log_line("zone %u: %s\n", zone,
+		log_line("zone %u: %s, %lu KB heap free\n", zone,
 			 ev_zone("sdmc:/3ds/xinet", zone) ? "events" :
-							    "no events");
+							    "no events",
+			 heap_free_kb());
 	}
 	g_pack_room = room;
 	if (room) {
@@ -7264,12 +7302,16 @@ static void zone_pack(u16 zone, u16 room)
 	memset(g_rod, 0, sizeof(g_rod));
 	if (load_pack(path)) {
 		read_near(g_zone.pos[0], g_zone.pos[2]);
-		log_line("zone %u: %s\n", zone,
+		log_line("zone %u: pack, %lu KB heap free\n", zone,
+			 heap_free_kb());
+		log_line("zone %u: %s, %lu KB heap free\n", zone,
 			 col_zone("sdmc:/3ds/xinet", zone, g_up) ?
 				 "collision" :
-				 "no collision");
-		log_line("zone %u: %s\n", zone,
-			 sky_zone("sdmc:/3ds/xinet", zone) ? "sky" : "no sky");
+				 "no collision",
+			 heap_free_kb());
+		log_line("zone %u: %s, %lu KB heap free\n", zone,
+			 sky_zone("sdmc:/3ds/xinet", zone) ? "sky" : "no sky",
+			 heap_free_kb());
 		sky_images_zone(zone);
 		if (load_flocks(zone))
 			log_line("zone %u: %lu flocks\n", zone,
@@ -7325,6 +7367,8 @@ static void load_names(struct names *t, const char *path)
 	fclose(f);
 	if (t->bin)
 		memcpy(&t->n, t->bin + 8, 4);
+	if (size >= BIG_READ)
+		log_line("%s: %ld KB of heap\n", path, size >> 10);
 }
 
 static const char *name_in(const struct names *t, u16 id)
@@ -24560,14 +24604,15 @@ int main(void)
 	way_key_items(have_key_item);
 	way_spells(may_cast);
 	waygrid_start();
-	log_line("gear %s, %lu models, %lu KB linear free\n",
+	log_line("gear %s, %lu models, %lu KB linear free, %lu KB heap free\n",
 		 geared ? "open" : "not open", gear_models(),
-		 (unsigned long)(linearSpaceFree() / 1024));
+		 (unsigned long)(linearSpaceFree() / 1024), heap_free_kb());
 	if (geared) {
 		/* the title screen in the game's art, or signing in at once */
 		g_ui = ui_open("sdmc:/3ds/xinet/ui.pak", g_u_proj, g_u_view,
 			       g_u_uv);
-		log_line("ui %s\n", g_ui ? "open" : "not open");
+		log_line("ui %s, %lu KB heap free\n",
+			 g_ui ? "open" : "not open", heap_free_kb());
 		if (g_ui && !tags_open(g_u_view, g_u_uv))
 			log_line("names: no room for their texture\n");
 		/* the title's pages are drawn with the vertices' layout */
@@ -24610,6 +24655,7 @@ int main(void)
 		g_nlib = hb_lib_load("sdmc:/3ds/xinet/macrolib.txt", g_lib,
 				     HB_LIB_MOST);
 		lib_commands();
+		log_line("tables read, %lu KB heap free\n", heap_free_kb());
 		if (!g_net)
 			gear_crowd();
 		else
@@ -24882,6 +24928,20 @@ int main(void)
 				log_line("%lu kinds, nearest not shown %.1f\n",
 					 (unsigned long)kinds,
 					 nearest_unshown());
+			}
+			{
+				struct gear_heap h;
+
+				gear_heap(&h);
+				log_line(
+					"  heap: frames %lu, %lu model races %lu, ",
+					(unsigned long)(h.frames >> 10),
+					(unsigned long)h.nmodels,
+					(unsigned long)(h.models >> 10));
+				log_line(
+					"players' %lu KB, %lu at most in a block\n",
+					(unsigned long)(h.players >> 10),
+					(unsigned long)(heap_largest() >> 10));
 			}
 			perf_log(frames);
 			log_music();

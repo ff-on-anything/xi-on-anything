@@ -214,6 +214,16 @@ void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt);
  */
 #define GEAR_ALWAYS 25.0f
 void gear_reach(float scale, float far);
+/* what the characters hold of the heap, in bytes, for the log */
+struct gear_heap {
+	u32 frames; /* the motions' composed frames */
+	u32 models; /* the models' race files, shared, with their tracks */
+	u32 nmodels; /* how many race files those are */
+	u32 players; /* the players' race and battle motion files */
+};
+void gear_heap(struct gear_heap *h);
+/* the most the heap gives in one block, to 16 KB */
+u32 heap_largest(void);
 /* how many characters the last gear_pose() posed */
 u32 gear_posed(void);
 void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris);
