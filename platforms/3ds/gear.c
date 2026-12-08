@@ -29,6 +29,7 @@
 #include "iolock.h"
 #include "page.h"
 
+#include <malloc.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +37,6 @@
 
 #define VERTEX 44
 #define TICKS 30.0f
-#define FAR 80.0f
 #define REACH 2.5f
 #define AFAR 10.0f
 #define AFARTHER 20.0f
@@ -133,8 +133,12 @@ struct kind {
 	u16 look[SLOTS];
 	struct piece *piece[SLOTS];
 	u32 hidden;
-	/* each motion's frames x bones x 10, made when it first plays */
-	float *frames[GEAR_MOTIONS];
+	/*
+	 * each motion's frames x bones x 10, made when it first plays: own,
+	 * or for a model its shared race's
+	 */
+	float **frames;
+	float *own[GEAR_MOTIONS];
 	u32 weapon[4]; /* the bones whose scaled elements are kept */
 	int armed;
 	const struct race *battle; /* a player's battle motions, or NULL */
@@ -178,12 +182,24 @@ struct gchar {
 	float size; /* times its kind's scale: a mount's for its rider */
 };
 
+/*
+ * A model's race file, which only the CPU reads. Models with the same
+ * one share it and the frames composed from it: 2820 models have 976
+ * race files, and a monster's composed motions take up to a megabyte.
+ */
+struct shared_race {
+	u8 *blob;
+	u32 bytes, refs;
+	struct race race;
+	float *frames[GEAR_MOTIONS];
+	struct shared_race *next;
+};
+
 struct model {
 	u32 number;
 	u8 *blob; /* its piece, in linear memory for the GPU */
-	u8 *race_blob; /* its race file, which only the CPU reads */
+	struct shared_race *sr;
 	struct piece piece;
-	struct race race;
 	struct model *next;
 };
 
@@ -203,6 +219,7 @@ struct seat {
 static struct seat g_seat[MOUNTS][RACES];
 static u32 g_seats;
 static struct model *g_models;
+static struct shared_race *g_shared;
 static u32 g_race_files[BODIES + 1];
 static u32 g_gear[BODIES][SLOTS][GROUPS][2];
 static struct race g_race[BODIES + 1];
@@ -223,7 +240,7 @@ static shaderProgram_s g_prog;
 static int g_u_proj, g_u_view, g_u_bones, g_open;
 static u32 g_tick;
 static u32 g_posed; /* how many gear_pose() posed */
-static float g_reach = 1.0f; /* gear_reach() */
+static float g_reach = 1.0f, g_far = 80.0f; /* gear_reach() */
 
 /* the shared textures, by the hash of their texels */
 static struct {
@@ -1091,10 +1108,59 @@ static struct piece *load_piece(u32 number)
 	return p;
 }
 
+/* one model fewer sharing sr: freed with the last */
+static void let_go_race(struct shared_race *sr)
+{
+	if (!sr || --sr->refs)
+		return;
+	for (struct shared_race **at = &g_shared; *at; at = &(*at)->next)
+		if (*at == sr) {
+			*at = sr->next;
+			break;
+		}
+	for (int m = 0; m < GEAR_MOTIONS; ++m)
+		free(sr->frames[m]);
+	free_layers(&sr->race);
+	free(sr->blob);
+	free(sr);
+}
+
+/* the race file of n bytes at p, shared with any model that has it */
+static struct shared_race *share_race(const u8 *p, u32 n)
+{
+	struct shared_race *sr;
+
+	for (sr = g_shared; sr; sr = sr->next)
+		if (sr->bytes == n && !memcmp(sr->blob, p, n)) {
+			++sr->refs;
+			return sr;
+		}
+	if (n < 20 || memcmp(p, RACE_MAGIC, 8))
+		return NULL;
+	sr = calloc(1, sizeof(*sr));
+	if (!sr)
+		return NULL;
+	sr->blob = malloc(n);
+	if (sr->blob)
+		memcpy(sr->blob, p, n);
+	if (!sr->blob || !parse_race(&sr->race, sr->blob + 8)) {
+		free_layers(&sr->race);
+		free(sr->blob);
+		free(sr);
+		return NULL;
+	}
+	sr->bytes = n;
+	sr->refs = 1;
+	sr->next = g_shared;
+	g_shared = sr;
+	return sr;
+}
+
 /*
  * A model's entry in model.pak: its head ("XM3M0001", where its piece and
  * race file are), its piece split into linear memory (split_piece) and
- * its race file into the heap. 1, or 0 with what was read left in m to free.
+ * its race file shared (share_race). 1, or 0 with what was read left in m
+ * to free.
  */
 static int read_model(struct model *m, const u8 *entry, u32 bytes)
 {
@@ -1103,22 +1169,29 @@ static int read_model(struct model *m, const u8 *entry, u32 bytes)
 	if (bytes < 8 + sizeof(head) || memcmp(entry, "XM3M0001", 8))
 		return 0;
 	memcpy(head, entry + 8, sizeof(head));
-	if (head[0] + head[1] > bytes || head[2] + head[3] > bytes ||
-	    head[3] < 20)
+	if (head[0] + head[1] > bytes || head[2] + head[3] > bytes)
 		return 0;
 	m->blob = split_piece(entry + head[0], head[1], &m->piece);
-	m->race_blob = malloc(head[3]);
-	if (!m->blob || !m->race_blob)
+	if (!m->blob)
 		return 0;
-	memcpy(m->race_blob, entry + head[2], head[3]);
-	return 1;
+	m->sr = share_race(entry + head[2], head[3]);
+	return m->sr != NULL;
+}
+
+/* m and what only it holds freed */
+static void free_model(struct model *m)
+{
+	if (m->blob)
+		linearFree(m->blob);
+	let_go_race(m->sr);
+	free(m);
 }
 
 /*
  * An NPC's or a monster's model (tools/model3ds.py), read the first time
- * it is needed: one piece, and a race file of its own. The reader reads
- * its entry whole into the heap, and split_piece() copies what the
- * piece keeps to linear memory from there.
+ * it is needed: one piece, and a race file. The reader reads its entry
+ * whole into the heap, and split_piece() copies what the piece keeps to
+ * linear memory from there.
  */
 static struct model *load_model(u32 number)
 {
@@ -1148,12 +1221,8 @@ static struct model *load_model(u32 number)
 	free(entry);
 	if (!m)
 		return NULL;
-	if (!ok || memcmp(m->race_blob, RACE_MAGIC, 8) ||
-	    !parse_race(&m->race, m->race_blob + 8)) {
-		if (m->blob)
-			linearFree(m->blob);
-		free(m->race_blob);
-		free(m);
+	if (!ok) {
+		free_model(m);
 		return NULL;
 	}
 	m->number = number;
@@ -1398,6 +1467,60 @@ static const struct motion *motion_of(struct kind *k, int m)
 	return &r->motion[m];
 }
 
+extern u32 __ctru_heap_size;
+
+static u32 heap_free(void)
+{
+	return __ctru_heap_size - (u32)mallinfo().uordblks;
+}
+
+/* whether a character whose kind has frames plays or eases out of m */
+static int frames_in_use(float *const *frames, int m)
+{
+	for (int i = 0; i < CHARS; ++i) {
+		const struct gchar *c = &g_char[i];
+
+		if (c->used && c->kind && c->kind->frames == frames &&
+		    (c->motion == m || c->once == m + 1 ||
+		     (c->fade > 0.0f && c->from == m)))
+			return 1;
+	}
+	return 0;
+}
+
+static u32 trim(float **frames)
+{
+	u32 freed = 0;
+
+	for (int m = GEAR_IDLE + 1; m < GEAR_MOTIONS; ++m)
+		if (frames[m] && !frames_in_use(frames, m)) {
+			free(frames[m]);
+			frames[m] = NULL;
+			++freed;
+		}
+	return freed;
+}
+
+/*
+ * The composed frames no character plays freed, but the idles: made again
+ * when next played. The heap holds them, and a kind's take up to a
+ * megabyte. 1 when any were freed.
+ */
+static int trim_frames(void)
+{
+	u32 was = heap_free(), freed = 0;
+
+	for (int i = 0; i < KINDS; ++i)
+		if (g_kind[i].used && g_kind[i].race)
+			freed += trim(g_kind[i].own);
+	for (struct shared_race *sr = g_shared; sr; sr = sr->next)
+		freed += trim(sr->frames);
+	if (freed)
+		log_line("motions no one plays freed: %lu KB of heap\n",
+			 (unsigned long)((heap_free() - was) >> 10));
+	return freed != 0;
+}
+
 /*
  * A motion's frames, made the first time; NULL when the kind has none.
  * A player's battle motions have one last layer, the weapon's.
@@ -1406,12 +1529,14 @@ static const float *frames_of(struct kind *k, int m)
 {
 	const struct motion *mo = m >= 0 && m < GEAR_MOTIONS ? motion_of(k, m) :
 							       NULL;
+	int armed = k->armed || (k->race && g_in_battle[m]);
 
 	if (!mo)
 		return NULL;
 	if (!k->frames[m])
-		k->frames[m] = compose(k->r, mo, k->weapon,
-				       k->armed || (k->race && g_in_battle[m]));
+		k->frames[m] = compose(k->r, mo, k->weapon, armed);
+	if (!k->frames[m] && trim_frames())
+		k->frames[m] = compose(k->r, mo, k->weapon, armed);
 	return k->frames[m];
 }
 
@@ -1495,6 +1620,12 @@ static struct kind *free_kind(void)
  * the characters farther from g_focus than the new one are let go.
  */
 #define KIND_FLOOR (10u << 20)
+/*
+ * The heap a new kind leaves free: the reader reads a model's entry
+ * whole into it, up to about 600 KB, and its motions are composed there.
+ * Under it, the motions no one plays are freed first (trim_frames).
+ */
+#define HEAP_FLOOR (3u << 19)
 /* frames the GPU may still be drawing a piece in after it is let go */
 #define GPU_FRAMES 3
 /* so two as near as each other do not take each other's place */
@@ -1555,7 +1686,7 @@ static void sweep(void)
 		if (!k->used || kind_in_use(k))
 			continue;
 		for (int m = 0; m < GEAR_MOTIONS; ++m)
-			free(k->frames[m]);
+			free(k->own[m]);
 		memset(k, 0, sizeof(*k));
 	}
 	for (struct piece **at = &g_pieces; *at;) {
@@ -1577,10 +1708,7 @@ static void sweep(void)
 			continue;
 		}
 		*at = m->next;
-		free_layers(&m->race);
-		linearFree(m->blob);
-		free(m->race_blob);
-		free(m);
+		free_model(m);
 	}
 	for (u32 i = 0; i < g_ntex; ++i)
 		if (g_tex[i].tex && !tex_in_use((u16)(i + 1))) {
@@ -1614,18 +1742,31 @@ void gear_kept_hook(int (*kept)(u32 id))
 	g_kept = kept;
 }
 
+/* whether another character shows c's kind, which letting c go keeps */
+static int kind_shared(const struct gchar *c)
+{
+	for (int i = 0; i < CHARS; ++i)
+		if (&g_char[i] != c && g_char[i].used &&
+		    g_char[i].kind == c->kind)
+			return 1;
+	return 0;
+}
+
 /*
- * The character farthest from the focus and farther than most, kept
- * ones (gear_kept_hook) only if keep is 0; NULL for none
+ * The character farthest from the focus and farther than most, of a kind
+ * no other shows, kept ones (gear_kept_hook) only if keep is 0; NULL for
+ * none
  */
 static struct gchar *farthest(float most, int keep)
 {
 	struct gchar *far = NULL;
 
 	for (int i = 0; i < CHARS; ++i) {
+		const struct gchar *c = &g_char[i];
 		float e;
 
-		if (!g_char[i].used || (keep && g_kept && g_kept(g_char[i].id)))
+		if (!c->used || (keep && g_kept && g_kept(c->id)) ||
+		    kind_shared(c))
 			continue;
 		e = far_from_focus(g_char[i].root + 12);
 		if (e > most) {
@@ -1636,25 +1777,39 @@ static struct gchar *farthest(float most, int keep)
 	return far;
 }
 
+static int short_of_room(void)
+{
+	return linearSpaceFree() < KIND_FLOOR || heap_free() < HEAP_FLOOR;
+}
+
 /*
  * Room for a new kind, for a character standing where at says, or 0.
  * What gear_room_hook gives up goes first: while it frees some, the kind
- * waits (g_waiting) rather than letting characters go. Then the
- * characters farther than it go, farthest first, ours last.
+ * waits (g_waiting) rather than letting characters go. So do the motions
+ * no one plays. Then the characters farther than it go, farthest first,
+ * ours last, one a frame: what the GPU may still draw is freed a few
+ * frames later, and the kind waits for it.
  */
 static int room_for_kind(const float *at)
 {
 	float d = far_from_focus(at);
 
 	sweep();
+	if (heap_free() < HEAP_FLOOR)
+		trim_frames();
 	if (linearSpaceFree() < KIND_FLOOR && g_room_hook && g_room_hook()) {
 		g_waiting = 1;
 		return 0;
 	}
-	while (linearSpaceFree() < KIND_FLOOR) {
+	if (short_of_room()) {
 		float most = (sqrtf(d) + NEARER) * (sqrtf(d) + NEARER);
-		struct gchar *far = farthest(most, 1);
+		struct gchar *far;
 
+		if (!g_swept) {
+			g_waiting = 1;
+			return 0;
+		}
+		far = farthest(most, 1);
 		if (!far)
 			far = farthest(most, 0);
 		if (!far)
@@ -1662,6 +1817,10 @@ static int room_for_kind(const float *at)
 		far->used = 0;
 		g_swept = 0;
 		sweep();
+		if (short_of_room()) {
+			g_waiting = 1;
+			return 0;
+		}
 	}
 	return 1;
 }
@@ -1709,6 +1868,7 @@ static struct kind *make_kind(int race, const u16 look[SLOTS], const float *at)
 	if (!k)
 		return NULL;
 	r = &g_race[race];
+	k->frames = k->own;
 	k->race = race;
 	k->model = -1;
 	k->r = r;
@@ -1781,7 +1941,8 @@ static struct kind *model_kind(int model, const float *at)
 	if (!k)
 		return NULL;
 	k->model = model;
-	k->r = &m->race;
+	k->r = &m->sr->race;
+	k->frames = m->sr->frames;
 	k->piece[0] = &m->piece;
 	memset(k->weapon, 0xff, sizeof(k->weapon));
 	if (!frames_of(k, GEAR_IDLE))
@@ -2236,17 +2397,14 @@ void gear_clear(void)
 	}
 	for (int i = 0; i < KINDS; ++i) {
 		for (int m = 0; m < GEAR_MOTIONS; ++m)
-			free(g_kind[i].frames[m]);
+			free(g_kind[i].own[m]);
 		memset(&g_kind[i], 0, sizeof(g_kind[i]));
 	}
 	while (g_models) {
 		struct model *m = g_models;
 
 		g_models = m->next;
-		free_layers(&m->race);
-		linearFree(m->blob);
-		free(m->race_blob);
-		free(m);
+		free_model(m);
 	}
 	while (g_pieces) {
 		struct piece *p = g_pieces;
@@ -2271,6 +2429,14 @@ void gear_remove(u32 id)
 			g_char[i].used = 0;
 			g_swept = 0;
 		}
+}
+
+int gear_shown(u32 id)
+{
+	for (int i = 0; i < CHARS; ++i)
+		if (g_char[i].used && g_char[i].id == id)
+			return g_char[i].kind != NULL;
+	return 0;
 }
 
 void gear_counts(u32 *characters, u32 *kinds)
@@ -2332,6 +2498,8 @@ static const float *bone_at(const struct kind *k, int m,
 {
 	const struct layer *y;
 
+	if (m < GEAR_MOTIONS && !k->frames[m])
+		return k->r->rest + 10 * b;
 	if (m < GEAR_MOTIONS)
 		return k->frames[m] + 10 * (f * k->r->nbones + b);
 	y = layer_of(mo, k->weapon, k->armed, b);
@@ -2400,7 +2568,7 @@ static int in_view(const C3D_Mtx *pv, const struct gchar *c, float *w)
 						     c->root[14], 1.0f));
 
 	*w = p.w;
-	if (p.w <= -REACH || p.w >= FAR * g_reach ||
+	if (p.w <= -REACH || p.w >= fmaxf(GEAR_ALWAYS, g_far * g_reach) ||
 	    fabsf(p.x) >= p.w + REACH || fabsf(p.y) >= p.w + REACH)
 		return OUT;
 	if (p.w <= AFAR * g_reach * c->big)
@@ -2425,9 +2593,10 @@ static float size_of(struct kind *k)
 	return big;
 }
 
-void gear_reach(float scale)
+void gear_reach(float scale, float far)
 {
 	g_reach = scale;
+	g_far = far;
 }
 
 static int by_depth(const void *a, const void *b)

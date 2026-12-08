@@ -204,13 +204,16 @@ u32 gear_models(void);
 int gear_model_shown(u32 number);
 /* how many characters there are, and how many kinds of them */
 void gear_counts(u32 *characters, u32 *kinds);
+/* 1 when the character id has a body to draw */
+int gear_shown(u32 id);
 /* As anim_pose and anim_draw (anim.h), for these characters */
 void gear_pose(const C3D_Mtx *proj, const C3D_Mtx *view, float dt);
 /*
- * The distances characters are drawn to, and drawn in less detail
- * past, times scale (1 as they are)
+ * Characters are drawn to far times scale, but never less than
+ * GEAR_ALWAYS, and in less detail past their own distances times scale
  */
-void gear_reach(float scale);
+#define GEAR_ALWAYS 25.0f
+void gear_reach(float scale, float far);
 /* how many characters the last gear_pose() posed */
 u32 gear_posed(void);
 void gear_draw(const C3D_Mtx *proj, const C3D_Mtx *view, u32 *draws, u32 *tris);

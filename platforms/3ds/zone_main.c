@@ -158,6 +158,8 @@ static int g_u_proj, g_u_view, g_u_uv;
 
 static float g_pos[3], g_yaw, g_pitch, g_up; /* g_up: +1 or -1 on y */
 static float g_far = 240.0f, g_lod = 64.0f, g_speed = 8.0f;
+/* the characters' draw distance, apart from the zone's */
+static float g_char_far = 80.0f;
 static int g_chars_on = 1;
 static int g_comb; /* the combiner set: 1 textured, 0 not, -1 not known */
 static u32 g_cdraws, g_ctris; /* the characters' draws and triangles */
@@ -2561,7 +2563,8 @@ static int g_rfx_short;
 
 /*
  * An effect's file: compressed (tools/lz11.py, its first byte 0x11) it is
- * decompressed as it is read, so that only what it makes is held
+ * decompressed as it is read, so that only what it makes is held. NULL
+ * with *size 0 when there is none, or not 0 when the heap had no room.
  */
 static u8 *read_rfx(const char *path, size_t *size)
 {
@@ -2571,13 +2574,17 @@ static u8 *read_rfx(const char *path, size_t *size)
 	u8 *out = NULL;
 	int c;
 
+	*size = 0;
 	if (!f)
 		return NULL;
 	c = fgetc(f);
 	rewind(f);
 	if (c != DECOMPRESS_LZ11) {
 		fclose(f);
-		return read_all(path, size, 0);
+		out = read_all(path, size, 0);
+		if (!out && !*size)
+			*size = 1;
+		return out;
 	}
 	if (decompressHeader(&type, &n, decompressCallback_Stdio, f, 0) >= 0 &&
 	    type == DECOMPRESS_LZ11 && n) {
@@ -2733,9 +2740,12 @@ done:
  * The effects' files are read by a thread of their own, as a large one
  * takes the card a few hundred milliseconds; the main thread makes each
  * from its bytes (rfx_take()). A slot is the main thread's while free,
- * read or missing, and the reader's while wanted.
+ * read, missing or short, and the reader's while wanted. Short is a file
+ * the heap had no room for: asked for again after RFX_RETRY_MS.
  */
-enum { RFX_FREE, RFX_WANTED, RFX_READ, RFX_MISSING };
+enum { RFX_FREE, RFX_WANTED, RFX_READ, RFX_MISSING, RFX_SHORT };
+#define RFX_RETRY_MS 2000
+static u64 g_rfx_retry; /* no reads asked for before it */
 #define RFX_ASKS 8
 static struct {
 	int number;
@@ -2769,6 +2779,7 @@ static void rfx_reader(void *arg)
 		LightEvent_Wait(&g_rfx_event);
 		for (int i = 0; i < RFX_ASKS; ++i) {
 			char path[64];
+			u32 state = RFX_MISSING;
 
 			if (__atomic_load_n(&g_rfx_ask[i].state,
 					    __ATOMIC_ACQUIRE) != RFX_WANTED)
@@ -2777,9 +2788,11 @@ static void rfx_reader(void *arg)
 			io_lock();
 			g_rfx_ask[i].file = read_rfx(path, &g_rfx_ask[i].size);
 			io_unlock();
-			__atomic_store_n(&g_rfx_ask[i].state,
-					 g_rfx_ask[i].file ? RFX_READ :
-							     RFX_MISSING,
+			if (g_rfx_ask[i].file)
+				state = RFX_READ;
+			else if (g_rfx_ask[i].size)
+				state = RFX_SHORT;
+			__atomic_store_n(&g_rfx_ask[i].state, state,
 					 __ATOMIC_RELEASE);
 		}
 	}
@@ -2942,14 +2955,16 @@ static struct rfx_spell *rfx_spell(int number)
 
 		rfx_path(number, path, sizeof(path));
 		f = read_rfx(path, &size);
-		if (!f) {
+		if (!f && !size)
 			g_rfx_none[g_rfx_nones++ % RFX_NONE] = number;
+		if (!f)
 			return NULL;
-		}
 		r = rfx_make(number, f, size);
 		free(f);
 		return r;
 	}
+	if (osGetTime() < g_rfx_retry)
+		return NULL;
 	for (int i = 0; i < RFX_ASKS; ++i) {
 		u32 state =
 			__atomic_load_n(&g_rfx_ask[i].state, __ATOMIC_ACQUIRE);
@@ -3028,13 +3043,16 @@ static void rfx_take(void)
 		int number = g_rfx_ask[i].number;
 		struct rfx_spell *r = NULL;
 
-		if (state != RFX_READ && state != RFX_MISSING)
+		if (state != RFX_READ && state != RFX_MISSING &&
+		    state != RFX_SHORT)
 			continue;
 		if (state == RFX_READ)
 			r = rfx_make(number, g_rfx_ask[i].file,
 				     g_rfx_ask[i].size);
-		else
+		else if (state == RFX_MISSING)
 			g_rfx_none[g_rfx_nones++ % RFX_NONE] = number;
+		else
+			g_rfx_retry = now + RFX_RETRY_MS;
 		free(g_rfx_ask[i].file);
 		g_rfx_ask[i].file = NULL;
 		__atomic_store_n(&g_rfx_ask[i].state, RFX_FREE,
@@ -3874,8 +3892,9 @@ static int eyes(C3D_Mtx *left, C3D_Mtx *right)
  * TRI_BUDGET a frame, or when a frame needs more than FRAME_LATE ms
  * (perf_need_ms()) and so would miss 30 a second, the far models'
  * distance and the draw distance shrink by g_scale. The characters'
- * distances shrink with it, to CHAR_SCALE_MIN. All grow back when there
- * is room. The cells are still read out to the full distance.
+ * distance (g_char_far) shrinks with it, to CHAR_SCALE_MIN, and never
+ * below GEAR_ALWAYS. All grow back when there is room. The cells are
+ * still read out to the full distance.
  */
 #define TRI_BUDGET 110000
 #define FRAME_LATE 32.0f
@@ -3890,7 +3909,7 @@ static void fit_budget(u32 tris, float need)
 		g_scale = fmaxf(SCALE_MIN, g_scale * 0.93f);
 	else if (tris < TRI_BUDGET * 4 / 5 && need < FRAME_ROOM)
 		g_scale = fminf(1.0f, g_scale * 1.02f);
-	gear_reach(fmaxf(CHAR_SCALE_MIN, g_scale));
+	gear_reach(fmaxf(CHAR_SCALE_MIN, g_scale), g_char_far);
 }
 
 static void standins(const C3D_Mtx *view);
@@ -6368,6 +6387,9 @@ static void log_close(void)
 	log_write();
 }
 
+/* the most log_line() calls a run writes: about 2 MB, an hour or more */
+#define LOG_CALLS 40000
+
 void log_line(const char *fmt, ...)
 {
 	static u32 lines;
@@ -6389,7 +6411,7 @@ void log_line(const char *fmt, ...)
 		g_log_writer = threadCreate(log_writer, NULL, 32 * 1024,
 					    prio + 1, -2, false);
 	}
-	if (!g_log || ++lines > 8000)
+	if (!g_log || ++lines > LOG_CALLS)
 		return;
 	va_start(ap, fmt);
 	n = vsnprintf(line, sizeof(line), fmt, ap);
@@ -7643,6 +7665,28 @@ static float distance_to(int i)
 	float dx = p[0] - g_me[0], dz = p[2] - g_me[2];
 
 	return sqrtf(dx * dx + dz * dz);
+}
+
+/*
+ * How far the nearest monster or NPC with a body is that has none drawn,
+ * for the log: 0 when every one has
+ */
+static float nearest_unshown(void)
+{
+	float best = 0.0f;
+
+	for (int i = 0; i < XI_ENTITIES; ++i) {
+		const struct xi_entity *e = &g_zone.entity[i];
+		float d;
+
+		if (!e->seen || (e->kind != 2 && e->kind != 3) ||
+		    !gear_model_shown(e->model) || gear_shown(e->id))
+			continue;
+		d = distance_to(i);
+		if (!best || d < best)
+			best = d;
+	}
+	return best;
 }
 
 /* 1 when entity i is within about 60 degrees of where the camera looks */
@@ -11492,6 +11536,7 @@ static int item_wear(int slot)
 #define CONFIG_FILE "sdmc:/3ds/xinet/xizone.cfg"
 enum {
 	CFG_FAR,
+	CFG_CHAR_FAR,
 	CFG_LOD,
 	CFG_MUSIC,
 	CFG_EFFECTS,
@@ -11510,6 +11555,7 @@ enum {
 };
 static const char *const cfg_label[CONFIGS] = {
 	"Draw distance",
+	"Character distance",
 	"Far model detail",
 	"Music volume",
 	"Effects volume",
@@ -11529,6 +11575,7 @@ static int g_fps = 60;
 static int g_config_tab;
 static const float g_far_steps[] = { 60, 120, 180, 240, 320, 400 };
 static const float g_lod_steps[] = { 16, 32, 64, 128, 256 };
+static const float g_char_far_steps[] = { 30, 50, 80, 120 };
 static int g_music_level = 10, g_effect_level = 10; /* 0 to 10 */
 
 static int step_of(const float *steps, int n, float v)
@@ -11570,6 +11617,7 @@ static void config_save(void)
 		g_log_compact);
 	if (g_time_speed > 1)
 		fprintf(f, "time_speed=%d\n", g_time_speed);
+	fprintf(f, "char_far=%d\n", (int)g_char_far);
 	fprintf(f, "fps=%d\ncrossbar=%d\nunity_chat=%d\n", g_fps, g_xb_shown,
 		g_unity_chat);
 	logchan_save(f);
@@ -11613,6 +11661,8 @@ static void config_load(void)
 				g_fps = v;
 			else if (!strcmp(line, "lod") && v > 0)
 				g_lod = (float)v;
+			else if (!strcmp(line, "char_far") && v > 0)
+				g_char_far = (float)v;
 			else if (!strcmp(line, "music"))
 				g_music_level = v < 0 ? 0 : v > 10 ? 10 : v;
 			else if (!strcmp(line, "effects"))
@@ -11650,6 +11700,9 @@ static void config_row(int k, struct row *r)
 	switch (k) {
 	case CFG_FAR:
 		snprintf(r->right, sizeof(r->right), "< %d >", (int)g_far);
+		break;
+	case CFG_CHAR_FAR:
+		snprintf(r->right, sizeof(r->right), "< %d >", (int)g_char_far);
 		break;
 	case CFG_LOD:
 		snprintf(r->right, sizeof(r->right), "< %d >", (int)g_lod);
@@ -11746,6 +11799,11 @@ static void config_pad(u32 down)
 		n = (int)ARRAY_SIZE(g_far_steps);
 		g_far = g_far_steps[step(step_of(g_far_steps, n, g_far), n,
 					 dir)];
+		break;
+	case CFG_CHAR_FAR:
+		n = (int)ARRAY_SIZE(g_char_far_steps);
+		g_char_far = g_char_far_steps[step(
+			step_of(g_char_far_steps, n, g_char_far), n, dir)];
 		break;
 	case CFG_LOD:
 		n = (int)ARRAY_SIZE(g_lod_steps);
@@ -24717,9 +24775,12 @@ int main(void)
 				u32 made, kinds;
 
 				gear_counts(&made, &kinds);
-				log_line("  posed %lu of %lu characters\n",
+				log_line("  posed %lu of %lu characters, ",
 					 (unsigned long)gear_posed(),
 					 (unsigned long)made);
+				log_line("%lu kinds, nearest not shown %.1f\n",
+					 (unsigned long)kinds,
+					 nearest_unshown());
 			}
 			perf_log(frames);
 			log_music();
