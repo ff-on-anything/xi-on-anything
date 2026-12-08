@@ -19289,13 +19289,14 @@ static int furn_level(const struct furn_entry *e, const u8 *ext)
 }
 
 /*
- * Whether the server takes the piece where g_lay puts it (LandSandBoat's
- * 0x0FA checks): its cells on the floor's grid, downstairs not the 8 by
- * 18 cells in front of the door, no other floor piece on them when it
- * stands on the floor, and a wall place no other piece hangs on.
- * Gardening pots stay downstairs.
+ * Why the server would not take the piece where g_lay puts it, or NULL
+ * when it would (LandSandBoat's 0x0FA checks): its cells on the floor's
+ * grid, downstairs not the 8 by 18 cells in front of the door, no other
+ * floor piece on them when it stands on the floor, and a wall place no
+ * other piece hangs on. Gardening pots stay downstairs. The server
+ * refuses without a word, so the viewer says why.
  */
-static int furn_fits(const struct furn_entry *e)
+static const char *furn_why(const struct furn_entry *e)
 {
 	const u8 *ext = g_lay.ext;
 	int up = !!g_zone.mog_upstairs, w, d;
@@ -19303,12 +19304,12 @@ static int furn_fits(const struct furn_entry *e)
 	const struct furn_entry *o;
 
 	if (up && e->flags & FURN_POT)
-		return 0;
+		return "Gardening pots stay downstairs.";
 	if (e->flags & FURN_WALL) {
 		for (int at = 0; furn_next(&at, &it, &o);)
 			if (o->flags & FURN_WALL && it->ext[6] == ext[6])
-				return 0;
-		return 1;
+				return "Something hangs there already.";
+		return NULL;
 	}
 	furn_size(e, ext, &w, &d);
 	for (int x = ext[6]; x < ext[6] + w; ++x)
@@ -19316,9 +19317,9 @@ static int furn_fits(const struct furn_entry *e)
 			if (x >= 2 * g_furn.middle[up][0] ||
 			    z >= 2 * g_furn.middle[up][1] ||
 			    (!up && x >= 6 && x <= 13 && z <= 17))
-				return 0;
+				return "It cannot stand there.";
 	if (ext[7])
-		return 1;
+		return NULL;
 	for (int at = 0; furn_next(&at, &it, &o);) {
 		int ow, od;
 
@@ -19327,9 +19328,27 @@ static int furn_fits(const struct furn_entry *e)
 		furn_size(o, it->ext, &ow, &od);
 		if (ext[6] < it->ext[6] + ow && it->ext[6] < ext[6] + w &&
 		    ext[8] < it->ext[8] + od && it->ext[8] < ext[8] + d)
-			return 0;
+			return "Another piece stands there.";
 	}
-	return 1;
+	return NULL;
+}
+
+/* a piece not yet on this floor starts on the first cells it fits */
+static void lay_free_spot(const struct furn_entry *e)
+{
+	int up = !!g_zone.mog_upstairs;
+
+	if (e->flags & FURN_WALL)
+		return;
+	for (int z = 0; z < 2 * g_furn.middle[up][1]; ++z)
+		for (int x = 0; x < 2 * g_furn.middle[up][0]; ++x) {
+			g_lay.ext[6] = (u8)x;
+			g_lay.ext[8] = (u8)z;
+			g_lay.ext[7] = (u8)furn_level(e, g_lay.ext);
+			if (!furn_why(e))
+				return;
+		}
+	g_lay.ext[6] = g_lay.ext[7] = g_lay.ext[8] = 0;
 }
 
 /* the wall places of the floor we are on */
@@ -19349,18 +19368,21 @@ static void lay_start(int k)
 	const struct xi_item *it = furn_item(k);
 	const struct furn_entry *e = furn_entry(it->id);
 	const struct furn_wall *walls;
+	int fresh = !(it->ext[1] & FURN_INSTALLED) ||
+		    (it->ext[1] & FURN_UPSTAIRS) != !!g_zone.mog_upstairs;
 
 	g_lay.on = 1;
 	g_lay.bag = (u8)(g_furn_list[k] >> 8);
 	g_lay.slot = (u8)(g_furn_list[k] & 0xff);
 	memcpy(g_lay.ext, it->ext, XI_ITEM_EXT);
-	if (!(it->ext[1] & FURN_INSTALLED) ||
-	    (it->ext[1] & FURN_UPSTAIRS) != !!g_zone.mog_upstairs) {
+	if (fresh) {
 		g_lay.ext[6] = g_lay.ext[7] = g_lay.ext[8] = 0;
 		g_lay.ext[9] = 0;
 	}
 	g_lay.ext[1] = (u8)((g_lay.ext[1] & ~FURN_UPSTAIRS) | FURN_INSTALLED |
 			    (g_zone.mog_upstairs ? FURN_UPSTAIRS : 0));
+	if (e && fresh)
+		lay_free_spot(e);
 	if (e && e->flags & FURN_WALL && furn_walls(&walls) > g_lay.ext[6])
 		g_lay.ext[9] = (u8)walls[g_lay.ext[6]].turn;
 	if (e)
@@ -19433,9 +19455,14 @@ static int lay_place(void)
 	const struct xi_item *it = &g_zone.bag[g_lay.bag][g_lay.slot];
 	const struct furn_entry *e = furn_entry(it->id);
 	u8 at[4] = { g_lay.ext[6], g_lay.ext[7], g_lay.ext[8], g_lay.ext[9] };
+	const char *why = e ? furn_why(e) : "No layout for this piece.";
 
-	if (!e || !furn_fits(e))
+	if (why) {
+		say_long(why);
+		log_line("layout: item %u refused at %u, %u: %s\n", it->id,
+			 at[0], at[2], why);
 		return 0;
+	}
 	if (e->flags & FURN_WALL)
 		at[1] = at[2] = 0;
 	xi_zone_furn_place(&g_zone, it->id, g_lay.bag, g_lay.slot,
@@ -19643,11 +19670,12 @@ static void mog_row(int k, struct row *r)
 			snprintf(r->right, sizeof(r->right), "%u",
 				 g_lay.ext[9] * 90);
 		} else {
-			int fits = e && furn_fits(e);
+			const char *why = e ? furn_why(e) :
+					      "It won't fit here.";
 
 			snprintf(r->left, sizeof(r->left), "%s",
-				 fits ? "It fits here." : "It won't fit here.");
-			if (!fits)
+				 why ? why : "It fits here.");
+			if (why)
 				r->colour = UI_GREY;
 		}
 		break;
@@ -19921,6 +19949,9 @@ static void mog_choose(void)
 			mog_go(DBOX_LIST, 0);
 		} else if (k == MOG_ROW_GARDEN) {
 			mog_go(GARDEN_POTS, 0);
+		} else if (k == MOG_ROW_LAYOUT && g_zone.mog_open) {
+			/* the server takes no layout while visitors may come */
+			say_long("Shut the Mog House to visitors first.");
 		} else if (k == MOG_ROW_LAYOUT) {
 			mog_go(LAYOUT_LIST, 0);
 		} else if (k == MOG_ROW_OPEN) {
