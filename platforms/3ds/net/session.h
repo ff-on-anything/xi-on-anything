@@ -39,7 +39,8 @@ struct net_profile {
 
 /*
  * The profiles, no more than most of them: how many. With none kept, the
- * first is made from net.txt's server, with account.bin's sign-in.
+ * first is made from net.txt's server, with account.bin's sign-in, and
+ * when that server is not CatsEyeXI's, CatsEyeXI's follows, not signed in.
  */
 int net_profiles(struct net_profile *p, int most);
 void net_profiles_save(const struct net_profile *p, int n);

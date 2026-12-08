@@ -10,6 +10,9 @@
 #include "session.h"
 
 static const char NO_SIGNIN[] = "no sign-in given";
+static const char CATSEYE[] = "play.catseyexi.com";
+/* the loader version CatsEyeXI signs in with */
+static const int CATSEYE_LOADER[3] = { 2, 0, 0 };
 
 /* text from the keyboard; 0 when cancelled */
 static int type_in(const char *hint, int secret, char *out, size_t n)
@@ -45,11 +48,9 @@ void net_settings(struct net_settings *s)
 
 	mkdir(NET_DIR, 0777);
 	f = fopen(NET_DIR "/net.txt", "r");
-	snprintf(s->server, sizeof(s->server), "play.catseyexi.com");
+	snprintf(s->server, sizeof(s->server), "%s", CATSEYE);
 	snprintf(s->version, sizeof(s->version), "30251227_0");
-	s->loader[0] = 2;
-	s->loader[1] = 0;
-	s->loader[2] = 0;
+	memcpy(s->loader, CATSEYE_LOADER, sizeof(s->loader));
 	if (!f) {
 		f = fopen(NET_DIR "/net.txt", "w");
 		if (f) {
@@ -109,6 +110,23 @@ void net_account_path(int k, char *path, size_t n)
 		snprintf(path, n, NET_DIR "/account.bin");
 }
 
+/*
+ * a profile for server, its versions net.txt's (CatsEyeXI's loader its
+ * own): 1
+ */
+static int default_profile(struct net_profile *p, const struct net_settings *st,
+			   const char *server)
+{
+	memset(p, 0, sizeof(*p));
+	snprintf(p->label, sizeof(p->label), "%.31s",
+		 strcmp(server, CATSEYE) ? server : "CatsEyeXI");
+	snprintf(p->server, sizeof(p->server), "%s", server);
+	snprintf(p->version, sizeof(p->version), "%s", st->version);
+	memcpy(p->loader, strcmp(server, CATSEYE) ? st->loader : CATSEYE_LOADER,
+	       sizeof(p->loader));
+	return 1;
+}
+
 int net_profiles(struct net_profile *p, int most)
 {
 	FILE *f = fopen(NET_DIR "/profiles.txt", "r");
@@ -144,15 +162,17 @@ int net_profiles(struct net_profile *p, int most)
 	}
 	if (f)
 		fclose(f);
-	/* the first: net.txt's server and the sign-in already kept */
+	/*
+	 * the first: net.txt's server and the sign-in already kept; then
+	 * CatsEyeXI's, not signed in, when net.txt names another
+	 */
 	if (!n && most > 0) {
 		struct net_settings st;
 
 		net_settings(&st);
-		memset(&p[0], 0, sizeof(p[0]));
-		snprintf(p[0].label, sizeof(p[0].label), "%.31s", st.server);
-		snprintf(p[0].server, sizeof(p[0].server), "%s", st.server);
-		n = 1;
+		n = default_profile(&p[0], &st, st.server);
+		if (strcmp(st.server, CATSEYE) && most > 1)
+			n += default_profile(&p[1], &st, CATSEYE);
 		net_profiles_save(p, n);
 	}
 	return n;
