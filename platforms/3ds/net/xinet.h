@@ -365,6 +365,13 @@ struct xi_member {
  * Coalition's under way are 28, 30 and 32, and those done one more.
  */
 #define XI_LOGS 34
+/*
+ * CatsEyeXI's Party Finder packets kept (0x1A2): a list of 64 comes in
+ * one go. A listing is the longest, 0x6C bytes; a request is 72.
+ */
+#define XI_PF_RING 96
+#define XI_PF_SIZE 0x6C
+#define XI_PF_ASK 72
 #define XI_LOG_QUESTS 10
 #define XI_LOG_DONE 18
 #define XI_LOG_MISSIONS_DONE 26 /* the nations' and Zilart's */
@@ -495,6 +502,12 @@ struct xi_zone {
 	uint32_t invite_from;
 	char invite_name[17];
 	uint32_t invites;
+	/*
+	 * CatsEyeXI's Party Finder (0x1A2, its partyfinder add-on's): each
+	 * packet as it came, the viewer reading them in turn
+	 */
+	uint8_t pf[XI_PF_RING][XI_PF_SIZE];
+	uint32_t npf;
 	/*
 	 * a revival offered while we are dead (0x0F9): 1 a Raise, 2 a
 	 * Tractor; one more in res_offers each time
@@ -936,6 +949,8 @@ void xi_zone_invite(struct xi_zone *z, uint32_t id, uint16_t index,
 		    int alliance);
 /* Joins the party we were invited to, or declines it (0x074) */
 void xi_zone_invite_answer(struct xi_zone *z, int join);
+/* a Party Finder request: its 72 bytes, the first 4 left for the head */
+void xi_zone_pf(struct xi_zone *z, const uint8_t m[XI_PF_ASK]);
 /* Leaves our party (0x06F), or takes our party out of the alliance */
 void xi_zone_leave_party(struct xi_zone *z, int alliance);
 /*

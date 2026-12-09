@@ -2349,7 +2349,13 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 			++z->res_offers;
 		} else if (type == 0x0DC)
 			read_invite(z, body + o, size);
-		else if (type >= 0x021 && type <= 0x025 && type != 0x024)
+		else if (type == 0x1A2 && size >= 8) {
+			uint8_t *p = z->pf[z->npf++ % XI_PF_RING];
+
+			memset(p, 0, XI_PF_SIZE);
+			memcpy(p, body + o,
+			       size < XI_PF_SIZE ? size : XI_PF_SIZE);
+		} else if (type >= 0x021 && type <= 0x025 && type != 0x024)
 			read_trade(z, body + o, size, type);
 		else if (type == 0x055 || type == 0x056)
 			read_log(z, body + o, size, type);
@@ -2638,6 +2644,16 @@ void xi_zone_invite_answer(struct xi_zone *z, int join)
 	message(m, 0x074, sizeof(m), 0);
 	m[4] = join ? 1 : 0;
 	queue(m, sizeof(m));
+}
+
+void xi_zone_pf(struct xi_zone *z, const uint8_t m[XI_PF_ASK])
+{
+	uint8_t p[XI_PF_ASK];
+
+	(void)z;
+	memcpy(p, m, sizeof(p));
+	message(p, 0x1A2, sizeof(p), 0);
+	queue(p, sizeof(p));
 }
 
 void xi_zone_leave_party(struct xi_zone *z, int alliance)

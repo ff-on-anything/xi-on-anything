@@ -2477,7 +2477,7 @@ From the logs' "not read" lines, named from LandSandBoat's
 | 0x0B4 | the client's settings | skipped: the viewer has its own |
 | 0x0C8 | who is in the party and the alliance, each with their party's number | players it leaves out are dropped; each member's party kept |
 | 0x0E0 | the linkshell equipped | skipped: its name and colour are not shown |
-| 0x1A2 | 8 bytes, not in LandSandBoat | skipped: CatsEyeXI's own, unknown |
+| 0x1A2 | CatsEyeXI's Party Finder: its action at +4 (see Party Finder) | the listings, acks, join requests and their answers |
 
 The treasure pool is on the Party page, under Seek Party and Leave
 Party: each item with how many, then our lot (grey once lotted or
@@ -2485,6 +2485,33 @@ passed) or the best lot and whose. A lots (0x041) and Y passes
 (0x042), as the PC's `/lot` and `/pass`. The PC keeps the pool in a
 window of its own, not in its menus. On the static server, `!drop
 <item> [count]` fills a slot, and a lot wins it 5 s later.
+
+### Party Finder
+
+CatsEyeXI's Party Finder is the Party page's second row. It speaks the
+server's own 0x1A2, as CatsEyeXI's `partyfinder` add-on does for the PC
+(MIT, github.com/CatsAndBoats/cexi-addons). The 3DS sends nothing
+until the page opens. Then it asks for the list, three times 6 s apart,
+and a server that never answers "has no Party Finder". LandSandBoat
+logs each ask as an unhandled packet and goes on.
+
+- **Show**: Left and Right pick the category: All, EXP, Mission, BCNM,
+  Mentor or Venture.
+- **Register...**: looking for a group (LFG) or for members (LFM, for a
+  party leader), the category, the role, and for LFM whether requests
+  are accepted at once and the lowest level. A types a comment. Once
+  listed, the row withdraws the listing instead.
+- **The listings**: each player or group, LFG or LFM, with job, level
+  and party size. A asks to join a group, or invites a player (by id,
+  so in any zone). Y says the listing's role and comment. When a group's
+  leader accepts, its party invite is taken without a prompt, as the
+  add-on does.
+- A join request to our listing comes as a prompt: A accepts and the
+  server invites them, B declines.
+
+Duty Roulette, Mission Help, ready checks and Ventures are not on the
+3DS yet. On the static server the page has two listings, and `!pfask
+<name>` asks to join ours.
 
 ## The Wayfinder
 

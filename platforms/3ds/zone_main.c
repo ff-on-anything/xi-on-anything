@@ -11550,6 +11550,11 @@ static void show_health(void)
  */
 static void trades(void);
 static void invites(void);
+static void pf_news(void);
+static int pf_page(int page);
+static int pf_rows(void);
+static void page_pf(void);
+static void pf_pad(u32 down);
 static void res_offers(void);
 static void pool_news(void);
 static void fish_game(void);
@@ -12103,6 +12108,8 @@ static void net_frame(float dt)
 	music();
 	chats();
 	trades();
+	/* a join request's answer before the invite it brings */
+	pf_news();
 	invites();
 	res_offers();
 	pool_news();
@@ -12325,6 +12332,8 @@ enum {
 	MAIN_SEA, /* the players /sea found; A tells one */
 	MAIN_MOUNTS, /* the mounts we know; A calls one */
 	MAIN_BLACK, /* our blacklist; A takes one off */
+	MAIN_PF, /* CatsEyeXI's Party Finder: its listings */
+	MAIN_PF_REG, /* registering in it */
 	MAIN_XSQUAD, /* Forever Offline's: the squad, from the server's panel */
 	MAIN_XMATE, /* one squad mate */
 	MAIN_XCAMP, /* the camp and who pulls */
@@ -15139,6 +15148,7 @@ static int log_page_rows(void)
 	       g_main == MAIN_SEA	  ? g_nsea :
 	       g_main == MAIN_MOUNTS	  ? mount_count() :
 	       g_main == MAIN_BLACK	  ? g_zone.nblack :
+	       pf_page(g_main)		  ? pf_rows() :
 	       g_main == MAIN_QUESTS	  ? QUEST_AREAS :
 	       g_main == MAIN_MISSIONS	  ? MISSION_KINDS :
 	       g_main == MAIN_LOG	  ? g_nlog_rows :
@@ -18074,6 +18084,8 @@ static void show_main(void)
 			page_mounts();
 		else if (g_main == MAIN_BLACK)
 			page_black();
+		else if (pf_page(g_main))
+			page_pf();
 		else if (xifo_page(g_main))
 			page_xifo();
 		else if (hotbar_page(g_main))
@@ -18378,6 +18390,12 @@ static void main_pad(u32 down)
 		show_main();
 		return;
 	}
+	if (pf_page(g_main)) {
+		list_move(down, pf_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
+		pf_pad(down);
+		show_main();
+		return;
+	}
 	if (g_ui && g_main == MAIN_WORN &&
 	    down & (KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT)) {
 		worn_move(down);
@@ -18520,6 +18538,55 @@ static int g_noffer;
 static int g_ptrade, g_trade_prompt, g_we_ok, g_they_ok;
 /* a party invite come and not yet answered */
 static int g_invite_prompt;
+
+/*
+ * CatsEyeXI's Party Finder, as its partyfinder add-on (MIT,
+ * github.com/CatsAndBoats/cexi-addons) speaks to the server in 0x1A2:
+ * the listings by category, registering as looking for a group (LFG) or
+ * for members (LFM), and join requests. The byte at +4 says what a
+ * packet is. Nothing is sent until the page is opened, so other servers
+ * never see it.
+ */
+enum { PF_REGISTER = 1, PF_WITHDRAW, PF_REFRESH, PF_JOIN = 8, PF_RESPOND };
+enum {
+	PF_CLEAR,
+	PF_ENTRY,
+	PF_END,
+	PF_REGISTERED,
+	PF_WITHDRAWN,
+	PF_JOIN_ASKED = 11,
+	PF_JOIN_RESULT,
+	PF_CHANGED = 14
+};
+enum { PF_UNASKED, PF_ASKED, PF_ON, PF_NONE };
+#define PF_MOST 64
+#define PF_WAIT_MS 6000 /* the add-on's wait for an answer, three times */
+#define PF_TRIES 3
+#define PF_ASKS 4
+static const char *const g_pf_cats[] = { "All",	 "EXP",	   "Mission",
+					 "BCNM", "Mentor", "Venture" };
+static const char *const g_pf_roles[] = { "Any", "Tank", "Healer", "Support",
+					  "DPS" };
+struct pf_entry {
+	u32 id;
+	u8 cat, job, level, sub, sub_level, role, kind, size;
+	char name[17], comment[65];
+};
+static struct pf_entry g_pf[PF_MOST], g_pf_new[PF_MOST];
+static int g_npf, g_npf_new, g_pf_state, g_pf_tries;
+static u64 g_pf_asked;
+static int g_pf_cat; /* the category shown, 0 all */
+static int g_pf_registered;
+static char g_pf_leader[17]; /* asked to join: this leader's invite is taken */
+/* what Register sends: LFG (1) or LFM (2), and the rest */
+static int g_pf_kind = 1, g_pf_reg_cat = 1, g_pf_role, g_pf_auto, g_pf_min;
+static char g_pf_comment[61];
+/* join requests to our listing, the first in the prompt */
+static struct {
+	char name[17];
+	u8 job, level, role;
+} g_pf_ask[PF_ASKS];
+static int g_pf_asks, g_pf_prompt;
 /* a Raise (1) or a Tractor (2) offered and not yet answered (0x0F9) */
 static int g_res_prompt;
 static u32 g_trade_with;
@@ -19000,6 +19067,18 @@ static void show_menu(void)
 			  g_res_prompt == 1 ? "Accept revival?" :
 					      "Accept Tractor?",
 			  "A: yes  B: no");
+		return;
+	}
+	if (g_ui && g_pf_prompt && !g_menu) {
+		char line[64];
+
+		snprintf(
+			line, sizeof(line), "%s (%s%u, %s) asks to join.",
+			g_pf_ask[0].name, job_name(g_pf_ask[0].job),
+			g_pf_ask[0].level,
+			g_pf_roles[g_pf_ask[0].role < 5 ? g_pf_ask[0].role : 0]);
+		page_list("Party Finder", "", 0, 0, 0, menu_row, line,
+			  "A: accept  B: decline");
 		return;
 	}
 	if (g_ui && g_invite_prompt && !g_menu) {
@@ -19945,7 +20024,7 @@ static int page_is_open(void)
 	/* Find's keyboard is over the map, not a page over it */
 	return g_hp_page || g_main || g_menu || g_ev_page || g_shop || g_bags ||
 	       g_mog || (kb_is_open() && !g_wf) || ev_state() != EV_OFF ||
-	       g_trade_prompt || g_invite_prompt || g_res_prompt;
+	       g_trade_prompt || g_invite_prompt || g_res_prompt || g_pf_prompt;
 }
 
 /*
@@ -23863,9 +23942,11 @@ static int party_kind(int k, int *which)
 	*which = 0;
 	if (k == 0)
 		return 0;
-	if (in_party && k == 1)
+	if (k == 1)
+		return 5;
+	if (in_party && k == 2)
 		return 1;
-	k -= 1 + in_party;
+	k -= 2 + in_party;
 	if (leave_alliance_row() && k-- == 0)
 		return 4;
 	if (k < npool) {
@@ -23876,12 +23957,431 @@ static int party_kind(int k, int *which)
 	return 3;
 }
 
+static void pf_ask_list(void)
+{
+	u8 m[XI_PF_ASK] = { 0 };
+
+	m[4] = PF_REFRESH;
+	xi_zone_pf(&g_zone, m);
+	if (g_pf_state != PF_ON) {
+		g_pf_state = PF_ASKED;
+		g_pf_asked = osGetTime();
+	}
+}
+
+/* the listings' page, the server asked for them again */
+static void pf_open(void)
+{
+	g_pf_tries = 0;
+	pf_ask_list();
+	page_leave();
+	page_enter(MAIN_PF);
+}
+
+static int pf_page(int page)
+{
+	return page == MAIN_PF || page == MAIN_PF_REG;
+}
+
+static int pf_shown(const struct pf_entry *e)
+{
+	return !g_pf_cat || e->cat == g_pf_cat;
+}
+
+/* the k-th listing of the category shown, or NULL */
+static const struct pf_entry *pf_nth(int k)
+{
+	for (int i = 0; i < g_npf; ++i)
+		if (pf_shown(&g_pf[i]) && k-- == 0)
+			return &g_pf[i];
+	return NULL;
+}
+
+enum { PFL_SHOW, PFL_LISTING, PFL_REFRESH, PFL_ROWS };
+enum {
+	PFR_KIND,
+	PFR_CAT,
+	PFR_ROLE,
+	PFR_AUTO,
+	PFR_MIN,
+	PFR_COMMENT,
+	PFR_GO,
+	PFR_ROWS
+};
+
+static int pf_rows(void)
+{
+	int n = 0;
+
+	if (g_main == MAIN_PF_REG)
+		return PFR_ROWS;
+	for (int i = 0; i < g_npf; ++i)
+		n += pf_shown(&g_pf[i]);
+	/* none: a row saying why */
+	return PFL_ROWS + (n ? n : 1);
+}
+
+static void pf_row(int k, struct row *r)
+{
+	const struct pf_entry *e = pf_nth(k - PFL_ROWS);
+
+	if (k == PFL_SHOW) {
+		snprintf(r->left, sizeof(r->left), "Show");
+		snprintf(r->right, sizeof(r->right), "< %s >",
+			 g_pf_cats[g_pf_cat]);
+	} else if (k == PFL_LISTING) {
+		snprintf(r->left, sizeof(r->left), "%s",
+			 g_pf_registered ? "Withdraw my listing" :
+					   "Register...");
+		r->colour = UI_GOLD;
+	} else if (k == PFL_REFRESH) {
+		snprintf(r->left, sizeof(r->left), "Refresh");
+	} else if (!e) {
+		snprintf(r->left, sizeof(r->left), "%s",
+			 g_pf_state == PF_NONE ?
+				 "This server has no Party Finder." :
+			 g_pf_state == PF_ON ? "No one is listed." :
+					       "Asking the server...");
+		r->colour = UI_GREY;
+	} else {
+		snprintf(r->left, sizeof(r->left), "%s", e->name);
+		if (e->kind == 2)
+			snprintf(r->right, sizeof(r->right), "LFM %s%u %u/6",
+				 job_name(e->job), e->level, e->size);
+		else if (e->sub)
+			snprintf(r->right, sizeof(r->right), "LFG %s%u/%s%u",
+				 job_name(e->job), e->level, job_name(e->sub),
+				 e->sub_level);
+		else
+			snprintf(r->right, sizeof(r->right), "LFG %s%u",
+				 job_name(e->job), e->level);
+		r->colour = e->kind == 2 ? UI_GOLD : UI_WHITE;
+	}
+}
+
+static void pf_reg_row(int k, struct row *r)
+{
+	int lfm = g_pf_kind == 2;
+
+	switch (k) {
+	case PFR_KIND:
+		snprintf(r->left, sizeof(r->left), "Looking for");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 lfm ? "Members (LFM)" : "A group (LFG)");
+		break;
+	case PFR_CAT:
+		snprintf(r->left, sizeof(r->left), "Category");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_pf_cats[g_pf_reg_cat]);
+		break;
+	case PFR_ROLE:
+		snprintf(r->left, sizeof(r->left), "Role");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_pf_roles[g_pf_role]);
+		break;
+	case PFR_AUTO:
+		snprintf(r->left, sizeof(r->left), "Accept requests at once");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_pf_auto ? "On" : "Off");
+		r->colour = lfm ? UI_WHITE : UI_GREY;
+		break;
+	case PFR_MIN:
+		snprintf(r->left, sizeof(r->left), "Lowest level");
+		if (g_pf_min)
+			snprintf(r->right, sizeof(r->right), "%d", g_pf_min);
+		else
+			snprintf(r->right, sizeof(r->right), "Any");
+		r->colour = lfm && g_pf_auto ? UI_WHITE : UI_GREY;
+		break;
+	case PFR_COMMENT:
+		snprintf(r->left, sizeof(r->left), "Comment");
+		snprintf(r->right, sizeof(r->right), "%.31s",
+			 g_pf_comment[0] ? g_pf_comment : "(A: type it)");
+		break;
+	default:
+		snprintf(r->left, sizeof(r->left), "Register");
+		r->colour = UI_GOLD;
+		break;
+	}
+}
+
+static void page_pf(void)
+{
+	const char *keys = "A: choose  B: back  X: close";
+
+	if (g_main == MAIN_PF_REG) {
+		page_list("Register", "Party Finder", PFR_ROWS, g_main_at,
+			  g_main_top, pf_reg_row, "",
+			  "Left/Right: change  A: choose  B: back");
+		return;
+	}
+	if (g_main_at == PFL_SHOW)
+		keys = "Left/Right: category  B: back";
+	else if (pf_nth(g_main_at - PFL_ROWS))
+		keys = pf_nth(g_main_at - PFL_ROWS)->kind == 2 ?
+			       "A: ask to join  Y: comment  B: back" :
+			       "A: invite  Y: comment  B: back";
+	page_list("Party Finder", g_pf_registered ? "Listed" : "", pf_rows(),
+		  g_main_at, g_main_top, pf_row, "", keys);
+}
+
+static void pf_register(void)
+{
+	u8 m[XI_PF_ASK] = { 0 };
+	int fast = g_pf_kind == 2 && g_pf_auto;
+
+	m[4] = PF_REGISTER;
+	m[5] = (u8)g_pf_reg_cat;
+	m[8] = (u8)g_pf_role;
+	m[9] = (u8)g_pf_kind;
+	m[10] = (u8)fast;
+	m[11] = (u8)(fast ? g_pf_min : 0);
+	memcpy(m + 12, g_pf_comment, strnlen(g_pf_comment, 60));
+	xi_zone_pf(&g_zone, m);
+}
+
+/* A on a listing: ask to join a group, or invite a player */
+static void pf_choose(const struct pf_entry *e)
+{
+	u8 m[XI_PF_ASK] = { 0 };
+	char line[64];
+
+	if (!strcasecmp(e->name, name_of(g_login.character))) {
+		say_long("That is your own listing.");
+		return;
+	}
+	if (e->kind == 2) {
+		m[4] = PF_JOIN;
+		m[5] = (u8)g_pf_role;
+		memcpy(m + 8, e->name, strnlen(e->name, 16));
+		xi_zone_pf(&g_zone, m);
+		snprintf(g_pf_leader, sizeof(g_pf_leader), "%s", e->name);
+		snprintf(line, sizeof(line), "You ask to join %s's party.",
+			 e->name);
+	} else {
+		/* by its id: the server finds a player in another zone too */
+		xi_zone_invite(&g_zone, e->id, 0, 0);
+		snprintf(line, sizeof(line), "You invite %s to your party.",
+			 e->name);
+	}
+	say_long(line);
+}
+
+static void pf_pad(u32 down)
+{
+	const struct pf_entry *e = pf_nth(g_main_at - PFL_ROWS);
+	int step = down & KEY_DLEFT ? -1 : 1;
+
+	if (down & KEY_B) {
+		page_leave();
+		page_enter(g_main == MAIN_PF_REG ? MAIN_PF : MAIN_PARTY);
+		return;
+	}
+	if (g_main == MAIN_PF && down & (KEY_DLEFT | KEY_DRIGHT) &&
+	    g_main_at == PFL_SHOW) {
+		g_pf_cat = (g_pf_cat + step + 6) % 6;
+	} else if (g_main == MAIN_PF && down & KEY_A) {
+		if (g_main_at == PFL_LISTING && g_pf_registered) {
+			u8 m[XI_PF_ASK] = { 0 };
+
+			m[4] = PF_WITHDRAW;
+			xi_zone_pf(&g_zone, m);
+		} else if (g_main_at == PFL_LISTING) {
+			page_leave();
+			page_enter(MAIN_PF_REG);
+		} else if (g_main_at == PFL_REFRESH) {
+			g_pf_tries = 0;
+			pf_ask_list();
+		} else if (e) {
+			pf_choose(e);
+		}
+	} else if (g_main == MAIN_PF && down & KEY_Y && e) {
+		char line[120];
+
+		snprintf(line, sizeof(line), "%s (%s): %s", e->name,
+			 g_pf_roles[e->role < 5 ? e->role : 0],
+			 e->comment[0] ? e->comment : "no comment");
+		say_long(line);
+	} else if (g_main == MAIN_PF_REG && down & (KEY_DLEFT | KEY_DRIGHT)) {
+		if (g_main_at == PFR_KIND)
+			g_pf_kind = 3 - g_pf_kind;
+		else if (g_main_at == PFR_CAT)
+			g_pf_reg_cat = (g_pf_reg_cat + step + 4) % 5 + 1;
+		else if (g_main_at == PFR_ROLE)
+			g_pf_role = (g_pf_role + step + 5) % 5;
+		else if (g_main_at == PFR_AUTO)
+			g_pf_auto = !g_pf_auto;
+		else if (g_main_at == PFR_MIN)
+			g_pf_min = (g_pf_min + 5 * step + 100) % 100;
+	} else if (g_main == MAIN_PF_REG && down & KEY_A) {
+		if (g_main_at == PFR_COMMENT) {
+			type_text("A short comment", g_pf_comment,
+				  sizeof(g_pf_comment));
+		} else if (g_main_at == PFR_GO) {
+			pf_register();
+			page_leave();
+			page_enter(MAIN_PF);
+		}
+	}
+}
+
+/* the page made again for new listings */
+static void pf_redraw(void)
+{
+	if (g_main != MAIN_PF)
+		return;
+	list_move(0, pf_rows(), PAGE_ROWS, &g_main_at, &g_main_top);
+	show_main();
+}
+
+static void pf_text(char *out, const u8 *in, size_t n)
+{
+	memcpy(out, in, n);
+	out[n] = 0;
+}
+
+static void pf_listing(const u8 *p)
+{
+	struct pf_entry e;
+	int k;
+
+	memset(&e, 0, sizeof(e));
+	e.cat = p[5];
+	e.job = p[6];
+	e.level = p[7];
+	e.id = p[0x0C] | p[0x0D] << 8 | p[0x0E] << 16 | (u32)p[0x0F] << 24;
+	pf_text(e.name, p + 0x10, 16);
+	pf_text(e.comment, p + 0x20, 64);
+	e.role = p[0x60];
+	e.kind = p[0x61];
+	e.size = p[0x62];
+	e.sub = p[0x65];
+	e.sub_level = p[0x66];
+	/* a listing sent twice is kept once */
+	for (k = 0; k < g_npf_new && g_pf_new[k].id != e.id; ++k)
+		;
+	if (k == PF_MOST)
+		return;
+	g_pf_new[k] = e;
+	if (k == g_npf_new)
+		++g_npf_new;
+}
+
+static void pf_read(const u8 *p)
+{
+	char line[100], who[17], why[49];
+
+	switch (p[4]) {
+	case PF_CLEAR:
+		g_npf_new = 0;
+		break;
+	case PF_ENTRY:
+		pf_listing(p);
+		break;
+	case PF_END:
+		memcpy(g_pf, g_pf_new, sizeof(g_pf));
+		g_npf = g_npf_new;
+		g_npf_new = 0;
+		g_pf_registered = 0;
+		for (int k = 0; k < g_npf; ++k)
+			if (!strcasecmp(g_pf[k].name,
+					name_of(g_login.character)))
+				g_pf_registered = 1;
+		pf_redraw();
+		break;
+	case PF_REGISTERED:
+	case PF_WITHDRAWN:
+		g_pf_registered = p[4] == PF_REGISTERED;
+		say_long(g_pf_registered ?
+				 "You are listed in the Party Finder." :
+				 "Your listing is withdrawn.");
+		pf_ask_list();
+		break;
+	case PF_CHANGED:
+		if (g_main == MAIN_PF)
+			pf_ask_list();
+		break;
+	case PF_JOIN_ASKED:
+		if (!p[8] || g_pf_asks == PF_ASKS)
+			break;
+		pf_text(g_pf_ask[g_pf_asks].name, p + 8, 16);
+		g_pf_ask[g_pf_asks].job = p[5];
+		g_pf_ask[g_pf_asks].level = p[6];
+		g_pf_ask[g_pf_asks].role = p[7];
+		++g_pf_asks;
+		g_pf_prompt = 1;
+		g_menu = 0;
+		show_menu();
+		break;
+	case PF_JOIN_RESULT:
+		pf_text(who, p + 8, 16);
+		pf_text(why, p + 0x18, 48);
+		if (p[5] == 1) {
+			snprintf(line, sizeof(line), "%s accepts your request.",
+				 who);
+		} else {
+			snprintf(line, sizeof(line), "%s declines: %s", who,
+				 why[0] ? why : "no reason given");
+			g_pf_leader[0] = 0;
+		}
+		say_long(line);
+		break;
+	default:
+		break;
+	}
+}
+
+/* the answer to the first join request: the server invites them */
+static void pf_answer(int yes)
+{
+	u8 m[XI_PF_ASK] = { 0 };
+	char line[64];
+
+	m[4] = PF_RESPOND;
+	m[5] = (u8)yes;
+	memcpy(m + 8, g_pf_ask[0].name, strnlen(g_pf_ask[0].name, 16));
+	xi_zone_pf(&g_zone, m);
+	snprintf(line, sizeof(line), "You %s %s.", yes ? "accept" : "decline",
+		 g_pf_ask[0].name);
+	say_long(line);
+	memmove(g_pf_ask, g_pf_ask + 1, sizeof(g_pf_ask) - sizeof(g_pf_ask[0]));
+	--g_pf_asks;
+	g_pf_prompt = g_pf_asks > 0;
+}
+
+/*
+ * The server's Party Finder packets in turn. One not answered in
+ * PF_WAIT_MS is asked again, PF_TRIES times, then the server has none.
+ */
+static void pf_news(void)
+{
+	static u32 seen;
+
+	/* a new session counts from 0 */
+	if (g_zone.npf < seen)
+		seen = 0;
+	if (g_zone.npf - seen > XI_PF_RING)
+		seen = g_zone.npf - XI_PF_RING;
+	while (seen != g_zone.npf) {
+		g_pf_state = PF_ON;
+		pf_read(g_zone.pf[seen++ % XI_PF_RING]);
+	}
+	if (g_pf_state == PF_ASKED && osGetTime() - g_pf_asked > PF_WAIT_MS) {
+		if (++g_pf_tries < PF_TRIES) {
+			pf_ask_list();
+		} else {
+			g_pf_state = PF_NONE;
+			pf_redraw();
+		}
+	}
+}
+
 static int party_rows(void)
 {
 	u8 slots[XI_POOL];
 	int in_party = g_zone.nmembers > 1;
 
-	return 1 + in_party + leave_alliance_row() + pool_slots(slots) +
+	return 2 + in_party + leave_alliance_row() + pool_slots(slots) +
 	       (in_party ? g_zone.nmembers : 0);
 }
 
@@ -23915,6 +24415,10 @@ static void party_row(int k, struct row *r)
 		snprintf(r->left, sizeof(r->left), "Seek Party");
 		snprintf(r->right, sizeof(r->right), "%s",
 			 g_seeking ? "On" : "Off");
+	} else if (kind == 5) {
+		snprintf(r->left, sizeof(r->left), "Party Finder");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_pf_registered ? "Listed" : "");
 	} else if (kind == 1) {
 		snprintf(r->left, sizeof(r->left), "Leave Party");
 	} else if (kind == 4) {
@@ -23966,6 +24470,8 @@ static void party_pad(u32 down)
 		xi_zone_seek_party(&g_zone, g_seeking);
 		say_long(g_seeking ? "You are seeking a party." :
 				     "You are no longer seeking a party.");
+	} else if (down & KEY_A && kind == 5) {
+		pf_open();
 	} else if (down & KEY_A && (kind == 1 || kind == 4)) {
 		xi_zone_leave_party(&g_zone, kind == 4);
 		say_long(kind == 4 ? "Your party leaves the alliance." :
@@ -24176,6 +24682,14 @@ static void invites(void)
 	if (g_zone.invites == seen)
 		return;
 	seen = g_zone.invites;
+	if (g_pf_leader[0] && !strcasecmp(g_zone.invite_name, g_pf_leader)) {
+		g_pf_leader[0] = 0;
+		xi_zone_invite_answer(&g_zone, 1);
+		snprintf(line, sizeof(line), "You join %s's party.",
+			 g_zone.invite_name);
+		say_long(line);
+		return;
+	}
 	g_invite_prompt = 1;
 	snprintf(line, sizeof(line), "%s asks you to join a party.",
 		 g_zone.invite_name);
@@ -25175,6 +25689,11 @@ static void pad(u32 down)
 			    down & KEY_A ? 0 : 1);
 		say_long(down & KEY_A ? "You accept." : "You decline.");
 		g_res_prompt = 0;
+		show_menu();
+		return;
+	}
+	if (g_pf_prompt && down & (KEY_A | KEY_B)) {
+		pf_answer(!!(down & KEY_A));
 		show_menu();
 		return;
 	}
@@ -29475,7 +29994,7 @@ int main(void)
 		if (g_ui && g_net && g_tab_dirty && tab_page(g_tab) &&
 		    !g_main && !g_menu && !g_hp_page && !g_ev_page && !g_shop &&
 		    !g_bags && !g_mog && !g_trade_prompt && !g_invite_prompt &&
-		    !g_res_prompt && !g_photo)
+		    !g_res_prompt && !g_pf_prompt && !g_photo)
 			show_tab_page();
 		u64 d2 = svcGetSystemTick();
 

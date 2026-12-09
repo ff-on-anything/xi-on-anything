@@ -424,6 +424,34 @@ def cstr(s, n):
     return b + bytes(n - len(b))
 
 
+# CatsEyeXI's Party Finder (0x1A2, its partyfinder add-on's): the
+# listings a refresh gets, and their layout
+PF_LISTINGS = [
+    {'name': 'Ayame', 'kind': 2, 'cat': 1, 'job': 1, 'level': 50,
+     'size': 3, 'role': 0, 'id': 0x00100101,
+     'comment': 'Crawlers Nest, need a healer'},
+    {'name': 'Kupo', 'kind': 1, 'cat': 2, 'job': 3, 'level': 40,
+     'sub': 4, 'sub_level': 20, 'role': 2, 'id': 0x00100102,
+     'comment': 'Can heal for missions'},
+]
+
+
+def pf_message(action, body=b''):
+    """A Party Finder message: its action at +4, then the rest."""
+    return sub(0x1A2, bytes((action,)) + body)
+
+
+def pf_listing(e):
+    """A listing (action 1): category, job, level, zone, content, id,
+    name, comment, then role, kind, party size, auto-accept, lowest
+    level, support job and level, game mode and the role counts."""
+    return pf_message(1, struct.pack(
+        '<BBBHHI16s64s12B', e['cat'], e['job'], e['level'], 0, 0, e['id'],
+        cstr(e['name'], 16), cstr(e.get('comment', ''), 64), e['role'],
+        e['kind'], e.get('size', 1), 0, 0, e.get('sub', 0),
+        e.get('sub_level', 0), 0, 0, 0, 0, 0))
+
+
 class Server:
     session_class = None  # ZoneSession (set below); a subclass of it for a server built on this one
 
@@ -1113,6 +1141,8 @@ class ZoneSession:
             self.prices[slot] = price
             log('zone', f'bazaar slot {slot} at {price}')
             self.queue += self.bag_packets()
+        elif t == 0x1A2:  # the Party Finder
+            self.queue += self.party_finder(p)
         elif t in (0x06E, 0x06F):  # an invite, or leaving: party or alliance
             kind = p[0x0A] if t == 0x06E else p[4]
             log('zone', f'{t:#05x} kind {kind}')
@@ -1259,6 +1289,10 @@ class ZoneSession:
                 clock = int(time.time()) - VANA_EPOCH + self.srv.clock
                 self.queue.append(sub(0x057, struct.pack(
                     '<IHH', clock, int(words[1]), 0)))
+            elif words and words[0] == 'pfask' and len(words) >= 2:
+                # someone asks to join our Party Finder listing: WAR50 tank
+                self.queue.append(pf_message(11, struct.pack(
+                    '<BBB16s', 1, 50, 1, cstr(words[1].capitalize(), 16))))
             elif words and words[0] == 'chatk' and len(words) >= 4:
                 # a line of another kind (0x017): party 4, linkshell 5...
                 name = words[2].capitalize().encode()[:15].ljust(
@@ -1471,6 +1505,35 @@ class ZoneSession:
         self.queue.append(sub(0x017, struct.pack('<BBH', 6, 0, self.zone) + bytes(15) + msg + b'\0'))
 
     # --- what the client is sent ---
+    def party_finder(self, p):
+        """The Party Finder's answers: the list for a refresh, an ack
+        for register and withdraw, and a join request accepted, its
+        leader's invite after it."""
+        action = p[4]
+        log('zone', f'party finder action {action}')
+        mine = getattr(self, 'pf_mine', None)
+        if action == 3:
+            rows = PF_LISTINGS + ([mine] if mine else [])
+            return ([pf_message(0)] + [pf_listing(e) for e in rows] +
+                    [pf_message(2)])
+        if action == 1:
+            self.pf_mine = {
+                'name': self.srv.char['name'], 'kind': p[9], 'cat': p[5],
+                'role': p[8], 'job': 1, 'level': 1, 'id': 0x00100001,
+                'comment': p[12:72].split(b'\0')[0].decode('latin-1')}
+            return [pf_message(3)]
+        if action == 2:
+            self.pf_mine = None
+            return [pf_message(4)]
+        if action == 8:
+            leader = p[8:24].split(b'\0')[0]
+            return [pf_message(12, struct.pack('<BBx16s48s', 1, 0, leader,
+                                               b'')),
+                    sub(0x0DC, struct.pack('<IHBB16sH2x', 0x00100101,
+                                           TARGID + 1, 0, 0,
+                                           leader.ljust(16, b'\0'), 1))]
+        return []
+
     def on_login(self):
         self.logged_in = True
         self.zoning = False
