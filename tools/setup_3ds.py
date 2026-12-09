@@ -43,6 +43,7 @@ and console. Never share it.
 """
 
 import argparse
+import concurrent.futures
 import filecmp
 import fnmatch
 import json
@@ -629,30 +630,59 @@ def convert_data(game, label, a):
     if not todo:
         note('all made already')
         return
-    for n, (name, _, what) in enumerate(todo):
-        progress(n, len(todo), what)
-        out = DATA / 'zones' if name == 'lines3ds' else DATA
-        out.mkdir(parents=True, exist_ok=True)
-        if name == 'wayfinder3ds':
-            args = [lsb_files(a.redo_data), '--data', DATA]
-        elif name == 'eventactions3ds':
-            lsb = lsb_files(a.redo_data)
-            # a download from before it read npc_list.sql lacks it
-            if not (lsb / 'sql' / 'npc_list.sql').exists():
-                lsb = lsb_files(True)
-            args = [game, '--sql', lsb / 'sql', '--out', out]
-        elif name == 'walkgrid3ds':
-            args = [navmeshes(a.redo_data), lsb_files(a.redo_data), '--out',
-                    DATA]
-        else:
-            source = {'macros3ds': [],
-                      'chronicle3ds': [chronicle(a.redo_data)]}.get(
-                          name, [game])
-            args = source + ['--out', out]
-        run([sys.executable, HERE / f'{name}.py'] + args)
-        made[name] = converter_stamp(name, label_of(name))
-        MADE.write_text(json.dumps(made, indent=1), encoding='utf-8')
-    progress(len(todo), len(todo), 'done')
+    # The Wayfinder's two read what the others make, so they run last and
+    # in order. The others read only the game.
+    last = [j for j in todo if j[0] in ('walkgrid3ds', 'wayfinder3ds')]
+    groups = [([j for j in todo if j not in last], convert_jobs()), (last, 1)]
+    done = 0
+    progress(done, len(todo), f'up to {groups[0][1]} at once')
+    for group, width in groups:
+        cmds = [(j, converter_cmd(j[0], game, a)) for j in group]
+        failed = None
+        with concurrent.futures.ThreadPoolExecutor(width) as ex:
+            running = {ex.submit(run, cmd): j for j, cmd in cmds}
+            for f in concurrent.futures.as_completed(running):
+                name, _, what = running[f]
+                try:
+                    f.result()
+                except Failure as e:
+                    failed = failed or e
+                    for other in running:
+                        other.cancel()
+                    continue
+                made[name] = converter_stamp(name, label_of(name))
+                MADE.write_text(json.dumps(made, indent=1), encoding='utf-8')
+                done += 1
+                progress(done, len(todo), what)
+        if failed:
+            raise failed
+
+
+def convert_jobs():
+    """Converters run at once: one a core, and 2 GB of memory each."""
+    cores = os.cpu_count() or 4
+    return max(1, min(cores, ram_gb() // 2 or cores, 16))
+
+
+def converter_cmd(name, game, a):
+    out = DATA / 'zones' if name == 'lines3ds' else DATA
+    out.mkdir(parents=True, exist_ok=True)
+    if name == 'wayfinder3ds':
+        args = [lsb_files(a.redo_data), '--data', DATA]
+    elif name == 'eventactions3ds':
+        lsb = lsb_files(a.redo_data)
+        # a download from before it read npc_list.sql lacks it
+        if not (lsb / 'sql' / 'npc_list.sql').exists():
+            lsb = lsb_files(True)
+        args = [game, '--sql', lsb / 'sql', '--out', out]
+    elif name == 'walkgrid3ds':
+        args = [navmeshes(a.redo_data), lsb_files(a.redo_data), '--out',
+                DATA]
+    else:
+        source = {'macros3ds': [],
+                  'chronicle3ds': [chronicle(a.redo_data)]}.get(name, [game])
+        args = source + ['--out', out]
+    return [sys.executable, HERE / f'{name}.py'] + args
 
 
 def chronicle(fresh):
