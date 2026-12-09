@@ -23,6 +23,12 @@ int xi_conn_send(struct xi_conn *c, const void *p, size_t n);
 /* Bytes read within wait_ms: > 0 some, 0 none yet, -1 closed */
 long xi_conn_recv(struct xi_conn *c, void *p, size_t n, int wait_ms);
 void xi_conn_close(struct xi_conn *c);
+/*
+ * The key ("SHA256:<base64>", as the kit and xiloader 3 name it) the
+ * servers of TLS connections opened from now on must have; NULL or ""
+ * takes any
+ */
+void xi_tls_pin(const char *pin);
 
 /*
  * A UDP socket sending to ip:port, from the local port given (0: any);

@@ -2,7 +2,8 @@
  * xinet's sockets and TLS: Winsock on the PC test build, libctru's BSD
  * sockets on the 3DS. Sockets block, and select() waits for them. TLS is
  * mbedtls, without checking the server's certificate: LandSandBoat servers
- * have their own, as xiloader does not check either.
+ * have their own, as xiloader does not check either. A visit to a friend's
+ * world names its server's key, and then only that key is taken.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -25,6 +26,7 @@
 #define sock_close close
 #endif
 
+#include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
 
 #include "xinet.h"
@@ -138,6 +140,44 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 			MBEDTLS_ERR_SSL_INTERNAL_ERROR;
 }
 
+/* the key the next TLS connections must show (xi_tls_pin), or empty */
+static char g_pin[64];
+
+void xi_tls_pin(const char *pin)
+{
+	snprintf(g_pin, sizeof(g_pin), "%s", pin ? pin : "");
+}
+
+/*
+ * Whether the server's key is the pinned one. The kit and xiloader 3 name
+ * a key "SHA256:" and the base64, unpadded, of its SubjectPublicKeyInfo.
+ */
+static int pin_matches(const mbedtls_ssl_context *ssl)
+{
+	static const char b64[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	const mbedtls_x509_crt *crt = mbedtls_ssl_get_peer_cert(ssl);
+	unsigned char d[PSA_HASH_LENGTH(PSA_ALG_SHA_256)];
+	char key[64] = "SHA256:";
+	size_t n, at = 7;
+
+	if (!crt ||
+	    psa_hash_compute(PSA_ALG_SHA_256, crt->pk_raw.p, crt->pk_raw.len, d,
+			     sizeof(d), &n) != PSA_SUCCESS)
+		return 0;
+	for (size_t i = 0; i < n; i += 3) {
+		uint32_t v = (uint32_t)d[i] << 16 |
+			     (i + 1 < n ? (uint32_t)d[i + 1] << 8 : 0) |
+			     (i + 2 < n ? d[i + 2] : 0);
+		int chars = i + 2 < n ? 4 : i + 1 < n ? 3 : 2;
+
+		for (int k = 0; k < chars; ++k)
+			key[at++] = b64[v >> (18 - 6 * k) & 63];
+	}
+	key[at] = 0;
+	return !strcmp(key, g_pin);
+}
+
 int xi_conn_open(struct xi_conn *c, uint32_t ip, uint16_t port, int tls,
 		 char *err, size_t errn)
 {
@@ -187,6 +227,13 @@ int xi_conn_open(struct xi_conn *c, uint32_t ip, uint16_t port, int tls,
 			xi_conn_close(c);
 			return 0;
 		}
+	if (g_pin[0] && !pin_matches(&c->ssl)) {
+		snprintf(
+			err, errn,
+			"This server's key is not the one the visit was given.");
+		xi_conn_close(c);
+		return 0;
+	}
 	return 1;
 }
 

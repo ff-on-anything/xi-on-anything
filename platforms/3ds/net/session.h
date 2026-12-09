@@ -25,10 +25,11 @@ int net_huffman(struct xi_huffman *h);
  * A profile: its name, its server, the character it enters with (its
  * place in the account's list), the game's and the loader's versions it
  * signs in with (net.txt's when empty or 0), and the data set its game
- * build's files are in (datadir.h; empty for the main set). Kept in
- * NET_DIR/profiles.txt as label|server|character|version|loader|set
- * lines; profile k's sign-in is account.bin for the first, account<k>.bin
- * after.
+ * build's files are in (datadir.h; empty for the main set), and for a
+ * visit to a friend's world, the key its server must have (xi_tls_pin).
+ * Kept in NET_DIR/profiles.txt as label|server|character|version|loader|
+ * set|pin lines; profile k's sign-in is account.bin for the first,
+ * account<k>.bin after.
  */
 #define NET_PROFILES 8
 struct net_profile {
@@ -38,6 +39,7 @@ struct net_profile {
 	char version[16];
 	int loader[3];
 	char set[16];
+	char pin[64];
 };
 
 /*

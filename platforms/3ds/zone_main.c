@@ -26506,6 +26506,7 @@ enum {
 	TITLE_MATE,
 	TITLE_MATE_NEW,
 	TITLE_HARDCORE,
+	TITLE_VISIT,
 };
 static int g_title_page, g_title_at, g_title_top;
 /* ui.pak's image of the game's logo (tools/ui3ds.py) */
@@ -26516,10 +26517,10 @@ static int g_title_good; /* what was said is good news, not a failure */
 static int g_title_deleting; /* the characters page deletes on A */
 static int g_title_doomed = -1; /* the character A asked to delete, again */
 
-/* the last two only on XI: Forever Offline (g_xifo) */
+/* the last three only on XI: Forever Offline (g_xifo) */
 static const char *const g_title_menu[] = {
 	"Characters", "Create character",   "Delete a character",
-	"Squad",      "Hardcore character",
+	"Squad",      "Hardcore character", "Visit a friend's world",
 };
 
 /* the character being made, as the game first offers it */
@@ -26688,6 +26689,59 @@ static struct hc_char g_hcs[16];
 static int g_nhcs, g_hc_mode = 1, g_hc_perma, g_hc_doomed;
 static char g_hc_name[16];
 
+/*
+ * The account's visits to friends' worlds (the launcher's co-op), and
+ * the friends' worlds the kit keeps, by name: their codes stay on the PC
+ */
+struct visit {
+	int id, arrived, take_back;
+	char name[16], world[32], address[128], login[32], password[40];
+	char pin[64]; /* the host's key, for xi_tls_pin */
+};
+static struct visit g_visits[8];
+static int g_nvisits, g_nfriends;
+static char g_friends[8][32];
+static char g_vi_code[256]; /* an invite typed or scanned */
+static int g_vi_from; /* a friend's world, or g_nfriends: the code */
+static int g_vi_char; /* which of g_xchars travels */
+static int g_visit_doomed = -1; /* the visit Y asked to take back */
+static int g_visit_force = -1; /* the visit to bring home without things */
+enum { VI_FROM, VI_CHAR, VI_GO, VI_ROWS };
+
+static void visit_row(int k, struct row *r)
+{
+	const struct visit *v = &g_visits[k];
+
+	if (k < g_nvisits) {
+		snprintf(r->left, sizeof(r->left), "%s in %s", v->name,
+			 v->world);
+		snprintf(r->right, sizeof(r->right), "%s",
+			 k == g_visit_doomed ? "Y again: take back" :
+			 v->arrived	     ? "Away" :
+					       "Not there yet");
+		r->colour = k == g_visit_doomed ? BAD_COLOUR : UI_GOLD;
+		return;
+	}
+	switch (k - g_nvisits) {
+	case VI_FROM:
+		snprintf(r->left, sizeof(r->left), "World");
+		snprintf(r->right, sizeof(r->right), "%.31s",
+			 g_vi_from < g_nfriends ? g_friends[g_vi_from] :
+			 g_vi_code[0]		? g_vi_code :
+						  "A: type  Y: scan");
+		break;
+	case VI_CHAR:
+		snprintf(r->left, sizeof(r->left), "Character");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_nxchars ? g_xchars[g_vi_char].name : "None");
+		break;
+	default:
+		snprintf(r->left, sizeof(r->left), "Travel");
+		r->colour = UI_GOLD;
+		break;
+	}
+}
+
 static void mate_row(int k, struct row *r)
 {
 	static const char *const what[] = {
@@ -26843,7 +26897,8 @@ static void xchar_row(int k, struct row *r)
 static void title_row(int k, struct row *r)
 {
 	static const row_of xifo_rows[] = {
-		xchar_row, squad_row, mate_row, new_mate_row, hardcore_row,
+		xchar_row,    squad_row,    mate_row,
+		new_mate_row, hardcore_row, visit_row,
 	};
 
 	if (g_title_page >= TITLE_XCHARS) {
@@ -26907,6 +26962,8 @@ static int title_rows(void)
 		return MATE_ROWS;
 	case TITLE_MATE_NEW:
 		return NM_ROWS;
+	case TITLE_VISIT:
+		return g_nvisits + VI_ROWS;
 	default:
 		return HC_LIST + g_nhcs;
 	}
@@ -26924,6 +26981,7 @@ static void title_draw(const char *doing)
 		"Left/Right: change  A: choose  B: back",
 		"Left/Right: change  A: choose  B: back",
 		"Left/Right: change  A: choose  B: back",
+		"Left/Right: change  A: choose  B: back",
 	};
 	static const char *const titles[] = {
 		"Sign in",
@@ -26935,6 +26993,7 @@ static void title_draw(const char *doing)
 		"",
 		"New squad mate",
 		"Hardcore character",
+		"Visit a friend's world",
 	};
 	const char *head = "FINAL FANTASY XI";
 	const char *title = titles[g_title_page], *hint = keys[g_title_page];
@@ -27002,6 +27061,12 @@ static void title_draw(const char *doing)
 	case TITLE_SQUAD:
 	case TITLE_MATE_NEW:
 		where = g_xchars[g_xchar].name;
+		break;
+	case TITLE_VISIT:
+		if (g_title_at < g_nvisits)
+			hint = "A: play  X: come home  Y: take back";
+		else if (g_title_at == g_nvisits + VI_FROM)
+			hint = "Left/Right: friends  A: type  Y: scan";
 		break;
 	default:
 		break;
@@ -27351,6 +27416,7 @@ static void title_go(int page, int at)
 	g_title_top = at >= PAGE_ROWS ? at - PAGE_ROWS + 1 : 0;
 	g_mate_doomed = -1;
 	g_hc_doomed = 0;
+	g_visit_doomed = g_visit_force = -1;
 }
 
 static void title_xchars(u32 down)
@@ -27630,6 +27696,277 @@ static void title_hardcore(u32 down)
 	}
 }
 
+static int visit_read(void)
+{
+	const char *at = NULL;
+	char o[512];
+
+	if (!xifo("Reading the visits...", "\"do\":\"visits\""))
+		return 0;
+	g_nvisits = 0;
+	while (g_nvisits < (int)ARRAY_SIZE(g_visits) &&
+	       json_each(g_xreply, "visits", &at, o, sizeof(o))) {
+		struct visit *v = &g_visits[g_nvisits++];
+
+		memset(v, 0, sizeof(*v));
+		v->id = jint(o, "char");
+		v->arrived = json_true(o, "arrived");
+		v->take_back = json_true(o, "take_back");
+		json_str(o, "name", v->name, sizeof(v->name));
+		json_str(o, "world", v->world, sizeof(v->world));
+		json_str(o, "address", v->address, sizeof(v->address));
+		json_str(o, "login", v->login, sizeof(v->login));
+		json_str(o, "password", v->password, sizeof(v->password));
+		json_str(o, "fingerprint", v->pin, sizeof(v->pin));
+	}
+	at = NULL;
+	g_nfriends = 0;
+	while (g_nfriends < (int)ARRAY_SIZE(g_friends) &&
+	       json_each(g_xreply, "friends", &at, o, sizeof(o)))
+		json_str(o, "name", g_friends[g_nfriends++],
+			 sizeof(g_friends[0]));
+	if (g_vi_from > g_nfriends)
+		g_vi_from = g_nfriends;
+	if (g_vi_char >= g_nxchars)
+		g_vi_char = 0;
+	memset(o, 0, sizeof(o));
+	return 1;
+}
+
+/* the profile a visit plays with: "<character> @ <world>" */
+static int visit_profile(const struct visit *v)
+{
+	char label[sizeof(g_profiles[0].label)];
+
+	snprintf(label, sizeof(label), "%.15s @ %.13s", v->name, v->world);
+	for (int k = 0; k < g_nprofiles; ++k)
+		if (!strcmp(g_profiles[k].label, label))
+			return k;
+	return -1;
+}
+
+/*
+ * Plays a visit: a profile for the friend's world, with the home
+ * profile's versions and data set and the guest sign-in the host gave,
+ * signed in to at once
+ */
+static void visit_play(const struct visit *v)
+{
+	struct net_profile p = g_profiles[g_profile];
+	char path[64];
+	int k = visit_profile(v);
+
+	if (!v->arrived) {
+		snprintf(g_title_said, sizeof(g_title_said),
+			 "%s has not arrived there yet.", v->name);
+		return;
+	}
+	if (k < 0 && g_nprofiles >= NET_PROFILES) {
+		snprintf(g_title_said, sizeof(g_title_said),
+			 "No room for another profile: X twice forgets one.");
+		return;
+	}
+	if (k < 0)
+		k = g_nprofiles++;
+	snprintf(p.label, sizeof(p.label), "%.15s @ %.13s", v->name, v->world);
+	snprintf(p.server, sizeof(p.server), "%s", v->address);
+	snprintf(p.pin, sizeof(p.pin), "%s", v->pin);
+	p.character = 0;
+	g_profiles[k] = p;
+	net_account_path(k, path, sizeof(path));
+	account_save(path, v->login, v->password);
+	net_profiles_save(g_profiles, g_nprofiles);
+	log_line("profile %s for a visit, at %s\n", p.label, p.server);
+	g_title_page = TITLE_PROFILES;
+	g_title_at = k;
+	g_title_top = k >= PAGE_ROWS ? k - PAGE_ROWS + 1 : 0;
+	g_title_auto = 1;
+}
+
+/*
+ * A visit over: its profile is forgotten, and the character is listed
+ * again, which takes a new sign-in (net_signin_again)
+ */
+static void visit_over(const struct visit *v)
+{
+	char err[300];
+	int k = visit_profile(v);
+
+	if (k >= 0) {
+		forget_profile(k);
+		if (k < g_profile)
+			--g_profile;
+	}
+	title_draw("Reading the characters again...");
+	if (!net_signin_again(&g_login, err, sizeof(err)))
+		log_line("not signed in again: %s\n", err);
+	xifo_chars();
+	visit_read();
+	title_go(TITLE_VISIT, 0);
+	said_good("%s is home.", v->name);
+}
+
+/* an invite code on the system keyboard: a long one or a short one */
+static void visit_type_code(void)
+{
+	SwkbdState kb;
+	char typed[sizeof(g_vi_code)];
+
+	swkbdInit(&kb, SWKBD_TYPE_NORMAL, 2, (int)sizeof(typed) - 1);
+	swkbdSetHintText(&kb, "XIFO1-... or a short code");
+	swkbdSetInitialText(&kb, g_vi_code);
+	g_touch_held = 1;
+	if (swkbdInputText(&kb, typed, sizeof(typed)) != SWKBD_BUTTON_CONFIRM)
+		return;
+	snprintf(g_vi_code, sizeof(g_vi_code), "%s", typed);
+	g_vi_from = g_nfriends;
+}
+
+/*
+ * Travel: the service packs the character and hands it to the friend's
+ * world. An open world may ask for a visiting name or its password.
+ */
+static void visit_travel(void)
+{
+	char f[700], code[300], pw[64] = "", q[140], alias[16] = "", word[16];
+	const char *v;
+	struct visit got;
+	int n;
+
+	if (!g_nxchars)
+		return;
+	if (g_vi_from >= g_nfriends && !g_vi_code[0]) {
+		snprintf(g_title_said, sizeof(g_title_said),
+			 "Type or scan your friend's invite first.");
+		return;
+	}
+	for (int tries = 0;; ++tries) {
+		n = snprintf(f, sizeof(f), "\"do\":\"visit_start\",\"char\":%d",
+			     g_xchars[g_vi_char].id);
+		if (g_vi_from < g_nfriends) {
+			n += snprintf(f + n, sizeof(f) - (size_t)n,
+				      ",\"friend\":%d", g_vi_from);
+		} else {
+			json_string(code, sizeof(code), g_vi_code);
+			n += snprintf(f + n, sizeof(f) - (size_t)n,
+				      ",\"code\":%s", code);
+		}
+		if (alias[0])
+			n += snprintf(f + n, sizeof(f) - (size_t)n,
+				      ",\"alias\":\"%s\"", alias);
+		if (pw[0]) {
+			json_string(q, sizeof(q), pw);
+			snprintf(f + n, sizeof(f) - (size_t)n,
+				 ",\"world_password\":%s", q);
+		}
+		if (xifo("Travelling: up to a minute...", f))
+			break;
+		word[0] = 0;
+		json_str(g_xreply, "code", word, sizeof(word));
+		if (tries > 2)
+			return;
+		if (!strcmp(word, "name") && type_name(alias, sizeof(alias)))
+			continue;
+		if (!strcmp(word, "password") &&
+		    type_text("The world's password", pw, sizeof(pw)))
+			continue;
+		return;
+	}
+	memset(pw, 0, sizeof(pw));
+	memset(q, 0, sizeof(q));
+	v = json_find(g_xreply, "visit");
+	memset(&got, 0, sizeof(got));
+	if (v) {
+		got.arrived = json_true(v, "arrived");
+		json_str(v, "name", got.name, sizeof(got.name));
+		json_str(v, "world", got.world, sizeof(got.world));
+		json_str(v, "address", got.address, sizeof(got.address));
+		json_str(v, "login", got.login, sizeof(got.login));
+		json_str(v, "password", got.password, sizeof(got.password));
+		json_str(v, "fingerprint", got.pin, sizeof(got.pin));
+	}
+	said_good("%s has arrived in %s.", got.name, got.world);
+	visit_play(&got);
+	memset(&got, 0, sizeof(got));
+}
+
+static void visit_come_home(int k)
+{
+	struct visit v = g_visits[k];
+	char f[96], word[16] = "";
+
+	snprintf(f, sizeof(f), "\"do\":\"visit_home\",\"char\":%d%s", v.id,
+		 g_visit_force == k ? ",\"force\":true" : "");
+	g_visit_force = -1;
+	if (!xifo("Coming home: up to a minute...", f)) {
+		json_str(g_xreply, "code", word, sizeof(word));
+		if (!strcmp(word, "holdings")) {
+			g_visit_force = k;
+			snprintf(g_title_said + strlen(g_title_said),
+				 sizeof(g_title_said) - strlen(g_title_said),
+				 " X again: come home without them.");
+		}
+		return;
+	}
+	visit_over(&v);
+}
+
+/* Y twice: back as the character was before, or its last copy */
+static void visit_take_back(int k)
+{
+	struct visit v = g_visits[k];
+	char f[96];
+
+	if (g_visit_doomed != k) {
+		g_visit_doomed = k;
+		return;
+	}
+	g_visit_doomed = -1;
+	snprintf(f, sizeof(f), "\"do\":\"%s\",\"char\":%d",
+		 v.arrived ? "visit_take_back" : "visit_cancel", v.id);
+	if (!xifo("Taking back...", f))
+		return;
+	visit_over(&v);
+}
+
+static void title_visit(u32 down)
+{
+	int k = g_title_at - g_nvisits, step = down & KEY_DLEFT ? -1 : 1;
+	char text[sizeof(g_vi_code)];
+
+	if (down & KEY_B) {
+		title_go(TITLE_MENU, 5);
+		return;
+	}
+	if (k < 0) {
+		if (down & KEY_A)
+			visit_play(&g_visits[g_title_at]);
+		else if (down & KEY_X)
+			visit_come_home(g_title_at);
+		else if (down & KEY_Y)
+			visit_take_back(g_title_at);
+		return;
+	}
+	if (down & (KEY_DLEFT | KEY_DRIGHT)) {
+		if (k == VI_FROM)
+			g_vi_from = (g_vi_from + step + g_nfriends + 1) %
+				    (g_nfriends + 1);
+		else if (k == VI_CHAR && g_nxchars)
+			g_vi_char = (g_vi_char + step + g_nxchars) % g_nxchars;
+	} else if (k == VI_FROM && down & KEY_A) {
+		visit_type_code();
+	} else if (k == VI_FROM && down & KEY_Y) {
+		title_draw("Point the outer camera at the invite.  B: cancel");
+		if (qr_scan(text, sizeof(text))) {
+			snprintf(g_vi_code, sizeof(g_vi_code), "%s", text);
+			g_vi_from = g_nfriends;
+		}
+	} else if (k == VI_GO && down & KEY_A) {
+		g_title_said[0] = 0;
+		visit_travel();
+	}
+}
+
 static void title_xifo(u32 down)
 {
 	switch (g_title_page) {
@@ -27644,6 +27981,9 @@ static void title_xifo(u32 down)
 		break;
 	case TITLE_MATE_NEW:
 		title_mate_new(down);
+		break;
+	case TITLE_VISIT:
+		title_visit(down);
 		break;
 	default:
 		title_hardcore(down);
@@ -27676,6 +28016,11 @@ static void title_menu(u32 down)
 	if (g_title_at == 4) {
 		hc_read();
 		title_go(TITLE_HARDCORE, 0);
+		return;
+	}
+	if (g_title_at == 5) {
+		if (xifo_chars() && visit_read())
+			title_go(TITLE_VISIT, 0);
 		return;
 	}
 	g_title_deleting = g_title_at == 2;
@@ -27817,6 +28162,7 @@ static int title_screen(void)
 			g_forget = -1;
 			g_mate_doomed = -1;
 			g_hc_doomed = 0;
+			g_visit_doomed = g_visit_force = -1;
 		}
 		if (g_title_page == TITLE_PROFILES) {
 			if (!title_profiles(down))

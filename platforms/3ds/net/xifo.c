@@ -6,8 +6,13 @@
 #include "xifo.h"
 #include "xinet_sock.h"
 
-/* a request's answer: the service reads the database, quick on a LAN */
-#define XIFO_WAIT_MS 8000
+/*
+ * A request's answer. Most only read the database, but a visit waits for
+ * the friend's world: up to a minute to arrive, and more to come home.
+ */
+#define XIFO_WAIT_MS 120000
+/* the service answered hello at sign-in, so it takes a connection fast */
+#define XIFO_CONNECT_MS 3000
 
 /* one line of answer into reply; 1 when it came whole */
 static int read_line(struct xi_conn *c, char *reply, size_t n, int wait_ms)
@@ -37,7 +42,8 @@ static int ask(uint32_t ip, const char *request, char *reply, size_t n,
 	struct xi_conn c;
 	int ok;
 
-	if (!xi_conn_try(&c, ip, XIFO_PORT, wait_ms))
+	if (!xi_conn_try(&c, ip, XIFO_PORT,
+			 wait_ms < XIFO_CONNECT_MS ? wait_ms : XIFO_CONNECT_MS))
 		return 0;
 	ok = xi_conn_send(&c, request, strlen(request)) &&
 	     read_line(&c, reply, n, wait_ms);

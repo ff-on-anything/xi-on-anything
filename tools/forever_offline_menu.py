@@ -15,6 +15,12 @@ answer is {"ok": true, ...} or {"ok": false, "error": "<words>"}.
 
 Squad changes wait until the character is signed out: the map server
 keeps its squad in memory while it plays, as the launcher warns.
+
+Visits to a friend's world (the launcher's co-op) go through the kit's
+own launcher_coop: the 3DS gets the guest sign-in it plays there with.
+While a character is away, the service looks in on its visit every 20
+seconds, as the launcher does. A friend's invite code holds that
+world's secret, so the 3DS is told only the friends' world names.
 """
 import argparse
 import hashlib
@@ -29,6 +35,7 @@ import time
 PORT = 54290
 VERSION = 1
 MAX_LINE = 4096
+KEEP_SECONDS = 20
 
 
 class Refused(Exception):
@@ -45,6 +52,7 @@ class Kit:
         sys.path.insert(0, kit)
         self.sq = importlib.import_module('launcher_squad')
         self.hc = importlib.import_module('launcher_hardcore')
+        self.coop = importlib.import_module('launcher_coop')
         self.bcrypt = importlib.import_module('bcrypt')
         self.server_dir = self.cfg.get('server_dir', '')
         self.sq.read_subjob_ratio(self.server_dir)
@@ -298,6 +306,113 @@ def do_hc_create(kit, conn, accid, login, req):
     return {'made': False, 'char': charid or 0, 'name': name}
 
 
+def visit_row(kit, row):
+    """One of the account's visits, with the guest sign-in once it has
+    arrived."""
+    host = row['host']
+    can, why = kit.coop.can_take_back(host)
+    out = {'char': row['charid'], 'name': row['name'],
+           'world': str((host.get('world') or {}).get('name', '')),
+           'arrived': bool(host.get('arrived')), 'take_back': can,
+           'why': why}
+    if host.get('arrived'):
+        out.update(address=host.get('game_address') or host['address'],
+                   login=host.get('login', ''),
+                   password=kit.coop.guest_password(host['gkey']),
+                   fingerprint=host.get('fingerprint') or '')
+    return out
+
+
+def away_rows(kit, conn, accid):
+    """The kit's away rows for this account's characters."""
+    mine = {int(r[0]) for r in rows(
+        conn, 'SELECT charid FROM coop_away WHERE accid = ? AND state = ?',
+        (accid, 'away'))}
+    return [r for r in kit.coop.away(kit.cfg) if r['charid'] in mine]
+
+
+def away_char(kit, conn, accid, req):
+    try:
+        charid = int(req.get('char', 0))
+    except (TypeError, ValueError):
+        charid = 0
+    for row in away_rows(kit, conn, accid):
+        if row['charid'] == charid:
+            return row
+    raise Refused('That character is not away on a visit.')
+
+
+def do_visits(kit, conn, accid):
+    return {'visits': [visit_row(kit, r) for r in away_rows(kit, conn,
+                                                             accid)],
+            'friends': [{'name': f['name']}
+                        for f in kit.coop.friends(kit.dir)]}
+
+
+def invite_of(kit, req):
+    """The invite the request names: a friend kept by the kit, a code
+    or a short code."""
+    coop = kit.coop
+    if 'friend' in req:
+        known = coop.friends(kit.dir)
+        try:
+            return known[int(req['friend'])]['code']
+        except (TypeError, ValueError, IndexError) as e:
+            raise Refused('That friend\'s world is not kept here.') from e
+    code = ''.join(str(req.get('code', '')).split())
+    if coop.short_code(code):
+        return coop.resolve_short(code)
+    return code
+
+
+def do_visit_start(kit, conn, charid, req):
+    coop = kit.coop
+    code = invite_of(kit, req)
+    invite = coop.read_code(code)
+    words = {}
+    if req.get('alias'):
+        words['alias'] = mate_name({'name': req['alias']})
+    if req.get('world_password'):
+        words['password'] = str(req['world_password'])
+    name = rows(conn, 'SELECT charname FROM chars WHERE charid = ?',
+                (charid,))[0][0]
+    host = coop.start_visit(kit.cfg, kit.dir, invite, charid, **words)
+    coop.remember_friend(kit.dir, code, host['world'].get('name', ''))
+    row = {'charid': charid, 'name': name, 'host': host}
+    return {'visit': visit_row(kit, row)}
+
+
+def do_visit(kit, conn, accid, what, req):
+    row = away_char(kit, conn, accid, req)
+    coop, charid = kit.coop, row['charid']
+    if what == 'visit_home':
+        done = coop.come_home(kit.cfg, kit.dir, charid,
+                              force=bool(req.get('force')))
+        return {'name': done['name'], 'notes': done.get('notes', [])}
+    if what == 'visit_take_back':
+        can, why = coop.can_take_back(row['host'])
+        if not can:
+            raise Refused(why)
+        return {'name': coop.take_back(kit.cfg, kit.dir, charid)['name']}
+    return {'name': coop.cancel_visit(kit.cfg, kit.dir, charid)['name']}
+
+
+def keep_visits(kit):
+    """The launcher's look at each visit, for as long as the service
+    runs: fresh copies of the character, and its return when the host
+    sent it home."""
+    while True:
+        time.sleep(KEEP_SECONDS)
+        try:
+            with kit.lock:
+                for row in kit.coop.away(kit.cfg):
+                    kit.coop.keep_visit(kit.cfg, kit.dir, row,
+                                        log=lambda s: print(s, flush=True))
+        except Exception as e:  # pylint: disable=broad-except
+            print(f'keep_visit: {type(e).__name__}: {e}', flush=True)
+
+
+VISIT = ('visit_home', 'visit_take_back', 'visit_cancel')
 SQUAD = ('mate_new', 'mate_delete', 'mate_rename', 'mate_jobs', 'mate_look',
          'mate_behavior')
 
@@ -306,7 +421,7 @@ def answer(kit, req):
     what = req.get('do')
     if what == 'hello':
         return {'v': VERSION, 'name': 'XI Forever Offline',
-                'features': ['squad', 'hardcore']}
+                'features': ['squad', 'hardcore', 'visit']}
     conn = kit.connect()
     try:
         accid, login = account(kit, conn, req)
@@ -316,11 +431,17 @@ def answer(kit, req):
             return do_hc_list(kit, conn, accid)
         if what == 'hc_create':
             return do_hc_create(kit, conn, accid, login, req)
+        if what == 'visits':
+            return do_visits(kit, conn, accid)
+        if what in VISIT:
+            return do_visit(kit, conn, accid, what, req)
         charid = own_char(kit, conn, accid, req)
         if what == 'squad':
             return do_squad(kit, conn, charid)
         if what in SQUAD:
             return do_mate(kit, conn, charid, what, req)
+        if what == 'visit_start':
+            return do_visit_start(kit, conn, charid, req)
         raise Refused(f'Unknown request {what!r}.')
     finally:
         conn.close()
@@ -344,6 +465,11 @@ class Handler(socketserver.StreamRequestHandler):
                     out = dict(answer(self.server.kit, req), ok=True)
             except Refused as e:
                 out = {'ok': False, 'error': str(e)}
+            except self.server.kit.coop.CoopError as e:
+                # the kit's own words; "code" says when the 3DS should
+                # ask for a visiting name or the world's password
+                out = {'ok': False, 'error': str(e),
+                       'code': getattr(e, 'code', '')}
             except ValueError:
                 out = {'ok': False, 'error': 'Not a request.'}
             except Exception as e:  # pylint: disable=broad-except
@@ -369,6 +495,8 @@ def main():
     a = ap.parse_args()
     with Server((a.address, a.port), Handler) as server:
         server.kit = Kit(a.kit)
+        threading.Thread(target=keep_visits, args=(server.kit,),
+                         daemon=True).start()
         print(f'Forever Offline menus on {a.address}:{a.port}', flush=True)
         server.serve_forever()
 

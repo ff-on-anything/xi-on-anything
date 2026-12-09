@@ -9,6 +9,7 @@
 #include "account.h"
 #include "session.h"
 #include "xifo.h"
+#include "xinet_sock.h"
 
 static const char NO_SIGNIN[] = "no sign-in given";
 /*
@@ -157,8 +158,16 @@ int net_profiles(struct net_profile *p, int most)
 		version = strchr(character, '|');
 		loader = version ? strchr(version + 1, '|') : NULL;
 		set = loader ? strchr(loader + 1, '|') : NULL;
-		if (set)
+		if (set) {
+			char *pin = strchr(set + 1, '|');
+
+			if (pin) {
+				*pin++ = 0;
+				snprintf(p[n].pin, sizeof(p[n].pin), "%.63s",
+					 pin);
+			}
 			snprintf(p[n].set, sizeof(p[n].set), "%.15s", set + 1);
+		}
 		if (version && loader) {
 			*loader++ = 0;
 			snprintf(p[n].version, sizeof(p[n].version), "%.15s",
@@ -196,9 +205,10 @@ void net_profiles_save(const struct net_profile *p, int n)
 	if (!f)
 		return;
 	for (int i = 0; i < n; ++i)
-		fprintf(f, "%s|%s|%d|%s|%d.%d.%d|%s\n", p[i].label, p[i].server,
-			p[i].character, p[i].version, p[i].loader[0],
-			p[i].loader[1], p[i].loader[2], p[i].set);
+		fprintf(f, "%s|%s|%d|%s|%d.%d.%d|%s%s%s\n", p[i].label,
+			p[i].server, p[i].character, p[i].version,
+			p[i].loader[0], p[i].loader[1], p[i].loader[2],
+			p[i].set, p[i].pin[0] ? "|" : "", p[i].pin);
 	fclose(f);
 }
 
@@ -305,6 +315,7 @@ int net_signin(struct xi_login *l, const struct net_profile *p, int k,
 		snprintf(s.version, sizeof(s.version), "%s", p->version);
 	if (p->loader[0])
 		memcpy(s.loader, p->loader, sizeof(s.loader));
+	xi_tls_pin(p->pin);
 	net_account_path(k, path, sizeof(path));
 	/* none here, or sealed to another console (an emulator's): ask */
 	typed = !account_load(path, user, sizeof(user), password,
