@@ -1259,6 +1259,13 @@ class ZoneSession:
                 clock = int(time.time()) - VANA_EPOCH + self.srv.clock
                 self.queue.append(sub(0x057, struct.pack(
                     '<IHH', clock, int(words[1]), 0)))
+            elif words and words[0] == 'chatk' and len(words) >= 4:
+                # a line of another kind (0x017): party 4, linkshell 5...
+                name = words[2].capitalize().encode()[:15].ljust(
+                    15, bytes(1))
+                self.queue.append(sub(0x017, struct.pack(
+                    '<BBH', int(words[1]), 0, self.zone) + name
+                    + ' '.join(words[3:]).encode() + bytes(1)))
             elif words and words[0] == 'chat' and len(words) >= 3:
                 # another player says something (0x017, kind 0)
                 name = words[1].encode()[:15].ljust(15, bytes(1))

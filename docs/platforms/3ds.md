@@ -1969,7 +1969,14 @@ The settings are kept in `sdmc:/3ds/xinet/xizone.cfg`.
   and the crossbar name the swapped keys.
 - **Sound:** music and effects volume.
 - **Log:** the log style, each Main log channel, and the debug log.
-- **Other:** the Wayfinder and the performance test.
+- **Other:** how long NPCs' and players' lines over the world stay
+  before they move on by themselves (`npc_text=`, `player_text=`: 2 to 12
+  seconds, or 0 to wait for A), the Wayfinder and the performance test.
+  A question always waits for its answer.
+
+Lines said near us or to us show over the world when an NPC says them:
+say, tell and emote. Forever Offline's bots and squad mates are NPCs to
+the client, so their party and linkshell lines stay in the log.
 
 ## Photo mode
 

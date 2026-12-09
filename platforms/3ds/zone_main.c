@@ -10317,6 +10317,7 @@ static void chats(void)
 #define FIRST_NPC 0x01000000 /* ids below are players' */
 static struct said {
 	char text[512], by[SAID_BY];
+	int player; /* said by a player or a bot, not an NPC or a script */
 } g_said[SAID_LINES];
 static u32 g_said_first, g_said_end;
 static int g_said_page, g_said_pages;
@@ -10382,6 +10383,7 @@ static void talks(void)
 				 t->message);
 		snprintf(s->by, sizeof(s->by), "%s",
 			 t->named ? ev_name_of(t->npc) : "");
+		s->player = 0;
 		snprintf(line, sizeof(line), "%s%s%s", s->by,
 			 s->by[0] ? ": " : "", s->text);
 		for (char *c = line; *c; ++c)
@@ -10398,7 +10400,9 @@ static void talks(void)
 /*
  * A chat line from an NPC near us shows over the world too. Server
  * scripts send their own NPCs' words that way, the custom menus' among
- * them.
+ * them. Forever Offline's bots are NPCs to the client, so only what is
+ * said to us or near us goes up: say, tell and emote. Their party and
+ * linkshell lines stay in the log, as a player's do.
  */
 static void npc_chat(const struct xi_chat *c)
 {
@@ -10410,10 +10414,13 @@ static void npc_chat(const struct xi_chat *c)
 		snprintf(s->text, sizeof(s->text), "%s", words);
 		snprintf(s->by, sizeof(s->by), "%.*s",
 			 (int)(words - 3 - c->text), c->text);
+		s->player = 0;
 		log_line("script chat %s: %s\n", s->by, s->text);
 		said_keep();
 		return;
 	}
+	if (c->kind != 0 && c->kind != 3 && c->kind != 8)
+		return;
 	for (int i = 0; i < XI_ENTITIES && !npc; ++i)
 		npc = g_zone.entity[i].seen &&
 		      g_zone.entity[i].id >= FIRST_NPC &&
@@ -10422,6 +10429,7 @@ static void npc_chat(const struct xi_chat *c)
 		return;
 	snprintf(s->text, sizeof(s->text), "%s", c->text);
 	snprintf(s->by, sizeof(s->by), "%s", c->name);
+	s->player = 1;
 	log_line("npc chat %s: %s\n", c->name, c->text);
 	said_keep();
 }
@@ -12920,6 +12928,8 @@ enum {
 	CFG_SWAP_LR,
 	CFG_INVERT_X,
 	CFG_INVERT_Y,
+	CFG_NPC_TEXT,
+	CFG_PLAYER_TEXT,
 	CFG_NAME_SIZE,
 	CFG_NAMES, /* a row for each of the NAMES_ groups */
 	CFG_NAMES_END = CFG_NAMES + NAME_GROUPS,
@@ -12946,6 +12956,8 @@ static const char *const cfg_label[CONFIGS] = {
 	"Swap L/R and ZL/ZR",
 	"Invert camera X",
 	"Invert camera Y",
+	"NPC text moves on",
+	"Player text moves on",
 	"Name size",
 	[CFG_DEBUG] = "Debug log",
 };
@@ -12977,7 +12989,8 @@ static const u8 sec_names[] = { CFG_NAME_SIZE,
 static const u8 sec_controls[] = { CFG_SWAP_LR, CFG_INVERT_X, CFG_INVERT_Y,
 				   CFG_BATTLE_CAM, CFG_KEYBOARD };
 static const u8 sec_sound[] = { CFG_MUSIC, CFG_EFFECTS };
-static const u8 sec_other[] = { CFG_WAY, CFG_TEST };
+static const u8 sec_other[] = { CFG_NPC_TEXT, CFG_PLAYER_TEXT, CFG_WAY,
+				CFG_TEST };
 static const struct {
 	const u8 *rows;
 	int n;
@@ -13017,6 +13030,9 @@ static const float g_far_steps[] = { 60, 120, 180, 240, 320, 400 };
 static const float g_lod_steps[] = { 16, 32, 64, 128, 256 };
 static const float g_char_far_steps[] = { 30, 50, 80, 120 };
 static int g_music_level = 10, g_effect_level = 10; /* 0 to 10 */
+/* seconds before the top screen's text moves on by itself, 0 never */
+static const int g_text_steps[] = { 0, 2, 3, 5, 8, 12 };
+static int g_npc_text_s, g_player_text_s;
 
 static int step_of(const float *steps, int n, float v)
 {
@@ -13064,6 +13080,8 @@ static void config_save(void)
 	fprintf(f, "swap_shoulders=%d\ninvert_x=%d\ninvert_y=%d\n", g_swap_lr,
 		g_invert_x, g_invert_y);
 	fprintf(f, "name_size=%d\n", g_name_size);
+	fprintf(f, "npc_text=%d\nplayer_text=%d\n", g_npc_text_s,
+		g_player_text_s);
 	for (int k = 0; k < NAME_GROUPS; ++k)
 		fprintf(f, "names_%s=%d\n", name_key[k], g_name_show[k]);
 	logchan_save(f);
@@ -13071,6 +13089,17 @@ static void config_save(void)
 	tabslots_save(f);
 	way_save(f);
 	fclose(f);
+}
+
+/* the nearest of g_text_steps */
+static int text_step(int v)
+{
+	int best = 0;
+
+	for (int i = 1; i < (int)ARRAY_SIZE(g_text_steps); ++i)
+		if (abs(g_text_steps[i] - v) < abs(g_text_steps[best] - v))
+			best = i;
+	return g_text_steps[best];
 }
 
 static void config_load(void)
@@ -13138,6 +13167,10 @@ static void config_load(void)
 				g_invert_x = !!v;
 			else if (!strcmp(line, "invert_y"))
 				g_invert_y = !!v;
+			else if (!strcmp(line, "npc_text"))
+				g_npc_text_s = text_step(v);
+			else if (!strcmp(line, "player_text"))
+				g_player_text_s = text_step(v);
 			else if (!strcmp(line, "name_size"))
 				g_name_size = v < 0 ? 0 : v > 2 ? 2 : v;
 			else if (!strncmp(line, "names_", 6))
@@ -13146,6 +13179,14 @@ static void config_load(void)
 		fclose(f);
 	}
 	config_apply();
+}
+
+static void text_row(int secs, struct row *r)
+{
+	if (secs)
+		snprintf(r->right, sizeof(r->right), "< %d s >", secs);
+	else
+		snprintf(r->right, sizeof(r->right), "< A only >");
 }
 
 static void config_row(int k, struct row *r)
@@ -13237,6 +13278,12 @@ static void config_row(int k, struct row *r)
 		snprintf(r->right, sizeof(r->right), "< %s >",
 			 size[g_name_size]);
 		break;
+	case CFG_NPC_TEXT:
+		text_row(g_npc_text_s, r);
+		break;
+	case CFG_PLAYER_TEXT:
+		text_row(g_player_text_s, r);
+		break;
 	default:
 		snprintf(r->right, sizeof(r->right), "A: open");
 		break;
@@ -13277,6 +13324,15 @@ static int step(int at, int n, int dir)
 {
 	at += dir;
 	return at < 0 ? 0 : at >= n ? n - 1 : at;
+}
+
+static int text_change(int secs, int dir)
+{
+	int n = (int)ARRAY_SIZE(g_text_steps), at = 0;
+
+	while (at < n && g_text_steps[at] != secs)
+		++at;
+	return g_text_steps[step(at < n ? at : 0, n, dir)];
 }
 
 static void config_pad(u32 down)
@@ -13396,6 +13452,12 @@ static void config_pad(u32 down)
 		break;
 	case CFG_NAME_SIZE:
 		g_name_size = step(g_name_size, 3, dir);
+		break;
+	case CFG_NPC_TEXT:
+		g_npc_text_s = text_change(g_npc_text_s, dir);
+		break;
+	case CFG_PLAYER_TEXT:
+		g_player_text_s = text_change(g_player_text_s, dir);
 		break;
 	default:
 		logchan_toggle(k - CFG_LOG);
@@ -25612,16 +25674,44 @@ static void wrap_talk(const char *s, float w)
 	}
 }
 
+/*
+ * A page shown long enough moves on as A would, after Config's NPC text
+ * or player text time. A question waits for its answer.
+ */
+static void talk_moves_on(const char *text, int page, int player)
+{
+	static char shown[64];
+	static int shown_page = -1;
+	static u64 since;
+	int secs = player ? g_player_text_s : g_npc_text_s;
+	u64 now = osGetTime();
+
+	if (page != shown_page || strncmp(shown, text, sizeof(shown) - 1)) {
+		snprintf(shown, sizeof(shown), "%s", text);
+		shown_page = page;
+		since = now;
+		return;
+	}
+	if (!secs || now - since < (u64)secs * 1000)
+		return;
+	shown_page = -1;
+	if (ev_state() == EV_TEXT)
+		++g_talk_page;
+	else
+		said_pad(KEY_A);
+}
+
 /* 1 when a line shows, drawn over the world */
 static int talk_window(void)
 {
 	const char *text, *list, *by = "";
-	int n, at, page = 0, pages;
+	int n, at, page = 0, pages, moves = 0, player = 0;
 	float y = UI_H - TALK_H - 4;
 
 	if (ev_state() == EV_TEXT) {
 		text = ev_text();
 		page = g_talk_page;
+		moves = 1;
 		if (ev_speaker())
 			by = ev_name_of(ev_speaker());
 	} else if (ev_state() == EV_ASK) {
@@ -25635,7 +25725,9 @@ static int talk_window(void)
 	} else if (g_said_first != g_said_end) {
 		text = g_said[g_said_first % SAID_LINES].text;
 		by = g_said[g_said_first % SAID_LINES].by;
+		player = g_said[g_said_first % SAID_LINES].player;
 		page = g_said_page;
+		moves = 1;
 	} else {
 		return 0;
 	}
@@ -25651,6 +25743,8 @@ static int talk_window(void)
 		page = pages ? pages - 1 : 0;
 	if (ev_state() != EV_TEXT && ev_state() != EV_ASK)
 		g_said_pages = pages;
+	if (moves)
+		talk_moves_on(text, page, player);
 	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
 	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
 	if (by[0])
