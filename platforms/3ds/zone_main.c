@@ -12256,8 +12256,7 @@ enum {
 	MAIN_SEA, /* the players /sea found; A tells one */
 	MAIN_MOUNTS, /* the mounts we know; A calls one */
 	MAIN_BLACK, /* our blacklist; A takes one off */
-	MAIN_XIFO, /* Forever Offline's: its pages */
-	MAIN_XSQUAD, /* the squad, from the server's panel */
+	MAIN_XSQUAD, /* Forever Offline's: the squad, from the server's panel */
 	MAIN_XMATE, /* one squad mate */
 	MAIN_XCAMP, /* the camp and who pulls */
 	MAIN_XHELP, /* !help's topics */
@@ -12304,7 +12303,11 @@ enum {
 	CMD_WIDESCAN, /* the last ones, as the tabs keep buttons' numbers */
 	CMD_BAZAAR,
 	CMD_PHOTO,
-	CMD_XIFO, /* only on XI: Forever Offline */
+	CMD_XIFO, /* only on XI: Forever Offline: its page of buttons */
+	CMD_XSQUAD, /* that page's */
+	CMD_XCAMP,
+	CMD_XHELP,
+	CMD_XCOOP,
 	CMDS
 };
 static void photo_begin(void);
@@ -12314,13 +12317,38 @@ static const char *const g_cmd_name[CMDS] = {
 	"Map",	       "Quests",	  "Missions",  "Key Items",
 	"Region Info", "Current Time",	  "Synthesis", "Emotes",
 	"Trade",       "Config",	  "Widescan",  "Bazaar",
-	"Photo Mode",  "Forever Offline",
+	"Photo Mode",  "Forever Offline", "Squad",     "Camp",
+	"Help",	       "Co-op",
 };
 #define CMD_COLS 2
-/* the buttons shown: Forever Offline's only on its servers */
+/*
+ * The Main Menu's pages, L and R between them: the game's buttons, and
+ * on XI: Forever Offline its own. g_cmd is the button picked, as a CMD_
+ * number, which the tabs keep too.
+ */
+#define CMD_PAGES 2
+static int g_cmd_page;
+
+/* the buttons on the page shown */
 static int cmd_count(void)
 {
-	return g_xifo ? CMDS : CMD_XIFO;
+	return g_cmd_page ? CMDS - CMD_XSQUAD :
+	       g_xifo	  ? CMD_XIFO + 1 :
+			    CMD_XIFO;
+}
+
+/* the button at place i of the page shown */
+static int cmd_id(int i)
+{
+	return g_cmd_page ? CMD_XSQUAD + i : i;
+}
+
+/* where button cmd is on the page shown, 0 when it is on another */
+static int cmd_place_of(int cmd)
+{
+	int i = g_cmd_page ? cmd - CMD_XSQUAD : cmd;
+
+	return i >= 0 && i < cmd_count() ? i : 0;
 }
 #define CMD_X 10
 #define CMD_Y 26
@@ -12474,21 +12502,24 @@ static void show_cmds(void)
 	char jobs[32];
 
 	jobs_text(jobs, sizeof(jobs));
-	backdrop("Main Menu", jobs);
+	backdrop(g_cmd_page ? "Forever Offline" : "Main Menu", jobs);
 	for (int i = 0; i < cmd_count(); ++i) {
-		int x, y;
+		int x, y, on = cmd_id(i) == g_cmd;
 
 		cmd_place(i, &x, &y);
-		ui_frame(x, y, CMD_W, CMD_H, 1.0f, i == g_cmd);
-		if (i == g_cmd)
+		ui_frame(x, y, CMD_W, CMD_H, 1.0f, on);
+		if (on)
 			ui_fill(x + 3, y + 3, x + CMD_W - 3, y + CMD_H - 3,
 				LIT);
-		ui_print(x + 36, y + 2, g_cmd_name[i],
-			 i == g_cmd ? UI_GOLD : UI_WHITE);
-		if (i == g_cmd)
+		ui_print(x + 36, y + 2, g_cmd_name[cmd_id(i)],
+			 on ? UI_GOLD : UI_WHITE);
+		if (on)
 			ui_hand(x + 32, y, CMD_H);
 	}
-	ui_print(12, 218, "A: open  B: close  Y or hold: put on a tab",
+	ui_print(12, 218,
+		 keys_named(
+			 g_xifo ? "A: open  L/R: page  Y: put on a tab" :
+				  "A: open  B: close  Y or hold: put on a tab"),
 		 UI_GREY);
 	if (tabpick_is_open()) {
 		const char *names[TAB_SLOTS];
@@ -17136,7 +17167,6 @@ static void chr_pad(u32 down)
  * comes as "squadpanel:" lines (squad.lua). Those are read here and
  * never reach the log.
  */
-enum { XHOME_SQUAD, XHOME_CAMP, XHOME_HELP, XHOME_COOP, XHOME_ROWS };
 enum {
 	XC_STATE,
 	XC_SET,
@@ -17318,7 +17348,7 @@ static void panel_mate(char **f, int n)
 
 static int xifo_page(int page)
 {
-	return page >= MAIN_XIFO && page <= MAIN_XTEXT;
+	return page >= MAIN_XSQUAD && page <= MAIN_XTEXT;
 }
 
 /* camp|<on>|<puller's slot, 0: us>|<paused>|<pulls> */
@@ -17390,13 +17420,6 @@ static int panel_line(const char *text)
 	if (xifo_page(g_main))
 		show_main();
 	return 1;
-}
-
-static void xhome_row(int k, struct row *r)
-{
-	static const char *const what[] = { "Squad", "Camp", "Help", "Co-op" };
-
-	snprintf(r->left, sizeof(r->left), "%s", what[k]);
 }
 
 /*
@@ -17693,8 +17716,6 @@ static void xmate_row(int k, struct row *r)
 static int xifo_rows(void)
 {
 	switch (g_main) {
-	case MAIN_XIFO:
-		return XHOME_ROWS;
 	case MAIN_XSQUAD:
 		return g_npm + XS_ROWS;
 	case MAIN_XMATE:
@@ -17717,11 +17738,7 @@ static void page_xifo(void)
 	char corner[16];
 	int out = 0;
 
-	if (g_main == MAIN_XIFO) {
-		page_list("Forever Offline", "", XHOME_ROWS, g_main_at,
-			  g_main_top, xhome_row, "",
-			  "A: open  B: back  X: close");
-	} else if (g_main == MAIN_XSQUAD) {
+	if (g_main == MAIN_XSQUAD) {
 		for (int k = 0; k < g_npm; ++k)
 			out += g_pm[k].out;
 		snprintf(corner, sizeof(corner), "%d out", out);
@@ -17882,20 +17899,35 @@ static void xmate_pad(u32 down)
 	}
 }
 
+/*
+ * A Forever Offline page from its Main Menu button: Squad, Camp, Help or
+ * Co-op, each asking the server for what it shows
+ */
+static void xifo_open(int page)
+{
+	page_leave();
+	page_enter(page);
+	if (page == MAIN_XCOOP)
+		co_ask("\"do\":\"host_status\"");
+	else if (page != MAIN_XHELP)
+		xq_send("!squad panel");
+}
+
 /* the Forever Offline pages' buttons */
 static void xifo_pad(u32 down)
 {
-	static const int home[] = { MAIN_XSQUAD, MAIN_XCAMP, MAIN_XHELP,
-				    MAIN_XCOOP };
 	char item[40];
 
 	if (down & KEY_B) {
+		/* the buttons' pages go back to their Main Menu page */
+		if (g_main == MAIN_XSQUAD || g_main == MAIN_XCAMP ||
+		    g_main == MAIN_XHELP || g_main == MAIN_XCOOP)
+			g_cmd_page = 1;
 		page_leave();
 		page_enter(g_main == MAIN_XMATE ? MAIN_XSQUAD :
 			   g_main == MAIN_XTEXT ? g_xt_back :
 			   g_main == MAIN_XQR	? MAIN_XCOOP :
-			   g_main == MAIN_XIFO	? MAIN_TOP :
-						  MAIN_XIFO);
+						  MAIN_TOP);
 		return;
 	}
 	if (g_main == MAIN_XCOOP) {
@@ -17912,14 +17944,7 @@ static void xifo_pad(u32 down)
 	}
 	if (!(down & KEY_A) || g_main == MAIN_XTEXT || g_main == MAIN_XQR)
 		return;
-	if (g_main == MAIN_XIFO) {
-		page_leave();
-		page_enter(home[g_main_at]);
-		if (g_main == MAIN_XCOOP)
-			co_ask("\"do\":\"host_status\"");
-		else if (g_main != MAIN_XHELP)
-			xq_send("!squad panel");
-	} else if (g_main == MAIN_XHELP) {
+	if (g_main == MAIN_XHELP) {
 		xq_ask(g_help_topic[g_main_at][1], MAIN_XHELP, "!help %s",
 		       g_help_topic[g_main_at][0]);
 	} else if (g_main_at < g_npm) {
@@ -18019,6 +18044,9 @@ static void open_main(void)
 	if (g_tab == TAB_MAP)
 		set_tab(TAB_MAIN);
 	g_menu = 0;
+	g_cmd_page = 0;
+	if (g_cmd > CMD_XIFO)
+		g_cmd = CMD_XIFO;
 	page_enter(MAIN_TOP);
 	show_main();
 }
@@ -18115,14 +18143,17 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_PHOTO) {
 		shut_main();
 		photo_begin();
+	} else if (g_cmd >= CMD_XIFO && !g_xifo) {
+		shut_main();
+		say_long("Only on an XI: Forever Offline server.");
 	} else if (g_cmd == CMD_XIFO) {
-		if (!g_xifo) {
-			shut_main();
-			say_long("Only on an XI: Forever Offline server.");
-			return;
-		}
-		page_leave();
-		page_enter(MAIN_XIFO);
+		g_cmd_page = 1;
+		g_cmd = CMD_XSQUAD;
+	} else if (g_cmd >= CMD_XSQUAD) {
+		static const int page[] = { MAIN_XSQUAD, MAIN_XCAMP, MAIN_XHELP,
+					    MAIN_XCOOP };
+
+		xifo_open(page[g_cmd - CMD_XSQUAD]);
 	} else if (g_cmd == CMD_WIDESCAN) {
 		xi_zone_widescan(&g_zone);
 		page_leave();
@@ -18137,11 +18168,22 @@ static void cmd_open(void)
 	}
 }
 
-/* the first page's D-pad: round its rows and across its columns */
+/*
+ * the first page's D-pad: round its rows and across its columns; L and
+ * R to the other page
+ */
 static void cmd_pad(u32 down)
 {
-	int col = g_cmd % CMD_COLS, row = g_cmd / CMD_COLS;
-	int rows = (cmd_count() + CMD_COLS - 1) / CMD_COLS;
+	int at = cmd_place_of(g_cmd);
+	int col = at % CMD_COLS, row = at / CMD_COLS;
+	int rows;
+
+	if (g_xifo && down & (KEY_L | KEY_R)) {
+		g_cmd_page = (g_cmd_page + 1) % CMD_PAGES;
+		g_cmd = g_cmd_page ? CMD_XSQUAD : CMD_XIFO;
+		return;
+	}
+	rows = (cmd_count() + CMD_COLS - 1) / CMD_COLS;
 
 	if (down & KEY_DUP)
 		row = (row + rows - 1) % rows;
@@ -18151,9 +18193,10 @@ static void cmd_pad(u32 down)
 		col = (col + CMD_COLS - 1) % CMD_COLS;
 	if (down & KEY_DRIGHT)
 		col = (col + 1) % CMD_COLS;
-	g_cmd = row * CMD_COLS + col;
-	if (g_cmd >= cmd_count())
-		g_cmd = cmd_count() - 1;
+	at = row * CMD_COLS + col;
+	if (at >= cmd_count())
+		at = cmd_count() - 1;
+	g_cmd = cmd_id(at);
 	if (down & KEY_A)
 		cmd_open();
 	else if (down & KEY_Y)
@@ -18176,7 +18219,7 @@ static void cmd_touch(int px, int py)
 
 		cmd_place(i, &x, &y);
 		if (px >= x && px < x + CMD_W && py >= y && py < y + CMD_H) {
-			g_cmd = i;
+			g_cmd = cmd_id(i);
 			tabslots_press();
 			show_main();
 			return;
@@ -24125,10 +24168,10 @@ static void show_tabs(void)
 #define TAB_BUTTON_W (UI_W / ROW_TABS)
 /* what a slot holds, short enough for its button; Main's is -1 */
 static const char *const g_tab_label[CMDS] = {
-	"Status", "Equip",  "Items", "Magic",  "Abils", "Hotbar",
-	"Party",  "LS",	    "Map",   "Quests", "Missn", "KeyItm",
-	"Region", "Time",   "Synth", "Emote",  "Trade", "Config",
-	"Scan",	  "Bazaar", "Photo", "XIFO",
+	"Status", "Equip", "Items",  "Magic",  "Abils",	 "Hotbar", "Party",
+	"LS",	  "Map",   "Quests", "Missn",  "KeyItm", "Region", "Time",
+	"Synth",  "Emote", "Trade",  "Config", "Scan",	 "Bazaar", "Photo",
+	"XIFO",	  "Squad", "Camp",   "Help",   "Co-op",
 };
 
 /* what the slot whose button is at px holds */
@@ -25187,8 +25230,9 @@ static void tab_touch(int px)
 	else if (what == CMD_MAP)
 		set_tab(TAB_MAP);
 	else {
-		g_cmd = what;
 		open_main();
+		g_cmd = what;
+		g_cmd_page = what >= CMD_XSQUAD;
 		cmd_open();
 		if (g_main)
 			show_main();

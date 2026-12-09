@@ -2130,7 +2130,7 @@ taken, the world runs without it.
 
 After a sign-in, the 3DS asks the service for one second. When it
 answers, the profile's menu gains two entries, and the Main Menu gains
-a "Forever Offline" button. Other servers never see these.
+a second page, Forever Offline. Other servers never see these.
 
 **At sign-in:**
 
@@ -2146,8 +2146,11 @@ a "Forever Offline" button. Other servers never see these.
   account's Hardcore characters, their levels, and how long they
   lasted.
 
-**In game**, the Main Menu's Forever Offline button has three pages. They
-send the server's own chat commands, as the kit's menu add-on does, one
+**In game**, L and R turn the Main Menu to its Forever Offline page, as
+does its "Forever Offline" button. The page's buttons are Squad, Camp,
+Help and Co-op, and each can go on a tab like any other. B on their
+pages goes back to it. Squad and Camp send the server's own chat
+commands, as the kit's menu add-on does, one
 a second. The server's `squadpanel:` answers fill the pages and stay out
 of the log.
 
@@ -2202,7 +2205,7 @@ or at an address the friend opens. The 3DS has no Tailscale.
 
 ### Hosting friends
 
-The Forever Offline button's **Co-op** page hosts friends from the 3DS.
+The Forever Offline page's **Co-op** button hosts friends from the 3DS.
 The service runs the kit's own host on port 54100, as the launcher's
 CO-OP page does. Only the account the launcher plays with can host.
 
