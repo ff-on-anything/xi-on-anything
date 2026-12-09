@@ -308,7 +308,7 @@ struct xi_chat {
 	char text[152];
 };
 
-#define XI_CHATS 16
+#define XI_CHATS 64
 
 /* the auction house's slots for one player's goods on sale */
 #define XI_SALE_SLOTS 7

@@ -10238,6 +10238,29 @@ static int script_line(const struct xi_chat *c, const char **words)
 	return 1;
 }
 
+/*
+ * XI: Forever Offline (its service answered at sign-in, xifo.h): its
+ * pages at sign-in and the Main Menu's Forever Offline page
+ */
+static int g_xifo;
+
+#define MATES 9
+struct mate {
+	int id, slot, race, face, mjob, sjob, level, sub, sub_level, role;
+	int mode;
+	int fixed; /* its look is set for good */
+	int out; /* called, in the world with us */
+	u32 fated; /* the jobs Fate gave a Randomized character's mate */
+	char name[16];
+};
+static const char *const g_roles[] = { "auto", "tank", "damage", "healer",
+				       "support" };
+static const char *const g_modes[] = { "balanced", "aggressive", "conserve" };
+static int panel_line(const char *text);
+static void xifo_tick(void);
+static void xmate_again(void);
+static void show_main(void);
+
 static int blacklisted(const char *name);
 
 static void chats(void)
@@ -10259,6 +10282,12 @@ static void chats(void)
 
 		/* the game shows nothing a blacklisted player says */
 		if (c->name[0] && blacklisted(c->name))
+			continue;
+		/* the server says the panel's lines in our own name */
+		if (g_zone.self_index < XI_ENTITIES &&
+		    !strncmp(c->name, g_zone.entity[g_zone.self_index].name,
+			     sizeof(c->name)) &&
+		    panel_line(c->text))
 			continue;
 		/* a script's line, in our name or none shown: its text alone */
 		if (no_speaker(c->kind) || script_line(c, NULL))
@@ -11962,6 +11991,7 @@ static void net_frame(float dt)
 	scan_news();
 	ls_news();
 	black_news();
+	xifo_tick();
 	bazaar_sales();
 	mog_watch();
 	g_net_part[3] = svcGetSystemTick() - tick;
@@ -12173,6 +12203,9 @@ enum {
 	MAIN_SEA, /* the players /sea found; A tells one */
 	MAIN_MOUNTS, /* the mounts we know; A calls one */
 	MAIN_BLACK, /* our blacklist; A takes one off */
+	MAIN_XIFO, /* Forever Offline's: its pages */
+	MAIN_XSQUAD, /* the squad, from the server's panel */
+	MAIN_XMATE, /* one squad mate */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -12213,18 +12246,24 @@ enum {
 	CMD_WIDESCAN, /* the last ones, as the tabs keep buttons' numbers */
 	CMD_BAZAAR,
 	CMD_PHOTO,
+	CMD_XIFO, /* only on XI: Forever Offline */
 	CMDS
 };
 static void photo_begin(void);
 static const char *const g_cmd_name[CMDS] = {
-	"Status",     "Equipment", "Items",	  "Magic",	  "Abilities",
-	"Hotbar",     "Party",	   "Linkshell",	  "Map",	  "Quests",
-	"Missions",   "Key Items", "Region Info", "Current Time", "Synthesis",
-	"Emotes",     "Trade",	   "Config",	  "Widescan",	  "Bazaar",
-	"Photo Mode",
+	"Status",      "Equipment",	  "Items",     "Magic",
+	"Abilities",   "Hotbar",	  "Party",     "Linkshell",
+	"Map",	       "Quests",	  "Missions",  "Key Items",
+	"Region Info", "Current Time",	  "Synthesis", "Emotes",
+	"Trade",       "Config",	  "Widescan",  "Bazaar",
+	"Photo Mode",  "Forever Offline",
 };
 #define CMD_COLS 2
-#define CMD_ROWS ((CMDS + CMD_COLS - 1) / CMD_COLS)
+/* the buttons shown: Forever Offline's only on its servers */
+static int cmd_count(void)
+{
+	return g_xifo ? CMDS : CMD_XIFO;
+}
 #define CMD_X 10
 #define CMD_Y 26
 #define CMD_W 146
@@ -12378,7 +12417,7 @@ static void show_cmds(void)
 
 	jobs_text(jobs, sizeof(jobs));
 	backdrop("Main Menu", jobs);
-	for (int i = 0; i < CMDS; ++i) {
+	for (int i = 0; i < cmd_count(); ++i) {
 		int x, y;
 
 		cmd_place(i, &x, &y);
@@ -16965,6 +17004,307 @@ static void chr_pad(u32 down)
 	}
 }
 
+/*
+ * The Main Menu's Forever Offline page: the squad, through the server's
+ * own !squad commands, as the kit's menu addon sends them. They go as
+ * chat a second apart, each followed by "!squad panel", whose answer
+ * comes as "squadpanel:" lines (squad.lua). Those are read here and
+ * never reach the log.
+ */
+enum { XHOME_SQUAD, XHOME_ROWS };
+enum { XM_CALL, XM_ROLE, XM_MODE, XM_JOB, XM_SUB, XM_ROWS };
+#define XQ_LINES 8
+#define XQ_GAP_MS 1000
+static char g_xq[XQ_LINES][64];
+static u32 g_xq_first, g_xq_end;
+static u64 g_xq_sent;
+static struct mate g_pm[MATES], g_pmate;
+static int g_npm;
+static int g_pm_fresh; /* the next mate line starts the list again */
+
+static void xq_send(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (g_xq_end - g_xq_first >= XQ_LINES)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(g_xq[g_xq_end++ % XQ_LINES], sizeof(g_xq[0]), fmt, ap);
+	va_end(ap);
+}
+
+/* a command, then the panel again to show what it changed */
+static void xq_command(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (g_xq_end - g_xq_first >= XQ_LINES - 1)
+		return;
+	va_start(ap, fmt);
+	vsnprintf(g_xq[g_xq_end++ % XQ_LINES], sizeof(g_xq[0]), fmt, ap);
+	va_end(ap);
+	xq_send("!squad panel");
+}
+
+/* each frame: the next command, when the last went a moment ago */
+static void xifo_tick(void)
+{
+	const char *line;
+
+	if (g_xq_first == g_xq_end || osGetTime() - g_xq_sent < XQ_GAP_MS)
+		return;
+	line = g_xq[g_xq_first++ % XQ_LINES];
+	if (!strcmp(line, "!squad panel"))
+		g_pm_fresh = 1;
+	xi_zone_say(&g_zone, 0, line);
+	g_xq_sent = osGetTime();
+}
+
+static int job_of(const char *name)
+{
+	for (size_t j = 1; j < ARRAY_SIZE(g_jobs); ++j)
+		if (!strcmp(g_jobs[j], name))
+			return (int)j;
+	return 0;
+}
+
+static int word_of(const char *const *words, int n, const char *w)
+{
+	for (int i = 0; i < n; ++i)
+		if (!strcmp(words[i], w))
+			return i;
+	return 0;
+}
+
+/*
+ * squadpanel:<slot>|<name>|<job>|<level>|<sub or ->|<sub level>|<role>|
+ * <mode>|<1 when out>|<switches>, one line a mate
+ */
+static void panel_mate(char **f, int n)
+{
+	struct mate *m;
+
+	if (n < 9)
+		return;
+	if (g_pm_fresh) {
+		g_npm = 0;
+		g_pm_fresh = 0;
+	}
+	if (g_npm >= MATES)
+		return;
+	m = &g_pm[g_npm++];
+	memset(m, 0, sizeof(*m));
+	m->slot = atoi(f[0]);
+	snprintf(m->name, sizeof(m->name), "%s", f[1]);
+	m->mjob = job_of(f[2]);
+	m->level = atoi(f[3]);
+	m->sub = job_of(f[4]);
+	m->sjob = m->sub;
+	m->sub_level = atoi(f[5]);
+	m->role = word_of(g_roles, ARRAY_SIZE(g_roles), f[6]);
+	m->mode = word_of(g_modes, ARRAY_SIZE(g_modes), f[7]);
+	m->out = atoi(f[8]);
+}
+
+static int xifo_page(int page)
+{
+	return page >= MAIN_XIFO && page <= MAIN_XMATE;
+}
+
+/* 1 when text is the panel's, read and not to be shown */
+static int panel_line(const char *text)
+{
+	char line[160], *f[12], *p;
+	int n = 0;
+
+	if (strncmp(text, "squadpanel:", 11))
+		return 0;
+	snprintf(line, sizeof(line), "%s", text + 11);
+	for (p = line; n < (int)ARRAY_SIZE(f);) {
+		f[n++] = p;
+		p = strchr(p, '|');
+		if (!p)
+			break;
+		*p++ = 0;
+	}
+	if (isdigit((unsigned char)f[0][0]))
+		panel_mate(f, n);
+	if (g_main == MAIN_XMATE)
+		xmate_again();
+	if (xifo_page(g_main))
+		show_main();
+	return 1;
+}
+
+static void xhome_row(int k, struct row *r)
+{
+	(void)k;
+	snprintf(r->left, sizeof(r->left), "Squad");
+}
+
+static void xsquad_row(int k, struct row *r)
+{
+	static const char *const more[] = { "Call all", "Dismiss all",
+					    "Refresh" };
+	const struct mate *m = &g_pm[k];
+
+	if (k >= g_npm) {
+		snprintf(r->left, sizeof(r->left), "%s", more[k - g_npm]);
+		r->colour = UI_GREY;
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "%s%s", m->name,
+		 m->out ? "  (out)" : "");
+	if (m->sub)
+		snprintf(r->right, sizeof(r->right), "%s%d/%s%d",
+			 job_name((u8)m->mjob), m->level, job_name((u8)m->sub),
+			 m->sub_level);
+	else
+		snprintf(r->right, sizeof(r->right), "%s%d",
+			 job_name((u8)m->mjob), m->level);
+	r->colour = m->out ? UI_WHITE : UI_GREY;
+}
+
+static void xmate_row(int k, struct row *r)
+{
+	static const char *const what[] = { "", "Role", "Mode", "Main job",
+					    "Support job" };
+	const struct mate *m = &g_pmate;
+
+	snprintf(r->left, sizeof(r->left), "%s", what[k]);
+	switch (k) {
+	case XM_CALL:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 m->out ? "Dismiss" : "Call");
+		r->colour = UI_GOLD;
+		break;
+	case XM_ROLE:
+		snprintf(r->right, sizeof(r->right), "%s", g_roles[m->role]);
+		break;
+	case XM_MODE:
+		snprintf(r->right, sizeof(r->right), "%s", g_modes[m->mode]);
+		break;
+	case XM_JOB:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 job_name((u8)m->mjob));
+		break;
+	default:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 m->sjob ? job_name((u8)m->sjob) : "None");
+		break;
+	}
+}
+
+static int xifo_rows(void)
+{
+	return g_main == MAIN_XIFO   ? XHOME_ROWS :
+	       g_main == MAIN_XSQUAD ? g_npm + 3 :
+				       XM_ROWS;
+}
+
+static void page_xifo(void)
+{
+	char corner[16];
+	int out = 0;
+
+	if (g_main == MAIN_XIFO) {
+		page_list("Forever Offline", "", XHOME_ROWS, g_main_at,
+			  g_main_top, xhome_row, "",
+			  "A: open  B: back  X: close");
+	} else if (g_main == MAIN_XSQUAD) {
+		for (int k = 0; k < g_npm; ++k)
+			out += g_pm[k].out;
+		snprintf(corner, sizeof(corner), "%d out", out);
+		page_list("Squad", corner, g_npm + 3, g_main_at, g_main_top,
+			  xsquad_row, "", "A: open  B: back  X: close");
+	} else {
+		page_list(g_pmate.name, "", XM_ROWS, g_main_at, g_main_top,
+			  xmate_row, "",
+			  "Left/Right: change  A: send  B: back");
+	}
+}
+
+/* the mate open, as the panel last said it */
+static void xmate_again(void)
+{
+	for (int k = 0; k < g_npm; ++k)
+		if (g_pm[k].slot == g_pmate.slot)
+			g_pmate.out = g_pm[k].out;
+}
+
+static void xmate_pad(u32 down)
+{
+	struct mate *m = &g_pmate;
+	int step = down & KEY_DLEFT ? -1 : 1;
+
+	if (down & (KEY_DLEFT | KEY_DRIGHT)) {
+		if (g_main_at == XM_ROLE)
+			m->role = (m->role + step + 5) % 5;
+		else if (g_main_at == XM_MODE)
+			m->mode = (m->mode + step + 3) % 3;
+		else if (g_main_at == XM_JOB)
+			m->mjob = (m->mjob - 1 + 18 + step) % 18 + 1;
+		else if (g_main_at == XM_SUB)
+			m->sjob = (m->sjob + 19 + step) % 19;
+		return;
+	}
+	if (!(down & KEY_A))
+		return;
+	switch (g_main_at) {
+	case XM_CALL:
+		xq_command("!squad %s %d", m->out ? "dismiss" : "call",
+			   m->slot);
+		break;
+	case XM_ROLE:
+		xq_command("!squad role %d %s", m->slot, g_roles[m->role]);
+		break;
+	case XM_MODE:
+		xq_command("!squad mode %d %s", m->slot, g_modes[m->mode]);
+		break;
+	case XM_JOB:
+		xq_command("!squad job %d %s", m->slot, job_name((u8)m->mjob));
+		break;
+	default:
+		xq_command("!squad sub %d %s", m->slot,
+			   m->sjob ? job_name((u8)m->sjob) : "none");
+		break;
+	}
+}
+
+/* the Forever Offline pages' buttons */
+static void xifo_pad(u32 down)
+{
+	if (down & KEY_B) {
+		page_leave();
+		page_enter(g_main == MAIN_XMATE	 ? MAIN_XSQUAD :
+			   g_main == MAIN_XSQUAD ? MAIN_XIFO :
+						   MAIN_TOP);
+		return;
+	}
+	if (g_main == MAIN_XMATE) {
+		xmate_pad(down);
+		return;
+	}
+	if (!(down & KEY_A))
+		return;
+	if (g_main == MAIN_XIFO) {
+		page_leave();
+		page_enter(MAIN_XSQUAD);
+		xq_send("!squad panel");
+	} else if (g_main_at < g_npm) {
+		g_pmate = g_pm[g_main_at];
+		page_leave();
+		page_enter(MAIN_XMATE);
+		g_main_at = g_main_top = 0;
+	} else if (g_main_at == g_npm) {
+		xq_command("!squad call all");
+	} else if (g_main_at == g_npm + 1) {
+		xq_command("!squad dismiss");
+	} else {
+		xq_send("!squad panel");
+	}
+}
+
 static void show_main(void)
 {
 	static const char *const top[] = { "Status", "Items", "Equipment" };
@@ -17001,6 +17341,8 @@ static void show_main(void)
 			page_mounts();
 		else if (g_main == MAIN_BLACK)
 			page_black();
+		else if (xifo_page(g_main))
+			page_xifo();
 		else if (hotbar_page(g_main))
 			page_hotbar();
 		else if (g_main >= MAIN_CHR_HOME)
@@ -17134,6 +17476,14 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_PHOTO) {
 		shut_main();
 		photo_begin();
+	} else if (g_cmd == CMD_XIFO) {
+		if (!g_xifo) {
+			shut_main();
+			say_long("Only on an XI: Forever Offline server.");
+			return;
+		}
+		page_leave();
+		page_enter(MAIN_XIFO);
 	} else if (g_cmd == CMD_WIDESCAN) {
 		xi_zone_widescan(&g_zone);
 		page_leave();
@@ -17152,7 +17502,7 @@ static void cmd_open(void)
 static void cmd_pad(u32 down)
 {
 	int col = g_cmd % CMD_COLS, row = g_cmd / CMD_COLS;
-	int rows = CMD_ROWS;
+	int rows = (cmd_count() + CMD_COLS - 1) / CMD_COLS;
 
 	if (down & KEY_DUP)
 		row = (row + rows - 1) % rows;
@@ -17163,8 +17513,8 @@ static void cmd_pad(u32 down)
 	if (down & KEY_DRIGHT)
 		col = (col + 1) % CMD_COLS;
 	g_cmd = row * CMD_COLS + col;
-	if (g_cmd >= CMDS)
-		g_cmd = CMDS - 1;
+	if (g_cmd >= cmd_count())
+		g_cmd = cmd_count() - 1;
 	if (down & KEY_A)
 		cmd_open();
 	else if (down & KEY_Y)
@@ -17182,7 +17532,7 @@ static void cmd_touch(int px, int py)
 		show_main();
 		return;
 	}
-	for (int i = 0; i < CMDS; ++i) {
+	for (int i = 0; i < cmd_count(); ++i) {
 		int x, y;
 
 		cmd_place(i, &x, &y);
@@ -17247,6 +17597,7 @@ static void main_pad(u32 down)
 	    g_ui && g_main == MAIN_WORN ? 16 :
 	    g_main == MAIN_PICK		? g_npick :
 	    g_main == MAIN_PARTY	? party_rows() :
+	    xifo_page(g_main)		? xifo_rows() :
 	    g_main >= MAIN_CHR_HOME	? chr_page_rows() :
 					  log_page_rows();
 	if (!tabpick_is_open() &&
@@ -17267,6 +17618,12 @@ static void main_pad(u32 down)
 	}
 	if (hotbar_page(g_main)) {
 		hotbar_pad(down);
+		show_main();
+		return;
+	}
+	if (xifo_page(g_main)) {
+		list_move(down, n, PAGE_ROWS, &g_main_at, &g_main_top);
+		xifo_pad(down);
 		show_main();
 		return;
 	}
@@ -23130,9 +23487,10 @@ static void show_tabs(void)
 #define TAB_BUTTON_W (UI_W / ROW_TABS)
 /* what a slot holds, short enough for its button; Main's is -1 */
 static const char *const g_tab_label[CMDS] = {
-	"Status", "Equip", "Items",  "Magic",  "Abils",	 "Hotbar", "Party",
-	"LS",	  "Map",   "Quests", "Missn",  "KeyItm", "Region", "Time",
-	"Synth",  "Emote", "Trade",  "Config", "Scan",	 "Bazaar", "Photo",
+	"Status", "Equip",  "Items", "Magic",  "Abils", "Hotbar",
+	"Party",  "LS",	    "Map",   "Quests", "Missn", "KeyItm",
+	"Region", "Time",   "Synth", "Emote",  "Trade", "Config",
+	"Scan",	  "Bazaar", "Photo", "XIFO",
 };
 
 /* what the slot whose button is at px holds */
@@ -25947,7 +26305,6 @@ static int type_name(char *out, size_t size)
  * The service does the work with the kit launcher's own rules and words,
  * and refuses squad changes while the character plays.
  */
-static int g_xifo;
 static char g_xreply[4096];
 
 struct xchar {
@@ -25957,21 +26314,11 @@ struct xchar {
 static struct xchar g_xchars[16];
 static int g_nxchars, g_xchar;
 
-#define MATES 9
-struct mate {
-	int id, race, face, mjob, sjob, level, sub, sub_level, role, mode;
-	int fixed; /* its look is set for good */
-	u32 fated; /* the jobs Fate gave a Randomized character's mate */
-	char name[16];
-};
 static struct mate g_mates[MATES], g_mate;
 static int g_nmates, g_mates_most, g_mate_level_top, g_squad_online;
 static u32 g_jobs_open; /* a bit for each job the character's mates may take */
 static int g_mate_doomed = -1; /* the row A asked to do for good, again */
 
-static const char *const g_roles[] = { "auto", "tank", "damage", "healer",
-				       "support" };
-static const char *const g_modes[] = { "balanced", "aggressive", "conserve" };
 static const char *const g_hc_modes[] = { "", "Iron", "Steel", "Silver",
 					  "Randomized" };
 
