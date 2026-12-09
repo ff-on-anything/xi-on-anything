@@ -10343,6 +10343,16 @@ static int script_line(const struct xi_chat *c, const char **words)
  * pages at sign-in and the Main Menu's Forever Offline page
  */
 static int g_xifo;
+/*
+ * On a visit from a Forever Offline world: the server's own commands
+ * (Squad, Camp, Help) work, the home's service (Co-op) does not
+ */
+static int g_xifo_away;
+
+static int xifo_game(void)
+{
+	return g_xifo || g_xifo_away;
+}
 
 #define MATES 9
 struct mate {
@@ -12435,9 +12445,9 @@ static int g_cmd_page;
 /* the buttons on the page shown */
 static int cmd_count(void)
 {
-	return g_cmd_page ? CMDS - CMD_XSQUAD :
-	       g_xifo	  ? CMD_XIFO + 1 :
-			    CMD_XIFO;
+	return g_cmd_page  ? CMDS - CMD_XSQUAD :
+	       xifo_game() ? CMD_XIFO + 1 :
+			     CMD_XIFO;
 }
 
 /* the button at place i of the page shown */
@@ -12621,8 +12631,9 @@ static void show_cmds(void)
 	}
 	ui_print(12, 218,
 		 keys_named(
-			 g_xifo ? "A: open  L/R: page  Y: put on a tab" :
-				  "A: open  B: close  Y or hold: put on a tab"),
+			 xifo_game() ?
+				 "A: open  L/R: page  Y: put on a tab" :
+				 "A: open  B: close  Y or hold: put on a tab"),
 		 UI_GREY);
 	if (tabpick_is_open()) {
 		const char *names[TAB_SLOTS];
@@ -17608,7 +17619,7 @@ static void xcoop_row(int k, struct row *r)
 	case CO_JOIN:
 		snprintf(r->left, sizeof(r->left), "Join a world");
 		snprintf(r->right, sizeof(r->right), "A: type  Y: scan");
-		r->colour = UI_WHITE;
+		r->colour = g_xifo_away ? UI_GREY : UI_WHITE;
 		return;
 	default:
 		break;
@@ -17636,6 +17647,9 @@ static void xcoop_pad(u32 down)
 {
 	char f[96], name[16];
 	int k = g_main_at - CO_ROWS;
+
+	if (g_xifo_away)
+		return;
 
 	if (g_main_at == CO_JOIN && down & (KEY_A | KEY_Y)) {
 		co_join(!!(down & KEY_Y));
@@ -18058,10 +18072,15 @@ static void xifo_open(int page)
 {
 	page_leave();
 	page_enter(page);
-	if (page == MAIN_XCOOP)
+	if (page == MAIN_XCOOP && g_xifo_away) {
+		g_co_hosting = g_co_closing = g_co_nv = 0;
+		snprintf(g_co_said, sizeof(g_co_said),
+			 "Co-op works at home: come home first.");
+	} else if (page == MAIN_XCOOP) {
 		co_ask("\"do\":\"host_status\"");
-	else if (page != MAIN_XHELP)
+	} else if (page != MAIN_XHELP) {
 		xq_send("!squad panel");
+	}
 }
 
 /* the Forever Offline pages' buttons */
@@ -18301,7 +18320,7 @@ static void cmd_open(void)
 	} else if (g_cmd == CMD_PHOTO) {
 		shut_main();
 		photo_begin();
-	} else if (g_cmd >= CMD_XIFO && !g_xifo) {
+	} else if (g_cmd >= CMD_XIFO && !xifo_game()) {
 		shut_main();
 		say_long("Only on an XI: Forever Offline server.");
 	} else if (g_cmd == CMD_XIFO) {
@@ -18336,7 +18355,7 @@ static void cmd_pad(u32 down)
 	int col = at % CMD_COLS, row = at / CMD_COLS;
 	int rows;
 
-	if (g_xifo && down & (KEY_L | KEY_R)) {
+	if (xifo_game() && down & (KEY_L | KEY_R)) {
 		g_cmd_page = (g_cmd_page + 1) % CMD_PAGES;
 		g_cmd = g_cmd_page ? CMD_XSQUAD : CMD_XIFO;
 		return;
@@ -28487,8 +28506,11 @@ static int profile_sign_in(struct net_profile *p, int which, char *err,
 	}
 	t = osGetTime();
 	g_xifo = net_xifo_up(&g_login);
+	g_xifo_away = !g_xifo && p->home[0];
 	if (g_xifo)
 		log_line("Forever Offline's service answers\n");
+	else if (g_xifo_away)
+		log_line("a visit from %s\n", p->home);
 	else
 		log_line("no Forever Offline service: %s after %d ms\n",
 			 net_xifo_why(), (int)(osGetTime() - t));
@@ -28518,7 +28540,7 @@ static void title_sign_in(void)
 		snprintf(g_title_said, sizeof(g_title_said), "%s", err);
 		return;
 	}
-	audio_music(g_xifo ? XIFO_THEME : 0);
+	audio_music(xifo_game() ? XIFO_THEME : 0);
 	title_open_menu();
 }
 
@@ -29074,6 +29096,10 @@ static void visit_play(const struct visit *v)
 	snprintf(p.label, sizeof(p.label), "%.15s @ %.13s", v->name, v->world);
 	snprintf(p.server, sizeof(p.server), "%s", v->address);
 	snprintf(p.pin, sizeof(p.pin), "%s", v->pin);
+	/* a visit from a visit still has the first world as its home */
+	if (!p.home[0])
+		snprintf(p.home, sizeof(p.home), "%s",
+			 g_profiles[g_profile].server);
 	p.character = 0;
 	g_profiles[k] = p;
 	net_account_path(k, path, sizeof(path));

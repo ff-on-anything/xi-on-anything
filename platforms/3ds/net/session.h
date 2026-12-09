@@ -40,6 +40,11 @@ struct net_profile {
 	int loader[3];
 	char set[16];
 	char pin[64];
+	/*
+	 * a visit's: the Forever Offline world it left, whose service
+	 * answers there and not here
+	 */
+	char home[128];
 };
 
 /*

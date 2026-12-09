@@ -2234,6 +2234,15 @@ A visit's profile keeps the key of the friend's server, as the
 launcher's `--fingerprint` does. A server with another key is refused
 before the password is sent.
 
+A visit's profile also keeps its home world's address (the last field
+of `profiles.txt`). Squad mates travel with the character, and the
+friend's world runs the same server, so the in-game Forever Offline
+page (Squad, Camp, Help) and the theme work there: they use the
+server's own `!squad` commands. Co-op needs the home's service, so on
+a visit it says to come home first, and the profile's menu has no
+Forever Offline entries. A profile made before this has no home: A on
+the visit in Visit a world makes it again.
+
 The friend's world must be one the 3DS can reach: on the same network,
 or at an address the friend opens. The 3DS has no Tailscale.
 

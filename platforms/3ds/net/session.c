@@ -137,7 +137,7 @@ static int default_profile(struct net_profile *p, const struct net_settings *st,
 int net_profiles(struct net_profile *p, int most)
 {
 	FILE *f = fopen(NET_DIR "/profiles.txt", "r");
-	char line[256];
+	char line[512];
 	int n = 0;
 
 	while (f && n < most && fgets(line, sizeof(line), f)) {
@@ -162,6 +162,13 @@ int net_profiles(struct net_profile *p, int most)
 			char *pin = strchr(set + 1, '|');
 
 			if (pin) {
+				char *home = strchr(pin + 1, '|');
+
+				if (home) {
+					*home++ = 0;
+					snprintf(p[n].home, sizeof(p[n].home),
+						 "%.127s", home);
+				}
 				*pin++ = 0;
 				snprintf(p[n].pin, sizeof(p[n].pin), "%.63s",
 					 pin);
@@ -205,10 +212,11 @@ void net_profiles_save(const struct net_profile *p, int n)
 	if (!f)
 		return;
 	for (int i = 0; i < n; ++i)
-		fprintf(f, "%s|%s|%d|%s|%d.%d.%d|%s%s%s\n", p[i].label,
+		fprintf(f, "%s|%s|%d|%s|%d.%d.%d|%s%s%s%s%s\n", p[i].label,
 			p[i].server, p[i].character, p[i].version,
 			p[i].loader[0], p[i].loader[1], p[i].loader[2],
-			p[i].set, p[i].pin[0] ? "|" : "", p[i].pin);
+			p[i].set, p[i].pin[0] || p[i].home[0] ? "|" : "",
+			p[i].pin, p[i].home[0] ? "|" : "", p[i].home);
 	fclose(f);
 }
 
