@@ -895,6 +895,9 @@ struct xi_zone {
 	struct xi_entity entity[XI_ENTITIES];
 	/* packets the server sent, and those our key could not open */
 	uint32_t received, unreadable;
+	/* the largest packet, and the reads that failed and their error */
+	uint32_t largest, recv_failed;
+	int recv_error;
 	/* our packets the socket refused, in all and in a row; its error */
 	uint32_t not_sent, not_sent_in_a_row;
 	int send_error;

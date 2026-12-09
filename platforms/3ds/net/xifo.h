@@ -13,6 +13,8 @@
 
 /* whether the server at ip runs the service, asked within wait_ms */
 int xifo_hello(uint32_t ip, int wait_ms);
+/* which step of the last request failed, for the log */
+const char *xifo_why(void);
 /*
  * One request: fields is the JSON object's inside past the sign-in, such
  * as "\"do\":\"squad\",\"char\":4". 1 with the answer in reply, or 0 with

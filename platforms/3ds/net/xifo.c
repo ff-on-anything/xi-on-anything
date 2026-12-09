@@ -14,6 +14,8 @@
 /* the service answered hello at sign-in, so it takes a connection fast */
 #define XIFO_CONNECT_MS 3000
 
+static const char *g_why = "";
+
 /* one line of answer into reply; 1 when it came whole */
 static int read_line(struct xi_conn *c, char *reply, size_t n, int wait_ms)
 {
@@ -42,12 +44,19 @@ static int ask(uint32_t ip, const char *request, char *reply, size_t n,
 	struct xi_conn c;
 	int ok;
 
+	g_why = "no connection";
 	if (!xi_conn_try(&c, ip, XIFO_PORT,
 			 wait_ms < XIFO_CONNECT_MS ? wait_ms : XIFO_CONNECT_MS))
 		return 0;
-	ok = xi_conn_send(&c, request, strlen(request)) &&
-	     read_line(&c, reply, n, wait_ms);
+	g_why = "could not send";
+	ok = xi_conn_send(&c, request, strlen(request));
+	if (ok) {
+		g_why = "no answer";
+		ok = read_line(&c, reply, n, wait_ms);
+	}
 	xi_conn_close(&c);
+	if (ok)
+		g_why = "";
 	return ok;
 }
 
@@ -55,8 +64,17 @@ int xifo_hello(uint32_t ip, int wait_ms)
 {
 	char reply[256];
 
-	return ask(ip, "{\"do\":\"hello\"}\n", reply, sizeof(reply), wait_ms) &&
-	       json_true(reply, "ok");
+	if (!ask(ip, "{\"do\":\"hello\"}\n", reply, sizeof(reply), wait_ms))
+		return 0;
+	if (json_true(reply, "ok"))
+		return 1;
+	g_why = "a refusal";
+	return 0;
+}
+
+const char *xifo_why(void)
+{
+	return g_why;
 }
 
 int xifo_ask(uint32_t ip, const char *user, const char *password,

@@ -356,7 +356,12 @@ int net_signin_again(struct xi_login *l, char *err, size_t errn)
 int net_xifo_up(const struct xi_login *l)
 {
 	/* a server without it drops or refuses the port: a short wait */
-	return xifo_hello(l->server.ip, 1000);
+	return xifo_hello(l->server.ip, 3000);
+}
+
+const char *net_xifo_why(void)
+{
+	return xifo_why();
 }
 
 int net_xifo(const struct xi_login *l, const char *fields, char *reply,

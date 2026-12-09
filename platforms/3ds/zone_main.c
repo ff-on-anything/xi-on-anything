@@ -7617,6 +7617,8 @@ static void log_counts(const struct xi_zone *z)
 	}
 	if (n)
 		log_line("counts:%s\n", line);
+	log_line("largest packet %lu bytes, %lu reads failed (error %d)\n",
+		 z->largest, z->recv_failed, z->recv_error);
 }
 /* characters drawn, and of the NPCs those in player gear and the others */
 static u32 g_players, g_dressed, g_modelled, g_models_drawn;
@@ -8298,6 +8300,17 @@ static void mog_door(u16 room)
 	fclose(f);
 }
 
+/* the number the next file opened gets: it grows with files held open */
+static int next_file(void)
+{
+	FILE *f = fopen("sdmc:/3ds/xinet/profiles.txt", "rb");
+	int n = f ? fileno(f) : -1;
+
+	if (f)
+		fclose(f);
+	return n;
+}
+
 static void zone_pack(u16 zone, u16 room)
 {
 	char path[64];
@@ -8312,6 +8325,7 @@ static void zone_pack(u16 zone, u16 room)
 	if (zone != g_pack_zone) {
 		lines_for(zone);
 		load_npc_names(zone);
+		log_line("zone %u: file %d next\n", zone, next_file());
 		g_gmap_pick = -1;
 		g_gmap_zone = -1;
 		g_gmap_follow = 1;
@@ -8784,8 +8798,10 @@ static void load_npc_names(u16 zone)
 	g_nnpc_names = 0;
 	data_path(path, sizeof(path), "zones/%u.npc", zone);
 	f = fopen(path, "rb");
-	if (!f)
+	if (!f) {
+		log_line("%s: not opened, error %d\n", path, errno);
 		return;
+	}
 	fseek(f, 0, SEEK_END);
 	size = ftell(f);
 	fseek(f, 0, SEEK_SET);
@@ -10617,7 +10633,7 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 		const char *put = NULL;
 		char num[12];
 
-		if (((c >= 1 && c <= 9) || (c >= 0x0B && c <= 0x0F)) && *t) {
+		if (((c >= 1 && c <= 9) || (c >= 0x0B && c <= 0x10)) && *t) {
 			u8 k = (u8)*t++;
 
 			who = k == 1 ? b->actor : b->target;
@@ -10678,6 +10694,11 @@ static void basic_text(const struct xi_basic *b, char *out, size_t size)
 		} else if (c == 0x0F) {
 			/* a job point, by its number (jobpoints.bin's) */
 			put = name_in(&g_jp_names, (u16)(2 * value));
+		} else if (c == 0x10) {
+			snprintf(num, sizeof(num), "%lu.%lu",
+				 (unsigned long)value / 10,
+				 (unsigned long)value % 10);
+			put = num;
 		} else if (c != 0x0D) {
 			out[n++] = (char)c;
 		}
@@ -28382,7 +28403,8 @@ static int use_set(const char *name, char *err, size_t errn)
 	if (g_ui && !ui_reopen(DATA_FILE("ui.pak")))
 		log_line("ui: not open in this set\n");
 	tags_forget();
-	log_line("%lu KB heap free\n", heap_free_kb());
+	log_line("%lu KB heap free, file %d next\n", heap_free_kb(),
+		 next_file());
 	return 1;
 }
 
@@ -28394,6 +28416,8 @@ static int use_set(const char *name, char *err, size_t errn)
 static int profile_sign_in(struct net_profile *p, int which, char *err,
 			   size_t errn)
 {
+	u64 t;
+
 	if (!use_set(p->set, err, errn) || !net_ready() ||
 	    !net_signin(&g_login, p, which, err, errn)) {
 		if (g_lost)
@@ -28405,9 +28429,13 @@ static int profile_sign_in(struct net_profile *p, int which, char *err,
 		memcpy(p->loader, g_login.server.loader, sizeof(p->loader));
 		net_profiles_save(g_profiles, g_nprofiles);
 	}
+	t = osGetTime();
 	g_xifo = net_xifo_up(&g_login);
 	if (g_xifo)
 		log_line("Forever Offline's service answers\n");
+	else
+		log_line("no Forever Offline service: %s after %d ms\n",
+			 net_xifo_why(), (int)(osGetTime() - t));
 	return 1;
 }
 

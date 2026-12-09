@@ -23,6 +23,8 @@
 
 #define HDR 28
 #define MAX_PACKET 1400
+/* what one read takes: a packet larger than this would be lost */
+#define RECV_MOST 4096
 /*
  * How often we send our position. The server sends what it has for us
  * only when we send, so this is also how often the others move. The
@@ -2488,7 +2490,7 @@ int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
 
 int xi_zone_poll(struct xi_zone *z, int wait_ms)
 {
-	uint8_t p[MAX_PACKET + 64];
+	uint8_t p[RECV_MOST];
 	uint64_t until = xi_ms() + wait_ms;
 	long n;
 
@@ -2496,7 +2498,13 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 	do {
 		n = xi_udp_recv(z->sock, p, sizeof(p), wait_ms ? 10 : 0);
 		/* a socket that fails is as one that is quiet: see the sends */
+		if (n < 0) {
+			++z->recv_failed;
+			z->recv_error = xi_sock_error();
+		}
 		if (n > 0) {
+			if ((uint32_t)n > z->largest)
+				z->largest = (uint32_t)n;
 			g_heard = xi_ms();
 			if (!take(z, p, (size_t)n))
 				return 0;

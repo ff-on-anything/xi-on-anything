@@ -76,6 +76,8 @@ int net_signin(struct xi_login *l, const struct net_profile *p, int k,
  * (xifo.h), and one request to it with that sign-in: as xifo_ask.
  */
 int net_xifo_up(const struct xi_login *l);
+/* why the last check or request found no service */
+const char *net_xifo_why(void);
 /*
  * Signs in again with the last sign-in: the server lists the characters
  * only as a sign-in starts, so one the service made shows after this

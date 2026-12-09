@@ -237,9 +237,32 @@ int xi_conn_open(struct xi_conn *c, uint32_t ip, uint16_t port, int tls,
 	return 1;
 }
 
-/* whether the socket's connect, started without blocking, finished */
-static int connected_within(int fd, int wait_ms)
+#if defined(__3DS__)
+/*
+ * The 3DS's select() never reports a started connect as done, so this
+ * asks connect() again until it says the socket is connected.
+ */
+static int connected_within(int fd, const struct sockaddr_in *a, int wait_ms)
 {
+	uint64_t end = xi_ms() + (uint64_t)wait_ms;
+
+	for (;;) {
+		if (!connect(fd, (const struct sockaddr *)a, sizeof(*a)) ||
+		    errno == EISCONN)
+			return 1;
+		if (errno != EINPROGRESS && errno != EALREADY &&
+		    errno != EWOULDBLOCK)
+			return 0;
+		if (xi_ms() >= end)
+			return 0;
+		xi_sleep_ms(10);
+	}
+}
+#else
+/* whether the socket's connect, started without blocking, finished */
+static int connected_within(int fd, const struct sockaddr_in *a, int wait_ms)
+{
+
 	fd_set w, e;
 	struct timeval tv;
 	int error = -1;
@@ -253,9 +276,11 @@ static int connected_within(int fd, int wait_ms)
 	tv.tv_usec = (wait_ms % 1000) * 1000;
 	if (select(fd + 1, NULL, &w, &e, &tv) <= 0 || !FD_ISSET(fd, &w))
 		return 0;
+	(void)a;
 	return !getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &n) &&
 	       !error;
 }
+#endif
 
 static void blocking(int fd, int on)
 {
@@ -286,7 +311,7 @@ int xi_conn_try(struct xi_conn *c, uint32_t ip, uint16_t port, int wait_ms)
 	address(&a, ip, port);
 	blocking(fd, 0);
 	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) &&
-	    !connected_within(fd, wait_ms)) {
+	    !connected_within(fd, &a, wait_ms)) {
 		xi_conn_close(c);
 		return 0;
 	}
