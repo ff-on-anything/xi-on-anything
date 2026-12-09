@@ -1899,9 +1899,18 @@ the character it enters with. They are kept in
 `label|server|character|version|loader|set`. The first profile's name and
 password are in `account.bin`, the others' in `account<k>.bin`.
 
-- A signs in with the lit profile, then enters with a character.
-- On the character list, Y makes the lit character the profile's own,
-  so A enters with it next time.
+- A signs in with the lit profile and opens its menu: Characters,
+  Create character and Delete a character. On an XI: Forever Offline
+  server it also has Squad and Hardcore character (see "XI: Forever
+  Offline" below).
+- On Characters, A enters with the lit character. Y makes it the
+  profile's own, so the next sign-in shows it first.
+- Create character has a row for each choice: the name (A types it),
+  race, face and hair, size, job and nation. Left and Right change a
+  row. "Create this character" asks the server, as the PC's lobby does,
+  then lists the characters again. The server's refusals, such as a
+  name in use, show on the top screen.
+- Delete a character lists the characters. A twice deletes the lit one.
 - Y on a profile types its client version, loader and data set in.
   Left empty, the versions are `net.txt`'s and the set is the main one.
 - X twice forgets a profile.
@@ -1983,9 +1992,9 @@ player's own Windows PC. The 3DS signs in to it over the home network.
 
 **On the PC:**
 
-1. Install XI: Forever Offline and play once on the PC, so the server,
-   the account and a character exist. The 3DS can't make an account or
-   a character.
+1. Install XI: Forever Offline and play once on the PC, so the server
+   and the account exist. The 3DS makes characters itself, but not the
+   first account (see "A friend's 3DS" below for more accounts).
 2. In the launcher's CO-OP page, turn co-op on and host in "Same network
    (LAN / Wi-Fi)". This gives the world the PC's LAN address, so the 3DS
    can reach the zone servers. It also lets the server through Windows
@@ -2011,6 +2020,8 @@ password. The code holds the password as plain text, so show it only to
 your own 3DS; Hide code covers it. The window needs `pip install qrcode`.
 Stop, or closing the window, stops the server and puts the zones'
 address back.
+
+Both also start the Forever Offline service (below).
 
 `--cli` keeps it in the console. It starts MariaDB, the five servers and
 the auction house simulator as PLAY does, and stops them when Enter is
@@ -2080,6 +2091,63 @@ To keep another server's data on the same card, such as CatsEyeXI's
 December 2025 game, make this one a data set: add `--set xifo` to the
 command above. The profile for the PC's address then plays with it.
 
+### The Forever Offline pages
+
+`tools/forever_offline_menu.py` gives the 3DS what the kit's launcher
+and its in-game menu add-on give the PC. The server script starts it on
+port 54290 of the address the 3DS signs in to, under the kit's own
+Python, and imports the kit's own modules at run time. If the port is
+taken, the world runs without it.
+
+- It answers only with an account's own name and password, and only
+  about that account's characters.
+- It changes nothing about a character that is signed in, as the
+  launcher warns.
+
+After a sign-in, the 3DS asks the service for one second. When it
+answers, the profile's menu gains two entries, and the Main Menu gains
+a "Forever Offline" button. Other servers never see these.
+
+**At sign-in:**
+
+- **Squad**: pick a character, then its mates. A on a mate opens its
+  main and support jobs, role and mode (saved together), its look (race
+  and face, set once, as the launcher allows), Rename, and Delete (A
+  twice). New squad mate takes a name, a job and a level.
+- **Hardcore character**: the mode (Iron, Steel, Silver or Randomized),
+  the name, and for Randomized whether a fall is for good. Begin asks
+  twice for Steel and Silver. Randomized makes the character with a
+  rolled look, and the 3DS signs in again so it is listed. The other
+  modes mark a character made with Create character. Below are the
+  account's Hardcore characters, their levels, and how long they
+  lasted.
+
+**In game**, the Main Menu's Forever Offline button has three pages. They
+send the server's own chat commands, as the kit's menu add-on does, one
+a second. The server's `squadpanel:` answers fill the pages and stay out
+of the log.
+
+- **Squad**: each mate with its jobs and levels, and whether it is out.
+  Call all, Dismiss all, Give an item (from our bags to the squad),
+  Auto-equip on or off, and Refresh. A on a mate: Call or Dismiss, role,
+  mode, main and support job, the gear it wears, Equip an item by name,
+  Take all gear off, and Gear lock for every slot.
+- **Camp**: what the camp is doing, Set camp here, Start, Pause or
+  Resume, Off, who pulls (us or a mate), the pull range, rest between
+  pulls, and what to pull.
+- **Help**: the server's `!help` topics, each on a page of its own.
+
+Answers that are sentences, such as the gear a mate wears or what an
+Equip did, show on a page of their own, since the log is behind the
+menu.
+
+### A friend's 3DS
+
+The server window's **New account** makes an account with the Name and
+Password fields, with the kit's own setup code. The window's QR code
+then signs in to it. On the friend's 3DS, Scan QR code makes the
+profile, and Create character makes the first character.
+
 **What works** (Azahar, 2026-12-08, on a December 2025 game):
 
 - Sign-in, zone-in, and walking in towns and the field.
@@ -2090,9 +2158,11 @@ command above. The profile for the PC's address then plays with it.
 
 **What doesn't:**
 
-- The project's Ashita add-ons don't exist on the 3DS: the Gambits and
-  squad editors, the server menu, Tetra Master, Crystal Boy and the rest.
-  Their chat commands still work when typed.
+- The project's other Ashita add-ons don't exist on the 3DS: the
+  Gambits editor, Tetra Master, Crystal Boy and the rest. Their chat
+  commands still work when typed. The Forever Offline pages cover the
+  squad, camp, gear and help, but not all of the menu add-on.
+- Visits between worlds (the launcher's co-op).
 - With a game older than the server's, the dialogue of most zones (see
   above). At zone-in in Port Bastok the log showed "Lost key item: ?."
   in place of the server's "Obtained:".
