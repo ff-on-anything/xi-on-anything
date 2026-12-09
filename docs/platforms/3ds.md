@@ -2231,7 +2231,9 @@ profile, and Create character makes the first character.
 - Targeting, the command menu, and attacking.
 - The server's chat commands. Type `!help`, `!squad new`, `!squad call`
   and the rest on the soft keyboard. The answers come back in the log.
-- Squad mates appear and speak in party chat.
+- Squad mates appear and speak in party chat, and have party cards on
+  the bottom screen. The server's member packet (0x0DD) is only as long
+  as the member's name needs, which the 3DS once read as too short.
 
 **What doesn't:**
 

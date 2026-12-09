@@ -11688,6 +11688,32 @@ static void fish_rod(int i, const struct xi_entity *e, const float at[3],
 
 static void counts_keep(void);
 
+/* the party's members as the server lists them, logged as they change */
+static void log_members(void)
+{
+	static u32 was;
+	u32 sum = (u32)g_zone.nmembers;
+
+	for (int i = 0; i < g_zone.nmembers; ++i) {
+		const struct xi_member *p = &g_zone.member[i];
+
+		sum = sum * 31 + p->id;
+		sum = sum * 31 +
+		      (u32)(p->index | p->party << 16 | p->zone << 18);
+	}
+	if (sum == was)
+		return;
+	was = sum;
+	log_line("party: %d members\n", g_zone.nmembers);
+	for (int i = 0; i < g_zone.nmembers; ++i) {
+		const struct xi_member *p = &g_zone.member[i];
+
+		log_line("  %08lx %-15s index %u zone %u party %d%s\n",
+			 (unsigned long)p->id, p->name, p->index, p->zone,
+			 p->party, p->leader ? " leader" : "");
+	}
+}
+
 static void net_frame(float dt)
 {
 	u64 tick = svcGetSystemTick(), was;
@@ -11705,6 +11731,7 @@ static void net_frame(float dt)
 			lost(g_zone.err);
 		return;
 	}
+	log_members();
 	/* a new zone: our character placed again, and the others logged */
 	/* put somewhere in the zone: our character placed again there */
 	if (g_zone.moved != g_moved) {

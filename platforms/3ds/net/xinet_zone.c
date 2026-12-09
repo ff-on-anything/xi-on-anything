@@ -1417,18 +1417,24 @@ static void read_message(struct xi_zone *z, const uint8_t *m, size_t n)
  * a party member (0x0DD): kept by id, a new one at the end. A trust
  * called again comes with a new id, and takes its old place.
  */
+/*
+ * A member's 0x0DD: its name at +40 is as long as it needs, to 16 bytes,
+ * so the packet may end before +56 (LandSandBoat sizes it so).
+ */
 static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 {
 	struct xi_member *p;
+	char name[17] = { 0 };
 	uint32_t id;
 
-	if (n < 56)
+	if (n < 44)
 		return;
+	memcpy(name, m + 40, n - 40 < 16 ? n - 40 : 16);
 	id = rd32(m + 4);
 	p = member_of(z, id);
 	for (int i = 0; !p && id >= TRUST_FIRST && i < z->nmembers; ++i)
 		if (z->member[i].id >= TRUST_FIRST &&
-		    !strncmp(z->member[i].name, (const char *)m + 40, 16))
+		    !strncmp(z->member[i].name, name, 16))
 			p = &z->member[i];
 	if (!p && z->nmembers == XI_MEMBERS)
 		return;
@@ -1448,8 +1454,7 @@ static void read_member(struct xi_zone *z, const uint8_t *m, size_t n)
 	p->party = rd32(m + 20) & 3;
 	p->zone = rd16(m + 32);
 	member_jobs(p, m + 34);
-	memcpy(p->name, m + 40, 16);
-	p->name[16] = 0;
+	memcpy(p->name, name, sizeof(name));
 }
 
 /*
