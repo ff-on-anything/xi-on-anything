@@ -28,7 +28,10 @@ Tested on a New 3DS and in the Azahar emulator, on LandSandBoat servers.
 - **The world:** nearly every zone, with collision, doors, lifts, zone
   lines, sky, weather and time-of-day light. Large zones stream in.
 - **Characters:** players, NPCs, monsters and trusts, with their gear and
-  animation. Busy towns hold 60 fps in most views.
+  animation.
+- **Speed, on a New 3DS:** 60 fps in open zones and quiet towns, about
+  30 in busy towns such as Bastok Mines, and 52 to 58 in a fight of 8
+  players and 6 monsters.
 - **Playing:** fighting, magic and abilities with their effects, events
   and cutscenes, trading, shops, the auction house, the delivery box,
   parties and alliances, linkshells, battlefields, mounts and digging,
