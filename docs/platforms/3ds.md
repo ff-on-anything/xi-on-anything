@@ -2141,6 +2141,41 @@ Answers that are sentences, such as the gear a mate wears or what an
 Equip did, show on a page of their own, since the log is behind the
 menu.
 
+### Visiting a friend's world
+
+The launcher's co-op sends a character to a friend's world and brings
+it back. The 3DS has no world of its own: its characters live in the
+PC's world, so the service does the launcher's part with the kit's own
+code. It also looks in on each visit every 20 seconds, as the launcher
+does, and keeps a fresh copy of the character.
+
+**Visit a friend's world**, in the profile's menu:
+
+- **World**: Left and Right pick a friend's world the kit keeps (one
+  visited before, from the 3DS or the launcher), or a code. A types an
+  invite code (`XIFO1-...`, a short code, or an open world's `XIFO2-`
+  link), and Y scans it as a QR code. The 3DS sees only the names of
+  the friends' worlds, since their codes hold the worlds' secrets.
+- **Character** and **Travel**. Travel waits up to a minute for the
+  friend's world. An open world may ask for a visiting name or its
+  password. Then the 3DS makes a profile, "<character> @ <world>", with
+  the sign-in the friend's world gave, and signs in to it.
+- The page lists the account's visits. A signs in to the visit's world
+  again, X comes home, and Y twice takes the character back without the
+  friend's world, when the kit allows it (the world has been out of
+  reach for a day, or it never arrived). Coming home forgets the
+  visit's profile and lists the character at home again.
+
+Log out at the friend's world before coming home: its server keeps a
+character that is signed in.
+
+A visit's profile keeps the key of the friend's server, as the
+launcher's `--fingerprint` does. A server with another key is refused
+before the password is sent.
+
+The friend's world must be one the 3DS can reach: on the same network,
+or at an address the friend opens. The 3DS has no Tailscale.
+
 ### A friend's 3DS
 
 The server window's **New account** makes an account with the Name and
@@ -2162,7 +2197,8 @@ profile, and Create character makes the first character.
   Gambits editor, Tetra Master, Crystal Boy and the rest. Their chat
   commands still work when typed. The Forever Offline pages cover the
   squad, camp, gear and help, but not all of the menu add-on.
-- Visits between worlds (the launcher's co-op).
+- Hosting visitors from the 3DS (the launcher's co-op host). The PC's
+  launcher hosts.
 - With a game older than the server's, the dialogue of most zones (see
   above). At zone-in in Port Bastok the log showed "Lost key item: ?."
   in place of the server's "Obtained:".
