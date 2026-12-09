@@ -25,6 +25,11 @@ address, the game and loader versions, and the sign-in the launcher keeps
 (game_user and game_pass in its config.json). The code holds the password
 as plain text, for a server only this LAN reaches; "Hide code" covers it.
 It needs the qrcode package (pip install qrcode).
+
+Both start forever_offline_menu.py too, on port 54290 of the address the
+3DS signs in to: the 3DS's Squad and Hardcore pages at sign-in. It
+answers only with an account's own password, about that account's own
+characters. When the port is taken, the world runs without it.
 """
 import argparse
 import json
@@ -40,6 +45,8 @@ NO_WINDOW = 0x08000000
 READY_SECONDS = 600
 GAME_VERSION = '30261102_0'
 LOADER = '3.0.0'
+MENU_PORT = 54290
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load_kit(kit):
@@ -158,6 +165,16 @@ def wait_ready(procs, logs):
     return 'the map server did not get ready in 10 minutes'
 
 
+def kit_run(kit, args, log):
+    """A script under the kit's Python. It gets no input: while --cli
+    waits on a piped input, a new process that shares the pipe hangs as it
+    starts."""
+    return subprocess.Popen([os.path.join(kit, 'XI Forever Offline.exe'),
+                             '--run'] + args, cwd=kit,
+                            stdin=subprocess.DEVNULL, stdout=log,
+                            stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+
+
 def start_ah(kit, cfg, logs):
     try:
         with open(os.path.join(kit, 'rates.json'), encoding='utf-8') as f:
@@ -168,15 +185,31 @@ def start_ah(kit, cfg, logs):
         return None
     log = open(os.path.join(logs, 'ah_sim.log'), 'wb')
     print('Starting the auction house simulator...')
-    return subprocess.Popen([os.path.join(kit, 'XI Forever Offline.exe'),
-                             '--run', 'ah_sim.py', 'run'], cwd=kit,
-                            stdout=log, stderr=subprocess.STDOUT,
-                            creationflags=NO_WINDOW)
+    return kit_run(kit, ['ah_sim.py', 'run'], log)
 
 
-def stop(procs, ah):
-    if ah and ah.poll() is None:
-        ah.terminate()
+def start_menu(kit, address, logs):
+    """The 3DS's Squad and Hardcore service, under the kit's Python."""
+    with socket.socket() as s:
+        try:
+            s.bind((address, MENU_PORT))
+        except OSError:
+            print(f'Port {MENU_PORT} is taken: no Squad or Hardcore pages '
+                  'on the 3DS this time.')
+            return None
+    log = open(os.path.join(logs, 'forever_offline_menu.log'), 'wb')
+    print('Starting the 3DS menus...')
+    return kit_run(kit, [os.path.join(HERE, 'forever_offline_menu.py'),
+                         '--kit', kit, '--address', address,
+                         '--port', str(MENU_PORT)], log)
+
+
+def stop(procs, *helpers):
+    for helper in helpers:
+        # the kit's exe runs the script in a second process of its own
+        if helper and helper.poll() is None:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(helper.pid)],
+                           capture_output=True, check=False)
     for _, p in reversed(procs):
         if p.poll() is None:
             p.terminate()
@@ -206,6 +239,7 @@ class Window:
         self.cfg, self.mdb, self.port = load_kit(kit)
         self.events = queue.Queue()
         self.procs, self.files, self.ah, self.before = [], [], None, None
+        self.menu = None
         self.image = None
         self.root = tk.Tk()
         self.root.title('XI: Forever Offline server')
@@ -271,6 +305,7 @@ class Window:
             if problem:
                 raise SystemExit(problem)
             self.ah = start_ah(self.kit, self.cfg, logs)
+            self.menu = start_menu(self.kit, address, logs)
             self.events.put(('ready', address))
         except SystemExit as e:
             self.events.put(('failed', str(e)))
@@ -314,12 +349,13 @@ class Window:
         self.hide_button['text'] = 'Show code' if shown else 'Hide code'
 
     def stop(self):
-        stop(self.procs, self.ah)
+        stop(self.procs, self.ah, self.menu)
         for f in self.files:
             f.close()
         if self.before:
             set_zone_address(self.cfg, self.mdb, self.port, self.before)
         self.procs, self.files, self.ah, self.before = [], [], None, None
+        self.menu = None
         self.code['image'] = ''
         self.image = None
         self.hide_button['state'] = 'disabled'
@@ -374,7 +410,7 @@ def main():
 
     clear_half_certificate(cfg['server_dir'])
     procs, files = start_servers(cfg, logs)
-    ah = None
+    ah = menu = None
     try:
         problem = wait_ready(procs, logs)
         if problem:
@@ -382,6 +418,8 @@ def main():
             return 1
         if not a.no_ah:
             ah = start_ah(a.kit, cfg, logs)
+        menu = start_menu(a.kit, address if a.lan is not None else
+                          '127.0.0.1', logs)
         where = address or 'this PC'
         print(f'\nThe world is ready. Sign in to {where} '
               f'(client {GAME_VERSION}, loader {LOADER}).')
@@ -394,7 +432,7 @@ def main():
         return 0
     finally:
         print('Stopping the servers...')
-        stop(procs, ah)
+        stop(procs, ah, menu)
         for f in files:
             f.close()
         if a.lan is not None and before:
