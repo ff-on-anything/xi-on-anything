@@ -991,6 +991,23 @@ once.
 On a New 3DS, 2026-12-01, on the static server: START logged out and
 the viewer quit.
 
+Config's **After logout** (`logout_title=`) can go back to the sign-in
+menu instead: after the server's logout, and with START while offline.
+Signing in from there plays on as the first sign-in does, with another
+profile or data set too. START on the sign-in menu quits.
+
+### A lost connection
+
+When the zone server sends nothing for 15 seconds, a box says why:
+
+- **A** signs in again with the same profile and character, as the
+  sign-in menu does (the data set, the server's loader, Forever
+  Offline's service). A sign-in that fails tries again by itself every
+  10 seconds, 6 times, since a server may hold the last session for a
+  while.
+- **B** stays offline.
+- **X** goes back to the sign-in menu.
+
 ## Fighting
 
 The server says what each entity does in `0x028`, packed in bits from

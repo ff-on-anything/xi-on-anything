@@ -8023,10 +8023,18 @@ static void to_self(void)
 
 /*
  * The connection lost (a sign-in that failed, or a server gone quiet):
- * why, and a box asking to sign in again (A) or stay offline (B)
+ * why, and a box asking to sign in again (A), stay offline (B) or go
+ * back to the sign-in menu (X). A sign-in again that fails tries again
+ * every RETRY_MS, RETRIES times, as the server may still hold the last
+ * session for a while.
  */
+#define RETRY_MS 10000
+#define RETRIES 6
 static int g_lost;
 static char g_lost_why[160];
+static u64 g_retry_at; /* the next try by itself, 0 none */
+static int g_retries;
+static int g_signing; /* a sign-in asked for, made once the box says so */
 
 static void lost(const char *why)
 {
@@ -8068,21 +8076,19 @@ static int net_ready(void)
 /* Unity chat as we want it, on unless turned off (the client's 0xB2) */
 static int g_unity_chat = 1;
 
-static int use_set(const char *name, char *err, size_t errn);
+static int profile_sign_in(struct net_profile *p, int which, char *err,
+			   size_t errn);
 
 /* signs in again with the profile and character last used */
 static int net_start(void)
 {
 	char err[300];
 
-	if (!net_ready())
-		return 0;
 	if (!g_nprofiles)
 		g_nprofiles = net_profiles(g_profiles, NET_PROFILES);
 	printf("signing in...\n");
-	if (!use_set(g_profiles[g_profile].set, err, sizeof(err)) ||
-	    !net_signin(&g_login, &g_profiles[g_profile], g_profile, err,
-			sizeof(err)) ||
+	if (!profile_sign_in(&g_profiles[g_profile], g_profile, err,
+			     sizeof(err)) ||
 	    !net_enter(&g_login, &g_zone, &g_huffman,
 		       g_profiles[g_profile].character, err, sizeof(err))) {
 		printf("network: %s\n", err);
@@ -9132,9 +9138,11 @@ static void load_item_icons(const char *path)
 	memcpy(&n, head + 8, 4);
 	memcpy(&px, head + 12, 4);
 	g_icon_index = malloc(4 * (size_t)n);
+	/* read again for another data set, the texture stays */
 	if (px != ICON_PX || !g_icon_index ||
 	    fread(g_icon_index, 4, n, g_icon_file) != n ||
-	    !C3D_TexInit(&g_icon_tex, ICON_TEX, ICON_TEX, GPU_RGBA4))
+	    (!g_icon_tex.data &&
+	     !C3D_TexInit(&g_icon_tex, ICON_TEX, ICON_TEX, GPU_RGBA4)))
 		goto fail;
 	memset(g_icon_tex.data, 0, g_icon_tex.size);
 	C3D_TexFlush(&g_icon_tex);
@@ -11678,6 +11686,8 @@ static void fish_rod(int i, const struct xi_entity *e, const float at[3],
 	g_rod[i] = 0;
 }
 
+static void counts_keep(void);
+
 static void net_frame(float dt)
 {
 	u64 tick = svcGetSystemTick(), was;
@@ -11688,6 +11698,7 @@ static void net_frame(float dt)
 		printf("\x1b[18;0Hnetwork: %s\x1b[K\n", g_zone.err);
 		on_tab(TAB_DEBUG);
 		log_line("network: %s\n", g_zone.err);
+		counts_keep();
 		g_net = 0;
 		g_leave = g_zone.logged_out;
 		if (!g_leave)
@@ -12930,6 +12941,7 @@ enum {
 	CFG_INVERT_Y,
 	CFG_NPC_TEXT,
 	CFG_PLAYER_TEXT,
+	CFG_AFTER_LOGOUT,
 	CFG_NAME_SIZE,
 	CFG_NAMES, /* a row for each of the NAMES_ groups */
 	CFG_NAMES_END = CFG_NAMES + NAME_GROUPS,
@@ -12958,6 +12970,7 @@ static const char *const cfg_label[CONFIGS] = {
 	"Invert camera Y",
 	"NPC text moves on",
 	"Player text moves on",
+	"After logout",
 	"Name size",
 	[CFG_DEBUG] = "Debug log",
 };
@@ -12989,8 +13002,8 @@ static const u8 sec_names[] = { CFG_NAME_SIZE,
 static const u8 sec_controls[] = { CFG_SWAP_LR, CFG_INVERT_X, CFG_INVERT_Y,
 				   CFG_BATTLE_CAM, CFG_KEYBOARD };
 static const u8 sec_sound[] = { CFG_MUSIC, CFG_EFFECTS };
-static const u8 sec_other[] = { CFG_NPC_TEXT, CFG_PLAYER_TEXT, CFG_WAY,
-				CFG_TEST };
+static const u8 sec_other[] = { CFG_NPC_TEXT, CFG_PLAYER_TEXT, CFG_AFTER_LOGOUT,
+				CFG_WAY, CFG_TEST };
 static const struct {
 	const u8 *rows;
 	int n;
@@ -13033,6 +13046,8 @@ static int g_music_level = 10, g_effect_level = 10; /* 0 to 10 */
 /* seconds before the top screen's text moves on by itself, 0 never */
 static const int g_text_steps[] = { 0, 2, 3, 5, 8, 12 };
 static int g_npc_text_s, g_player_text_s;
+/* a logout, or START offline, goes back to the sign-in menu: 0 quits */
+static int g_logout_title;
 
 static int step_of(const float *steps, int n, float v)
 {
@@ -13080,8 +13095,8 @@ static void config_save(void)
 	fprintf(f, "swap_shoulders=%d\ninvert_x=%d\ninvert_y=%d\n", g_swap_lr,
 		g_invert_x, g_invert_y);
 	fprintf(f, "name_size=%d\n", g_name_size);
-	fprintf(f, "npc_text=%d\nplayer_text=%d\n", g_npc_text_s,
-		g_player_text_s);
+	fprintf(f, "npc_text=%d\nplayer_text=%d\nlogout_title=%d\n",
+		g_npc_text_s, g_player_text_s, g_logout_title);
 	for (int k = 0; k < NAME_GROUPS; ++k)
 		fprintf(f, "names_%s=%d\n", name_key[k], g_name_show[k]);
 	logchan_save(f);
@@ -13171,6 +13186,8 @@ static void config_load(void)
 				g_npc_text_s = text_step(v);
 			else if (!strcmp(line, "player_text"))
 				g_player_text_s = text_step(v);
+			else if (!strcmp(line, "logout_title"))
+				g_logout_title = !!v;
 			else if (!strcmp(line, "name_size"))
 				g_name_size = v < 0 ? 0 : v > 2 ? 2 : v;
 			else if (!strncmp(line, "names_", 6))
@@ -13283,6 +13300,10 @@ static void config_row(int k, struct row *r)
 		break;
 	case CFG_PLAYER_TEXT:
 		text_row(g_player_text_s, r);
+		break;
+	case CFG_AFTER_LOGOUT:
+		snprintf(r->right, sizeof(r->right), "< %s >",
+			 g_logout_title ? "Sign-in menu" : "Quit");
 		break;
 	default:
 		snprintf(r->right, sizeof(r->right), "A: open");
@@ -13458,6 +13479,9 @@ static void config_pad(u32 down)
 		break;
 	case CFG_PLAYER_TEXT:
 		g_player_text_s = text_change(g_player_text_s, dir);
+		break;
+	case CFG_AFTER_LOGOUT:
+		g_logout_title = !g_logout_title;
 		break;
 	default:
 		logchan_toggle(k - CFG_LOG);
@@ -24834,17 +24858,22 @@ static void effect(int number)
 }
 
 /*
- * Signs in again where the connection was lost. The zone's counts of
- * what came (events, lines, actions...) go on from the last session's,
- * so all that the viewer has seen of them still holds.
+ * The zone's counts of what came (events, lines, actions...), which the
+ * viewer keeps its own of. A new session starts them at 0, so they go on
+ * from the last session's, and all the viewer has seen of them holds.
+ * Kept once when a session ends, as a sign-in that fails may start the
+ * zone again before it does.
  */
-static void reconnect(void)
+static struct zone_counts {
+	u32 changes, nactions, shop_opens, appraisals, bought;
+	u32 bag_changes, nchats, events, event_nums, event_answers;
+	u32 ntalks, moved, mog_menus;
+} g_counts;
+static int g_counts_kept;
+
+static void counts_keep(void)
 {
-	struct {
-		u32 changes, nactions, shop_opens, appraisals, bought;
-		u32 bag_changes, nchats, events, event_nums, event_answers;
-		u32 ntalks, moved, mog_menus;
-	} c = {
+	struct zone_counts c = {
 		g_zone.changes,	      g_zone.nactions, g_zone.shop_opens,
 		g_zone.appraisals,    g_zone.bought,   g_zone.bag_changes,
 		g_zone.nchats,	      g_zone.events,   g_zone.event_nums,
@@ -24852,32 +24881,67 @@ static void reconnect(void)
 		g_zone.mog_menus,
 	};
 
-	escape();
-	if (g_net)
-		xi_zone_stop(&g_zone);
-	g_net = 0;
-	g_lost = 0;
-	log_line("signing in again\n");
-	if (!net_start())
+	if (g_counts_kept)
 		return;
-	g_zone.changes = c.changes;
-	g_zone.nactions = c.nactions;
-	g_zone.shop_opens = c.shop_opens;
-	g_zone.appraisals = c.appraisals;
-	g_zone.bought = c.bought;
-	g_zone.bag_changes = c.bag_changes;
-	g_zone.nchats = c.nchats;
-	g_zone.events = c.events;
-	g_zone.event_nums = c.event_nums;
-	g_zone.event_answers = c.event_answers;
-	g_zone.ntalks = c.ntalks;
-	g_zone.moved = c.moved;
-	g_zone.mog_menus = c.mog_menus;
+	g_counts = c;
+	g_counts_kept = 1;
+}
+
+/* in the new session, the counts go on: the viewer is in the zone again */
+static void counts_again(void)
+{
+	const struct zone_counts *c = &g_counts;
+
+	if (g_counts_kept) {
+		g_zone.changes = c->changes;
+		g_zone.nactions = c->nactions;
+		g_zone.shop_opens = c->shop_opens;
+		g_zone.appraisals = c->appraisals;
+		g_zone.bought = c->bought;
+		g_zone.bag_changes = c->bag_changes;
+		g_zone.nchats = c->nchats;
+		g_zone.events = c->events;
+		g_zone.event_nums = c->event_nums;
+		g_zone.event_answers = c->event_answers;
+		g_zone.ntalks = c->ntalks;
+		g_zone.moved = c->moved;
+		g_zone.mog_menus = c->mog_menus;
+	}
+	g_counts_kept = 0;
 	g_net = 1;
 	g_placed = 0;
 	g_logout_ms = 0;
 	g_rising = 0;
 	g_leave = 0;
+	g_retry_at = 0;
+	g_retries = 0;
+}
+
+/* the session over: its counts kept, every page and box shut */
+static void session_end(void)
+{
+	if (g_net)
+		counts_keep();
+	escape();
+	if (g_net)
+		xi_zone_stop(&g_zone);
+	g_net = 0;
+	g_lost = 0;
+	g_signing = 0;
+	g_retry_at = 0;
+}
+
+/* Signs in again where the connection was lost, as the title does */
+static void reconnect(void)
+{
+	session_end();
+	log_line("signing in again, try %d\n", g_retries + 1);
+	if (!net_start()) {
+		if (++g_retries < RETRIES)
+			g_retry_at = osGetTime() + RETRY_MS;
+		return;
+	}
+	counts_again();
 }
 
 static void pad(u32 down)
@@ -26240,8 +26304,21 @@ static void lost_window(void)
 	char text[256];
 	float y = UI_H / 2 - TALK_H / 2;
 
-	snprintf(text, sizeof(text), "%s\nA: sign in again   B: stay offline",
-		 g_lost_why);
+	if (g_signing)
+		snprintf(text, sizeof(text), "%s\nSigning in again...",
+			 g_lost_why);
+	else if (g_retry_at)
+		snprintf(text, sizeof(text),
+			 "%s\nTrying again in %d s (%d of %d).\n"
+			 "A: now  B: stay offline  X: sign-in menu",
+			 g_lost_why,
+			 (int)((g_retry_at - osGetTime() + 999) / 1000),
+			 g_retries + 1, RETRIES);
+	else
+		snprintf(text, sizeof(text),
+			 "%s\nA: sign in again  B: stay offline\n"
+			 "X: sign-in menu",
+			 g_lost_why);
 	wrap_talk(text, TALK_W - 20);
 	ui_fill(4, y, 4 + TALK_W, y + TALK_H, HUD_SHADE);
 	ui_frame(4, y, TALK_W, TALK_H, 1.0f, 1);
@@ -27471,6 +27548,31 @@ static int use_set(const char *name, char *err, size_t errn)
 	return 1;
 }
 
+/*
+ * Signs in with a profile: its data set, the loader the server names
+ * kept, and whether Forever Offline's service answers. 0, with why in
+ * err, when it fails.
+ */
+static int profile_sign_in(struct net_profile *p, int which, char *err,
+			   size_t errn)
+{
+	if (!use_set(p->set, err, errn) || !net_ready() ||
+	    !net_signin(&g_login, p, which, err, errn)) {
+		if (g_lost)
+			snprintf(err, errn, "%s", g_lost_why);
+		g_lost = 0;
+		return 0;
+	}
+	if (memcmp(p->loader, g_login.server.loader, sizeof(p->loader))) {
+		memcpy(p->loader, g_login.server.loader, sizeof(p->loader));
+		net_profiles_save(g_profiles, g_nprofiles);
+	}
+	g_xifo = net_xifo_up(&g_login);
+	if (g_xifo)
+		log_line("Forever Offline's service answers\n");
+	return 1;
+}
+
 /* the profile's menu, after signing in: its characters first */
 static void title_open_menu(void)
 {
@@ -27490,21 +27592,10 @@ static void title_sign_in(void)
 	snprintf(doing, sizeof(doing), "Signing in to %s...", p->server);
 	title_draw(doing);
 	g_title_said[0] = 0;
-	if (!use_set(p->set, err, sizeof(err)) || !net_ready() ||
-	    !net_signin(&g_login, p, g_profile, err, sizeof(err))) {
-		snprintf(g_title_said, sizeof(g_title_said), "%s",
-			 g_lost ? g_lost_why : err);
-		g_lost = 0;
+	if (!profile_sign_in(p, g_profile, err, sizeof(err))) {
+		snprintf(g_title_said, sizeof(g_title_said), "%s", err);
 		return;
 	}
-	/* a loader the server named instead, kept */
-	if (memcmp(p->loader, g_login.server.loader, sizeof(p->loader))) {
-		memcpy(p->loader, g_login.server.loader, sizeof(p->loader));
-		net_profiles_save(g_profiles, g_nprofiles);
-	}
-	g_xifo = net_xifo_up(&g_login);
-	if (g_xifo)
-		log_line("Forever Offline's service answers\n");
 	title_open_menu();
 }
 
@@ -28644,10 +28735,132 @@ static void photo_keys(u32 down)
 		photo_show();
 }
 
+/*
+ * The data set's tables: names, descriptions, gear, item icons and the
+ * zone lines. Read after the first sign-in, and again when a later one
+ * plays another set.
+ */
+static void load_tables(void)
+{
+	load_lines();
+	load_names(&g_item_names, DATA_FILE("items.bin"));
+	open_far_names(&g_item_one, DATA_FILE("items_one.bin"));
+	open_far_names(&g_item_many, DATA_FILE("items_many.bin"));
+	load_names(&g_spell_names, DATA_FILE("spells.bin"));
+	load_names(&g_ability_names, DATA_FILE("abilities.bin"));
+	load_names(&g_key_item_names, DATA_FILE("keyitems.bin"));
+	load_names(&g_title_names, DATA_FILE("titles.bin"));
+	load_names(&g_zone_names, DATA_FILE("zones.bin"));
+	open_far_names(&g_item_descs, DATA_FILE("descs.bin"));
+	load_names(&g_messages, DATA_FILE("messages.bin"));
+	load_names(&g_sysmes, DATA_FILE("sysmes.bin"));
+	load_names(&g_words, DATA_FILE("words.bin"));
+	load_names(&g_statuses, DATA_FILE("statuses.bin"));
+	load_names(&g_spell_descs, DATA_FILE("spelldescs.bin"));
+	load_names(&g_merit_names, DATA_FILE("merits.bin"));
+	load_names(&g_jp_names, DATA_FILE("jobpoints.bin"));
+	load_names(&g_ability_descs, DATA_FILE("abilitydescs.bin"));
+	g_spell_info =
+		read_all(DATA_FILE("spellinfo.bin"), &g_spell_info_size, 0);
+	g_ability_info =
+		read_all(DATA_FILE("abilityinfo.bin"), &g_ability_info_size, 0);
+	load_gear(DATA_FILE("equip.bin"));
+	load_item_icons(DATA_FILE("item_icons.bin"));
+	g_nlib = hb_lib_load(DATA_FILE("macrolib.txt"), g_lib, HB_LIB_MOST);
+	lib_commands();
+	log_line("tables read, %lu KB heap free\n", heap_free_kb());
+}
+
+static void free_tables(void)
+{
+	struct names *names[] = {
+		&g_item_names,	   &g_spell_names,   &g_ability_names,
+		&g_key_item_names, &g_title_names,   &g_zone_names,
+		&g_messages,	   &g_sysmes,	     &g_words,
+		&g_statuses,	   &g_spell_descs,   &g_merit_names,
+		&g_jp_names,	   &g_ability_descs,
+	};
+	struct far_names *far[] = { &g_item_one, &g_item_many, &g_item_descs };
+
+	for (size_t i = 0; i < ARRAY_SIZE(names); ++i) {
+		free(names[i]->bin);
+		memset(names[i], 0, sizeof(*names[i]));
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(far); ++i) {
+		if (far[i]->f)
+			fclose(far[i]->f);
+		memset(far[i], 0, sizeof(*far[i]));
+	}
+	free(g_spell_info);
+	free(g_ability_info);
+	g_spell_info = g_ability_info = NULL;
+	g_spell_info_size = g_ability_info_size = 0;
+	free(g_gear_bin);
+	g_gear_bin = NULL;
+	g_gear_row = 0;
+	if (g_icon_file)
+		fclose(g_icon_file);
+	g_icon_file = NULL;
+	free(g_icon_index);
+	g_icon_index = NULL;
+	g_nicons = 0;
+	memset(g_icon_item, 0, sizeof(g_icon_item));
+	memset(g_icon_used, 0, sizeof(g_icon_used));
+	free(g_lines_bin);
+	free(g_submaps_bin);
+	g_lines_bin = g_submaps_bin = NULL;
+	g_zlines = g_submaps = NULL;
+	g_nzlines = g_nsubmaps = 0;
+}
+
+/*
+ * Back to the sign-in menu, as before the first sign-in: the session
+ * over and its characters let go. The zone's pack stays until the next
+ * zone is read. 0 when the player quits there.
+ */
+static int back_to_title(void)
+{
+	char set[32];
+	int r;
+
+	session_end();
+	g_logout_ms = 0;
+	g_leave = 0;
+	g_placed = 0;
+	audio_music(0);
+	log_line("back to the sign-in menu\n");
+	/* the GPU done with the last frame, which drew the characters */
+	title_draw("");
+	gear_clear();
+	furn_free();
+	memset(g_player, 0, sizeof(g_player));
+	memset(g_ridden, 0, sizeof(g_ridden));
+	memset(g_rod, 0, sizeof(g_rod));
+	g_pack_zone = -1;
+	snprintf(set, sizeof(set), "%s", data_set_name());
+	set_attributes();
+	r = title_screen();
+	if (r < 0)
+		return 0;
+	if (strcmp(set, data_set_name())) {
+		free_tables();
+		load_tables();
+	}
+	set_attributes();
+	if (r == 1) {
+		counts_again();
+		set_tab(TAB_MAIN);
+	} else {
+		g_counts_kept = 0;
+		gear_crowd();
+	}
+	return 1;
+}
+
 int main(void)
 {
 	bool fast = false;
-	int geared;
+	int geared, quit = 0;
 	C3D_RenderTarget *target;
 	u64 last = osGetTime();
 	u32 frames = 0, cells = 0, batches = 0, tris = 0;
@@ -28734,41 +28947,14 @@ int main(void)
 		g_net = g_ui ? title_screen() : net_start();
 		if (g_net < 0) {
 			g_net = 0;
-			g_leave = 1;
+			quit = 1;
 		}
-		load_lines();
-		load_names(&g_item_names, DATA_FILE("items.bin"));
-		open_far_names(&g_item_one, DATA_FILE("items_one.bin"));
-		open_far_names(&g_item_many, DATA_FILE("items_many.bin"));
-		load_names(&g_spell_names, DATA_FILE("spells.bin"));
-		load_names(&g_ability_names, DATA_FILE("abilities.bin"));
-		load_names(&g_key_item_names, DATA_FILE("keyitems.bin"));
-		load_names(&g_title_names, DATA_FILE("titles.bin"));
-		load_names(&g_zone_names, DATA_FILE("zones.bin"));
-		open_far_names(&g_item_descs, DATA_FILE("descs.bin"));
-		load_names(&g_messages, DATA_FILE("messages.bin"));
-		load_names(&g_sysmes, DATA_FILE("sysmes.bin"));
-		load_names(&g_words, DATA_FILE("words.bin"));
-		load_names(&g_statuses, DATA_FILE("statuses.bin"));
+		load_tables();
 		/* after the reads, the GPU long done with the title's frames */
 		ui_image_free(TITLE_LOGO);
 		load_dust();
-		load_names(&g_spell_descs, DATA_FILE("spelldescs.bin"));
-		load_names(&g_merit_names, DATA_FILE("merits.bin"));
-		load_names(&g_jp_names, DATA_FILE("jobpoints.bin"));
-		load_names(&g_ability_descs, DATA_FILE("abilitydescs.bin"));
-		g_spell_info = read_all(DATA_FILE("spellinfo.bin"),
-					&g_spell_info_size, 0);
-		g_ability_info = read_all(DATA_FILE("abilityinfo.bin"),
-					  &g_ability_info_size, 0);
-		load_gear(DATA_FILE("equip.bin"));
 		load_effect_icons(DATA_FILE("status_icons.bin"));
-		load_item_icons(DATA_FILE("item_icons.bin"));
 		load_job_icons(DATA_FILE("jobicons.bin"));
-		g_nlib = hb_lib_load(DATA_FILE("macrolib.txt"), g_lib,
-				     HB_LIB_MOST);
-		lib_commands();
-		log_line("tables read, %lu KB heap free\n", heap_free_kb());
 		if (!g_net)
 			gear_crowd();
 		else
@@ -28793,6 +28979,14 @@ int main(void)
 			photo_end();
 			down &= ~(u32)KEY_START;
 		}
+		if (down & KEY_START && !g_logout_ms &&
+		    (!g_net || !g_zone.logged_in) && g_logout_title && g_ui &&
+		    !quit) {
+			if (!back_to_title())
+				break;
+			last = osGetTime();
+			continue;
+		}
 		if (down & KEY_START) {
 			if (!g_net || !g_zone.logged_in || g_logout_ms)
 				break;
@@ -28804,15 +28998,34 @@ int main(void)
 			printf("\x1b[18;0Hlogging out: START quits now\x1b[K\n");
 			on_tab(TAB_DEBUG);
 		}
-		if (g_leave || (g_logout_ms && now - g_logout_ms > LOGOUT_MS))
+		if (quit)
 			break;
-		/* the connection lost: A signs in again, B stays offline */
+		if (g_leave || (g_logout_ms && now - g_logout_ms > LOGOUT_MS)) {
+			if (!g_logout_title || !g_ui || !back_to_title())
+				break;
+			last = osGetTime();
+			continue;
+		}
+		/*
+		 * The connection lost: A signs in again (once the box says
+		 * so), as do the tries by themselves; B stays offline, X goes
+		 * back to the sign-in menu
+		 */
+		if (g_lost && g_ui && down & KEY_X) {
+			if (!back_to_title())
+				break;
+			last = osGetTime();
+			continue;
+		}
 		if (g_lost) {
-			if (down & KEY_A)
+			if (g_signing)
 				reconnect();
+			else if (down & KEY_A ||
+				 (g_retry_at && now >= g_retry_at))
+				g_signing = 1;
 			else if (down & KEY_B)
 				g_lost = 0;
-			down &= ~(KEY_A | KEY_B);
+			down &= ~(KEY_A | KEY_B | KEY_X);
 		}
 		u64 mark[6];
 

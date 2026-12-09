@@ -2447,6 +2447,9 @@ static int take(struct xi_zone *z, uint8_t *p, size_t n)
 	return 1;
 }
 
+/* when the zone server last sent anything, for SILENCE_MS */
+static uint64_t g_heard;
+
 int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
 		  const struct xi_huffman *h)
 {
@@ -2458,6 +2461,7 @@ int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
 	memcpy(z->key, l->zone_key, 20);
 	xi_zone_cipher(&z->cipher, z->key);
 	g_queued = 0;
+	g_heard = xi_ms();
 	z->sock = xi_udp_open(z->ip, z->port, 0);
 	if (z->sock < 0) {
 		snprintf(z->err, sizeof(z->err), "no UDP socket to the zone");
@@ -2473,19 +2477,16 @@ int xi_zone_start(struct xi_zone *z, const struct xi_login *l,
 
 int xi_zone_poll(struct xi_zone *z, int wait_ms)
 {
-	static uint64_t heard;
 	uint8_t p[MAX_PACKET + 64];
 	uint64_t until = xi_ms() + wait_ms;
 	long n;
 
-	if (!heard)
-		heard = xi_ms();
 	/* with no wait, what has come is taken and nothing more waited for */
 	do {
 		n = xi_udp_recv(z->sock, p, sizeof(p), wait_ms ? 10 : 0);
 		/* a socket that fails is as one that is quiet: see the sends */
 		if (n > 0) {
-			heard = xi_ms();
+			g_heard = xi_ms();
 			if (!take(z, p, (size_t)n))
 				return 0;
 		}
@@ -2499,10 +2500,10 @@ int xi_zone_poll(struct xi_zone *z, int wait_ms)
 	/* the zone change acknowledged with the old key, then the next zone */
 	if (z->changing) {
 		send_packet(z);
-		heard = xi_ms();
+		g_heard = xi_ms();
 		return change_zone(z);
 	}
-	if (xi_ms() - heard > SILENCE_MS) {
+	if (xi_ms() - g_heard > SILENCE_MS) {
 		if (z->not_sent_in_a_row)
 			snprintf(z->err, sizeof(z->err),
 				 "packets do not go (error %d)", z->send_error);
