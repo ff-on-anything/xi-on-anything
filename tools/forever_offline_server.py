@@ -26,6 +26,11 @@ address, the game and loader versions, and the sign-in the launcher keeps
 as plain text, for a server only this LAN reaches; "Hide code" covers it.
 It needs the qrcode package (pip install qrcode).
 
+"New account" makes an account with the Name and Password above, with
+the kit's own setup code, for a friend's 3DS on this world. The code
+then holds that sign-in, and the friend's 3DS makes its characters at
+sign-in.
+
 Both start forever_offline_menu.py too, on port 54290 of the address the
 3DS signs in to: the 3DS's Squad and Hardcore pages at sign-in. It
 answers only with an account's own password, about that account's own
@@ -239,8 +244,7 @@ class Window:
         self.cfg, self.mdb, self.port = load_kit(kit)
         self.events = queue.Queue()
         self.procs, self.files, self.ah, self.before = [], [], None, None
-        self.menu = None
-        self.image = None
+        self.menu = self.image = self.shown_at = None
         self.root = tk.Tk()
         self.root.title('XI: Forever Offline server')
         self.root.protocol('WM_DELETE_WINDOW', self.close)
@@ -259,6 +263,8 @@ class Window:
         self.hide_button = tk.Button(row, text='Hide code', width=10,
                                      state='disabled', command=self.hide)
         self.hide_button.pack(side='left', padx=4)
+        tk.Button(row, text='New account', width=12,
+                  command=self.new_account).pack(side='left', padx=4)
         self.status = tk.Label(self.root, text='Stopped.', anchor='w',
                                justify='left', wraplength=360)
         self.status.grid(row=4, column=0, columnspan=2, sticky='we', padx=8)
@@ -324,7 +330,35 @@ class Window:
                 self.stop()
         self.root.after(200, self.poll)
 
+    def new_account(self):
+        """An account for a friend's 3DS: the Name and Password above.
+        The code then signs in to it."""
+        sys.path.insert(0, self.kit)
+        try:
+            # pylint: disable=import-outside-toplevel
+            import launcher_setup as setup
+        finally:
+            sys.path.remove(self.kit)
+        user, password = self.user.get().strip(), self.password.get()
+        problem = (None if setup.valid_login(user) else
+                   'The name must be 3-16 letters and numbers.')
+        problem = problem or setup.password_problem(password)
+        if problem:
+            self.status['text'] = problem
+            return
+        try:
+            start_mariadb(self.mdb, self.port)
+            said = setup.create_account(self.mdb, self.port,
+                                        self.cfg['db_pass'], user, password)
+        except (SystemExit, RuntimeError) as e:
+            said = f'No account made: {e}'
+        self.status['text'] = said
+        if self.shown_at:
+            self.ready(self.shown_at)
+            self.status['text'] = said + ' The code signs in to it.'
+
     def ready(self, address):
+        self.shown_at = address
         line = sign_in_line(address, self.user.get().strip(),
                             self.password.get(), self.data_set)
         self.status['text'] = (f'The world is ready on {address}. On the '
@@ -355,7 +389,7 @@ class Window:
         if self.before:
             set_zone_address(self.cfg, self.mdb, self.port, self.before)
         self.procs, self.files, self.ah, self.before = [], [], None, None
-        self.menu = None
+        self.menu = self.shown_at = None
         self.code['image'] = ''
         self.image = None
         self.hide_button['state'] = 'disabled'

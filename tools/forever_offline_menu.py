@@ -17,6 +17,7 @@ Squad changes wait until the character is signed out: the map server
 keeps its squad in memory while it plays, as the launcher warns.
 """
 import argparse
+import hashlib
 import importlib
 import json
 import os
@@ -64,6 +65,11 @@ def rows(conn, query, params=()):
 
 def password_ok(kit, given, stored):
     stored = str(stored or '')
+    if stored.startswith('*'):
+        # MariaDB's PASSWORD(), as the kit makes an account. The login
+        # server turns it into bcrypt at the first sign-in.
+        inner = hashlib.sha1(given.encode('utf-8')).digest()
+        return stored == '*' + hashlib.sha1(inner).hexdigest().upper()
     if not stored.startswith('$2'):
         return given == stored
     # Python's bcrypt reads $2a$ and $2b$; $2y$ is the same hash
