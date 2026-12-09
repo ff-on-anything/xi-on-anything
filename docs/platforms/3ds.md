@@ -2135,6 +2135,16 @@ To keep another server's data on the same card, such as CatsEyeXI's
 December 2025 game, make this one a data set: add `--set xifo` to the
 command above. The profile for the PC's address then plays with it.
 
+The kit's theme can play on the 3DS's sign-in pages. Add
+`--theme "<kit>/assets/press/default.mp3"` to the command, and
+`--ffmpeg <ffmpeg.exe>` when ffmpeg is not on PATH.
+`tools/theme3ds.py` decodes the song and writes it in the game's own
+music format, as music 900 in the set (`music/900.bgw`, about 9 MB). It
+starts once a profile's sign-in finds the Forever Offline service, and
+the zone's own music takes over in the game. The song is made again
+only when the MP3 is newer. Like the game's data, it stays on this PC
+and the card.
+
 ### The Forever Offline pages
 
 `tools/forever_offline_menu.py` gives the 3DS what the kit's launcher

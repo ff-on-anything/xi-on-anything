@@ -8,7 +8,9 @@ the window's answers.
                               [--version <client version>]
                               [--loader <x.y.z>] [--zones <which>]
                               [--no-cia] [--redo-data] [--guides] [--macros]
-                              [--wayfinder] [--check]
+                              [--wayfinder] [--set <name>]
+                              [--theme <song.mp3>] [--ffmpeg <ffmpeg.exe>]
+                              [--check]
 
 The steps:
   1. Checks this PC: Python's packages, devkitPro's 3DS packages, and
@@ -26,6 +28,10 @@ The steps:
      and its walking paths (tools/walkgrid3ds.py), from LandSandBoat's
      navmeshes: each archive is downloaded once and only those files
      kept (about 12 MB and 360 MB).
+     --theme makes a song into the music the 3DS plays on the sign-in
+     pages of an XI: Forever Offline server (tools/theme3ds.py), such
+     as the kit's assets/press/default.mp3 with --set xifo. It needs
+     ffmpeg, on PATH or given with --ffmpeg.
   6. Makes the zone packs: builds the PC client, then
      tools/zonedump3ds.py. --zones is "missing" (default), "all",
      "towns", "mog" (the Mog House rooms), "none", or numbers and ranges
@@ -115,6 +121,8 @@ LSB_WAYFINDER = [
     'scripts/globals/teleports/survival_guide_map.lua',
     'scripts/zones/*/npcs/*.lua',
 ]
+# --theme's music number: platforms/3ds/zone_main.c's XIFO_THEME
+THEME_NUMBER = 900
 # The zone the viewer shows before sign-in: the first of these with a pack.
 START_ZONES = [235, 234, 230, 238, 241, 118]
 
@@ -658,6 +666,27 @@ def convert_data(game, label, a):
             raise failed
 
 
+def make_theme(a):
+    """--theme's song in the set's music, made again when the song is
+    newer."""
+    if not a.theme:
+        return
+    song = Path(a.theme)
+    out = DATA / 'music' / f'{THEME_NUMBER}.bgw'
+    if not song.is_file():
+        raise Failure(f'No song at {song}.')
+    if out.exists() and out.stat().st_mtime >= song.stat().st_mtime:
+        note('the theme is made already')
+        return
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, HERE / 'theme3ds.py', song, '--out', out,
+           '--number', THEME_NUMBER]
+    if a.ffmpeg:
+        cmd += ['--ffmpeg', a.ffmpeg]
+    run(cmd)
+    note(f'the theme: {song.name}')
+
+
 def convert_jobs():
     """Converters run at once: one a core, and 2 GB of memory each."""
     cores = os.cpu_count() or 4
@@ -825,6 +854,12 @@ def main():
     ap.add_argument('--set', default='', metavar='NAME',
                     help="another game build's data, kept beside the main "
                     'set and named in the profile for --server')
+    ap.add_argument('--theme', metavar='SONG',
+                    help='a song for the sign-in pages of XI: Forever '
+                    "Offline's servers, as the kit's "
+                    'assets/press/default.mp3')
+    ap.add_argument('--ffmpeg', help='ffmpeg, for --theme, when it is '
+                    'not on PATH')
     ap.add_argument('--install', action='store_true',
                     help='install what this PC is missing, then go on')
     ap.add_argument('--check', action='store_true',
@@ -895,6 +930,7 @@ def main():
     note('The first time takes about an hour, most of it the models. After '
          'that only what changed is made again.')
     convert_data(game, label, a)
+    make_theme(a)
 
     step(5)
     zone_packs(game, a)

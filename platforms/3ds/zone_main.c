@@ -27005,6 +27005,11 @@ enum {
 	TITLE_VISIT,
 };
 static int g_title_page, g_title_at, g_title_top;
+/*
+ * XI: Forever Offline's theme, the music the sign-in pages play once its
+ * service answers: tools/setup_3ds.py --theme puts it in the data set
+ */
+#define XIFO_THEME 900
 /* ui.pak's image of the game's logo (tools/ui3ds.py) */
 #define TITLE_LOGO "xilogo"
 static int g_forget = -1; /* the profile X asked to forget, once more */
@@ -27910,6 +27915,7 @@ static void title_sign_in(void)
 		snprintf(g_title_said, sizeof(g_title_said), "%s", err);
 		return;
 	}
+	audio_music(g_xifo ? XIFO_THEME : 0);
 	title_open_menu();
 }
 
@@ -28854,6 +28860,8 @@ static int title_screen(void)
 	r = title_pages();
 	g_pol = 0;
 	title_scene_end();
+	/* the zone's own music from here */
+	audio_music(0);
 	return r;
 }
 
