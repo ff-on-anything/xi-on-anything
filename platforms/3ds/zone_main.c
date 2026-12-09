@@ -9277,11 +9277,66 @@ static void job_icon(int job, float x, float y, float size)
 		 v + g_job_cell);
 }
 
+/*
+ * The sign-in pages take PlayOnline's look, as the PC's do before the
+ * game starts: a deep blue, a lighter title bar, thin light frames, a
+ * blue bar on the lit row and the keys on a bar of their own. Drawn with
+ * our own fills: no PlayOnline file is read.
+ */
+static int g_pol;
+#define POL_DEEP 0x0A1430FFu
+#define POL_LOW 0x1C3468FFu
+#define POL_BAR_TOP 0x5A82C8FFu
+#define POL_BAR_LOW 0x24448CFFu
+#define POL_LINE 0x8CB4ECFFu
+#define POL_LIT 0x2C62C4FFu
+#define POL_PALE 0xC8DCF8FFu
+#define POL_BAR_H 26
+#define POL_KEYS_Y 215
+
+/* from top to bottom in bands, one colour to the other */
+static void pol_gradient(float x0, float y0, float x1, float y1, u32 top,
+			 u32 bottom)
+{
+	for (float y = y0; y < y1; y += 4) {
+		float t = (y - y0) / (y1 - y0);
+		u32 c = 0xFF;
+
+		for (int shift = 8; shift < 32; shift += 8) {
+			float a = (float)(top >> shift & 0xFF);
+			float b = (float)(bottom >> shift & 0xFF);
+
+			c |= (u32)(a + (b - a) * t) << shift;
+		}
+		ui_fill(x0, y, x1, fminf(y + 4, y1), c);
+	}
+}
+
+static void pol_frame(float x, float y, float w, float h)
+{
+	ui_fill(x, y, x + w, y + 1, POL_LINE);
+	ui_fill(x, y + h - 1, x + w, y + h, POL_LINE);
+	ui_fill(x, y, x + 1, y + h, POL_LINE);
+	ui_fill(x + w - 1, y, x + w, y + h, POL_LINE);
+}
+
 /* the game's windows are mostly clear over the world: a backdrop here */
 static void backdrop(const char *title, const char *corner)
 {
 	ui_screen(UI_BOTTOM);
 	ui_clear();
+	if (g_pol) {
+		pol_gradient(0, 0, UI_W, UI_H, POL_DEEP, POL_LOW);
+		pol_gradient(0, 0, UI_W, POL_BAR_H, POL_BAR_TOP, POL_BAR_LOW);
+		ui_fill(0, POL_BAR_H, UI_W, POL_BAR_H + 1, POL_LINE);
+		ui_fill(0, POL_KEYS_Y, UI_W, UI_H, 0x060C20FFu);
+		ui_fill(0, POL_KEYS_Y, UI_W, POL_KEYS_Y + 1, POL_LINE);
+		ui_print(12, 4, title, UI_WHITE);
+		if (corner && corner[0])
+			ui_print(UI_W - 12 - ui_print_width(corner), 4, corner,
+				 POL_PALE);
+		return;
+	}
 	ui_fill(0, 0, UI_W, UI_H, BACKDROP);
 	ui_frame(0, 0, UI_W, UI_H, 1.0f, 0);
 	ui_print(12, 8, title, UI_GOLD);
@@ -9330,7 +9385,14 @@ void page_list(const char *title, const char *corner, int n, int at, int top,
 	float bar_h = PAGE_ROWS * ROW_H - 4;
 
 	backdrop(title, corner);
-	ui_frame(LIST_X, LIST_Y, LIST_W, PAGE_ROWS * ROW_H + 8, 1.0f, 1);
+	if (g_pol) {
+		ui_fill(LIST_X, LIST_Y, LIST_X + LIST_W,
+			LIST_Y + PAGE_ROWS * ROW_H + 8, 0x00000040u);
+		pol_frame(LIST_X, LIST_Y, LIST_W, PAGE_ROWS * ROW_H + 8);
+	} else {
+		ui_frame(LIST_X, LIST_Y, LIST_W, PAGE_ROWS * ROW_H + 8, 1.0f,
+			 1);
+	}
 	if (!n)
 		ui_print(TEXT_X, LIST_Y + 7, empty, UI_GREY);
 	for (int r = 0; r < PAGE_ROWS && top + r < n; ++r) {
@@ -9340,16 +9402,22 @@ void page_list(const char *title, const char *corner, int n, int at, int top,
 		u32 c;
 
 		row(k, &w);
-		c = k == at ? UI_GOLD : w.colour;
+		c = k != at ? w.colour : g_pol ? UI_WHITE : UI_GOLD;
 		fit(w.right, sizeof(w.right), LIST_W / 2);
 		rw = ui_print_width(w.right);
 		text_x = w.icon || w.crest || w.image || w.tag[0] || w.job ?
 				 TEXT_X + ICON_PX + 4 :
 				 TEXT_X;
 		fit(w.left, sizeof(w.left), LIST_X + LIST_W - 24 - rw - text_x);
-		if (k == at)
+		if (k == at && g_pol) {
+			ui_fill(LIST_X + 4, y, LIST_X + LIST_W - 14, y + ROW_H,
+				POL_LIT);
+			ui_fill(LIST_X + 4, y, LIST_X + LIST_W - 14, y + 1,
+				POL_LINE);
+		} else if (k == at) {
 			ui_fill(LIST_X + 4, y, LIST_X + LIST_W - 14, y + ROW_H,
 				LIT);
+		}
 		if (w.icon)
 			item_icon(w.icon, TEXT_X, y + (ROW_H - ICON_PX) / 2);
 		if (w.job)
@@ -9394,9 +9462,10 @@ void page_list(const char *title, const char *corner, int n, int at, int top,
 
 		ui_fill(x, y, x + 4, y + bar_h, 0x00000060u);
 		ui_fill(x, y + bar_h * top / n, x + 4,
-			y + bar_h * (top + PAGE_ROWS) / n, UI_GOLD);
+			y + bar_h * (top + PAGE_ROWS) / n,
+			g_pol ? POL_LINE : UI_GOLD);
 	}
-	ui_print(12, 218, keys_named(keys), UI_GREY);
+	ui_print(12, 218, keys_named(keys), g_pol ? POL_PALE : UI_GREY);
 	ui_show(1);
 }
 
@@ -27608,15 +27677,9 @@ static void title_draw(const char *doing)
 	title_pose();
 	ui_screen(UI_TOP);
 	ui_clear();
-	/* the game's own logo, on a night sky's gradient */
-	for (int y = 0; y < UI_H; y += 8) {
-		u32 shade = (u32)(0x10 + y / 8);
-
-		ui_fill(0, (float)y, UI_TOP_W, (float)y + 8,
-			shade << 24 | (shade + 6) << 16 |
-				(shade * 2 + 24) << 8 | 0xFFu);
-	}
-	ui_frame(8, 8, UI_TOP_W - 16, UI_H - 16, 1.0f, 0);
+	/* the game's own logo, on PlayOnline's blue */
+	pol_gradient(0, 0, UI_TOP_W, UI_H, POL_DEEP, POL_LOW);
+	pol_frame(8, 8, UI_TOP_W - 16, UI_H - 16);
 	if (ui_has_image(TITLE_LOGO)) {
 		/* the logo's rows in the image: the words, then ONLINE */
 		ui_image(mid - 128, 56, mid + 128, 56 + 68, TITLE_LOGO, 0, 42,
@@ -28785,8 +28848,11 @@ static int title_pages(void);
 /* the sign-in pages: 1 signed in to a character, 0 offline, -1 quit */
 static int title_screen(void)
 {
-	int r = title_pages();
+	int r;
 
+	g_pol = 1;
+	r = title_pages();
+	g_pol = 0;
 	title_scene_end();
 	return r;
 }

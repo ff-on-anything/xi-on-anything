@@ -1939,6 +1939,12 @@ password are in `account.bin`, the others' in `account<k>.bin`.
   is `XI3DS2|label|server|version|loader|set|name|password` (the older
   `XI3DS1` has no set).
 
+The sign-in pages take PlayOnline's colours and layout, as the PC's
+pages before the game do: a deep blue, a lighter title bar, thin light
+frames, a blue bar on the lit row, and the keys along the foot. They are
+drawn with the viewer's own fills, from no PlayOnline file. The pages in
+the game keep the game's own windows.
+
 The pages about a character show it on the top screen, beside the logo,
 in the game's idle motion:
 
