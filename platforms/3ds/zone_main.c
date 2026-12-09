@@ -19167,12 +19167,11 @@ static void show_menu(void)
 	}
 	if (g_ui && g_pf_prompt && !g_menu) {
 		char line[64];
+		int role = g_pf_ask[0].role < 5 ? g_pf_ask[0].role : 0;
 
-		snprintf(
-			line, sizeof(line), "%s (%s%u, %s) asks to join.",
-			g_pf_ask[0].name, job_name(g_pf_ask[0].job),
-			g_pf_ask[0].level,
-			g_pf_roles[g_pf_ask[0].role < 5 ? g_pf_ask[0].role : 0]);
+		snprintf(line, sizeof(line), "%s (%s%u, %s) asks to join.",
+			 g_pf_ask[0].name, job_name(g_pf_ask[0].job),
+			 g_pf_ask[0].level, g_pf_roles[role]);
 		page_list("Party Finder", "", 0, 0, 0, menu_row, line,
 			  "A: accept  B: decline");
 		return;

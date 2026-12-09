@@ -262,7 +262,6 @@ static int connected_within(int fd, const struct sockaddr_in *a, int wait_ms)
 /* whether the socket's connect, started without blocking, finished */
 static int connected_within(int fd, const struct sockaddr_in *a, int wait_ms)
 {
-
 	fd_set w, e;
 	struct timeval tv;
 	int error = -1;
