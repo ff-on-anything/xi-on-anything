@@ -1939,6 +1939,20 @@ password are in `account.bin`, the others' in `account<k>.bin`.
   is `XI3DS2|label|server|version|loader|set|name|password` (the older
   `XI3DS1` has no set).
 
+The pages about a character show it on the top screen, beside the logo,
+in the game's idle motion:
+
+- Characters: the lit character, in the gear the lobby lists.
+- Create character: the race, face and hair chosen, redrawn as they
+  change. Size is not shown.
+- Squad: the lit mate, and a mate's own page, by its race and face. A
+  mate has no gear to show, so it wears the race's plain clothes.
+- Visit a world: the character about to travel, waving now and then.
+
+The camera keeps each race about the same size, clear of the words. The
+character's pieces stay read after the title, so the zone draws it at
+once.
+
 ### Data sets: two game builds on one card
 
 Each server numbers its NPCs' dialogue for one version of the game, so

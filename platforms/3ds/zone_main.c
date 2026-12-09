@@ -27412,6 +27412,166 @@ static int title_rows(void)
 	}
 }
 
+/*
+ * The sign-in pages' character, on the top screen's right: the one the
+ * page is about, standing in the game's idle motion. Its pieces stay
+ * read once the title is left, so the zone finds them ready.
+ */
+#define TITLE_ME 0x7f000001u
+#define TITLE_EYE_Y -1.0f /* the game's y is down */
+#define TITLE_EYE_Z -5.0f
+#define TITLE_ME_X 1.15f /* across from the middle, to the right */
+#define TITLE_ME_YAW 1.25f /* facing us, turned a little to the words */
+#define TITLE_WAVE_MS 5000
+static int g_title_me; /* the character drawn, 0 none */
+static float g_title_size = 1.0f; /* its race's, for the camera */
+static u64 g_title_tick, g_title_waved;
+
+/* a character on the account, by its id: its race and look */
+static int login_look(u32 id, int *race, u16 look[9])
+{
+	for (int k = 0; k < g_login.ncharacters; ++k) {
+		const struct xi_character *c = &g_login.characters[k];
+
+		if (c->id != id)
+			continue;
+		*race = c->race;
+		memcpy(look, c->look, sizeof(c->look));
+		return 1;
+	}
+	return 0;
+}
+
+/* the character the page is about, or 0 */
+static int title_char(int *race, u16 look[9])
+{
+	const struct mate *m = NULL;
+
+	memset(look, 0, 9 * sizeof(*look));
+	switch (g_title_page) {
+	case TITLE_CHARS:
+		if (g_title_at >= g_login.ncharacters)
+			return 0;
+		*race = g_login.characters[g_title_at].race;
+		memcpy(look, g_login.characters[g_title_at].look,
+		       9 * sizeof(*look));
+		return 1;
+	case TITLE_CREATE:
+		/* the face slot is the face, then hair A or B */
+		*race = g_new.race;
+		look[0] = (u16)(g_new.face * 2 + g_new.hair);
+		return 1;
+	case TITLE_XCHARS:
+		return g_title_at < g_nxchars &&
+		       login_look((u32)g_xchars[g_title_at].id, race, look);
+	case TITLE_SQUAD:
+		if (g_title_at < g_nmates)
+			m = &g_mates[g_title_at];
+		break;
+	case TITLE_MATE:
+		m = &g_mate;
+		break;
+	case TITLE_VISIT:
+		return g_nxchars &&
+		       login_look((u32)g_xchars[g_vi_char].id, race, look);
+	default:
+		return 0;
+	}
+	if (!m || m->race < 1 || m->race > 8)
+		return 0;
+	/* a mate has no gear of its own to show */
+	*race = m->race;
+	look[0] = (u16)m->face;
+	return 1;
+}
+
+/*
+ * How large each race is beside a Hume, for the camera to keep it the
+ * same size on the screen, clear of the words
+ */
+static float race_size(int race)
+{
+	static const float size[] = { 1.0f,  1.0f,  1.0f, 1.1f, 1.1f,
+				      0.55f, 0.55f, 1.0f, 1.4f };
+
+	return race >= 1 && race <= 8 ? size[race] : 1.0f;
+}
+
+static void title_camera(C3D_Mtx *proj, C3D_Mtx *view)
+{
+	float k = g_title_size;
+	C3D_FVec eye = FVec3_New(0.0f, k * TITLE_EYE_Y, k * TITLE_EYE_Z);
+	C3D_FVec at = FVec3_New(0.0f, k * (TITLE_EYE_Y + 0.1f), 0.0f);
+
+	Mtx_LookAt(view, eye, at, FVec3_New(0.0f, -1.0f, 0.0f), true);
+	/* the game's across turned back, as camera() does */
+	for (int k = 0; k < 4; ++k)
+		view->r[0].c[k] = -view->r[0].c[k];
+	Mtx_PerspTilt(proj, C3D_AngleFromDegrees(30.0f), C3D_AspectRatioTop,
+		      0.5f, 20.0f, true);
+}
+
+/*
+ * Before the frame: the page's character set, or taken away, and posed.
+ * On the Visit page it waves now and then, as if leaving.
+ */
+static void title_pose(void)
+{
+	float at[3] = { TITLE_ME_X, 0.0f, 0.0f };
+	u64 now = osGetTime();
+	float dt = g_title_tick ? (float)(now - g_title_tick) / 1000.0f : 0.0f;
+	C3D_Mtx proj, view;
+	u16 look[9];
+	int race = 0;
+
+	g_title_tick = now;
+	if (!title_char(&race, look)) {
+		if (g_title_me)
+			gear_remove(TITLE_ME);
+		g_title_me = 0;
+		return;
+	}
+	g_title_size = race_size(race);
+	at[0] = g_title_size * TITLE_ME_X;
+	gear_focus(at);
+	g_title_me = gear_set(TITLE_ME, race, look, at, TITLE_ME_YAW, GEAR_IDLE,
+			      1.0f);
+	if (g_title_me && g_title_page == TITLE_VISIT &&
+	    now - g_title_waved > TITLE_WAVE_MS) {
+		g_title_waved = now;
+		gear_play(TITLE_ME, gear_named("wav"));
+	}
+	title_camera(&proj, &view);
+	gear_pose(&proj, &view, fminf(dt, 0.1f));
+}
+
+/* the character over the top screen's picture */
+static void title_scene(void)
+{
+	C3D_Mtx proj, view;
+	u32 draws = 0, tris = 0;
+
+	if (!g_title_me)
+		return;
+	title_camera(&proj, &view);
+	C3D_FrameDrawOn(g_top);
+	C3D_CullFace(GPU_CULL_NONE);
+	set_pass(0);
+	fog(0);
+	gear_draw(&proj, &view, &draws, &tris);
+	C3D_BindProgram(&g_prog);
+	set_attributes();
+}
+
+/* the title left: its character goes, its pieces stay */
+static void title_scene_end(void)
+{
+	if (g_title_me)
+		gear_remove(TITLE_ME);
+	g_title_me = 0;
+	g_title_tick = 0;
+}
+
 static void title_draw(const char *doing)
 {
 	static const char *const keys[] = {
@@ -27442,7 +27602,10 @@ static void title_draw(const char *doing)
 	const char *title = titles[g_title_page], *hint = keys[g_title_page];
 	const char *where = g_profiles[g_profile].label;
 	char corner[40] = "";
+	/* the middle of the words: the screen's, or left of the character */
+	float mid = g_title_me ? 144.0f : UI_TOP_W / 2.0f;
 
+	title_pose();
 	ui_screen(UI_TOP);
 	ui_clear();
 	/* the game's own logo, on a night sky's gradient */
@@ -27456,13 +27619,12 @@ static void title_draw(const char *doing)
 	ui_frame(8, 8, UI_TOP_W - 16, UI_H - 16, 1.0f, 0);
 	if (ui_has_image(TITLE_LOGO)) {
 		/* the logo's rows in the image: the words, then ONLINE */
-		ui_image((UI_TOP_W - 256) / 2.0f, 56, (UI_TOP_W + 256) / 2.0f,
-			 56 + 68, TITLE_LOGO, 0, 42, 256, 110);
+		ui_image(mid - 128, 56, mid + 128, 56 + 68, TITLE_LOGO, 0, 42,
+			 256, 110);
 	} else {
-		ui_print((UI_TOP_W - ui_print_width(head)) / 2, 80, head,
-			 UI_GOLD);
+		ui_print(mid - ui_print_width(head) / 2, 80, head, UI_GOLD);
 	}
-	ui_print_small((UI_TOP_W - ui_small_width("New Nintendo 3DS")) / 2, 128,
+	ui_print_small(mid - ui_small_width("New Nintendo 3DS") / 2, 128,
 		       "New Nintendo 3DS", UI_GREY);
 	if (g_title_page == TITLE_PROFILES && g_title_at < g_nprofiles) {
 		const struct net_profile *p = &g_profiles[g_title_at];
@@ -27478,8 +27640,9 @@ static void title_draw(const char *doing)
 		char s[300];
 
 		snprintf(s, sizeof(s), "%s", doing[0] ? doing : g_title_said);
-		fit_small(s, sizeof(s), UI_TOP_W - 20);
-		ui_print_small((UI_TOP_W - ui_small_width(s)) / 2, 150, s,
+		fit_small(s, sizeof(s),
+			  g_title_me ? 2 * mid - 24 : UI_TOP_W - 20);
+		ui_print_small(mid - ui_small_width(s) / 2, 150, s,
 			       doing[0] || g_title_good ? UI_WHITE :
 							  BAD_COLOUR);
 	}
@@ -27519,6 +27682,7 @@ static void title_draw(const char *doing)
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 	C3D_RenderTargetClear(g_top, C3D_CLEAR_ALL, 0x000000FF, 0);
 	ui_render_top(g_top);
+	title_scene();
 	ui_render();
 	C3D_FrameEnd(0);
 }
@@ -28616,7 +28780,18 @@ static void title_create(u32 down)
 	}
 }
 
+static int title_pages(void);
+
+/* the sign-in pages: 1 signed in to a character, 0 offline, -1 quit */
 static int title_screen(void)
+{
+	int r = title_pages();
+
+	title_scene_end();
+	return r;
+}
+
+static int title_pages(void)
 {
 	g_nprofiles = net_profiles(g_profiles, NET_PROFILES);
 	g_title_page = TITLE_PROFILES;
