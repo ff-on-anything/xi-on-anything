@@ -4139,7 +4139,7 @@ static void camera(C3D_Mtx *proj, C3D_Mtx *view)
  * so the world is drawn twice. The eyes meet at our character, which
  * stays at the screen while the world goes in behind. Both eyes'
  * triangles count against fit_budget(), so the draw distance shrinks to
- * pay for the second. docs/platforms/3ds.md, "Stereoscopic 3D", has the
+ * pay for the second. docs/platforms/3ds-dev.md, "Stereoscopic 3D", has the
  * costs.
  */
 #define EYES_APART 0.3f /* units between the eyes with the slider full up */

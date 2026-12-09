@@ -50,6 +50,7 @@ Find your device, then follow its guide. Each guide goes from nothing to the tit
 | **PS4** | Experimental | Jailbroken console, fake PKG (branch `port/ps4`) | [PS4](docs/platforms/ps4.md) |
 | **Nintendo Switch** | Experimental | Homebrew `.nro` for a console running Atmosphère | [Switch](docs/platforms/switch.md) |
 | **Nintendo Wii** | Experimental | Homebrew Channel app, built on your PC | [Wii](docs/platforms/wii.md) |
+| **New 3DS** | Experimental, a separate client written for the 3DS (not the game's own code) | Homebrew app built on a Windows PC; releases on the [xi-on-3dswitch fork](https://github.com/hasanzainul10/xi-on-3dswitch/releases?q=3ds) | [New 3DS](docs/platforms/3ds.md) |
 
 Every device needs two things: your own copy of the game (a `FINAL FANTASY XI` folder from a
 [supported version](docs/new-client-version.md#supported-builds), with `FFXiMain.dll` and `ROM` in

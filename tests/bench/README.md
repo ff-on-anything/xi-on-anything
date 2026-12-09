@@ -76,4 +76,4 @@ Results are shown on the top screen and written to
 On the 3DS, a capture is placed only if its pages lie within 64 MB of each
 other, the heap area above the benchmark's own heap. One that doesn't is
 reported and skipped. Most of the game's hot calls touch pages farther
-apart than that (docs/platforms/3ds.md).
+apart than that (docs/platforms/3ds-dev.md).
