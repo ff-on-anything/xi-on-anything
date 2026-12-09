@@ -838,6 +838,9 @@ static void show_health(void);
 static int g_menu, g_autorun;
 /* when START asked to log out (0 if not), and the server's logout */
 static u64 g_logout_ms;
+/* Co-op's Join: after this logout, Visit a world with the code */
+static int g_join_next;
+static u32 g_join_char; /* who travels: the character we played */
 /*
  * the getting up that moving while we rest plays, which we stand still
  * for
@@ -1654,6 +1657,7 @@ static void walk(float dt)
 	 */
 	if (g_me_moving && g_logout_ms) {
 		g_logout_ms = 0;
+		g_join_next = 0;
 		say_long("Logout cancelled.");
 		log_line("logout cancelled\n");
 	}
@@ -17535,7 +17539,12 @@ static struct co_visitor g_co_v[8];
 static int g_co_nv, g_co_hosting, g_co_closing;
 static int g_co_doomed = -1; /* the visitor A asked to kick, once more */
 static char g_co_invite[300], g_co_world[32], g_co_said[160];
-enum { CO_HOST, CO_INVITE, CO_ROWS };
+/* the Hub's short code for the invite, when it keeps one */
+static char g_co_short[24];
+static int g_co_text; /* the invite page shows the codes as text */
+enum { CO_HOST, CO_INVITE, CO_JOIN, CO_ROWS };
+
+static void co_join(int scan);
 /* the largest QR code the invite takes: 57 modules a side */
 #define CO_QR_MOST 10
 
@@ -17555,6 +17564,8 @@ static int co_ask(const char *fields)
 	g_co_hosting = json_true(reply, "hosting");
 	g_co_closing = json_true(reply, "closing");
 	json_str(reply, "invite", g_co_invite, sizeof(g_co_invite));
+	g_co_short[0] = 0;
+	json_str(reply, "short", g_co_short, sizeof(g_co_short));
 	json_str(reply, "world", g_co_world, sizeof(g_co_world));
 	g_co_nv = 0;
 	while (g_co_nv < (int)ARRAY_SIZE(g_co_v) &&
@@ -17594,6 +17605,11 @@ static void xcoop_row(int k, struct row *r)
 			 g_co_hosting ? "A: show the code" : "Hosting is off");
 		r->colour = g_co_hosting ? UI_WHITE : UI_GREY;
 		return;
+	case CO_JOIN:
+		snprintf(r->left, sizeof(r->left), "Join a world");
+		snprintf(r->right, sizeof(r->right), "A: type  Y: scan");
+		r->colour = UI_WHITE;
+		return;
 	default:
 		break;
 	}
@@ -17621,7 +17637,9 @@ static void xcoop_pad(u32 down)
 	char f[96], name[16];
 	int k = g_main_at - CO_ROWS;
 
-	if (down & KEY_Y) {
+	if (g_main_at == CO_JOIN && down & (KEY_A | KEY_Y)) {
+		co_join(!!(down & KEY_Y));
+	} else if (down & KEY_Y) {
 		co_ask("\"do\":\"host_status\"");
 	} else if (!(down & KEY_A)) {
 		return;
@@ -17629,9 +17647,12 @@ static void xcoop_pad(u32 down)
 		co_ask(g_co_hosting ? "\"do\":\"host_off\"" :
 				      "\"do\":\"host_on\"");
 	} else if (g_main_at == CO_INVITE) {
-		if (g_co_hosting) {
+		/* asked again: the short code comes after hosting starts */
+		if (g_co_hosting && co_ask("\"do\":\"host_status\"") &&
+		    g_co_hosting) {
 			page_leave();
 			page_enter(MAIN_XQR);
+			g_co_text = 0;
 		}
 	} else if (k < g_co_nv && g_co_doomed != k) {
 		g_co_doomed = k;
@@ -17647,7 +17668,28 @@ static void xcoop_pad(u32 down)
 	show_main();
 }
 
-/* the invite as a QR code, for a friend's 3DS or phone to read */
+/* the invite as text: the short code, and the long one wrapped */
+static void xqr_text(void)
+{
+	int start[8], len[8], n;
+	char line[64];
+
+	ui_print(12, 36, "Short code", UI_GREY);
+	ui_print(12, 54, g_co_short[0] ? g_co_short : "Not made yet",
+		 g_co_short[0] ? UI_GOLD : UI_GREY);
+	ui_print(12, 86, "Long code", UI_GREY);
+	n = wrap(g_co_invite, UI_W - 24, start, len, 7);
+	for (int k = 0; k < n; ++k) {
+		snprintf(line, sizeof(line), "%.*s", len[k],
+			 g_co_invite + start[k]);
+		ui_print(12, 104 + 16 * k, line, UI_WHITE);
+	}
+}
+
+/*
+ * The invite as a QR code, for a friend's 3DS or phone to read, with the
+ * short code under it. Y shows both codes as text, to type in.
+ */
 static void page_xqr(void)
 {
 	static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(CO_QR_MOST)];
@@ -17656,17 +17698,20 @@ static void page_xqr(void)
 	int n;
 
 	backdrop(g_co_world, "");
-	if (!qrcodegen_encodeText(g_co_invite, work, qr, qrcodegen_Ecc_LOW,
-				  qrcodegen_VERSION_MIN, CO_QR_MOST,
-				  qrcodegen_Mask_AUTO, true)) {
+	if (g_co_text) {
+		xqr_text();
+	} else if (!qrcodegen_encodeText(g_co_invite, work, qr,
+					 qrcodegen_Ecc_LOW,
+					 qrcodegen_VERSION_MIN, CO_QR_MOST,
+					 qrcodegen_Mask_AUTO, true)) {
 		ui_print(12, 40, "The invite is too long for a code.",
 			 BAD_COLOUR);
 	} else {
 		n = qrcodegen_getSize(qr);
 		/* whole pixels a module, with four modules of white round */
-		s = (float)(176 / (n + 8));
+		s = (float)(150 / (n + 8));
 		x0 = (UI_W - s * (n + 8)) / 2;
-		y0 = 32;
+		y0 = 28;
 		ui_fill(x0, y0, x0 + s * (n + 8), y0 + s * (n + 8),
 			0xFFFFFFFFu);
 		for (int y = 0; y < n; ++y)
@@ -17676,9 +17721,13 @@ static void page_xqr(void)
 						y0 + s * (y + 4),
 						x0 + s * (x + 5),
 						y0 + s * (y + 5), 0x000000FFu);
+		if (g_co_short[0])
+			ui_print((UI_W - ui_print_width(g_co_short)) / 2,
+				 y0 + s * (n + 8) + 8, g_co_short, UI_GOLD);
 	}
 	ui_print(12, 218,
-		 keys_named("Friends scan it in Visit a world"),
+		 keys_named(g_co_text ? "Y: the QR code  B: back" :
+					"Y: as text  B: back"),
 		 UI_GREY);
 	ui_show(1);
 }
@@ -17861,6 +17910,8 @@ static void page_xifo(void)
 			  g_main_top, xcoop_row, "",
 			  g_main_at >= CO_ROWS ?
 				  "A twice: kick  Y: refresh" :
+			  g_main_at == CO_JOIN ?
+				  "A: type  Y: scan  B: back" :
 				  "A: choose  Y: refresh  B: back");
 	} else if (g_main == MAIN_XQR) {
 		page_xqr();
@@ -18040,6 +18091,11 @@ static void xifo_pad(u32 down)
 	}
 	if (g_main == MAIN_XCAMP) {
 		xcamp_pad(down);
+		return;
+	}
+	if (g_main == MAIN_XQR && down & KEY_Y) {
+		g_co_text = !g_co_text;
+		show_main();
 		return;
 	}
 	if (!(down & KEY_A) || g_main == MAIN_XTEXT || g_main == MAIN_XQR)
@@ -29054,7 +29110,7 @@ static void visit_over(const struct visit *v)
 }
 
 /* an invite code on the system keyboard: a long one or a short one */
-static void visit_type_code(void)
+static int type_code(void)
 {
 	SwkbdState kb;
 	char typed[sizeof(g_vi_code)];
@@ -29064,9 +29120,59 @@ static void visit_type_code(void)
 	swkbdSetInitialText(&kb, g_vi_code);
 	g_touch_held = 1;
 	if (swkbdInputText(&kb, typed, sizeof(typed)) != SWKBD_BUTTON_CONFIRM)
-		return;
+		return 0;
 	snprintf(g_vi_code, sizeof(g_vi_code), "%s", typed);
+	return g_vi_code[0] != 0;
+}
+
+static void visit_type_code(void)
+{
+	if (type_code())
+		g_vi_from = vi_code_at();
+}
+
+/*
+ * Co-op's Join, in game: a code typed or scanned, then a logout. The
+ * sign-in menu signs in again and opens Visit a world with it, as a
+ * visit starts from there.
+ */
+static void co_join(int scan)
+{
+	char text[sizeof(g_vi_code)];
+
+	if (!g_net || !g_zone.logged_in || g_logout_ms)
+		return;
+	if (scan) {
+		if (!qr_scan(text, sizeof(text)) || !text[0]) {
+			show_main();
+			return;
+		}
+		snprintf(g_vi_code, sizeof(g_vi_code), "%s", text);
+	} else if (!type_code()) {
+		return;
+	}
+	g_join_next = 1;
+	g_join_char = g_login.character;
+	xi_zone_logout(&g_zone);
+	g_logout_ms = osGetTime();
+	log_line("logging out to visit a world\n");
+	say_long("Logging out, then Visit a world. Move to cancel.");
+	show_main();
+}
+
+/* after Co-op's Join: signed in again, the Visit page with the code */
+static void join_visit(void)
+{
+	g_title_at = g_profile;
+	title_sign_in();
+	if (g_title_page != TITLE_MENU || !g_xifo || !xifo_chars() ||
+	    !visit_read())
+		return;
 	g_vi_from = vi_code_at();
+	for (int k = 0; k < g_nxchars; ++k)
+		if ((u32)g_xchars[k].id == g_join_char)
+			g_vi_char = k;
+	title_go(TITLE_VISIT, g_nvisits + VI_GO);
 }
 
 /*
@@ -29417,6 +29523,10 @@ static int title_pages(void)
 	g_nprofiles = net_profiles(g_profiles, NET_PROFILES);
 	g_title_page = TITLE_PROFILES;
 	g_title_at = g_title_top = 0;
+	if (g_join_next) {
+		g_join_next = 0;
+		join_visit();
+	}
 	while (aptMainLoop()) {
 		u32 down;
 
@@ -29904,7 +30014,8 @@ int main(void)
 		if (quit)
 			break;
 		if (g_leave || (g_logout_ms && now - g_logout_ms > LOGOUT_MS)) {
-			if (!g_logout_title || !g_ui || !back_to_title())
+			if (!(g_logout_title || g_join_next) || !g_ui ||
+			    !back_to_title())
 				break;
 			last = osGetTime();
 			continue;

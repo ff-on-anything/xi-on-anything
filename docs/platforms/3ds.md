@@ -2250,8 +2250,16 @@ CO-OP page does. Only the account the launcher plays with can host.
 - **Hosting**: A turns it on or off. Turning it off sends each visitor
   who is out of the game home. Visitors still playing go home when they
   log out, and the page shows "Closing" until then.
-- **Invite**: A shows the invite code as a QR code. A friend's 3DS reads
-  it with Y in Visit a world.
+- **Invite**: A shows the invite code as a QR code, with the short code
+  under it. Y shows both codes as text, to type in. A friend's 3DS reads
+  the QR code with Y in Visit a world. The short code (`ABCDEF-234-GHJ`)
+  is what the launcher shows: the service asks the Hub for one when
+  hosting starts, renews it, and takes it off the Hub when hosting
+  stops. The Hub keeps the long code sealed with the short one, and
+  cannot open it. With no Hub, only the long code shows.
+- **Join a world**: A types an invite code, Y scans one. The character
+  logs out, the sign-in menu signs in again, and Visit a world opens
+  with the code and the character that played, on Travel.
 - Below are the visitors: playing, away, or going home. A twice kicks
   one that is playing. Y refreshes the page.
 

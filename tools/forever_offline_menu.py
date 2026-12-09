@@ -64,6 +64,7 @@ class Kit:
         self.pp = importlib.import_module('launcher_passport')
         self.host = None
         self.worlds = []  # the open worlds, as keep_worlds last saw them
+        self.short_tried = 0.0  # when a short code was last asked of the Hub
         self.address = '127.0.0.1'
         self.bcrypt = importlib.import_module('bcrypt')
         self.server_dir = self.cfg.get('server_dir', '')
@@ -469,15 +470,87 @@ def owner(kit, login):
                       'this world.')
 
 
+def short_for(kit, long_code):
+    """The short code the Hub keeps for long_code, as the launcher shows
+    it, or ''. Asks the Hub for one, or renews it, in the background, as
+    the launcher's CO-OP page does."""
+    coop, st = kit.coop, kit.host.settings
+    age = time.time() - float(st.get('short_at') or 0)
+    kept = st.get('short') and st.get('short_for') == long_code
+    if kept and age < coop.SHORT_REFRESH:
+        return coop.show_short(st['short'])
+    if time.time() - kit.short_tried >= coop.SHORT_RETRY:
+        kit.short_tried = time.time()
+        threading.Thread(target=register_short, args=(kit, long_code),
+                         daemon=True).start()
+    return coop.show_short(st['short']) if kept and age < 7 * 86400 else ''
+
+
+def register_short(kit, long_code):
+    """Leaves long_code, sealed with a new short code (or the one kept),
+    on the Hub. The Hub cannot open it."""
+    coop = kit.coop
+    with kit.lock:
+        if not kit.host:
+            return
+        st = kit.host.settings
+        same = st.get('short') and st.get('short_for') == long_code
+        old = ((st['short'], st.get('short_drop') or '')
+               if st.get('short') and not same else None)
+        code = st['short'] if same else coop.make_short()
+        token = (st['short_drop'] if same and st.get('short_drop')
+                 else os.urandom(16).hex())
+    try:
+        if old:
+            coop.drop_short(*old)
+        ok = coop.register_short(code, long_code, token)
+    except Exception:  # pylint: disable=broad-except
+        ok = False  # no Hub: the long code is the only one
+    with kit.lock:
+        if not kit.host:
+            return
+        st = kit.host.settings
+        if ok:
+            st.update(short=code, short_for=long_code, short_drop=token,
+                      short_at=int(time.time()))
+        elif old or not same:
+            st.update(short='', short_for='', short_drop='', short_at=0)
+        try:
+            coop.save_settings(kit.dir, st)
+        except OSError:
+            pass
+    print('short code ' + ('ready' if ok else 'not made'), flush=True)
+
+
+def drop_short(kit):
+    """Takes the short code off the Hub, as the launcher does when it
+    stops hosting."""
+    coop, st = kit.coop, kit.host.settings
+    if not st.get('short'):
+        return
+    code, token = st['short'], st.get('short_drop') or ''
+    st.update(short='', short_for='', short_drop='', short_at=0)
+    try:
+        coop.save_settings(kit.dir, st)
+    except OSError:
+        pass
+    if token:
+        threading.Thread(target=coop.drop_short, args=(code, token),
+                         daemon=True).start()
+
+
 def host_status(kit, conn):
     host = kit.host
     out = {'hosting': bool(host and not host.closing),
            'closing': bool(host and host.closing), 'invite': '',
-           'world': kit.pp.world_identity(conn)['name'], 'visitors': []}
+           'short': '', 'world': kit.pp.world_identity(conn)['name'],
+           'visitors': []}
     if host:
         s = host.settings
         out['invite'] = kit.coop.make_invite(s['address'], s['port'],
                                              s['secret'], out['world'])
+        if not host.closing:
+            out['short'] = short_for(kit, out['invite'])
         out['visitors'] = [{'guest': g['guest_id'], 'name': g['local'],
                             'online': g['online'], 'state': g['state']}
                            for g in host.guests()]
@@ -516,6 +589,7 @@ def host_off(kit, conn):
     the trip home. The host answers until those trips are fetched."""
     out = host_status(kit, conn)
     if kit.host:
+        drop_short(kit)
         out['still'] = kit.host.send_everyone_home()
         if not kit.host.waiting():
             kit.host.stop()
