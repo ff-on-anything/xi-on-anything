@@ -165,10 +165,10 @@ def do_squad(kit, conn, charid):
                       'mjob': m['mjob'], 'sjob': m['sjob'], 'level': level,
                       'sub': sub, 'sub_level': sub_level, 'role': role,
                       'mode': mode, 'look_fixed': fixed,
-                      'jobs': sq.random_jobs(conn, charid, m['id'])})
+                      'fated': sq.random_jobs(conn, charid, m['id'])})
     return {'mates': mates, 'max_mates': sq.MAX_SLOTS,
             'new_level': sq.new_mate_max_level(conn, charid),
-            'jobs': sorted(sq.unlocked_jobs(conn, charid)),
+            'unlocked': sorted(sq.unlocked_jobs(conn, charid)),
             'roles': sq.ROLES, 'modes': sq.MODES,
             'online': bool(rows(conn, 'SELECT 1 FROM accounts_sessions '
                                 'WHERE charid = ? LIMIT 1', (charid,)))}

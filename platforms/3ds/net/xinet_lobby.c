@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "json.h"
 #include "xinet.h"
 #include "xinet_sock.h"
 
@@ -49,78 +50,6 @@ static uint32_t rd32(const uint8_t *p)
 static uint16_t rd16(const uint8_t *p)
 {
 	return (uint16_t)(p[0] | p[1] << 8);
-}
-
-/* a JSON string of s, quoted */
-static void json_string(char *out, size_t n, const char *s)
-{
-	size_t o = 0;
-
-	if (n < 3)
-		return;
-	out[o++] = '"';
-	for (; *s && o + 7 < n; ++s) {
-		unsigned char c = (unsigned char)*s;
-
-		if (c == '"' || c == '\\') {
-			out[o++] = '\\';
-			out[o++] = (char)c;
-		} else if (c < 0x20) {
-			o += snprintf(out + o, n - o, "\\u%04x", c);
-		} else {
-			out[o++] = (char)c;
-		}
-	}
-	out[o++] = '"';
-	out[o] = 0;
-}
-
-static const char *json_find(const char *j, const char *key)
-{
-	char want[64];
-	const char *p;
-
-	snprintf(want, sizeof(want), "\"%s\"", key);
-	p = strstr(j, want);
-	if (!p)
-		return NULL;
-	p += strlen(want);
-	while (*p == ' ' || *p == ':')
-		++p;
-	return p;
-}
-
-static int json_int(const char *j, const char *key, long long *out)
-{
-	const char *p = json_find(j, key);
-	char *end;
-
-	if (!p)
-		return 0;
-	*out = strtoll(p, &end, 10);
-	return end != p;
-}
-
-static int json_str(const char *j, const char *key, char *out, size_t n)
-{
-	const char *p = json_find(j, key);
-	size_t o = 0;
-
-	if (!p || *p != '"')
-		return 0;
-	for (++p; *p && *p != '"' && o + 1 < n; ++p) {
-		if (*p == '\\' && p[1]) {
-			++p;
-			/* a line break or tab as a space: one line */
-			if (*p == 'n' || *p == 'r' || *p == 't') {
-				out[o++] = ' ';
-				continue;
-			}
-		}
-		out[o++] = *p;
-	}
-	out[o] = 0;
-	return 1;
 }
 
 /*
@@ -449,10 +378,17 @@ int xi_signin(struct xi_login *l, const char *user, const char *password,
 	      char *err, size_t errn)
 {
 	static struct xi_conn data, view;
+	static int opened;
 	uint8_t p[0x1000];
 	size_t n = 0;
 	int tls;
 
+	/* a sign-in again: the last one's connections closed first */
+	if (opened) {
+		xi_conn_close(&data);
+		xi_conn_close(&view);
+	}
+	opened = 1;
 	if (!auth(l, user, password, err, errn))
 		return 0;
 	tls = l->server.loader[0] >= 3;

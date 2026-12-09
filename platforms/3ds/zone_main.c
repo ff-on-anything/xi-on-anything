@@ -53,6 +53,7 @@
 #include "gear.h"
 #include "homepoint.h"
 #include "net/account.h"
+#include "net/json.h"
 #include "net/session.h"
 #include "iolock.h"
 #include "hotbar.h"
@@ -25797,7 +25798,17 @@ static void hud(void)
  * profile's versions in, X twice forgets one. It ends signed in (1),
  * offline (0), or with START to quit (-1).
  */
-enum { TITLE_PROFILES, TITLE_CHARS, TITLE_MENU, TITLE_CREATE };
+enum {
+	TITLE_PROFILES,
+	TITLE_CHARS,
+	TITLE_MENU,
+	TITLE_CREATE,
+	TITLE_XCHARS, /* a character, for its squad */
+	TITLE_SQUAD,
+	TITLE_MATE,
+	TITLE_MATE_NEW,
+	TITLE_HARDCORE,
+};
 static int g_title_page, g_title_at, g_title_top;
 /* ui.pak's image of the game's logo (tools/ui3ds.py) */
 #define TITLE_LOGO "xilogo"
@@ -25807,10 +25818,10 @@ static int g_title_good; /* what was said is good news, not a failure */
 static int g_title_deleting; /* the characters page deletes on A */
 static int g_title_doomed = -1; /* the character A asked to delete, again */
 
+/* the last two only on XI: Forever Offline (g_xifo) */
 static const char *const g_title_menu[] = {
-	"Characters",
-	"Create character",
-	"Delete a character",
+	"Characters", "Create character",   "Delete a character",
+	"Squad",      "Hardcore character",
 };
 
 /* the character being made, as the game first offers it */
@@ -25900,15 +25911,15 @@ static void new_change(int k, int step)
 }
 
 /*
- * The name typed in, as the game takes it: 3 to 15 letters, the first
- * capital and the rest small. 0, with a reason said, when it is not.
+ * A name typed over out, as the game takes it: 3 to 15 letters, the
+ * first capital and the rest small. 0, with a reason said, when it is not.
  */
-static int new_name(void)
+static int type_name(char *out, size_t size)
 {
-	char name[sizeof(g_new.name)];
+	char name[16];
 	size_t n;
 
-	snprintf(name, sizeof(name), "%s", g_new.name);
+	snprintf(name, sizeof(name), "%s", out);
 	if (!type_text("Name: 3 to 15 letters", name, sizeof(name)))
 		return 0;
 	n = strlen(name);
@@ -25926,12 +25937,232 @@ static int new_name(void)
 	for (size_t i = 0; i < n; ++i)
 		name[i] = (char)(i ? tolower((unsigned char)name[i]) :
 				     toupper((unsigned char)name[i]));
-	snprintf(g_new.name, sizeof(g_new.name), "%s", name);
+	snprintf(out, size, "%s", name);
 	return 1;
+}
+
+/*
+ * XI: Forever Offline's pages at sign-in, when the profile's server runs
+ * its service (xifo.h): a character's squad, and Hardcore characters.
+ * The service does the work with the kit launcher's own rules and words,
+ * and refuses squad changes while the character plays.
+ */
+static int g_xifo;
+static char g_xreply[4096];
+
+struct xchar {
+	int id, mode, pending;
+	char name[16];
+};
+static struct xchar g_xchars[16];
+static int g_nxchars, g_xchar;
+
+#define MATES 9
+struct mate {
+	int id, race, face, mjob, sjob, level, sub, sub_level, role, mode;
+	int fixed; /* its look is set for good */
+	u32 fated; /* the jobs Fate gave a Randomized character's mate */
+	char name[16];
+};
+static struct mate g_mates[MATES], g_mate;
+static int g_nmates, g_mates_most, g_mate_level_top, g_squad_online;
+static u32 g_jobs_open; /* a bit for each job the character's mates may take */
+static int g_mate_doomed = -1; /* the row A asked to do for good, again */
+
+static const char *const g_roles[] = { "auto", "tank", "damage", "healer",
+				       "support" };
+static const char *const g_modes[] = { "balanced", "aggressive", "conserve" };
+static const char *const g_hc_modes[] = { "", "Iron", "Steel", "Silver",
+					  "Randomized" };
+
+enum {
+	MATE_MJOB,
+	MATE_SJOB,
+	MATE_ROLE,
+	MATE_MODE,
+	MATE_SAVE,
+	MATE_RACE,
+	MATE_FACE,
+	MATE_LOOK,
+	MATE_RENAME,
+	MATE_DELETE,
+	MATE_ROWS
+};
+enum { NM_NAME, NM_JOB, NM_LEVEL, NM_GO, NM_ROWS };
+static char g_nm_name[16];
+static int g_nm_job = 1, g_nm_level = 1;
+
+enum { HC_MODE, HC_NAME, HC_PERMA, HC_GO, HC_LIST };
+struct hc_char {
+	char name[16], mode[12], job[4], survived[16];
+	int level, dead;
+};
+static struct hc_char g_hcs[16];
+static int g_nhcs, g_hc_mode = 1, g_hc_perma, g_hc_doomed;
+static char g_hc_name[16];
+
+static void mate_row(int k, struct row *r)
+{
+	static const char *const what[] = {
+		"Main job", "Support job", "Role", "Mode", "", "Race", "Face",
+	};
+	const struct mate *m = &g_mate;
+
+	if (k < MATE_SAVE || k == MATE_RACE || k == MATE_FACE)
+		snprintf(r->left, sizeof(r->left), "%s", what[k]);
+	switch (k) {
+	case MATE_MJOB:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 job_name((u8)m->mjob));
+		break;
+	case MATE_SJOB:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 m->sjob ? job_name((u8)m->sjob) : "None");
+		break;
+	case MATE_ROLE:
+		snprintf(r->right, sizeof(r->right), "%s", g_roles[m->role]);
+		break;
+	case MATE_MODE:
+		snprintf(r->right, sizeof(r->right), "%s", g_modes[m->mode]);
+		break;
+	case MATE_SAVE:
+		snprintf(r->left, sizeof(r->left), "Save jobs, role and mode");
+		r->colour = UI_GOLD;
+		break;
+	case MATE_RACE:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_new_race[m->race - 1]);
+		r->colour = m->fixed ? UI_GREY : UI_WHITE;
+		break;
+	case MATE_FACE:
+		snprintf(r->right, sizeof(r->right), "%d%c", m->face / 2 + 1,
+			 'A' + m->face % 2);
+		r->colour = m->fixed ? UI_GREY : UI_WHITE;
+		break;
+	case MATE_LOOK:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 m->fixed ? "The look is set for good" :
+			 g_mate_doomed == MATE_LOOK ?
+				    "A again: set it for good" :
+				    "Set this look for good");
+		r->colour = m->fixed		       ? UI_GREY :
+			    g_mate_doomed == MATE_LOOK ? BAD_COLOUR :
+							 UI_WHITE;
+		break;
+	case MATE_RENAME:
+		snprintf(r->left, sizeof(r->left), "Rename");
+		snprintf(r->right, sizeof(r->right), "%s", m->name);
+		break;
+	default:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 g_mate_doomed == MATE_DELETE ? "A again: delete" :
+							"Delete this mate");
+		r->colour = BAD_COLOUR;
+		break;
+	}
+}
+
+static void squad_row(int k, struct row *r)
+{
+	const struct mate *m = &g_mates[k];
+
+	if (k == g_nmates) {
+		snprintf(r->left, sizeof(r->left), "New squad mate");
+		r->colour = UI_GREY;
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "%s", m->name);
+	if (m->sub)
+		snprintf(r->right, sizeof(r->right), "%s%d/%s%d",
+			 job_name((u8)m->mjob), m->level, job_name((u8)m->sub),
+			 m->sub_level);
+	else
+		snprintf(r->right, sizeof(r->right), "%s%d",
+			 job_name((u8)m->mjob), m->level);
+}
+
+static void new_mate_row(int k, struct row *r)
+{
+	static const char *const what[] = { "Name", "Job", "Level" };
+
+	if (k == NM_GO) {
+		snprintf(r->left, sizeof(r->left), "Make this squad mate");
+		r->colour = UI_GOLD;
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "%s", what[k]);
+	if (k == NM_NAME)
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_nm_name[0] ? g_nm_name : "(A: type it)");
+	else if (k == NM_JOB)
+		snprintf(r->right, sizeof(r->right), "%s",
+			 job_name((u8)g_nm_job));
+	else
+		snprintf(r->right, sizeof(r->right), "%d", g_nm_level);
+}
+
+static void hardcore_row(int k, struct row *r)
+{
+	const struct hc_char *c = &g_hcs[k - HC_LIST];
+
+	switch (k) {
+	case HC_MODE:
+		snprintf(r->left, sizeof(r->left), "Mode");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_hc_modes[g_hc_mode]);
+		return;
+	case HC_NAME:
+		snprintf(r->left, sizeof(r->left), "Name");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_hc_name[0] ? g_hc_name : "(A: type it)");
+		return;
+	case HC_PERMA:
+		snprintf(r->left, sizeof(r->left), "Falls for good");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_hc_mode == 3 ? "Yes" :
+			 g_hc_mode != 4 ? "No" :
+			 g_hc_perma	? "Yes" :
+					  "No");
+		r->colour = g_hc_mode == 4 ? UI_WHITE : UI_GREY;
+		return;
+	case HC_GO:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 g_hc_doomed ? "A again: begin" : "Begin");
+		r->colour = g_hc_doomed ? BAD_COLOUR : UI_GOLD;
+		return;
+	default:
+		break;
+	}
+	snprintf(r->left, sizeof(r->left), "%s %s", c->name, c->mode);
+	if (c->dead)
+		snprintf(r->right, sizeof(r->right), "fell after %s",
+			 c->survived);
+	else
+		snprintf(r->right, sizeof(r->right), "%s%d %s", c->job,
+			 c->level, c->survived);
+	r->colour = c->dead ? UI_GREY : UI_WHITE;
+}
+
+static void xchar_row(int k, struct row *r)
+{
+	const struct xchar *c = &g_xchars[k];
+
+	snprintf(r->left, sizeof(r->left), "%s", c->name);
+	if (c->mode)
+		snprintf(r->right, sizeof(r->right), "%s%s",
+			 g_hc_modes[c->mode], c->pending ? " (soon)" : "");
 }
 
 static void title_row(int k, struct row *r)
 {
+	static const row_of xifo_rows[] = {
+		xchar_row, squad_row, mate_row, new_mate_row, hardcore_row,
+	};
+
+	if (g_title_page >= TITLE_XCHARS) {
+		xifo_rows[g_title_page - TITLE_XCHARS](k, r);
+		return;
+	}
 	if (g_title_page == TITLE_CREATE) {
 		new_row(k, r);
 		return;
@@ -25978,9 +26209,19 @@ static int title_rows(void)
 	case TITLE_CHARS:
 		return g_login.ncharacters;
 	case TITLE_MENU:
-		return (int)ARRAY_SIZE(g_title_menu);
-	default:
+		return g_xifo ? (int)ARRAY_SIZE(g_title_menu) : 3;
+	case TITLE_CREATE:
 		return NEW_GO + 1;
+	case TITLE_XCHARS:
+		return g_nxchars;
+	case TITLE_SQUAD:
+		return g_nmates + (g_nmates < g_mates_most);
+	case TITLE_MATE:
+		return MATE_ROWS;
+	case TITLE_MATE_NEW:
+		return NM_ROWS;
+	default:
+		return HC_LIST + g_nhcs;
 	}
 }
 
@@ -25991,14 +26232,26 @@ static void title_draw(const char *doing)
 		"A: enter  Y: default  B: back",
 		"A: open  B: back",
 		"Left/Right: change  A: choose  B: back",
+		"A: squad  B: back",
+		"A: open  B: back",
+		"Left/Right: change  A: choose  B: back",
+		"Left/Right: change  A: choose  B: back",
+		"Left/Right: change  A: choose  B: back",
 	};
 	static const char *const titles[] = {
 		"Sign in",
 		"Characters",
 		"",
 		"Create character",
+		"Squad",
+		"Squad",
+		"",
+		"New squad mate",
+		"Hardcore character",
 	};
 	const char *head = "FINAL FANTASY XI";
+	const char *title = titles[g_title_page], *hint = keys[g_title_page];
+	const char *where = g_profiles[g_profile].label;
 	char corner[40] = "";
 
 	ui_screen(UI_TOP);
@@ -26041,18 +26294,33 @@ static void title_draw(const char *doing)
 			       doing[0] || g_title_good ? UI_WHITE :
 							  BAD_COLOUR);
 	}
-	page_list(g_title_page == TITLE_MENU ? g_profiles[g_profile].label :
-		  g_title_page == TITLE_CHARS && g_title_deleting ?
-					       "Delete a character" :
-					       titles[g_title_page],
-		  g_title_page == TITLE_PROFILES ? corner :
-		  g_title_page == TITLE_MENU ? g_profiles[g_profile].server :
-					       g_profiles[g_profile].label,
-		  title_rows(), g_title_at, g_title_top, title_row,
-		  "No characters yet.",
-		  g_title_page == TITLE_CHARS && g_title_deleting ?
-			  "A twice: delete  B: back" :
-			  keys[g_title_page]);
+	switch (g_title_page) {
+	case TITLE_PROFILES:
+		where = corner;
+		break;
+	case TITLE_MENU:
+		title = g_profiles[g_profile].label;
+		where = g_profiles[g_profile].server;
+		break;
+	case TITLE_CHARS:
+		if (g_title_deleting) {
+			title = "Delete a character";
+			hint = "A twice: delete  B: back";
+		}
+		break;
+	case TITLE_MATE:
+		title = g_mate.name;
+		where = g_xchars[g_xchar].name;
+		break;
+	case TITLE_SQUAD:
+	case TITLE_MATE_NEW:
+		where = g_xchars[g_xchar].name;
+		break;
+	default:
+		break;
+	}
+	page_list(title, where, title_rows(), g_title_at, g_title_top,
+		  title_row, "No characters yet.", hint);
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 	C3D_RenderTargetClear(g_top, C3D_CLEAR_ALL, 0x000000FF, 0);
 	ui_render_top(g_top);
@@ -26203,6 +26471,9 @@ static void title_sign_in(void)
 		memcpy(p->loader, g_login.server.loader, sizeof(p->loader));
 		net_profiles_save(g_profiles, g_nprofiles);
 	}
+	g_xifo = net_xifo_up(&g_login);
+	if (g_xifo)
+		log_line("Forever Offline's service answers\n");
 	title_open_menu();
 }
 
@@ -26240,6 +26511,459 @@ static int title_profiles(u32 down)
 	return -1;
 }
 
+static int jint(const char *j, const char *key)
+{
+	long long v;
+
+	return json_int(j, key, &v) ? (int)v : 0;
+}
+
+static int word_at(const char *const *words, int n, const char *w)
+{
+	for (int i = 0; i < n; ++i)
+		if (!strcmp(words[i], w))
+			return i;
+	return 0;
+}
+
+/* one request to the service, its answer in g_xreply; 0 with why said */
+static int xifo(const char *doing, const char *fields)
+{
+	char err[200];
+
+	title_draw(doing);
+	if (net_xifo(&g_login, fields, g_xreply, sizeof(g_xreply), err,
+		     sizeof(err)))
+		return 1;
+	g_title_good = 0;
+	snprintf(g_title_said, sizeof(g_title_said), "%s", err);
+	return 0;
+}
+
+static int xifo_chars(void)
+{
+	const char *at = NULL;
+	char o[256];
+
+	if (!xifo("Reading the characters...", "\"do\":\"chars\""))
+		return 0;
+	g_nxchars = 0;
+	while (g_nxchars < (int)ARRAY_SIZE(g_xchars) &&
+	       json_each(g_xreply, "chars", &at, o, sizeof(o))) {
+		struct xchar *c = &g_xchars[g_nxchars++];
+
+		memset(c, 0, sizeof(*c));
+		c->id = jint(o, "char");
+		c->mode = jint(o, "mode");
+		if (c->mode < 0 || c->mode > 4)
+			c->mode = 0;
+		c->pending = json_true(o, "pending");
+		json_str(o, "name", c->name, sizeof(c->name));
+	}
+	return 1;
+}
+
+static u32 job_bits(const char *j, const char *key)
+{
+	int jobs[24], n = json_ints(j, key, jobs, 24);
+	u32 bits = 0;
+
+	for (int i = 0; i < n; ++i)
+		if (jobs[i] > 0 && jobs[i] < 32)
+			bits |= 1u << jobs[i];
+	return bits;
+}
+
+static void read_squad(void)
+{
+	const char *at = NULL;
+	char o[512], word[16];
+
+	g_nmates = 0;
+	while (g_nmates < MATES &&
+	       json_each(g_xreply, "mates", &at, o, sizeof(o))) {
+		struct mate *m = &g_mates[g_nmates++];
+
+		memset(m, 0, sizeof(*m));
+		m->id = jint(o, "mate");
+		json_str(o, "name", m->name, sizeof(m->name));
+		m->race = jint(o, "race");
+		if (m->race < 1 || m->race > 8)
+			m->race = 1;
+		m->face = jint(o, "face") & 15;
+		m->mjob = jint(o, "mjob");
+		m->sjob = jint(o, "sjob");
+		m->level = jint(o, "level");
+		m->sub = jint(o, "sub");
+		m->sub_level = jint(o, "sub_level");
+		json_str(o, "role", word, sizeof(word));
+		m->role = word_at(g_roles, ARRAY_SIZE(g_roles), word);
+		json_str(o, "mode", word, sizeof(word));
+		m->mode = word_at(g_modes, ARRAY_SIZE(g_modes), word);
+		m->fixed = json_true(o, "look_fixed");
+		m->fated = job_bits(o, "fated");
+	}
+	g_mates_most = jint(g_xreply, "max_mates");
+	g_mate_level_top = jint(g_xreply, "new_level");
+	g_squad_online = json_true(g_xreply, "online");
+	g_jobs_open = job_bits(g_xreply, "unlocked");
+}
+
+/* a request about the character picked, which answers with its squad */
+static int squad_ask(const char *doing, const char *fmt, ...)
+{
+	char f[512];
+	int n = snprintf(f, sizeof(f), "\"char\":%d,", g_xchars[g_xchar].id);
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(f + n, sizeof(f) - (size_t)n, fmt, ap);
+	va_end(ap);
+	if (!xifo(doing, f))
+		return 0;
+	read_squad();
+	return 1;
+}
+
+/* the mate shown, as the squad just read has it; 0 when it is gone */
+static int mate_again(void)
+{
+	for (int k = 0; k < g_nmates; ++k)
+		if (g_mates[k].id == g_mate.id) {
+			g_mate = g_mates[k];
+			return 1;
+		}
+	return 0;
+}
+
+/* the next job in ok after job, stepping; 0 (none) too when none_ok */
+static int next_job(int job, int step, u32 ok, int none_ok)
+{
+	for (int i = 0; i < 19; ++i) {
+		job = (job + step + 19) % 19;
+		if ((!job && none_ok) || (job && ok >> job & 1))
+			return job;
+	}
+	return job;
+}
+
+static void said_good(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(g_title_said, sizeof(g_title_said), fmt, ap);
+	va_end(ap);
+	g_title_good = 1;
+}
+
+static void title_go(int page, int at)
+{
+	g_title_page = page;
+	g_title_at = at;
+	g_title_top = at >= PAGE_ROWS ? at - PAGE_ROWS + 1 : 0;
+	g_mate_doomed = -1;
+	g_hc_doomed = 0;
+}
+
+static void title_xchars(u32 down)
+{
+	char f[64];
+
+	if (down & KEY_B) {
+		title_go(TITLE_MENU, 3);
+		return;
+	}
+	if (!(down & KEY_A) || !g_nxchars)
+		return;
+	g_xchar = g_title_at;
+	snprintf(f, sizeof(f), "\"do\":\"squad\",\"char\":%d",
+		 g_xchars[g_xchar].id);
+	if (!xifo("Reading the squad...", f))
+		return;
+	read_squad();
+	g_title_said[0] = 0;
+	if (g_squad_online)
+		said_good("%s is in the world: changes wait until it logs out.",
+			  g_xchars[g_xchar].name);
+	title_go(TITLE_SQUAD, 0);
+}
+
+static void title_squad(u32 down)
+{
+	if (down & KEY_B) {
+		title_go(TITLE_XCHARS, g_xchar);
+		return;
+	}
+	if (!(down & KEY_A))
+		return;
+	g_title_said[0] = 0;
+	if (g_title_at < g_nmates) {
+		g_mate = g_mates[g_title_at];
+		title_go(TITLE_MATE, 0);
+		return;
+	}
+	g_nm_name[0] = 0;
+	g_nm_job = next_job(0, 1, g_jobs_open, 0);
+	g_nm_level = g_mate_level_top > 0 ? g_mate_level_top : 1;
+	title_go(TITLE_MATE_NEW, 0);
+}
+
+/* Left and Right on a mate's page: its choices, kept until saved */
+static void mate_change(int step)
+{
+	struct mate *m = &g_mate;
+	u32 ok = g_jobs_open | m->fated;
+
+	switch (g_title_at) {
+	case MATE_MJOB:
+		m->mjob = next_job(m->mjob, step, ok, 0);
+		break;
+	case MATE_SJOB:
+		m->sjob = next_job(m->sjob, step, ok & ~(1u << m->mjob), 1);
+		break;
+	case MATE_ROLE:
+		m->role = (m->role + step + 5) % 5;
+		break;
+	case MATE_MODE:
+		m->mode = (m->mode + step + 3) % 3;
+		break;
+	case MATE_RACE:
+		if (!m->fixed)
+			m->race = (m->race - 1 + 8 + step) % 8 + 1;
+		break;
+	case MATE_FACE:
+		if (!m->fixed)
+			m->face = (m->face + 16 + step) % 16;
+		break;
+	default:
+		break;
+	}
+}
+
+/* A on a mate's page, on a row that asks the service */
+static void mate_do(void)
+{
+	struct mate m = g_mate;
+	char name[16], quoted[24];
+
+	switch (g_title_at) {
+	case MATE_SAVE:
+		if (!squad_ask(
+			    "Saving...",
+			    "\"do\":\"mate_jobs\",\"mate\":%d,\"mjob\":%d,\"sjob\":%d",
+			    m.id, m.mjob, m.sjob) ||
+		    !squad_ask(
+			    "Saving...",
+			    "\"do\":\"mate_behavior\",\"mate\":%d,\"role\":\"%s\",\"mode\":\"%s\"",
+			    m.id, g_roles[m.role], g_modes[m.mode]))
+			return;
+		said_good("%s's jobs, role and mode are saved.", m.name);
+		break;
+	case MATE_LOOK:
+		if (m.fixed)
+			return;
+		if (g_mate_doomed != MATE_LOOK) {
+			g_mate_doomed = MATE_LOOK;
+			return;
+		}
+		if (!squad_ask(
+			    "Saving...",
+			    "\"do\":\"mate_look\",\"mate\":%d,\"race\":%d,\"face\":%d",
+			    m.id, m.race, m.face))
+			return;
+		said_good("%s's look is set.", m.name);
+		break;
+	case MATE_RENAME:
+		snprintf(name, sizeof(name), "%s", m.name);
+		if (!type_name(name, sizeof(name)))
+			return;
+		json_string(quoted, sizeof(quoted), name);
+		if (!squad_ask("Saving...",
+			       "\"do\":\"mate_rename\",\"mate\":%d,\"name\":%s",
+			       m.id, quoted))
+			return;
+		said_good("%s is now %s.", m.name, name);
+		break;
+	case MATE_DELETE:
+		if (g_mate_doomed != MATE_DELETE) {
+			g_mate_doomed = MATE_DELETE;
+			return;
+		}
+		if (!squad_ask("Deleting...",
+			       "\"do\":\"mate_delete\",\"mate\":%d", m.id))
+			return;
+		said_good("%s left the squad.", m.name);
+		title_go(TITLE_SQUAD, 0);
+		return;
+	default:
+		return;
+	}
+	g_mate_doomed = -1;
+	if (!mate_again())
+		title_go(TITLE_SQUAD, 0);
+}
+
+static void title_mate(u32 down)
+{
+	if (down & KEY_B) {
+		int k = 0;
+
+		for (int i = 0; i < g_nmates; ++i)
+			if (g_mates[i].id == g_mate.id)
+				k = i;
+		title_go(TITLE_SQUAD, k);
+	} else if (down & (KEY_DLEFT | KEY_DRIGHT)) {
+		mate_change(down & KEY_DLEFT ? -1 : 1);
+	} else if (down & KEY_A) {
+		g_title_said[0] = 0;
+		mate_do();
+	}
+}
+
+static void title_mate_new(u32 down)
+{
+	char quoted[24];
+	int step = down & KEY_DLEFT ? -1 : 1;
+	int top = g_mate_level_top > 0 ? g_mate_level_top : 1;
+
+	if (down & KEY_B) {
+		title_go(TITLE_SQUAD, g_nmates);
+	} else if (down & (KEY_DLEFT | KEY_DRIGHT) && g_title_at == NM_JOB) {
+		g_nm_job = next_job(g_nm_job, step, g_jobs_open, 0);
+	} else if (down & (KEY_DLEFT | KEY_DRIGHT) && g_title_at == NM_LEVEL) {
+		g_nm_level = (g_nm_level - 1 + top + step) % top + 1;
+	} else if (down & KEY_A && g_title_at == NM_NAME) {
+		g_title_said[0] = 0;
+		type_name(g_nm_name, sizeof(g_nm_name));
+	} else if (down & KEY_A && g_title_at == NM_GO) {
+		g_title_good = 0;
+		if (!g_nm_name[0]) {
+			snprintf(g_title_said, sizeof(g_title_said),
+				 "Type a name first.");
+			return;
+		}
+		json_string(quoted, sizeof(quoted), g_nm_name);
+		if (!squad_ask(
+			    "Making the squad mate...",
+			    "\"do\":\"mate_new\",\"name\":%s,\"job\":%d,\"level\":%d",
+			    quoted, g_nm_job, g_nm_level))
+			return;
+		said_good("%s joined the squad.", g_nm_name);
+		title_go(TITLE_SQUAD, 0);
+		for (int k = 0; k < g_nmates; ++k)
+			if (!strcmp(g_mates[k].name, g_nm_name))
+				title_go(TITLE_SQUAD, k);
+	}
+}
+
+static void hc_read(void)
+{
+	const char *at = NULL;
+	char o[512];
+
+	g_nhcs = 0;
+	if (!xifo("Reading the Hardcore characters...", "\"do\":\"hc_list\""))
+		return;
+	while (g_nhcs < (int)ARRAY_SIZE(g_hcs) &&
+	       json_each(g_xreply, "hardcore", &at, o, sizeof(o))) {
+		struct hc_char *c = &g_hcs[g_nhcs++];
+
+		memset(c, 0, sizeof(*c));
+		json_str(o, "name", c->name, sizeof(c->name));
+		json_str(o, "mode", c->mode, sizeof(c->mode));
+		json_str(o, "job", c->job, sizeof(c->job));
+		json_str(o, "survived", c->survived, sizeof(c->survived));
+		c->level = jint(o, "level");
+		c->dead = json_true(o, "dead");
+	}
+}
+
+/* Begin: a Randomized character made now, or a name marked for a mode */
+static void hardcore_go(void)
+{
+	char quoted[24], name[16], race[16], nation[16], err[300];
+
+	g_title_good = 0;
+	if (!g_hc_name[0]) {
+		snprintf(g_title_said, sizeof(g_title_said),
+			 "Type a name first.");
+		return;
+	}
+	/* Steel and Silver are not modes to pick by accident */
+	if ((g_hc_mode == 2 || g_hc_mode == 3) && !g_hc_doomed) {
+		g_hc_doomed = 1;
+		return;
+	}
+	g_hc_doomed = 0;
+	json_string(quoted, sizeof(quoted), g_hc_name);
+	snprintf(err, sizeof(err),
+		 "\"do\":\"hc_create\",\"mode\":%d,\"name\":%s,\"perma\":%s",
+		 g_hc_mode, quoted, g_hc_perma ? "true" : "false");
+	if (!xifo("Asking Fate...", err))
+		return;
+	json_str(g_xreply, "name", name, sizeof(name));
+	if (json_true(g_xreply, "made")) {
+		json_str(g_xreply, "race", race, sizeof(race));
+		json_str(g_xreply, "nation", nation, sizeof(nation));
+		log_line("Randomized %s: %s, %s\n", name, race, nation);
+		title_draw("Reading the characters again...");
+		if (!net_signin_again(&g_login, err, sizeof(err)))
+			log_line("not signed in again: %s\n", err);
+		said_good("Fate made %s: %s, from %s.", name, race, nation);
+	} else {
+		said_good(
+			jint(g_xreply, "char") ?
+				"%s becomes %s at its next login." :
+				"%s becomes %s at its first login: make it with Create character.",
+			name, g_hc_modes[g_hc_mode]);
+	}
+	g_hc_name[0] = 0;
+	hc_read();
+}
+
+static void title_hardcore(u32 down)
+{
+	int step = down & KEY_DLEFT ? -1 : 1;
+
+	if (down & (KEY_DLEFT | KEY_DRIGHT))
+		g_hc_doomed = 0;
+	if (down & KEY_B) {
+		title_go(TITLE_MENU, 4);
+	} else if (down & (KEY_DLEFT | KEY_DRIGHT) && g_title_at == HC_MODE) {
+		g_hc_mode = (g_hc_mode - 1 + 4 + step) % 4 + 1;
+	} else if (down & (KEY_DLEFT | KEY_DRIGHT) && g_title_at == HC_PERMA &&
+		   g_hc_mode == 4) {
+		g_hc_perma = !g_hc_perma;
+	} else if (down & KEY_A && g_title_at == HC_NAME) {
+		g_title_said[0] = 0;
+		type_name(g_hc_name, sizeof(g_hc_name));
+	} else if (down & KEY_A && g_title_at == HC_GO) {
+		hardcore_go();
+	}
+}
+
+static void title_xifo(u32 down)
+{
+	switch (g_title_page) {
+	case TITLE_XCHARS:
+		title_xchars(down);
+		break;
+	case TITLE_SQUAD:
+		title_squad(down);
+		break;
+	case TITLE_MATE:
+		title_mate(down);
+		break;
+	case TITLE_MATE_NEW:
+		title_mate_new(down);
+		break;
+	default:
+		title_hardcore(down);
+		break;
+	}
+}
+
 static void title_menu(u32 down)
 {
 	if (down & KEY_B) {
@@ -26255,6 +26979,16 @@ static void title_menu(u32 down)
 	if (g_title_at == 1) {
 		g_title_page = TITLE_CREATE;
 		g_title_at = 0;
+		return;
+	}
+	if (g_title_at == 3) {
+		if (xifo_chars())
+			title_go(TITLE_XCHARS, 0);
+		return;
+	}
+	if (g_title_at == 4) {
+		hc_read();
+		title_go(TITLE_HARDCORE, 0);
 		return;
 	}
 	g_title_deleting = g_title_at == 2;
@@ -26367,7 +27101,7 @@ static void title_create(u32 down)
 	} else if (down & KEY_A && g_title_at == NEW_NAME) {
 		g_title_good = 0;
 		g_title_said[0] = 0;
-		new_name();
+		type_name(g_new.name, sizeof(g_new.name));
 	} else if (down & KEY_A && g_title_at == NEW_GO) {
 		title_create_go();
 	}
@@ -26392,8 +27126,11 @@ static int title_screen(void)
 			return -1;
 		list_move(down, title_rows(), PAGE_ROWS, &g_title_at,
 			  &g_title_top);
-		if (down & (KEY_DUP | KEY_DDOWN))
+		if (down & (KEY_DUP | KEY_DDOWN)) {
 			g_forget = -1;
+			g_mate_doomed = -1;
+			g_hc_doomed = 0;
+		}
 		if (g_title_page == TITLE_PROFILES) {
 			if (!title_profiles(down))
 				return 0;
@@ -26402,8 +27139,10 @@ static int title_screen(void)
 		} else if (g_title_page == TITLE_CHARS) {
 			if (title_chars(down))
 				return 1;
-		} else {
+		} else if (g_title_page == TITLE_CREATE) {
 			title_create(down);
+		} else {
+			title_xifo(down);
 		}
 		title_draw("");
 	}

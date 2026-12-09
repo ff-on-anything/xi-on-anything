@@ -8,8 +8,14 @@
 
 #include "account.h"
 #include "session.h"
+#include "xifo.h"
 
 static const char NO_SIGNIN[] = "no sign-in given";
+/*
+ * the last sign-in, kept while the app runs for the Forever Offline
+ * service's requests, which each carry it
+ */
+static char g_user[64], g_password[64];
 static const char CATSEYE[] = "play.catseyexi.com";
 /* the loader version CatsEyeXI signs in with */
 static const int CATSEYE_LOADER[3] = { 2, 0, 0 };
@@ -318,8 +324,35 @@ int net_signin(struct xi_login *l, const struct net_profile *p, int k,
 	ok = xi_signin(l, user, password, err, errn);
 	if (ok && typed && ask_remember())
 		account_save(path, user, password);
+	memset(g_password, 0, sizeof(g_password));
+	if (ok) {
+		snprintf(g_user, sizeof(g_user), "%s", user);
+		snprintf(g_password, sizeof(g_password), "%s", password);
+	}
 	memset(password, 0, sizeof(password));
 	return ok;
+}
+
+int net_signin_again(struct xi_login *l, char *err, size_t errn)
+{
+	struct xi_server server = l->server;
+
+	memset(l, 0, sizeof(*l));
+	l->server = server;
+	return xi_signin(l, g_user, g_password, err, errn);
+}
+
+int net_xifo_up(const struct xi_login *l)
+{
+	/* a server without it drops or refuses the port: a short wait */
+	return xifo_hello(l->server.ip, 1000);
+}
+
+int net_xifo(const struct xi_login *l, const char *fields, char *reply,
+	     size_t n, char *err, size_t errn)
+{
+	return xifo_ask(l->server.ip, g_user, g_password, fields, reply, n, err,
+			errn);
 }
 
 int net_enter(struct xi_login *l, struct xi_zone *z, const struct xi_huffman *h,

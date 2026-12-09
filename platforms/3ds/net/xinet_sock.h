@@ -17,6 +17,8 @@ struct xi_conn {
 /* A TCP connection, over TLS when tls; 1, or 0 with a message */
 int xi_conn_open(struct xi_conn *c, uint32_t ip, uint16_t port, int tls,
 		 char *err, size_t errn);
+/* A TCP connection without TLS, given up after wait_ms; 1 or 0 */
+int xi_conn_try(struct xi_conn *c, uint32_t ip, uint16_t port, int wait_ms);
 int xi_conn_send(struct xi_conn *c, const void *p, size_t n);
 /* Bytes read within wait_ms: > 0 some, 0 none yet, -1 closed */
 long xi_conn_recv(struct xi_conn *c, void *p, size_t n, int wait_ms);

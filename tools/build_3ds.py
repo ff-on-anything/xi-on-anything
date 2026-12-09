@@ -315,7 +315,7 @@ def cia():
 
 NET = ['platforms/3ds/net/xinet_crypto.c', 'platforms/3ds/net/xinet_sock.c',
        'platforms/3ds/net/xinet_lobby.c', 'platforms/3ds/net/xinet_zone.c',
-       'platforms/3ds/net/xinet_search.c']
+       'platforms/3ds/net/xinet_search.c', 'platforms/3ds/net/json.c']
 
 
 def mbedtls(cc, ar, out_dir, cflags):
@@ -356,7 +356,7 @@ TLS_3DS = ['-I' + NET_DIR,
 
 # the network client's parts that are the 3DS's own
 NET_3DS = ['platforms/3ds/net/tls_3ds.c', 'platforms/3ds/net/account.c',
-           'platforms/3ds/net/session.c']
+           'platforms/3ds/net/session.c', 'platforms/3ds/net/xifo.c']
 
 
 def net_tls():

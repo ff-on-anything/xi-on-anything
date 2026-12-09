@@ -15,6 +15,7 @@
 #define sock_close closesocket
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -186,6 +187,63 @@ int xi_conn_open(struct xi_conn *c, uint32_t ip, uint16_t port, int tls,
 			xi_conn_close(c);
 			return 0;
 		}
+	return 1;
+}
+
+/* whether the socket's connect, started without blocking, finished */
+static int connected_within(int fd, int wait_ms)
+{
+	fd_set w, e;
+	struct timeval tv;
+	int error = -1;
+	socklen_t n = sizeof(error);
+
+	FD_ZERO(&w);
+	FD_SET(fd, &w);
+	FD_ZERO(&e);
+	FD_SET(fd, &e);
+	tv.tv_sec = wait_ms / 1000;
+	tv.tv_usec = (wait_ms % 1000) * 1000;
+	if (select(fd + 1, NULL, &w, &e, &tv) <= 0 || !FD_ISSET(fd, &w))
+		return 0;
+	return !getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &n) &&
+	       !error;
+}
+
+static void blocking(int fd, int on)
+{
+#if defined(_WIN32)
+	u_long nb = !on;
+
+	ioctlsocket(fd, FIONBIO, &nb);
+#else
+	int flags = fcntl(fd, F_GETFL, 0);
+
+	fcntl(fd, F_SETFL, on ? flags & ~O_NONBLOCK : flags | O_NONBLOCK);
+#endif
+}
+
+int xi_conn_try(struct xi_conn *c, uint32_t ip, uint16_t port, int wait_ms)
+{
+	struct sockaddr_in a;
+	int fd;
+
+	memset(c, 0, sizeof(*c));
+	c->fd = -1;
+	if (!started())
+		return 0;
+	fd = (int)socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (fd < 0)
+		return 0;
+	c->fd = fd;
+	address(&a, ip, port);
+	blocking(fd, 0);
+	if (connect(fd, (struct sockaddr *)&a, sizeof(a)) &&
+	    !connected_within(fd, wait_ms)) {
+		xi_conn_close(c);
+		return 0;
+	}
+	blocking(fd, 1);
 	return 1;
 }
 
