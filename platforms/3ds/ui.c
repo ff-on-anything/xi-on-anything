@@ -77,7 +77,7 @@ static struct picture g_pic[3] = {
 };
 static struct picture *g_cur = &g_pic[UI_BOTTOM];
 static C3D_RenderTarget *g_target;
-static int g_u_proj, g_u_view, g_u_uv, g_shown;
+static int g_u_proj, g_u_view, g_u_uv, g_u_place, g_shown;
 
 static void colour(u8 out[4], u32 rgba);
 
@@ -126,11 +126,12 @@ static int read_pak(void)
 	       fread(g_dat.data, 1, dat_size, g_file) == dat_size;
 }
 
-int ui_open(const char *path, int u_proj, int u_view, int u_uv)
+int ui_open(const char *path, int u_proj, int u_view, int u_uv, int u_place)
 {
 	g_u_proj = u_proj;
 	g_u_view = u_view;
 	g_u_uv = u_uv;
+	g_u_place = u_place;
 	g_file = fopen(path, "rb");
 	if (!g_file)
 		return 0;
@@ -599,6 +600,7 @@ static void draw_picture(struct picture *p, float w, float h)
 	Mtx_Scale(&view, 1.0f / POS_SUB, 1.0f / POS_SUB, 1.0f);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, &proj);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, &view);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_place, 0, 0, 0, 1);
 	C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
 	C3D_AlphaTest(false, GPU_ALWAYS, 0);
 	C3D_CullFace(GPU_CULL_NONE);

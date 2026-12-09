@@ -13,7 +13,7 @@
  * Makes the texture and the vertices, to draw with the zone's shader and
  * its uniforms. 1 when it could.
  */
-int tags_open(int u_view, int u_uv);
+int tags_open(int u_view, int u_uv, int u_place);
 /* Forgets every name in the texture, as at a zone change. */
 void tags_forget(void);
 /* Starts this frame's names. */

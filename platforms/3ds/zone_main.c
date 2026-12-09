@@ -159,7 +159,7 @@ static C3D_Tex *g_tex;
 
 static DVLB_s *g_dvlb;
 static shaderProgram_s g_prog;
-static int g_u_proj, g_u_view, g_u_uv;
+static int g_u_proj, g_u_view, g_u_uv, g_u_place;
 
 static float g_pos[3], g_yaw, g_pitch, g_up; /* g_up: +1 or -1 on y */
 static float g_far = 240.0f, g_lod = 64.0f, g_speed = 8.0f;
@@ -708,6 +708,8 @@ static int load_shader(void)
 	g_u_view = shaderInstanceGetUniformLocation(g_prog.vertexShader,
 						    "modelView");
 	g_u_uv = shaderInstanceGetUniformLocation(g_prog.vertexShader, "uvxf");
+	g_u_place =
+		shaderInstanceGetUniformLocation(g_prog.vertexShader, "place");
 	return 1;
 }
 
@@ -1873,6 +1875,19 @@ static void read_near(float x, float z)
 	}
 }
 
+/*
+ * Where the zone's cells are drawn from, or NULL. The GPU works in 24-bit
+ * floats. A cell drawn through a matrix of its own rounds apart from its
+ * neighbour by a fraction of a pixel, and the sky shows through the
+ * seam as flickering dots. So the cells share one matrix, moved to the
+ * anchor, and the shader adds each cell's origin (less the anchor). The
+ * pack puts every cell's vertices on one grid, so within 2^17 grid steps
+ * of the anchor (128 units for a step of 1/1024) the sum is exact, and
+ * neighbours meet on the same pixel.
+ */
+static const float *g_anchor;
+#define ANCHOR_STEP 16.0f
+
 /* geo: where the pack's geometry would start, for the batch's cell */
 /* a batch with its own texture (NULL for none) */
 static void draw_with(const struct pack_batch *b, const u8 *geo,
@@ -1896,8 +1911,16 @@ static void draw_with(const struct pack_batch *b, const u8 *geo,
 		Mtx_Scale(&pulled, GROUND_PULL, GROUND_PULL, GROUND_PULL);
 		Mtx_Multiply(&mv, &pulled, view);
 	}
-	Mtx_Translate(&mv, b->org[0], b->org[1], b->org[2], true);
-	Mtx_Scale(&mv, b->scale, b->scale, b->scale);
+	if (g_anchor) {
+		Mtx_Translate(&mv, g_anchor[0], g_anchor[1], g_anchor[2], true);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_place,
+			      b->org[0] - g_anchor[0], b->org[1] - g_anchor[1],
+			      b->org[2] - g_anchor[2], b->scale);
+	} else {
+		Mtx_Translate(&mv, b->org[0], b->org[1], b->org[2], true);
+		Mtx_Scale(&mv, b->scale, b->scale, b->scale);
+		C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_place, 0, 0, 0, 1);
+	}
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, &mv);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_uv, b->uvs[0], b->uvs[1],
 		      b->uvo[0], b->uvo[1]);
@@ -5606,7 +5629,10 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 {
 	C3D_Mtx proj = *pproj, view = *pview, vp;
 	float lod = g_lod * g_scale, draw = world_reach();
+	float anchor[3];
 
+	for (int k = 0; k < 3; ++k)
+		anchor[k] = roundf(g_pos[k] / ANCHOR_STEP) * ANCHOR_STEP;
 	Mtx_Multiply(&vp, &proj, &view);
 
 	C3D_RenderTargetClear(target, C3D_CLEAR_ALL, CLEAR_COLOR, 0);
@@ -5627,6 +5653,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 		set_pass(pass);
 		tint(g_light.world);
 		fog(1);
+		g_anchor = anchor;
 		for (u32 i = 0; !town_hidden() && i < g_head->ncell; ++i) {
 			const struct pack_cell *c = &g_cells[i];
 			struct cell_geo *g = &g_geo[i];
@@ -5658,6 +5685,7 @@ static void render(C3D_RenderTarget *target, const C3D_Mtx *pproj,
 				++*batches;
 			}
 		}
+		g_anchor = NULL;
 		if (!g_zone.in_mog_house)
 			draw_doors(&view, pass, tris);
 		if (!pass && !g_zone.in_mog_house)
@@ -5746,6 +5774,7 @@ static void shape(const C3D_Mtx *view, const u8 *vertices, int n,
 	Mtx_RotateY(&mv, yaw, true);
 	Mtx_Scale(&mv, size, size, size);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, &mv);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_place, 0, 0, 0, 1);
 	C3D_TexEnvInit(env);
 	C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
 	C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
@@ -26336,10 +26365,11 @@ int main(void)
 		 (unsigned long)(linearSpaceFree() / 1024), heap_free_kb());
 	if (geared) {
 		/* the title screen in the game's art, or signing in at once */
-		g_ui = ui_open(DATA_FILE("ui.pak"), g_u_proj, g_u_view, g_u_uv);
+		g_ui = ui_open(DATA_FILE("ui.pak"), g_u_proj, g_u_view, g_u_uv,
+			       g_u_place);
 		log_line("ui %s, %lu KB heap free\n",
 			 g_ui ? "open" : "not open", heap_free_kb());
-		if (g_ui && !tags_open(g_u_view, g_u_uv))
+		if (g_ui && !tags_open(g_u_view, g_u_uv, g_u_place))
 			log_line("names: no room for their texture\n");
 		/* the title's pages are drawn with the vertices' layout */
 		set_attributes();

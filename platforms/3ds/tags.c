@@ -43,7 +43,7 @@ static C3D_Tex g_atlas;
 static struct name g_name[SLOTS];
 static s16 g_owner[SLOTS]; /* the entry in each slot, or -1 */
 static u8 *g_vbuf;
-static int g_u_view, g_u_uv, g_open, g_quads, g_drawn;
+static int g_u_view, g_u_uv, g_u_place, g_open, g_quads, g_drawn;
 static u32 g_frame = 1;
 
 static u32 hash_of(const char *s)
@@ -72,10 +72,11 @@ void tags_forget(void)
 		g_owner[i] = -1;
 }
 
-int tags_open(int u_view, int u_uv)
+int tags_open(int u_view, int u_uv, int u_place)
 {
 	g_u_view = u_view;
 	g_u_uv = u_uv;
+	g_u_place = u_place;
 	g_vbuf = linearAlloc(QUADS * 6 * VERTEX);
 	if (!g_vbuf || !C3D_TexInit(&g_atlas, ATLAS_W, ATLAS_H, GPU_LA4))
 		return 0;
@@ -296,6 +297,7 @@ void tags_draw(void)
 	Mtx_Identity(&mv);
 	Mtx_Scale(&mv, 1.0f / POS_SUB, 1.0f / POS_SUB, 1.0f / POS_SUB);
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_view, &mv);
+	C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_place, 0, 0, 0, 1);
 	C3D_FVUnifSet(GPU_VERTEX_SHADER, g_u_uv, 1.0f / (UV_SUB * ATLAS_W),
 		      1.0f / (UV_SUB * ATLAS_H), 0.0f, 0.0f);
 	C3D_TexBind(0, &g_atlas);

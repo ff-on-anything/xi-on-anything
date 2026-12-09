@@ -1,9 +1,10 @@
 ; The zone viewer's vertex shader (zone_main.c). Positions and texture
-; coordinates arrive as 16-bit integers: modelView holds each batch's
-; origin and scale, and uvxf its texture scale (xy) and offset (zw).
-; Vertex colours go from bytes to 0..1.
+; coordinates arrive as 16-bit integers. place moves them: times its w,
+; plus its xyz (a batch's scale and origin, or 1 and 0 when modelView
+; holds them). uvxf is the texture scale (xy) and offset (zw). Vertex
+; colours go from bytes to 0..1.
 
-.fvec projection[4], modelView[4], uvxf
+.fvec projection[4], modelView[4], uvxf, place
 
 .constf one(1.0, 1.0, 1.0, 1.0)
 .constf inv255(0.00392157, 0.00392157, 0.00392157, 0.00392157)
@@ -17,7 +18,8 @@
 .alias inclr v2
 
 .proc main
-	mov r0.xyz, inpos
+	mul r0.xyz, place.wwww, inpos
+	add r0.xyz, place, r0
 	mov r0.w, one
 
 	dp4 r1.x, modelView[0], r0

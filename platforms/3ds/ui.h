@@ -24,7 +24,7 @@ enum { UI_BOTTOM, UI_TOP, UI_MAP };
  * Reads ui.pak, to draw with the zone's shader and its uniforms. 1 when
  * it is there.
  */
-int ui_open(const char *path, int u_proj, int u_view, int u_uv);
+int ui_open(const char *path, int u_proj, int u_view, int u_uv, int u_place);
 /*
  * ui.pak again from path, for another data set: the images it drew are
  * read afresh, and ui_texture()'s are kept. 0 when path is no ui.pak.
