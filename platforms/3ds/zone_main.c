@@ -10257,6 +10257,8 @@ static const char *const g_roles[] = { "auto", "tank", "damage", "healer",
 				       "support" };
 static const char *const g_modes[] = { "balanced", "aggressive", "conserve" };
 static int panel_line(const char *text);
+static int help_line(const struct xi_chat *c);
+static int type_text(const char *hint, char *text, size_t size);
 static void xifo_tick(void);
 static void xmate_again(void);
 static void show_main(void);
@@ -10282,6 +10284,8 @@ static void chats(void)
 
 		/* the game shows nothing a blacklisted player says */
 		if (c->name[0] && blacklisted(c->name))
+			continue;
+		if (help_line(c))
 			continue;
 		/* the server says the panel's lines in our own name */
 		if (g_zone.self_index < XI_ENTITIES &&
@@ -12206,6 +12210,9 @@ enum {
 	MAIN_XIFO, /* Forever Offline's: its pages */
 	MAIN_XSQUAD, /* the squad, from the server's panel */
 	MAIN_XMATE, /* one squad mate */
+	MAIN_XCAMP, /* the camp and who pulls */
+	MAIN_XHELP, /* !help's topics */
+	MAIN_XTEXT, /* one topic's lines */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
 	MAIN_CHR_AREA, /* an area's entries */
@@ -17011,7 +17018,46 @@ static void chr_pad(u32 down)
  * comes as "squadpanel:" lines (squad.lua). Those are read here and
  * never reach the log.
  */
-enum { XHOME_SQUAD, XHOME_ROWS };
+enum { XHOME_SQUAD, XHOME_CAMP, XHOME_HELP, XHOME_ROWS };
+enum {
+	XC_STATE,
+	XC_SET,
+	XC_START,
+	XC_PAUSE,
+	XC_OFF,
+	XC_PULLER,
+	XC_RANGE,
+	XC_REST,
+	XC_WANT,
+	XC_ROWS
+};
+/* the camp, as the panel says it */
+static int g_camp_on, g_camp_puller, g_camp_paused, g_camp_pulls;
+static int g_camp_range = 30, g_camp_rest = 1;
+static char g_camp_state[12] = "off";
+/* the camp page's choices, sent with A: a mate's place (0: us), yalms */
+static int g_xc_puller, g_xc_range = 30;
+#define CAMP_RANGE_MIN 10 /* squad.lua CAMP_RANGE_LIMITS */
+#define CAMP_RANGE_MAX 500
+
+/*
+ * !help's topics (help_command.lua). A topic's lines come as chat in
+ * the moment after it is asked for; they fill the text page instead of
+ * the log.
+ */
+static const char *const g_help_topic[][2] = {
+	{ "squad", "Your mates" },	  { "gear", "Dressing your squad" },
+	{ "fight", "How mates fight" },	  { "camp", "Camping and pulling" },
+	{ "chat", "Party chat orders" },  { "bots", "Bot players" },
+	{ "me", "Your character" },	  { "addons", "Windows and addons" },
+	{ "new", "New in this version" },
+};
+#define XT_ROWS 96
+#define HELP_WAIT_MS 3000
+static char g_xt[XT_ROWS][64];
+static int g_nxt;
+static u64 g_help_until;
+static char g_help_title[32];
 enum { XM_CALL, XM_ROLE, XM_MODE, XM_JOB, XM_SUB, XM_ROWS };
 #define XQ_LINES 8
 #define XQ_GAP_MS 1000
@@ -17056,6 +17102,10 @@ static void xifo_tick(void)
 	line = g_xq[g_xq_first++ % XQ_LINES];
 	if (!strcmp(line, "!squad panel"))
 		g_pm_fresh = 1;
+	if (!strncmp(line, "!help ", 6)) {
+		g_nxt = 0;
+		g_help_until = osGetTime() + HELP_WAIT_MS;
+	}
 	xi_zone_say(&g_zone, 0, line);
 	g_xq_sent = osGetTime();
 }
@@ -17108,7 +17158,43 @@ static void panel_mate(char **f, int n)
 
 static int xifo_page(int page)
 {
-	return page >= MAIN_XIFO && page <= MAIN_XMATE;
+	return page >= MAIN_XIFO && page <= MAIN_XTEXT;
+}
+
+/* camp|<on>|<puller's slot, 0: us>|<paused>|<pulls> */
+static void panel_camp(char **f)
+{
+	g_camp_on = atoi(f[1]);
+	g_camp_puller = atoi(f[2]);
+	g_camp_paused = atoi(f[3]);
+	g_camp_pulls = atoi(f[4]);
+	g_xc_puller = 0;
+	for (int k = 0; k < g_npm; ++k)
+		if (g_pm[k].slot == g_camp_puller)
+			g_xc_puller = k + 1;
+}
+
+/* a line of a topic asked for, wrapped into the text page's rows */
+static int help_line(const struct xi_chat *c)
+{
+	int start[8], len[8], rows;
+
+	if (!g_help_until || osGetTime() > g_help_until)
+		return 0;
+	if (c->name[0] &&
+	    (g_zone.self_index >= XI_ENTITIES ||
+	     strncmp(c->name, g_zone.entity[g_zone.self_index].name,
+		     sizeof(c->name))))
+		return 0;
+	/* each line keeps the window open a moment longer */
+	g_help_until = osGetTime() + HELP_WAIT_MS;
+	rows = wrap(c->text, LIST_W - 56, start, len, 8);
+	for (int i = 0; i < rows && g_nxt < XT_ROWS; ++i)
+		snprintf(g_xt[g_nxt++], sizeof(g_xt[0]), "%.*s", len[i],
+			 c->text + start[i]);
+	if (g_main == MAIN_XTEXT)
+		show_main();
+	return 1;
 }
 
 /* 1 when text is the panel's, read and not to be shown */
@@ -17129,6 +17215,14 @@ static int panel_line(const char *text)
 	}
 	if (isdigit((unsigned char)f[0][0]))
 		panel_mate(f, n);
+	else if (!strcmp(f[0], "camp") && n >= 5)
+		panel_camp(f);
+	else if (!strcmp(f[0], "campst") && n >= 4)
+		snprintf(g_camp_state, sizeof(g_camp_state), "%s", f[3]);
+	else if (!strcmp(f[0], "camprange") && n >= 2)
+		g_xc_range = g_camp_range = atoi(f[1]);
+	else if (!strcmp(f[0], "adv") && n >= 3)
+		g_camp_rest = atoi(f[2]);
 	if (g_main == MAIN_XMATE)
 		xmate_again();
 	if (xifo_page(g_main))
@@ -17138,8 +17232,67 @@ static int panel_line(const char *text)
 
 static void xhome_row(int k, struct row *r)
 {
-	(void)k;
-	snprintf(r->left, sizeof(r->left), "Squad");
+	static const char *const what[] = { "Squad", "Camp", "Help" };
+
+	snprintf(r->left, sizeof(r->left), "%s", what[k]);
+}
+
+static const char *puller_name(int k)
+{
+	return k ? g_pm[k - 1].name : "You";
+}
+
+static void xcamp_row(int k, struct row *r)
+{
+	static const char *const what[] = {
+		"Camp",	      "Set camp here", "Start pulling",
+		"",	      "Lift the camp", "Who pulls",
+		"Pull range", "Rest at camp",  "What to pull",
+	};
+
+	snprintf(r->left, sizeof(r->left), "%s", what[k]);
+	switch (k) {
+	case XC_STATE:
+		if (g_camp_on)
+			snprintf(r->right, sizeof(r->right), "%s, %d pulls",
+				 g_camp_paused ? "paused" : g_camp_state,
+				 g_camp_pulls);
+		else
+			snprintf(r->right, sizeof(r->right), "none");
+		r->colour = UI_GOLD;
+		break;
+	case XC_PAUSE:
+		snprintf(r->left, sizeof(r->left), "%s",
+			 g_camp_paused ? "Resume pulls" : "Pause pulls");
+		break;
+	case XC_PULLER:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 puller_name(g_xc_puller));
+		break;
+	case XC_RANGE:
+		snprintf(r->right, sizeof(r->right), "%d yalms", g_xc_range);
+		break;
+	case XC_REST:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_camp_rest ? "On" : "Off");
+		break;
+	case XC_WANT:
+		snprintf(r->right, sizeof(r->right), "A: type a name");
+		break;
+	default:
+		break;
+	}
+}
+
+static void xhelp_row(int k, struct row *r)
+{
+	snprintf(r->left, sizeof(r->left), "%s", g_help_topic[k][1]);
+	snprintf(r->right, sizeof(r->right), "!help %s", g_help_topic[k][0]);
+}
+
+static void xtext_row(int k, struct row *r)
+{
+	snprintf(r->left, sizeof(r->left), "%s", g_xt[k]);
 }
 
 static void xsquad_row(int k, struct row *r)
@@ -17197,9 +17350,20 @@ static void xmate_row(int k, struct row *r)
 
 static int xifo_rows(void)
 {
-	return g_main == MAIN_XIFO   ? XHOME_ROWS :
-	       g_main == MAIN_XSQUAD ? g_npm + 3 :
-				       XM_ROWS;
+	switch (g_main) {
+	case MAIN_XIFO:
+		return XHOME_ROWS;
+	case MAIN_XSQUAD:
+		return g_npm + 3;
+	case MAIN_XMATE:
+		return XM_ROWS;
+	case MAIN_XCAMP:
+		return XC_ROWS;
+	case MAIN_XHELP:
+		return (int)ARRAY_SIZE(g_help_topic);
+	default:
+		return g_nxt;
+	}
 }
 
 static void page_xifo(void)
@@ -17217,10 +17381,83 @@ static void page_xifo(void)
 		snprintf(corner, sizeof(corner), "%d out", out);
 		page_list("Squad", corner, g_npm + 3, g_main_at, g_main_top,
 			  xsquad_row, "", "A: open  B: back  X: close");
-	} else {
+	} else if (g_main == MAIN_XMATE) {
 		page_list(g_pmate.name, "", XM_ROWS, g_main_at, g_main_top,
 			  xmate_row, "",
 			  "Left/Right: change  A: send  B: back");
+	} else if (g_main == MAIN_XCAMP) {
+		page_list("Camp", "", XC_ROWS, g_main_at, g_main_top, xcamp_row,
+			  "", "Left/Right: change  A: send  B: back");
+	} else if (g_main == MAIN_XHELP) {
+		page_list("Help", "", ARRAY_SIZE(g_help_topic), g_main_at,
+			  g_main_top, xhelp_row, "",
+			  "A: read  B: back  X: close");
+	} else {
+		page_list(g_help_title, "", g_nxt, g_main_at, g_main_top,
+			  xtext_row, "Asking the server...",
+			  "Up/Down: scroll  B: back  X: close");
+	}
+}
+
+static void xcamp_pad(u32 down)
+{
+	char want[48];
+	int step = down & KEY_DLEFT ? -1 : 1;
+
+	if (down & (KEY_DLEFT | KEY_DRIGHT)) {
+		if (g_main_at == XC_PULLER)
+			g_xc_puller =
+				(g_xc_puller + step + g_npm + 1) % (g_npm + 1);
+		else if (g_main_at == XC_RANGE)
+			g_xc_range = g_xc_range + step * 5 < CAMP_RANGE_MIN ?
+					     CAMP_RANGE_MIN :
+				     g_xc_range + step * 5 > CAMP_RANGE_MAX ?
+					     CAMP_RANGE_MAX :
+					     g_xc_range + step * 5;
+		return;
+	}
+	if (!(down & KEY_A))
+		return;
+	switch (g_main_at) {
+	case XC_STATE:
+		xq_send("!squad panel");
+		break;
+	case XC_SET:
+		xq_command("!squad camp");
+		break;
+	case XC_START:
+		xq_command("!squad camp start");
+		break;
+	case XC_PAUSE:
+		xq_command("!squad camp %s",
+			   g_camp_paused ? "resume" : "pause");
+		break;
+	case XC_OFF:
+		xq_command("!squad camp off");
+		break;
+	case XC_PULLER:
+		if (g_xc_puller)
+			xq_command("!squad pull %d",
+				   g_pm[g_xc_puller - 1].slot);
+		else
+			xq_command("!squad pull me");
+		break;
+	case XC_RANGE:
+		xq_command("!squad camp range %d", g_xc_range);
+		break;
+	case XC_REST:
+		xq_command("!squad camp rest %s", g_camp_rest ? "off" : "on");
+		break;
+	default:
+		want[0] = 0;
+		if (!type_text("A monster's name, or any", want, sizeof(want)))
+			break;
+		/* the command takes a name with _ for its spaces */
+		for (char *p = want; *p; ++p)
+			if (*p == ' ')
+				*p = '_';
+		xq_command("!squad camp want %s", want[0] ? want : "any");
+		break;
 	}
 }
 
@@ -17274,23 +17511,39 @@ static void xmate_pad(u32 down)
 /* the Forever Offline pages' buttons */
 static void xifo_pad(u32 down)
 {
+	static const int home[] = { MAIN_XSQUAD, MAIN_XCAMP, MAIN_XHELP };
+
 	if (down & KEY_B) {
 		page_leave();
-		page_enter(g_main == MAIN_XMATE	 ? MAIN_XSQUAD :
-			   g_main == MAIN_XSQUAD ? MAIN_XIFO :
-						   MAIN_TOP);
+		page_enter(g_main == MAIN_XMATE ? MAIN_XSQUAD :
+			   g_main == MAIN_XTEXT ? MAIN_XHELP :
+			   g_main == MAIN_XIFO	? MAIN_TOP :
+						  MAIN_XIFO);
 		return;
 	}
 	if (g_main == MAIN_XMATE) {
 		xmate_pad(down);
 		return;
 	}
-	if (!(down & KEY_A))
+	if (g_main == MAIN_XCAMP) {
+		xcamp_pad(down);
+		return;
+	}
+	if (!(down & KEY_A) || g_main == MAIN_XTEXT)
 		return;
 	if (g_main == MAIN_XIFO) {
 		page_leave();
-		page_enter(MAIN_XSQUAD);
-		xq_send("!squad panel");
+		page_enter(home[g_main_at]);
+		if (g_main != MAIN_XHELP)
+			xq_send("!squad panel");
+	} else if (g_main == MAIN_XHELP) {
+		snprintf(g_help_title, sizeof(g_help_title), "%s",
+			 g_help_topic[g_main_at][1]);
+		xq_send("!help %s", g_help_topic[g_main_at][0]);
+		g_nxt = 0;
+		page_leave();
+		page_enter(MAIN_XTEXT);
+		g_main_at = g_main_top = 0;
 	} else if (g_main_at < g_npm) {
 		g_pmate = g_pm[g_main_at];
 		page_leave();
