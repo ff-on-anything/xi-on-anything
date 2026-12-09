@@ -10285,13 +10285,13 @@ static void chats(void)
 		/* the game shows nothing a blacklisted player says */
 		if (c->name[0] && blacklisted(c->name))
 			continue;
-		if (help_line(c))
-			continue;
 		/* the server says the panel's lines in our own name */
 		if (g_zone.self_index < XI_ENTITIES &&
 		    !strncmp(c->name, g_zone.entity[g_zone.self_index].name,
 			     sizeof(c->name)) &&
 		    panel_line(c->text))
+			continue;
+		if (help_line(c))
 			continue;
 		/* a script's line, in our name or none shown: its text alone */
 		if (no_speaker(c->kind) || script_line(c, NULL))
@@ -17058,15 +17058,31 @@ static char g_xt[XT_ROWS][64];
 static int g_nxt;
 static u64 g_help_until;
 static char g_help_title[32];
-enum { XM_CALL, XM_ROLE, XM_MODE, XM_JOB, XM_SUB, XM_ROWS };
+static int g_xt_back = MAIN_XHELP; /* where B goes from the text page */
+
+enum {
+	XM_CALL,
+	XM_ROLE,
+	XM_MODE,
+	XM_JOB,
+	XM_SUB,
+	XM_GEAR,
+	XM_EQUIP,
+	XM_UNEQUIP,
+	XM_LOCK,
+	XM_ROWS
+};
+enum { XS_CALL, XS_DISMISS, XS_GIVE, XS_AUTO, XS_REFRESH, XS_ROWS };
 #define XQ_LINES 8
 #define XQ_GAP_MS 1000
 static char g_xq[XQ_LINES][64];
+static u8 g_xq_ask[XQ_LINES]; /* its answer goes to the text page */
 static u32 g_xq_first, g_xq_end;
 static u64 g_xq_sent;
 static struct mate g_pm[MATES], g_pmate;
 static int g_npm;
 static int g_pm_fresh; /* the next mate line starts the list again */
+static int g_auto_equip, g_xm_lock = 1;
 
 static void xq_send(const char *fmt, ...)
 {
@@ -17074,6 +17090,7 @@ static void xq_send(const char *fmt, ...)
 
 	if (g_xq_end - g_xq_first >= XQ_LINES)
 		return;
+	g_xq_ask[g_xq_end % XQ_LINES] = 0;
 	va_start(ap, fmt);
 	vsnprintf(g_xq[g_xq_end++ % XQ_LINES], sizeof(g_xq[0]), fmt, ap);
 	va_end(ap);
@@ -17086,23 +17103,48 @@ static void xq_command(const char *fmt, ...)
 
 	if (g_xq_end - g_xq_first >= XQ_LINES - 1)
 		return;
+	g_xq_ask[g_xq_end % XQ_LINES] = 0;
 	va_start(ap, fmt);
 	vsnprintf(g_xq[g_xq_end++ % XQ_LINES], sizeof(g_xq[0]), fmt, ap);
 	va_end(ap);
 	xq_send("!squad panel");
 }
 
+/*
+ * A command whose answer is text to read: it opens the text page, and
+ * the lines that come in the moment after it is sent fill it
+ */
+static void xq_ask(const char *title, int back, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (g_xq_end - g_xq_first >= XQ_LINES)
+		return;
+	g_xq_ask[g_xq_end % XQ_LINES] = 1;
+	va_start(ap, fmt);
+	vsnprintf(g_xq[g_xq_end++ % XQ_LINES], sizeof(g_xq[0]), fmt, ap);
+	va_end(ap);
+	snprintf(g_help_title, sizeof(g_help_title), "%s", title);
+	g_xt_back = back;
+	g_nxt = 0;
+	page_leave();
+	page_enter(MAIN_XTEXT);
+	g_main_at = g_main_top = 0;
+}
+
 /* each frame: the next command, when the last went a moment ago */
 static void xifo_tick(void)
 {
 	const char *line;
+	int ask;
 
 	if (g_xq_first == g_xq_end || osGetTime() - g_xq_sent < XQ_GAP_MS)
 		return;
+	ask = g_xq_ask[g_xq_first % XQ_LINES];
 	line = g_xq[g_xq_first++ % XQ_LINES];
 	if (!strcmp(line, "!squad panel"))
 		g_pm_fresh = 1;
-	if (!strncmp(line, "!help ", 6)) {
+	if (ask) {
 		g_nxt = 0;
 		g_help_until = osGetTime() + HELP_WAIT_MS;
 	}
@@ -17223,6 +17265,8 @@ static int panel_line(const char *text)
 		g_xc_range = g_camp_range = atoi(f[1]);
 	else if (!strcmp(f[0], "adv") && n >= 3)
 		g_camp_rest = atoi(f[2]);
+	else if (!strcmp(f[0], "auto") && n >= 2)
+		g_auto_equip = atoi(f[1]);
 	if (g_main == MAIN_XMATE)
 		xmate_again();
 	if (xifo_page(g_main))
@@ -17298,11 +17342,15 @@ static void xtext_row(int k, struct row *r)
 static void xsquad_row(int k, struct row *r)
 {
 	static const char *const more[] = { "Call all", "Dismiss all",
+					    "Give an item", "Auto-equip",
 					    "Refresh" };
 	const struct mate *m = &g_pm[k];
 
 	if (k >= g_npm) {
 		snprintf(r->left, sizeof(r->left), "%s", more[k - g_npm]);
+		if (k - g_npm == XS_AUTO)
+			snprintf(r->right, sizeof(r->right), "%s",
+				 g_auto_equip ? "On" : "Off");
 		r->colour = UI_GREY;
 		return;
 	}
@@ -17320,8 +17368,17 @@ static void xsquad_row(int k, struct row *r)
 
 static void xmate_row(int k, struct row *r)
 {
-	static const char *const what[] = { "", "Role", "Mode", "Main job",
-					    "Support job" };
+	static const char *const what[] = {
+		"",
+		"Role",
+		"Mode",
+		"Main job",
+		"Support job",
+		"Gear worn",
+		"Equip an item",
+		"Take all gear off",
+		"Gear lock",
+	};
 	const struct mate *m = &g_pmate;
 
 	snprintf(r->left, sizeof(r->left), "%s", what[k]);
@@ -17341,9 +17398,15 @@ static void xmate_row(int k, struct row *r)
 		snprintf(r->right, sizeof(r->right), "%s",
 			 job_name((u8)m->mjob));
 		break;
-	default:
+	case XM_SUB:
 		snprintf(r->right, sizeof(r->right), "%s",
 			 m->sjob ? job_name((u8)m->sjob) : "None");
+		break;
+	case XM_LOCK:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_xm_lock ? "Lock all" : "Unlock all");
+		break;
+	default:
 		break;
 	}
 }
@@ -17354,7 +17417,7 @@ static int xifo_rows(void)
 	case MAIN_XIFO:
 		return XHOME_ROWS;
 	case MAIN_XSQUAD:
-		return g_npm + 3;
+		return g_npm + XS_ROWS;
 	case MAIN_XMATE:
 		return XM_ROWS;
 	case MAIN_XCAMP:
@@ -17379,8 +17442,9 @@ static void page_xifo(void)
 		for (int k = 0; k < g_npm; ++k)
 			out += g_pm[k].out;
 		snprintf(corner, sizeof(corner), "%d out", out);
-		page_list("Squad", corner, g_npm + 3, g_main_at, g_main_top,
-			  xsquad_row, "", "A: open  B: back  X: close");
+		page_list("Squad", corner, g_npm + XS_ROWS, g_main_at,
+			  g_main_top, xsquad_row, "",
+			  "A: open  B: back  X: close");
 	} else if (g_main == MAIN_XMATE) {
 		page_list(g_pmate.name, "", XM_ROWS, g_main_at, g_main_top,
 			  xmate_row, "",
@@ -17472,6 +17536,7 @@ static void xmate_again(void)
 static void xmate_pad(u32 down)
 {
 	struct mate *m = &g_pmate;
+	char item[40];
 	int step = down & KEY_DLEFT ? -1 : 1;
 
 	if (down & (KEY_DLEFT | KEY_DRIGHT)) {
@@ -17483,6 +17548,8 @@ static void xmate_pad(u32 down)
 			m->mjob = (m->mjob - 1 + 18 + step) % 18 + 1;
 		else if (g_main_at == XM_SUB)
 			m->sjob = (m->sjob + 19 + step) % 19;
+		else if (g_main_at == XM_LOCK)
+			g_xm_lock = !g_xm_lock;
 		return;
 	}
 	if (!(down & KEY_A))
@@ -17501,9 +17568,25 @@ static void xmate_pad(u32 down)
 	case XM_JOB:
 		xq_command("!squad job %d %s", m->slot, job_name((u8)m->mjob));
 		break;
-	default:
+	case XM_SUB:
 		xq_command("!squad sub %d %s", m->slot,
 			   m->sjob ? job_name((u8)m->sjob) : "none");
+		break;
+	case XM_GEAR:
+		xq_ask(m->name, MAIN_XMATE, "!squad gear %d", m->slot);
+		break;
+	case XM_EQUIP:
+		item[0] = 0;
+		if (type_text("An item's name", item, sizeof(item)) && item[0])
+			xq_ask(m->name, MAIN_XMATE, "!squad equip %d %s",
+			       m->slot, item);
+		break;
+	case XM_UNEQUIP:
+		xq_ask(m->name, MAIN_XMATE, "!squad unequip %d all", m->slot);
+		break;
+	default:
+		xq_ask(m->name, MAIN_XMATE, "!squad gearlock %d all %s",
+		       m->slot, g_xm_lock ? "on" : "off");
 		break;
 	}
 }
@@ -17512,11 +17595,12 @@ static void xmate_pad(u32 down)
 static void xifo_pad(u32 down)
 {
 	static const int home[] = { MAIN_XSQUAD, MAIN_XCAMP, MAIN_XHELP };
+	char item[40];
 
 	if (down & KEY_B) {
 		page_leave();
 		page_enter(g_main == MAIN_XMATE ? MAIN_XSQUAD :
-			   g_main == MAIN_XTEXT ? MAIN_XHELP :
+			   g_main == MAIN_XTEXT ? g_xt_back :
 			   g_main == MAIN_XIFO	? MAIN_TOP :
 						  MAIN_XIFO);
 		return;
@@ -17537,22 +17621,25 @@ static void xifo_pad(u32 down)
 		if (g_main != MAIN_XHELP)
 			xq_send("!squad panel");
 	} else if (g_main == MAIN_XHELP) {
-		snprintf(g_help_title, sizeof(g_help_title), "%s",
-			 g_help_topic[g_main_at][1]);
-		xq_send("!help %s", g_help_topic[g_main_at][0]);
-		g_nxt = 0;
-		page_leave();
-		page_enter(MAIN_XTEXT);
-		g_main_at = g_main_top = 0;
+		xq_ask(g_help_topic[g_main_at][1], MAIN_XHELP, "!help %s",
+		       g_help_topic[g_main_at][0]);
 	} else if (g_main_at < g_npm) {
 		g_pmate = g_pm[g_main_at];
 		page_leave();
 		page_enter(MAIN_XMATE);
 		g_main_at = g_main_top = 0;
-	} else if (g_main_at == g_npm) {
+	} else if (g_main_at - g_npm == XS_CALL) {
 		xq_command("!squad call all");
-	} else if (g_main_at == g_npm + 1) {
+	} else if (g_main_at - g_npm == XS_DISMISS) {
 		xq_command("!squad dismiss");
+	} else if (g_main_at - g_npm == XS_GIVE) {
+		item[0] = 0;
+		if (type_text("An item from your bags", item, sizeof(item)) &&
+		    item[0])
+			xq_ask("Give an item", MAIN_XSQUAD, "!squad give %s",
+			       item);
+	} else if (g_main_at - g_npm == XS_AUTO) {
+		xq_command("!squad autoequip %s", g_auto_equip ? "off" : "on");
 	} else {
 		xq_send("!squad panel");
 	}
