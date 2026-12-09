@@ -6066,8 +6066,14 @@ static void draw_names(const C3D_Mtx *proj, int eye)
 	C3D_BindProgram(&g_prog);
 	set_attributes();
 	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_u_proj, proj);
-	fog(0);
+	/*
+	 * Names are drawn with fog on. On the console, names drawn with it
+	 * off left the next frame's floor fogged in a band (Norg). Azahar
+	 * never showed it.
+	 */
+	fog(1);
 	tags_draw();
+	fog(0);
 	g_comb = -1;
 }
 
