@@ -91,11 +91,30 @@ struct xi_login {
 	void *data, *view;
 };
 
-/* Signs in and lists the characters; 1, or 0 with a message in err */
+/* Signs in and lists the characters, if any; 1, or 0 with a message */
 int xi_signin(struct xi_login *l, const char *user, const char *password,
 	      char *err, size_t errn);
 /* Picks a character; 1, or 0 with a message */
 int xi_select(struct xi_login *l, int which, char *err, size_t errn);
+
+/* a character to make: the game's choices at character creation */
+struct xi_new_character {
+	char name[16];
+	uint8_t race; /* 1-8: Hume, Elvaan, Tarutaru (m, f), Mithra, Galka */
+	uint8_t face; /* 0-7, the game's faces 1-8 */
+	uint8_t hair; /* 0 or 1, the game's A or B */
+	uint8_t size; /* 0 small, 1 medium, 2 large */
+	uint8_t job; /* 1-6: WAR MNK WHM BLM RDM THF */
+	uint8_t nation; /* 0 San d'Oria, 1 Bastok, 2 Windurst */
+};
+
+/*
+ * After xi_signin: makes a character, or deletes character which, and
+ * lists the characters again. 1, or 0 with the lobby's reason in err.
+ */
+int xi_char_create(struct xi_login *l, const struct xi_new_character *c,
+		   char *err, size_t errn);
+int xi_char_delete(struct xi_login *l, int which, char *err, size_t errn);
 
 /* --- the zone (xinet_zone.c) --- */
 

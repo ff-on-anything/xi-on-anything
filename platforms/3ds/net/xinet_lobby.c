@@ -35,6 +35,12 @@ static void wr32(uint8_t *p, uint32_t v)
 		p[i] = (uint8_t)(v >> (8 * i));
 }
 
+static void wr16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+}
+
 static uint32_t rd32(const uint8_t *p)
 {
 	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
@@ -327,9 +333,14 @@ static void lobby_error(unsigned int code, char *err, size_t errn)
 		{ 201,
 		  "Same character already logged in. Wait a few minutes." },
 		{ 305, "Unable to connect to the world server." },
+		{ 313, "That character name is unavailable. Choose another." },
+		{ 314, "Failed to register with the name server." },
+		{ 316, "Incorrect World Pass." },
+		{ 317, "World Pass expired." },
 		{ 321, "Character's parameters are incorrect." },
 		{ 331, "The game's data has been updated." },
 		{ 332, "Could not connect to lobby server." },
+		{ 339, "A Gold World Pass is for the first character only." },
 	};
 
 	for (size_t k = 0; k < ARRAY_SIZE(known); ++k)
@@ -410,13 +421,37 @@ static void read_characters(struct xi_login *l, const uint8_t *p, size_t n)
 	}
 }
 
+/* the account's characters (0x1F), into l */
+static int list_characters(struct xi_login *l, char *err, size_t errn)
+{
+	static uint8_t p[0x1000];
+	size_t n = 0;
+	int cmd;
+
+	memset(p, 0, 0x2C);
+	if (!view_send(l, 0x1F, p, 0x2C)) {
+		snprintf(err, errn, "the lobby connection failed");
+		return 0;
+	}
+	cmd = view_reply(l, p, sizeof(p), &n, err, errn);
+	if (cmd != 0x20) {
+		if (cmd)
+			snprintf(err, errn,
+				 "the lobby sent 0x%02X, not the characters",
+				 cmd);
+		return 0;
+	}
+	read_characters(l, p, n);
+	return 1;
+}
+
 int xi_signin(struct xi_login *l, const char *user, const char *password,
 	      char *err, size_t errn)
 {
 	static struct xi_conn data, view;
 	uint8_t p[0x1000];
 	size_t n = 0;
-	int tls, cmd;
+	int tls;
 
 	if (!auth(l, user, password, err, errn))
 		return 0;
@@ -446,28 +481,85 @@ int xi_signin(struct xi_login *l, const char *user, const char *password,
 	/* the client starts over from the key, and steps for the reply */
 	l->counter = rd32(p + 0x1C) + 1;
 
-	memset(p, 0, 0x2C);
-	if (!view_send(l, 0x1F, p, 0x2C))
+	if (!list_characters(l, err, errn))
 		return 0;
-	cmd = view_reply(l, p, sizeof(p), &n, err, errn);
-	if (cmd != 0x20) {
-		if (cmd)
-			snprintf(err, errn,
-				 "the lobby sent 0x%02X, not the characters",
-				 cmd);
-		return 0;
-	}
-	read_characters(l, p, n);
-
 	memset(p, 0, 0x2C);
 	if (!view_send(l, 0x24, p, 0x2C) ||
 	    view_reply(l, p, sizeof(p), &n, err, errn) != 0x23)
 		return 0;
-	if (!l->ncharacters) {
-		snprintf(err, errn, "this account has no characters");
+	return 1;
+}
+
+/*
+ * A request the lobby answers with its plain "done" (0x03), as it does
+ * 0x22, 0x21 and 0x14
+ */
+static int lobby_done(struct xi_login *l, uint8_t cmd, uint8_t *p, size_t n,
+		      char *err, size_t errn)
+{
+	uint8_t in[0x100];
+	size_t got = 0;
+	int reply;
+
+	if (!l->view) {
+		snprintf(err, errn, "sign in again first");
 		return 0;
 	}
-	return 1;
+	if (!view_send(l, cmd, p, n)) {
+		snprintf(err, errn, "the lobby connection failed");
+		return 0;
+	}
+	reply = view_reply(l, in, sizeof(in), &got, err, errn);
+	if (reply && reply != 0x03) {
+		snprintf(err, errn, "the lobby sent 0x%02X, not done", reply);
+		return 0;
+	}
+	return reply == 0x03;
+}
+
+/*
+ * The name is checked (0x22), then the character made (0x21) with the
+ * game's own fields (XiPackets lobby C2S_0x0021): race, job, face,
+ * nation, hair and size, and the model word the client puts first in
+ * its look, which is what LandSandBoat reads the face from.
+ */
+int xi_char_create(struct xi_login *l, const struct xi_new_character *c,
+		   char *err, size_t errn)
+{
+	uint8_t p[0x90], *info = p + 48;
+
+	memset(p, 0, 0x60);
+	memcpy(p + 32, c->name, strnlen(c->name, 15));
+	if (!lobby_done(l, 0x22, p, 0x60, err, errn))
+		return 0;
+	memset(p, 0, sizeof(p));
+	wr16(info, c->race);
+	info[2] = c->job;
+	wr16(info + 4, c->face);
+	info[6] = c->nation;
+	info[8] = c->hair;
+	info[9] = c->size;
+	wr16(info + 12, (uint16_t)(c->hair | 2 * (c->face | c->race << 7)));
+	info[29] = 1;
+	if (!lobby_done(l, 0x21, p, sizeof(p), err, errn))
+		return 0;
+	return list_characters(l, err, errn);
+}
+
+int xi_char_delete(struct xi_login *l, int which, char *err, size_t errn)
+{
+	uint8_t p[0x34];
+
+	if (which < 0 || which >= l->ncharacters) {
+		snprintf(err, errn, "no character %d", which);
+		return 0;
+	}
+	memset(p, 0, sizeof(p));
+	wr32(p + 28, l->characters[which].id);
+	wr32(p + 32, l->characters[which].world_id);
+	if (!lobby_done(l, 0x14, p, sizeof(p), err, errn))
+		return 0;
+	return list_characters(l, err, errn);
 }
 
 int xi_select(struct xi_login *l, int which, char *err, size_t errn)

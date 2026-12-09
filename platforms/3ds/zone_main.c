@@ -25791,24 +25791,167 @@ static void hud(void)
 
 /*
  * The title screen: the profiles (session.h), each a server and a
- * sign-in, then the account's characters. A signs in with a profile and
- * enters with a character, Y types a profile's versions in or makes the
- * character the profile's own, X twice forgets a profile. It ends signed
- * in (1), offline (0), or with START to quit (-1).
+ * sign-in. A signs in with a profile and opens its menu: the account's
+ * characters, making one, and deleting one. On the characters A enters,
+ * Y makes the character the profile's own. On the profiles Y types a
+ * profile's versions in, X twice forgets one. It ends signed in (1),
+ * offline (0), or with START to quit (-1).
  */
+enum { TITLE_PROFILES, TITLE_CHARS, TITLE_MENU, TITLE_CREATE };
 static int g_title_page, g_title_at, g_title_top;
 /* ui.pak's image of the game's logo (tools/ui3ds.py) */
 #define TITLE_LOGO "xilogo"
 static int g_forget = -1; /* the profile X asked to forget, once more */
 static char g_title_said[300];
+static int g_title_good; /* what was said is good news, not a failure */
+static int g_title_deleting; /* the characters page deletes on A */
+static int g_title_doomed = -1; /* the character A asked to delete, again */
+
+static const char *const g_title_menu[] = {
+	"Characters",
+	"Create character",
+	"Delete a character",
+};
+
+/* the character being made, as the game first offers it */
+static struct xi_new_character g_new = { .race = 1,
+					 .size = 1,
+					 .job = 1,
+					 .nation = 1 };
+
+enum { NEW_NAME, NEW_RACE, NEW_FACE, NEW_SIZE, NEW_JOB, NEW_NATION, NEW_GO };
+
+static const char *const g_new_race[] = {
+	"Hume male",	 "Hume female",	    "Elvaan male", "Elvaan female",
+	"Tarutaru male", "Tarutaru female", "Mithra",	   "Galka",
+};
+static const char *const g_new_size[] = { "Small", "Medium", "Large" };
+static const char *const g_new_job[] = {
+	"Warrior", "Monk", "White Mage", "Black Mage", "Red Mage", "Thief",
+};
+static const char *const g_new_nation[] = { "San d'Oria", "Bastok",
+					    "Windurst" };
+
+static void new_row(int k, struct row *r)
+{
+	static const char *const what[] = { "Name", "Race", "Face",
+					    "Size", "Job",  "Nation" };
+
+	if (k == NEW_GO) {
+		snprintf(r->left, sizeof(r->left), "Create this character");
+		r->colour = UI_GOLD;
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "%s", what[k]);
+	switch (k) {
+	case NEW_NAME:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_new.name[0] ? g_new.name : "(A: type it)");
+		break;
+	case NEW_RACE:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_new_race[g_new.race - 1]);
+		break;
+	case NEW_FACE:
+		snprintf(r->right, sizeof(r->right), "%d%c", g_new.face + 1,
+			 'A' + g_new.hair);
+		break;
+	case NEW_SIZE:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_new_size[g_new.size]);
+		break;
+	case NEW_JOB:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_new_job[g_new.job - 1]);
+		break;
+	default:
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_new_nation[g_new.nation]);
+		break;
+	}
+}
+
+/* Left and Right on the creation page: the row's choice, wrapping */
+static void new_change(int k, int step)
+{
+	int face = g_new.face * 2 + g_new.hair;
+
+	switch (k) {
+	case NEW_RACE:
+		g_new.race = (u8)((g_new.race - 1 + 8 + step) % 8 + 1);
+		break;
+	case NEW_FACE:
+		face = (face + 16 + step) % 16;
+		g_new.face = (u8)(face / 2);
+		g_new.hair = (u8)(face % 2);
+		break;
+	case NEW_SIZE:
+		g_new.size = (u8)((g_new.size + 3 + step) % 3);
+		break;
+	case NEW_JOB:
+		g_new.job = (u8)((g_new.job - 1 + 6 + step) % 6 + 1);
+		break;
+	case NEW_NATION:
+		g_new.nation = (u8)((g_new.nation + 3 + step) % 3);
+		break;
+	default:
+		break;
+	}
+}
+
+/*
+ * The name typed in, as the game takes it: 3 to 15 letters, the first
+ * capital and the rest small. 0, with a reason said, when it is not.
+ */
+static int new_name(void)
+{
+	char name[sizeof(g_new.name)];
+	size_t n;
+
+	snprintf(name, sizeof(name), "%s", g_new.name);
+	if (!type_text("Name: 3 to 15 letters", name, sizeof(name)))
+		return 0;
+	n = strlen(name);
+	for (size_t i = 0; i < n; ++i)
+		if (!isalpha((unsigned char)name[i])) {
+			snprintf(g_title_said, sizeof(g_title_said),
+				 "A name is letters only.");
+			return 0;
+		}
+	if (n < 3) {
+		snprintf(g_title_said, sizeof(g_title_said),
+			 "A name is 3 to 15 letters.");
+		return 0;
+	}
+	for (size_t i = 0; i < n; ++i)
+		name[i] = (char)(i ? tolower((unsigned char)name[i]) :
+				     toupper((unsigned char)name[i]));
+	snprintf(g_new.name, sizeof(g_new.name), "%s", name);
+	return 1;
+}
 
 static void title_row(int k, struct row *r)
 {
-	if (g_title_page) {
+	if (g_title_page == TITLE_CREATE) {
+		new_row(k, r);
+		return;
+	}
+	if (g_title_page == TITLE_MENU) {
+		snprintf(r->left, sizeof(r->left), "%s", g_title_menu[k]);
+		if (k == 0)
+			snprintf(r->right, sizeof(r->right), "%d",
+				 g_login.ncharacters);
+		return;
+	}
+	if (g_title_page == TITLE_CHARS) {
 		snprintf(r->left, sizeof(r->left), "%s",
 			 g_login.characters[k].name);
-		if (k == g_profiles[g_profile].character)
+		if (g_title_deleting && k == g_title_doomed) {
+			snprintf(r->right, sizeof(r->right), "A again: delete");
+			r->colour = BAD_COLOUR;
+		} else if (k == g_profiles[g_profile].character) {
 			snprintf(r->right, sizeof(r->right), "Default");
+		}
 		return;
 	}
 	if (k < g_nprofiles) {
@@ -25826,11 +25969,34 @@ static void title_row(int k, struct row *r)
 	}
 }
 
+/* the rows of the page shown */
+static int title_rows(void)
+{
+	switch (g_title_page) {
+	case TITLE_PROFILES:
+		return g_nprofiles + 3;
+	case TITLE_CHARS:
+		return g_login.ncharacters;
+	case TITLE_MENU:
+		return (int)ARRAY_SIZE(g_title_menu);
+	default:
+		return NEW_GO + 1;
+	}
+}
+
 static void title_draw(const char *doing)
 {
 	static const char *const keys[] = {
 		"A: sign in  Y: versions  X: forget  START: quit",
 		"A: enter  Y: default  B: back",
+		"A: open  B: back",
+		"Left/Right: change  A: choose  B: back",
+	};
+	static const char *const titles[] = {
+		"Sign in",
+		"Characters",
+		"",
+		"Create character",
 	};
 	const char *head = "FINAL FANTASY XI";
 	char corner[40] = "";
@@ -25856,7 +26022,7 @@ static void title_draw(const char *doing)
 	}
 	ui_print_small((UI_TOP_W - ui_small_width("New Nintendo 3DS")) / 2, 128,
 		       "New Nintendo 3DS", UI_GREY);
-	if (!g_title_page && g_title_at < g_nprofiles) {
+	if (g_title_page == TITLE_PROFILES && g_title_at < g_nprofiles) {
 		const struct net_profile *p = &g_profiles[g_title_at];
 
 		if (p->version[0])
@@ -25872,13 +26038,21 @@ static void title_draw(const char *doing)
 		snprintf(s, sizeof(s), "%s", doing[0] ? doing : g_title_said);
 		fit_small(s, sizeof(s), UI_TOP_W - 20);
 		ui_print_small((UI_TOP_W - ui_small_width(s)) / 2, 150, s,
-			       doing[0] ? UI_WHITE : BAD_COLOUR);
+			       doing[0] || g_title_good ? UI_WHITE :
+							  BAD_COLOUR);
 	}
-	page_list(g_title_page ? "Characters" : "Sign in",
-		  g_title_page ? g_profiles[g_profile].label : corner,
-		  g_title_page ? g_login.ncharacters : g_nprofiles + 3,
-		  g_title_at, g_title_top, title_row, "No characters.",
-		  keys[g_title_page]);
+	page_list(g_title_page == TITLE_MENU ? g_profiles[g_profile].label :
+		  g_title_page == TITLE_CHARS && g_title_deleting ?
+					       "Delete a character" :
+					       titles[g_title_page],
+		  g_title_page == TITLE_PROFILES ? corner :
+		  g_title_page == TITLE_MENU ? g_profiles[g_profile].server :
+					       g_profiles[g_profile].label,
+		  title_rows(), g_title_at, g_title_top, title_row,
+		  "No characters yet.",
+		  g_title_page == TITLE_CHARS && g_title_deleting ?
+			  "A twice: delete  B: back" :
+			  keys[g_title_page]);
 	C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
 	C3D_RenderTargetClear(g_top, C3D_CLEAR_ALL, 0x000000FF, 0);
 	ui_render_top(g_top);
@@ -25998,15 +26172,214 @@ static int use_set(const char *name, char *err, size_t errn)
 	return 1;
 }
 
-static int title_screen(void)
+/* the profile's menu, after signing in: its characters first */
+static void title_open_menu(void)
+{
+	g_title_page = TITLE_MENU;
+	g_title_at = g_login.ncharacters ? 0 : 1;
+	g_title_top = 0;
+}
+
+/* A on a profile: signs in with it and opens its menu */
+static void title_sign_in(void)
+{
+	char doing[80], err[300];
+	struct net_profile *p;
+
+	g_profile = g_title_at;
+	p = &g_profiles[g_profile];
+	snprintf(doing, sizeof(doing), "Signing in to %s...", p->server);
+	title_draw(doing);
+	g_title_said[0] = 0;
+	if (!use_set(p->set, err, sizeof(err)) || !net_ready() ||
+	    !net_signin(&g_login, p, g_profile, err, sizeof(err))) {
+		snprintf(g_title_said, sizeof(g_title_said), "%s",
+			 g_lost ? g_lost_why : err);
+		g_lost = 0;
+		return;
+	}
+	/* a loader the server named instead, kept */
+	if (memcmp(p->loader, g_login.server.loader, sizeof(p->loader))) {
+		memcpy(p->loader, g_login.server.loader, sizeof(p->loader));
+		net_profiles_save(g_profiles, g_nprofiles);
+	}
+	title_open_menu();
+}
+
+/* the profiles page: 0 to play offline, -1 to go on */
+static int title_profiles(u32 down)
+{
+	if (down & KEY_A)
+		g_title_good = 0;
+	if (down & KEY_A && g_title_at < g_nprofiles) {
+		title_sign_in();
+	} else if (down & KEY_A && g_title_at == g_nprofiles) {
+		struct net_profile p;
+
+		if (g_nprofiles < NET_PROFILES && net_profile_new(&p)) {
+			g_profiles[g_nprofiles++] = p;
+			net_profiles_save(g_profiles, g_nprofiles);
+		}
+	} else if (down & KEY_A && g_title_at == g_nprofiles + 1) {
+		title_scan();
+	} else if (down & KEY_A) {
+		return 0;
+	} else if (down & KEY_X && g_title_at < g_nprofiles &&
+		   g_nprofiles > 1) {
+		if (g_forget == g_title_at) {
+			forget_profile(g_title_at);
+			g_forget = -1;
+			g_title_at = 0;
+		} else {
+			g_forget = g_title_at;
+		}
+	} else if (down & KEY_Y && g_title_at < g_nprofiles) {
+		if (net_profile_versions(&g_profiles[g_title_at]))
+			net_profiles_save(g_profiles, g_nprofiles);
+	}
+	return -1;
+}
+
+static void title_menu(u32 down)
+{
+	if (down & KEY_B) {
+		g_title_page = TITLE_PROFILES;
+		g_title_at = g_profile;
+		g_title_top = 0;
+		return;
+	}
+	if (!(down & KEY_A))
+		return;
+	g_title_said[0] = 0;
+	g_title_top = 0;
+	if (g_title_at == 1) {
+		g_title_page = TITLE_CREATE;
+		g_title_at = 0;
+		return;
+	}
+	g_title_deleting = g_title_at == 2;
+	g_title_doomed = -1;
+	g_title_page = TITLE_CHARS;
+	g_title_at = g_profiles[g_profile].character;
+	if (g_title_at >= g_login.ncharacters)
+		g_title_at = 0;
+}
+
+/* character k deleted: the profile's own character still the same one */
+static void title_delete(int k)
+{
+	char err[300], name[16];
+	int *own = &g_profiles[g_profile].character;
+
+	snprintf(name, sizeof(name), "%s", g_login.characters[k].name);
+	title_draw("Deleting...");
+	g_title_good = xi_char_delete(&g_login, k, err, sizeof(err));
+	if (!g_title_good) {
+		snprintf(g_title_said, sizeof(g_title_said), "%s", err);
+		return;
+	}
+	snprintf(g_title_said, sizeof(g_title_said), "%s was deleted.", name);
+	log_line("character %s deleted\n", name);
+	if (*own > k || *own >= g_login.ncharacters)
+		*own = *own > 0 ? *own - 1 : 0;
+	net_profiles_save(g_profiles, g_nprofiles);
+	g_title_at = 0;
+	g_title_top = 0;
+}
+
+/* the characters page: 1 once in the world */
+static int title_chars(u32 down)
+{
+	char err[300];
+	int n = g_login.ncharacters;
+
+	if (down & (KEY_DUP | KEY_DDOWN))
+		g_title_doomed = -1;
+	if (down & KEY_B) {
+		g_title_page = TITLE_MENU;
+		g_title_at = g_title_deleting ? 2 : 0;
+		g_title_top = 0;
+	} else if (g_title_deleting && down & KEY_A && n) {
+		if (g_title_doomed == g_title_at) {
+			g_title_doomed = -1;
+			title_delete(g_title_at);
+		} else {
+			g_title_doomed = g_title_at;
+		}
+	} else if (down & KEY_Y && n) {
+		g_profiles[g_profile].character = g_title_at;
+		net_profiles_save(g_profiles, g_nprofiles);
+	} else if (down & KEY_A && n) {
+		title_draw("Entering the world...");
+		if (net_enter(&g_login, &g_zone, &g_huffman, g_title_at, err,
+			      sizeof(err))) {
+			g_zone.unity_chat_on = (u8)g_unity_chat;
+			g_profiles[g_profile].character = g_title_at;
+			return 1;
+		}
+		g_title_good = 0;
+		snprintf(g_title_said, sizeof(g_title_said), "%s", err);
+		g_title_page = TITLE_PROFILES;
+		g_title_at = g_profile;
+	}
+	return 0;
+}
+
+/* Create this character: on to the characters page with it picked */
+static void title_create_go(void)
 {
 	char err[300];
 
+	if (!g_new.name[0]) {
+		g_title_good = 0;
+		snprintf(g_title_said, sizeof(g_title_said),
+			 "Type a name first.");
+		return;
+	}
+	title_draw("Creating the character...");
+	g_title_good = xi_char_create(&g_login, &g_new, err, sizeof(err));
+	if (!g_title_good) {
+		snprintf(g_title_said, sizeof(g_title_said), "%s", err);
+		return;
+	}
+	log_line("made %s: race %d face %d%c size %d job %d nation %d\n",
+		 g_new.name, g_new.race, g_new.face + 1, 'A' + g_new.hair,
+		 g_new.size, g_new.job, g_new.nation);
+	snprintf(g_title_said, sizeof(g_title_said), "%s was made.",
+		 g_new.name);
+	g_title_page = TITLE_CHARS;
+	g_title_deleting = 0;
+	g_title_at = g_title_top = 0;
+	for (int k = 0; k < g_login.ncharacters; ++k)
+		if (!strcmp(g_login.characters[k].name, g_new.name))
+			g_title_at = k;
+	g_new.name[0] = 0;
+}
+
+static void title_create(u32 down)
+{
+	if (down & KEY_B) {
+		g_title_page = TITLE_MENU;
+		g_title_at = 1;
+		g_title_top = 0;
+	} else if (down & (KEY_DLEFT | KEY_DRIGHT)) {
+		new_change(g_title_at, down & KEY_DLEFT ? -1 : 1);
+	} else if (down & KEY_A && g_title_at == NEW_NAME) {
+		g_title_good = 0;
+		g_title_said[0] = 0;
+		new_name();
+	} else if (down & KEY_A && g_title_at == NEW_GO) {
+		title_create_go();
+	}
+}
+
+static int title_screen(void)
+{
 	g_nprofiles = net_profiles(g_profiles, NET_PROFILES);
-	g_title_page = g_title_at = g_title_top = 0;
+	g_title_page = TITLE_PROFILES;
+	g_title_at = g_title_top = 0;
 	while (aptMainLoop()) {
 		u32 down;
-		int n = g_title_page ? g_login.ncharacters : g_nprofiles + 3;
 
 		hidScanInput();
 		down = keys_down();
@@ -26017,86 +26390,20 @@ static int title_screen(void)
 		}
 		if (down & KEY_START)
 			return -1;
-		list_move(down, n, PAGE_ROWS, &g_title_at, &g_title_top);
+		list_move(down, title_rows(), PAGE_ROWS, &g_title_at,
+			  &g_title_top);
 		if (down & (KEY_DUP | KEY_DDOWN))
 			g_forget = -1;
-		if (!g_title_page && down & KEY_A && g_title_at < g_nprofiles) {
-			char doing[80];
-
-			g_profile = g_title_at;
-			snprintf(doing, sizeof(doing), "Signing in to %s...",
-				 g_profiles[g_profile].server);
-			title_draw(doing);
-			g_title_said[0] = 0;
-			if (!use_set(g_profiles[g_profile].set, err,
-				     sizeof(err)) ||
-			    !net_ready() ||
-			    !net_signin(&g_login, &g_profiles[g_profile],
-					g_profile, err, sizeof(err))) {
-				snprintf(g_title_said, sizeof(g_title_said),
-					 "%s", g_lost ? g_lost_why : err);
-				g_lost = 0;
-			} else {
-				struct net_profile *p = &g_profiles[g_profile];
-
-				/* a loader the server named instead, kept */
-				if (memcmp(p->loader, g_login.server.loader,
-					   sizeof(p->loader))) {
-					memcpy(p->loader, g_login.server.loader,
-					       sizeof(p->loader));
-					net_profiles_save(g_profiles,
-							  g_nprofiles);
-				}
-				g_title_page = 1;
-				g_title_at = g_profiles[g_profile].character;
-				if (g_title_at >= g_login.ncharacters)
-					g_title_at = 0;
-				g_title_top = 0;
-			}
-		} else if (!g_title_page && down & KEY_A &&
-			   g_title_at == g_nprofiles) {
-			struct net_profile p;
-
-			if (g_nprofiles < NET_PROFILES && net_profile_new(&p)) {
-				g_profiles[g_nprofiles++] = p;
-				net_profiles_save(g_profiles, g_nprofiles);
-			}
-		} else if (!g_title_page && down & KEY_A &&
-			   g_title_at == g_nprofiles + 1) {
-			title_scan();
-		} else if (!g_title_page && down & KEY_A) {
-			return 0;
-		} else if (!g_title_page && down & KEY_X &&
-			   g_title_at < g_nprofiles && g_nprofiles > 1) {
-			if (g_forget == g_title_at) {
-				forget_profile(g_title_at);
-				g_forget = -1;
-				g_title_at = 0;
-			} else {
-				g_forget = g_title_at;
-			}
-		} else if (!g_title_page && down & KEY_Y &&
-			   g_title_at < g_nprofiles) {
-			if (net_profile_versions(&g_profiles[g_title_at]))
-				net_profiles_save(g_profiles, g_nprofiles);
-		} else if (g_title_page && down & KEY_Y && n) {
-			g_profiles[g_profile].character = g_title_at;
-			net_profiles_save(g_profiles, g_nprofiles);
-		} else if (g_title_page && down & KEY_B) {
-			g_title_page = 0;
-			g_title_at = g_profile;
-			g_title_top = 0;
-		} else if (g_title_page && down & KEY_A && n) {
-			title_draw("Entering the world...");
-			if (net_enter(&g_login, &g_zone, &g_huffman, g_title_at,
-				      err, sizeof(err))) {
-				g_zone.unity_chat_on = (u8)g_unity_chat;
-				g_profiles[g_profile].character = g_title_at;
+		if (g_title_page == TITLE_PROFILES) {
+			if (!title_profiles(down))
+				return 0;
+		} else if (g_title_page == TITLE_MENU) {
+			title_menu(down);
+		} else if (g_title_page == TITLE_CHARS) {
+			if (title_chars(down))
 				return 1;
-			}
-			snprintf(g_title_said, sizeof(g_title_said), "%s", err);
-			g_title_page = 0;
-			g_title_at = g_profile;
+		} else {
+			title_create(down);
 		}
 		title_draw("");
 	}
