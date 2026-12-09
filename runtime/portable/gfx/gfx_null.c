@@ -1,6 +1,9 @@
-/* The graphics back end where there is none (headless builds, Linux): everything is accepted and
- * nothing is drawn. It keeps the frame profile (FFXI_PROFILE=1) of the real back ends, with the GPU
- * at 0, so a headless run measures the game's CPU time alone. */
+/*
+ * The graphics back end for builds with none (headless, Linux). It accepts
+ * everything and draws nothing. It keeps the real back ends' frame profile
+ * (FFXI_PROFILE=1) with GPU time at 0, so a headless run measures the game's
+ * CPU time alone.
+ */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,8 +13,16 @@
 #include "../plat.h"
 #include "runtime.h"
 
-/* --- the frame profile ------------------------------------------------------------------------------------ */
+/* --- frame profile --- */
 int gfx_profiling;
+/* gfx.h's frame trace and frame pacing, which gfx_fx.c holds elsewhere */
+int gfx_tracing;
+uint32_t gfx_present_tag;
+uint64_t gfx_present_at_ns;
+int gfx_present_holds;
+struct gfx_shown gfx_shown[GFX_SHOWN_RING];
+uint32_t gfx_shown_made;
+struct gfx_trace gfx_trace;
 
 typedef struct Prof {
 	uint64_t frames, draws, bytes, front_ns, present_ns, since_ns, shim_ns;
@@ -39,7 +50,10 @@ void gfx_prof_shim(uint64_t ns)
 		g_prof.shim_ns += ns;
 }
 
-/* at each Present: every two seconds, the average frame and where it went (gfx_d3d12.c's format) */
+/*
+ * At each Present, every two seconds: the average frame and where the time went
+ * (same format as gfx_d3d12.c).
+ */
 static void prof_frame(uint64_t present_start)
 {
 	uint64_t now = gfx_now_ns();
@@ -75,7 +89,7 @@ static void prof_frame(uint64_t present_start)
 	g_prof.since_ns = now;
 }
 
-/* --- the device, which draws nothing ------------------------------------------------------------------ */
+/* --- device, which draws nothing --- */
 uint64_t gfx_window_flags(void)
 {
 	return 0;
@@ -157,7 +171,7 @@ void gfx_clear(uint32_t nrects, const int32_t *rects, uint32_t flags,
 	(void)nrects, (void)rects, (void)flags, (void)color, (void)z,
 		(void)stencil, (void)vp;
 }
-/* counted: frame_budget.py tells frames in a zone (>= 500 draws) from menus by it */
+/* Counted so frame_budget.py can tell zone frames (>= 500 draws) from menus. */
 void gfx_draw(const GfxDraw *d)
 {
 	(void)d;
@@ -179,6 +193,11 @@ void gfx_fx_set(const char *key, float v)
 {
 	(void)key, (void)v;
 }
+void gfx_fx_default(const char *key, float v)
+{
+	(void)key;
+	(void)v;
+}
 void gfx_set_focus(const float *pos)
 {
 	(void)pos;
@@ -195,6 +214,10 @@ int gfx_sun_shadows_on(void)
 {
 	return 0;
 }
+void gfx_set_sun_shadows_unseen(int unseen)
+{
+	(void)unseen;
+}
 float gfx_sun_prime(float *center)
 {
 	(void)center;
@@ -205,7 +228,13 @@ int gfx_rt_supported(void)
 	return 0;
 }
 
-/* the scene renderer is Metal's only so far: the game's own draws stay */
+/* Only Metal has the scene renderer, so the game's own draws stay. */
+/* No distance-field glyphs here: texture packs' _sdf entries are not used. */
+int gfx_sdf_supported(void)
+{
+	return 0;
+}
+
 int gfx_world_supported(void)
 {
 	return 0;
@@ -281,9 +310,9 @@ void gfx_set_sync_pipelines(int on)
 }
 
 #if defined(GFX_QUEUE)
-#define GFX_QUEUE_IMPL /* the back end's own gfx_* names, not the queue's */
+#define GFX_QUEUE_IMPL /* use the back end's own gfx_* names */
 #include "gfx_queue.h"
-/* the render queue's read (gfx_queue.h): nothing to wait for here */
+/* The render queue's read (gfx_queue.h). Nothing to wait for here. */
 void gfx_tex_read_then(GfxTex *t, uint32_t face, uint32_t level, void *dst,
 		       uint32_t pitch, GfxqCall *call)
 {

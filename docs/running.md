@@ -12,24 +12,35 @@ build/host64 --game <FINAL FANTASY XI folder> [options]
 ## The sign-in screen
 
 Without a way in on its command line (`--session`, `--pol-status stdio`, or `--user` with a
-password or token), `host64` shows its own sign-in screen first. It uses the game's UI art from the
-install (window themes, font, title art; `host/ui/datui.c`), in the window the game then takes over.
-It signs in to a **LandSandBoat server** (username, password, one-time code). Its **Settings** hold
-the server, the window theme, and whether to remember the password (in the macOS Keychain, the
-Windows Credential Manager, or the Secret Service on Linux). It keeps its files in its data folder
-(or `--data-dir`):
+password or token), `host64` shows its own sign-in screen first.
+
+- It uses the game's UI art from the install (window themes, font, title art; `host/ui/datui.c`),
+  in the window the game then takes over.
+- It signs in to a **LandSandBoat server** (username, password, one-time code).
+- Its **Settings** hold the server, the window theme, and whether to remember the password (in the
+  macOS Keychain, the Windows Credential Manager, or the Secret Service on Linux).
+
+It keeps its files in its data folder (or `--data-dir`):
 
 | system | data folder |
 | --- | --- |
-| macOS | `~/Library/Application Support/FFXIRecompile/FFXI/` |
-| Windows | `%APPDATA%\FFXIRecompile\FFXI\` |
-| Linux | `~/.local/share/FFXIRecompile/FFXI/` |
+| macOS | `~/Library/Application Support/xi-on-anything/FFXI/` |
+| Windows | `%APPDATA%\xi-on-anything\FFXI\` |
+| Linux | `~/.local/share/xi-on-anything/FFXI/` |
 
-There: `signin.cfg`, `settings.reg` (the display settings, written once with defaults), `saved.reg`
-(the game's own saves), `modern.cfg`, `addons.cfg` and the addon folders (`xi`, `ashita`,
-`windower`), an optional `textures/`, `patch.<version>.ver` for an install without a `patch.ver`,
-`entryz.dic` (an empty name dictionary, which character creation needs) for one without the viewer's,
-`host64.log` when started from Finder, and an optional `background.png`/`.jpg` behind the screen.
+The data folder holds:
+
+- `signin.cfg`
+- `settings.reg`: the display settings, written once with defaults
+- `saved.reg`: the game's own saves
+- `modern.cfg`, `addons.cfg` and the addon folders (`xi`, `ashita`, `windower`)
+- `textures/` (optional)
+- `patch.<version>.ver`, for an install without a `patch.ver`
+- `entryz.dic`, an empty name dictionary that character creation needs, for an install without
+  the viewer's
+- `host64.log`, when started from Finder
+- `background.png`/`.jpg` behind the screen (optional)
+
 Closing the window or Ctrl+C quits at any point (on macOS also Cmd+Q and the Dock's Quit).
 
 The button art is the screen's own (`tools/make_ui_art.py`, `assets/ui/`);
@@ -78,10 +89,12 @@ build/host64 --game ~/SquareEnix/"FINAL FANTASY XI" \
 | `--cexi off\|items\|full` | A CatsEyeXI-style server's custom item and gear ids (`items`), and its spells and abilities too (`full`). Off by default. |
 | `--addon-harness <script>` | Developers: run addons with this script, without the game (`host/addons/harness.c`). |
 
-The game writes its `USER` folder in the install unless `--user-dir` moves it; nothing else there
-is written. The registry's install paths are set to where the game actually is. An install with no
-`patch.ver` (common for private servers) gets one for its build's version, `patch.<version>.ver`,
-in the data folder, else next to `host64`.
+The game writes its `USER` folder in the install unless `--user-dir` moves it. If host64 can't
+write there (a retail install in Program Files), `USER` moves to `<data dir>/USER`. The first time,
+it copies the install's `USER` there, and on Windows the VirtualStore's copy over it. Nothing else
+in the install is written. The registry's install paths are set to where the game is. An install with no
+`patch.ver` (common for private servers) gets `patch.<version>.ver` for its build's version, in the
+data folder, else next to `host64`.
 
 ## DAT overlays (`--dats`)
 
@@ -105,15 +118,48 @@ When the game opens a path through a `ROM<n>\` or `sound<n>\` folder, `host64` l
 overlay (`ROM255` above) work too. Overlays are indexed once at start-up, and the log lists each:
 `[recomp] dats: era-dats, 163 files`.
 
+## Reporting stutter
+
+A frame trace records every frame for a while: how long each part took, what
+the frame pacer did, which display refresh showed it, and how far the player
+and camera moved. Ask a player who sees stutter for one:
+
+1. In the world, where it stutters, type `/frametrace` in chat. It records for
+   60 seconds (`/frametrace 120` for longer, `/frametrace stop` to end early).
+   Keep playing as usual: walk, turn the camera.
+2. Send the `frametrace-<date>-<time>.csv` named in chat, and `host64.log`.
+   Both are in the data folder.
+
+Without addons, start the game with `FFXI_FRAMETRACE=60`. It starts on first
+entering the world.
+
+Read a trace with:
+
+```bash
+python3 tools/debug/frametrace_report.py frametrace-20261202-101500.csv
+```
+
+It ends with what the numbers point to. The summary at the end of the trace
+is in `host64.log` too (`[frametrace]` lines).
+
+Every back end reports its waits for the GPU, the window and the render
+thread. When each frame reached the display shows only where the system
+says: Direct3D 11 and 12, Metal, and Vulkan with `VK_GOOGLE_display_timing`
+(most Android phones, some Linux drivers). macOS does not time frames of a
+window that is hidden.
+
 ## Environment variables
 
 | variable | what it does |
 | --- | --- |
 | `FFXI_PASSWORD` | The LandSandBoat password when `--pass` is not given. |
 | `FFXI_DATS_TRACE=1` | Log every file an overlay supplies: `[dats] <game path> -> <overlay file>`. |
+| `FFXI_FRAMETRACE=<seconds>` | Record a frame trace from first entering the world (see [Reporting stutter](#reporting-stutter)). |
 | `FFXI_PROFILE=1` | Every 2 seconds, log a frame breakdown (game code, API calls, draws, GPU time) and the most-called APIs. |
 | `FFXI_FPS=0` | Hide the frame-rate overlay. A saved fps setting from Config > Advanced has the last word. |
 | `FFXI_FPS_LIMIT=<n>` | Hold uncapped frames to n a second, over the setting. |
+| `FFXI_DISPLAY_PACE=1` | Time frames to the display's refreshes (experimental, off by default). Where the graphics back end says when frames go up and can hold one for its refresh (Metal), each frame is aimed at a refresh and the world moves by the time between them, so motion on screen stays even. `/framepace` shows its state, `/framepace on` or `off` switches it in game. |
+| `FFXI_BG_FPS=<n>` | Hold uncapped frames to n a second while another app has the focus (30; 0 never). |
 | `FFXI_FX_FILE=<file>` | The saved graphics settings file, in place of `fx.txt` in the cache folder. |
 | `FFXI_ADDONS=0` | No addons. |
 | `FFXI_BUNDLED_TEXTURES=0` | Skip the bundled texture packs. |
@@ -122,9 +168,12 @@ overlay (`ROM255` above) work too. Overlays are indexed once at start-up, and th
 | `FFXI_NET_TRACE=1` | Log every connect and the first bytes of every packet; `2` logs whole packets. It logs sign-in hashes too. |
 | `FFXI_D3D12_DEBUG=1` | Direct3D 12 debug layer. |
 | `FFXI_VK_VALIDATION=1` | Vulkan: the Khronos validation layer. |
+| `FFXI_VK_LOADER=<path>` | Vulkan: the loader SDL opens for the window, and the renderer uses (`libvulkan`). On a Mac, Homebrew's is tried next, then SDL's own search. The start line names the loader in use. |
 | `FFXI_DISCORD=0` | No Discord Rich Presence. |
 | `FFXI_DISCORD_NAME=0` | Rich Presence without the character's name (jobs and zone only). |
 | `FFXI_DISCORD_APP_ID` | The Discord application the presence is shown as, in place of the built-in one. |
+| `FFXI_DISCORD_SERVER` | The server name the presence shows, in place of `--server`. The launcher sets it. |
+| `FFXI_DISCORD_START` | When the presence's elapsed time starts, in Unix seconds. The launcher passes the time it opened. |
 | `FFXI_PROBE=gpu` | Read the game's 16×16 occlusion probe from the GPU. By default it answers "visible" at once, saving 7–8 ms a frame. |
 | `FFXI_PROBE_DRAW=1` | Draw the characters' occlusion probes though nothing reads them. By default the 2025-11-12 build skips them: up to 3 ms of GPU time a frame in crowds. |
 | `FFXI_FADE_SCISSOR=0` | Composite a fading character's scratch target over the whole scene, not just the part it was drawn in. |
@@ -140,3 +189,11 @@ overlay (`ROM255` above) work too. Overlays are indexed once at start-up, and th
 | `FFXI_RECOMP_TRACE=1` | Log every shim call, and every failed `CreateFileA` / `FindFirstFileA` path. |
 | `FFXI_RECOMP_MISSING=1` | Log imports that have no shim. |
 | `MTL_DEBUG_LAYER=1` | Metal API validation. |
+| `FFXI_GI_ZONE_WAIT=1` | Metal and Vulkan: the game's thread waits for the bounce light's zone structure at a zone change, as before. By default it is built while frames go on, without bounce light until it is ready. |
+| `FFXI_SCENE_PIPE_SYNC=1` | Metal and Vulkan: build the scene renderer's pipelines in place, the game waiting. By default they build in the background (the nearest ready one draws meanwhile), and the ones built before are built again at start-up. |
+| `FFXI_IO_UNLOCK=0` | Keep the guest lock while a file is opened or a folder listed, as before. By default other guest threads run meanwhile, as they do during reads. Frame traces show the game thread's wait for the lock as `lock_ms`. |
+| `FFXI_GT_HOLD_LOG=1` | When the game thread waits over 5 ms for the guest lock, log (`[gthold]`) the longest hold by another thread meanwhile: its thread, how long, and the shim and caller it took and let go of the lock in. |
+| `FFXI_LOCK_YIELD=1` | A thread waiting for the guest lock spins through the scheduler before it sleeps, as before. By default it spins on the CPU. |
+| `FFXI_LOCK_FIFO=1` | Hand the guest lock on in strict ticket order, as before. By default a free lock goes to a waiter that is running, the game thread first, and a thread kept waiting over 2 ms goes ahead. The Wii and the Switch always use ticket order. |
+| `FFXI_THREAD_QOS=0` | (macOS) Leave guest threads at the class they start in. By default they are raised to user-initiated, so they run on fast cores and wake on time. |
+| `FFXI_SKY_EASE=0` | With `sky_chase` 2, show the clock's or the game's sun and moon at once, as before. By default the shown light turns at most 30 degrees a second, fades out and in over a larger change, and the clock moves to match the game's light when they stay apart. Frame traces show the fade as `sun_fade`. |

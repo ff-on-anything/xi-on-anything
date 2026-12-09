@@ -15,7 +15,7 @@ The main platform: the game recompiled to arm64 and drawn with Metal. No Wine, n
 1. Open Terminal and paste:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/rubymatrix/xi-on-anything/main/install.sh | bash
+   curl -fsSL https://raw.githubusercontent.com/ff-on-anything/xi-on-anything/main/install.sh | bash
    ```
 
    It downloads the latest launcher, checks it against the release's checksums, installs
@@ -30,7 +30,7 @@ Install with the line above. Run it again to reinstall.
 ## Option 2: build from source, one line
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rubymatrix/xi-on-anything/main/tools/install-source.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ff-on-anything/xi-on-anything/main/tools/install-source.sh | bash
 ```
 
 1. It installs Apple's command line tools if missing (a dialog: click **Install**).
@@ -48,13 +48,13 @@ curl -fsSL https://raw.githubusercontent.com/rubymatrix/xi-on-anything/main/tool
    isn't writable) and starts it.
 
 Run the line again to update, or when your server hands out a new game version. The build log
-is `~/Library/Application Support/FFXIRecompile/source/build/setup.log`. From a clone,
+is `~/Library/Application Support/xi-on-anything/source/logs/setup.log`. From a clone,
 `./setup.command` does the same.
 
 ## Option 3: build by hand
 
 ```bash
-git clone https://github.com/rubymatrix/xi-on-anything.git && cd xi-on-anything
+git clone https://github.com/ff-on-anything/xi-on-anything.git && cd xi-on-anything
 pip3 install capstone pefile        # SDL3 and mbedtls are vendored and built with clang
 python3 tools/build_posix.py prepare --game ~/SquareEnix/"FINAL FANTASY XI"
 python3 tools/build_posix.py host64  --game ~/SquareEnix/"FINAL FANTASY XI"   # build/host64
@@ -89,7 +89,7 @@ and the window theme. Cmd+Q, the Dock's Quit and Ctrl+C quit at any time.
 
 | Where | What |
 | --- | --- |
-| `~/Library/Application Support/FFXIRecompile/FFXI/` | `signin.cfg`, `settings.reg`, `saved.reg` (the game's saves), `modern.cfg` (Config > Advanced settings), `host64.log` when started from Finder, an optional `background.png` |
+| `~/Library/Application Support/xi-on-anything/FFXI/` | `signin.cfg`, `settings.reg`, `saved.reg` (the game's saves), `modern.cfg` (Config > Advanced settings), `host64.log` when started from Finder, an optional `background.png` |
 | `.../FFXI/ashita`, `.../FFXI/windower` | Ashita and Windower addons (`tools/setup.py` fetches them) |
 | `~/Library/Caches/FFXI` | `fx.txt` (Config > Advanced's graphics settings) and caches such as shaders. Deleting it resets those settings |
 

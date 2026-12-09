@@ -1,13 +1,14 @@
-"""Put the stand-in FFXiMain.dll into the FINAL FANTASY XI folder, or take it out again.
+"""Installs or removes the stand-in FFXiMain.dll in the FINAL FANTASY XI folder.
 
   python tools/install.py status    what is installed now
   python tools/install.py install   FFXiMain.dll <- build/host/FFXiMain.dll,
                                     FFXiMain.retail.dll <- the verified retail file
   python tools/install.py restore   FFXiMain.dll <- the verified retail file; remove the rest
 
-The game folder and build are the ones tools/prepare.py chose (generated/build.json). The retail
-copy used is generated/FFXiMain.retail.dll, checked against that build's SHA-256 every time. It
-never overwrites a file it does not recognise (retail, or a stand-in it built). If the game folder
+The game folder and build are the ones tools/prepare.py chose
+(generated/build.json). The retail copy is generated/FFXiMain.retail.dll,
+checked against that build's SHA-256 every time. It never overwrites a file
+it does not recognise (retail, or a stand-in it built). If the game folder
 is under Program Files, run from an elevated shell.
 """
 import os
@@ -21,7 +22,8 @@ from buildinfo import sha256  # noqa: E402
 
 RETAIL_COPY = os.path.join(ROOT, 'generated', 'FFXiMain.retail.dll')
 STAND_IN = os.path.join(ROOT, 'build', 'host', 'FFXiMain.dll')
-MARKER = b'FFXIRecompile'  # appears in every stand-in build (its dialog title)
+# One of these is in every stand-in build (its dialog title).
+MARKERS = (b'xi-on-anything', b'FFXIRecompile')
 
 
 def classify(path, want):
@@ -30,7 +32,8 @@ def classify(path, want):
     if sha256(path) == want:
         return 'retail'
     with open(path, 'rb') as f:
-        if MARKER in f.read():
+        data = f.read()
+        if any(m in data for m in MARKERS):
             return 'stand-in'
     return 'unknown'
 

@@ -1,13 +1,17 @@
-/* USER32 and WINMM for 64-bit hosts (R3.1), on SDL3 (decided 2026-09-24: SDL3 for window, input
- * and audio). What FFXiMain uses, from the R3.0 boundary trace: one window class and one window
- * (a WS_POPUP "FFXiClass" window sized to the game's resolution), a PeekMessage/Dispatch loop with
- * MsgWaitForMultipleObjects, posted and thread messages, the keyboard state, cursors, a
- * low-level keyboard hook, and its own resources through LoadStringA.
+/*
+ * USER32 and WINMM for 64-bit hosts (R3.1), on SDL3 (chosen 2026-09-24 for
+ * window, input and audio). What FFXiMain uses, from the R3.0 boundary trace:
+ * one window class and one window (a WS_POPUP "FFXiClass" window sized to the
+ * game's resolution), a PeekMessage/Dispatch loop with
+ * MsgWaitForMultipleObjects, posted and thread messages, keyboard state,
+ * cursors, a low-level keyboard hook, and its own resources through
+ * LoadStringA.
  *
- * The window is an SDL window; SDL's events become the Win32 messages the game's window procedure
- * expects. SDL's video and event calls stay on the thread that created the window (macOS requires
- * the main thread, which is where GameStart runs FFXiMain's window code). Messages posted from
- * other guest threads go through a per-thread queue. */
+ * SDL events become the Win32 messages the game's window procedure expects.
+ * SDL's video and event calls stay on the thread that created the window. macOS
+ * requires the main thread, which is where GameStart runs FFXiMain's window
+ * code. Messages posted from other guest threads go through a per-thread queue.
+ */
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +20,9 @@
 #include "../gfx.h"
 #include "../gthread.h"
 #include "../gwin.h"
+#ifdef FFXI_WII
+#include "../memsites.h"
+#endif
 #include "input.h"
 #include "k32.h"
 #include "kobj.h"
@@ -82,6 +89,8 @@ typedef struct Wnd {
 } Wnd;
 static Wnd g_wnds[MAX_WINDOWS];
 static uint32_t g_focus;
+/* SDL's focus, read by the game's thread */
+static int g_app_focused = 1;
 static int g_sdl_up;
 static float
 	g_ui_aspect; /* --ui-aspect: width / height of the interface's box, 0 off */
@@ -116,18 +125,25 @@ static float ui_squeeze_y(const Wnd *w)
 	return s < 1.0f ? s : 1.0f;
 }
 
-/* The game takes one mouse position for its interface and its 3D world alike. Over the interface
- * (where d3d8.c drew it last frame: user32_ui_hit) the cursor's client x goes to the game as the x
- * the game drew there before its draws were squeezed toward the middle, so its hit tests line up;
- * over the world it goes as it is, so picking and the target arrow do. A press keeps its mode until
- * the buttons are up (dragging a window out over the world); so does a press the addon overlay took,
- * raw, as the overlay is drawn. The game's own cursor is drawn to match (user32_mouse_given). */
+/*
+ * The game uses one mouse position for both its interface and its 3D world.
+ * Over the interface (where d3d8.c drew it last frame: user32_ui_hit), the
+ * cursor's client x goes to the game as the x the game drew there before its
+ * draws were squeezed toward the middle, so its hit tests line up. Over the
+ * world it goes raw, so picking and the target arrow line up. A press keeps its
+ * mode until the buttons are up (dragging a window out over the world). So does
+ * a press the addon overlay took, raw, as the overlay is drawn. The game's own
+ * cursor is drawn to match (user32_mouse_given).
+ */
 int (*user32_ui_hit)(float fx, float fy);
 static int g_mouse_raw = 1, g_mouse_held;
 
-/* where the game was told the cursor is, 0..1 of the client, and whether raw: newest at g_given_at.
- * Several, as the game may draw its cursor at a point given before the latest (a frame behind, the
- * mode flipping as the mouse leaves the interface). */
+/*
+ * Where the game was told the cursor is, 0..1 of the client, and whether raw.
+ * Newest at g_given_at. We keep several because the game may draw its cursor at
+ * an older point (a frame behind, or the mode flipping as the mouse leaves the
+ * interface).
+ */
 static struct {
 	float fx, fy;
 	int raw;
@@ -213,9 +229,11 @@ static void ui_unsqueeze(const Wnd *w, int *x, int *y)
 	mouse_give(w, *x, *y);
 }
 
-/* The reverse, for the game putting the cursor somewhere (SetCursorPos: its menus put it on the item
- * they select, the log window on itself): its point is one of the interface the game drew there,
- * which is now squeezed toward the middle. */
+/*
+ * The reverse, for SetCursorPos. Menus put the cursor on the item they select,
+ * and the log window on itself. The point is in the interface the game drew
+ * there, which is squeezed toward the middle.
+ */
 static void ui_squeeze_point(const Wnd *w, int *x, int *y)
 {
 	float s = ui_squeeze(w), t = ui_squeeze_y(w);
@@ -286,7 +304,15 @@ typedef struct Msg {
 	int32_t x, y;
 } Msg;
 
+#if defined(FFXI_WII) && !defined(FFXI_WII_BSS_OLD)
+/*
+ * The Wii: 256 a thread, for MEM1's room (448 KB of .bss down to 112). The
+ * messages a full queue refuses are counted and logged.
+ */
+#define QUEUE_LEN 256
+#else
 #define QUEUE_LEN 1024
+#endif
 typedef struct Queue {
 	uint32_t tid;
 	Msg m[QUEUE_LEN];
@@ -294,6 +320,41 @@ typedef struct Queue {
 } Queue;
 static Queue g_queues[16];
 static volatile uint32_t g_qlock;
+/* Messages across all queues; updated atomically under g_qlock. */
+static uint32_t g_qtotal;
+#ifdef FFXI_WII
+/* Messages a full queue refused, and the most a queue has held. */
+static uint32_t g_queue_full, g_queue_deepest;
+/* Mouse moves a full queue dropped to make room. */
+static uint32_t g_queue_moves;
+
+/*
+ * A full queue drops its oldest mouse move, the later messages moving up,
+ * so the next message still gets in: a key's or a button's release, or
+ * WM_QUIT. The next move carries the position anyway. Returns 0 when the
+ * queue holds none. Under the lock.
+ */
+static int drop_a_move(Queue *q)
+{
+	for (unsigned int i = 0; i < q->count; ++i) {
+		if (q->m[(q->head + i) % QUEUE_LEN].message != WM_MOUSEMOVE)
+			continue;
+		for (unsigned int j = i; j + 1 < q->count; ++j)
+			q->m[(q->head + j) % QUEUE_LEN] =
+				q->m[(q->head + j + 1) % QUEUE_LEN];
+		--q->count;
+		plat_atomic_add32(&g_qtotal, (uint32_t)-1);
+		return 1;
+	}
+	return 0;
+}
+
+/* The queue's lines are logged the first time, then at powers of two. */
+static int pow2(uint32_t n)
+{
+	return n && !(n & (n - 1));
+}
+#endif
 
 static void qlock(void)
 {
@@ -323,35 +384,80 @@ static int post(uint32_t tid, uint32_t hwnd, uint32_t msg, uint32_t wp,
 {
 	qlock();
 	Queue *q = queue_of(tid);
+#ifdef FFXI_WII
+	uint32_t moves = 0, deeper = 0;
+
+	if (q && q->count == QUEUE_LEN && drop_a_move(q))
+		moves = ++g_queue_moves;
+	if (!q || q->count == QUEUE_LEN) {
+		uint32_t full = q ? ++g_queue_full : 0;
+
+		qunlock();
+		if (pow2(full))
+			rt_log("[recomp] user32: a message queue is full (%u messages): %u refused so far (message %04x)\n",
+			       (unsigned int)QUEUE_LEN, (unsigned int)full,
+			       (unsigned int)msg);
+		return 0;
+	}
+#else
 	if (!q || q->count == QUEUE_LEN) {
 		qunlock();
 		return 0;
 	}
+#endif
 	Msg *m = &q->m[(q->head + q->count++) % QUEUE_LEN];
+#ifdef FFXI_WII
+	/* A new deepest is logged from a quarter full, at powers of two. */
+	if (q->count > g_queue_deepest) {
+		g_queue_deepest = q->count;
+		if (g_queue_deepest >= QUEUE_LEN / 4 && pow2(g_queue_deepest))
+			deeper = g_queue_deepest;
+	}
+#endif
 	m->hwnd = hwnd;
 	m->message = msg;
 	m->wparam = wp;
 	m->lparam = lp;
 	m->time = (uint32_t)(rt_monotonic_ns() / 1000000u);
 	m->x = m->y = 0;
+	plat_atomic_add32(&g_qtotal, 1u);
 	qunlock();
+#ifdef FFXI_WII
+	if (pow2(moves))
+		rt_log("[recomp] user32: a message queue is full (%u messages): %u mouse moves dropped so far to make room (message %04x)\n",
+		       (unsigned int)QUEUE_LEN, (unsigned int)moves,
+		       (unsigned int)msg);
+	if (deeper)
+		rt_log("[recomp] user32: a message queue has held %u of its %u\n",
+		       (unsigned int)deeper, (unsigned int)QUEUE_LEN);
+#endif
 	k_poke(); /* wakes MsgWaitForMultipleObjects */
 	return 1;
 }
 
-/* A window the compositor would not size as asked. Under Wayland a window it calls maximized or tiled
- * is sized by the compositor alone, and SDL does not ask (Hyprland calls every window both, floating
- * ones too, to keep apps from drawing their own frames). Its size limits still reach the compositor,
- * which fits a floating window to them a frame later: they are made the size asked, and hold it there
- * until the next size, full screen, or a resize by the compositor lets it go. A window the compositor
- * calls maximized is made resizable as soon as it says so (compositor_window): SDL keeps a fixed
- * window at the size it last gave it itself, the one refused, and puts it back at every configure (a
- * focus change, a move, a resize by the player), where a resizable one takes the compositor's. One
- * it does not (sway's floating windows) stays fixed, as compositors float those. No protocol says the limits were
- * declined: not given after ASK_MS, the window is let go and the game follows the size the
- * compositor keeps (follow_size), as it does any size the compositor gives it since. Desktop Linux
- * only, where compositors size windows themselves; macOS's and Windows' windows take the size asked,
- * and UWP's and Android's are the screen. */
+/*
+ * A window the compositor will not size as asked. Desktop Linux only, where
+ * compositors size windows themselves. On macOS and Windows a window takes the
+ * size asked, and on UWP and Android it is the screen.
+ *
+ * Under Wayland, a window the compositor calls maximized or tiled is sized by
+ * the compositor alone, and SDL does not ask. Hyprland calls every window both,
+ * even floating ones, to stop apps drawing their own frames. Size limits still
+ * reach the compositor, which fits a floating window to them a frame later. So
+ * we set the limits to the size asked and hold them until the next size, full
+ * screen, or a compositor resize.
+ *
+ * A window the compositor calls maximized is made resizable as soon as it says
+ * so (compositor_window). SDL keeps a fixed window at the last size it set
+ * itself, the refused one, and restores it at every configure (focus change,
+ * move, player resize). A resizable window takes the compositor's size instead.
+ * Windows the compositor does not call maximized (sway's floating windows) stay
+ * fixed.
+ *
+ * No protocol says the limits were declined. If the size is not given after
+ * ASK_MS, we release the window and the game follows the compositor's size
+ * (follow_size) from then on.
+ */
 #define ASK_MS 1000
 
 void (*user32_resize_hook)(uint32_t hwnd, int width, int height); /* user32.h */
@@ -395,7 +501,10 @@ static void let_go(Wnd *w)
 	SDL_SetWindowMaximumSize(w->sdl, 0, 0);
 }
 
-/* after SDL_SetWindowSize and a sync: the size asked through the limits when it was not given */
+/*
+ * after SDL_SetWindowSize and a sync: the size asked through the limits, when
+ * not given
+ */
 static void check_size(Wnd *w)
 {
 	int aw = 0, ah = 0;
@@ -457,6 +566,8 @@ static void size_window(Wnd *w)
 static int take(uint32_t tid, uint32_t hwnd, uint32_t lo, uint32_t hi,
 		int remove, Msg *out)
 {
+	if (!plat_load32(&g_qtotal))
+		return 0;
 	qlock();
 	Queue *q = queue_of(tid);
 	for (unsigned k = 0; q && k < q->count; ++k) {
@@ -466,10 +577,16 @@ static int take(uint32_t tid, uint32_t hwnd, uint32_t lo, uint32_t hi,
 			continue;
 		*out = *m;
 		if (remove) {
-			for (unsigned j = k; j + 1 < q->count; ++j)
-				q->m[(q->head + j) % QUEUE_LEN] =
-					q->m[(q->head + j + 1) % QUEUE_LEN];
+			if (k == 0) {
+				q->head = (q->head + 1) % QUEUE_LEN;
+			} else {
+				for (unsigned int j = k; j + 1 < q->count; ++j)
+					q->m[(q->head + j) % QUEUE_LEN] =
+						q->m[(q->head + j + 1) %
+						     QUEUE_LEN];
+			}
 			q->count--;
+			plat_atomic_add32(&g_qtotal, (uint32_t)-1);
 		}
 		qunlock();
 		return 1;
@@ -480,6 +597,8 @@ static int take(uint32_t tid, uint32_t hwnd, uint32_t lo, uint32_t hi,
 
 static unsigned queued(uint32_t tid)
 {
+	if (!plat_load32(&g_qtotal))
+		return 0;
 	qlock();
 	Queue *q = queue_of(tid);
 	unsigned n = q ? q->count : 0;
@@ -719,9 +838,12 @@ static uint16_t scan_of_vk(uint32_t vk)
 
 int (*user32_event_hook)(const void *sdl_event, int window_w, int window_h);
 int (*user32_key_filter)(int scancode, int down);
+int (*user32_game_event_hook)(const void *sdl_event);
 void (*user32_background_hook)(void);
 void (*user32_pump_hook)(void);
+int (*user32_overlay_pointer)(void);
 void (*user32_quit_hook)(void);
+void (*user32_destroy_hook)(void *sdl_window);
 
 static uint32_t mouse_keys(SDL_MouseButtonFlags b)
 {
@@ -846,16 +968,32 @@ static void menu_keys(int clear)
  * overlay's too, and the game's window is not told they are down while they are. */
 static SDL_MouseButtonFlags g_overlay_buttons;
 
-/* Pumps SDL on the window's thread and turns its events into queued messages. */
-static void pump(void)
+static void cursor_overlay(int on);
+
+static uint64_t g_last_pump_ns;
+
+/*
+ * Pumps SDL on the window's thread and turns its events into queued messages.
+ * Non-blocking polls (PeekMessageA, GetQueueStatus) skip pumping within 250 us
+ * of the last pump so draining a burst does not hammer SDL_PollEvent.
+ */
+static void pump(int force)
 {
 	if (!g_sdl_up)
 		return;
+	uint64_t now_ns = rt_monotonic_ns();
+
+	if (!force && g_last_pump_ns && now_ns >= g_last_pump_ns &&
+	    now_ns - g_last_pump_ns < 250000ull)
+		return;
+	g_last_pump_ns = now_ns;
 #if defined(__APPLE__) && TARGET_OS_OSX
 	menu_keys(g_cmd_ctrl);
 #endif
 	if (user32_pump_hook)
 		user32_pump_hook();
+	if (user32_overlay_pointer)
+		cursor_overlay(user32_overlay_pointer());
 	SDL_Event e;
 	while (SDL_PollEvent(&e)) {
 		/* SDL handles Android's pause on this thread and returns once to have these handled before it
@@ -869,8 +1007,7 @@ static void pump(void)
 		    user32_key_filter((int)e.key.scancode,
 				      e.type == SDL_EVENT_KEY_DOWN))
 			continue;
-		if (user32_event_hook && e.type != SDL_EVENT_KEY_UP &&
-		    e.type != SDL_EVENT_MOUSE_BUTTON_UP &&
+		if (user32_event_hook && e.type != SDL_EVENT_MOUSE_BUTTON_UP &&
 		    e.type != SDL_EVENT_MOUSE_MOTION) {
 			int ww = 0, wh = 0;
 			SDL_Window *sw = SDL_GetWindowFromEvent(&e);
@@ -893,8 +1030,11 @@ static void pump(void)
 				SDL_GetWindowSize(sw, &ww, &wh);
 			user32_event_hook(&e, ww, wh);
 		}
-		/* a press the game gets: an earlier press of that button the overlay took is over (its release
-         * may never have come, focus gone while it was held), and this one's release is the game's */
+		/*
+		 * A press the game gets. An earlier press of this button that
+		 * the overlay took is over (its release may never come if focus
+		 * left while held). This press's release goes to the game.
+		 */
 		if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
 			g_overlay_buttons &= ~SDL_BUTTON_MASK(e.button.button);
 		/* the release of a press the overlay took: the game never saw the press (FFXI acts on the
@@ -906,6 +1046,9 @@ static void pump(void)
 			continue;
 		}
 		cmd_as_ctrl(&e);
+		if (!user32_event_hook && user32_game_event_hook &&
+		    user32_game_event_hook(&e))
+			continue;
 		input_sdl_event(&e); /* DirectInput's view of the same events */
 		Wnd *w = NULL;
 		switch (e.type) {
@@ -953,6 +1096,17 @@ static void pump(void)
 					for (unsigned k = 0;
 					     k < n && (*p & 0xC0) == 0x80; ++k)
 						v = (v << 6) | (*p++ & 0x3F);
+					/*
+					 * Phone keyboards type curly quotes
+					 * and dashes. Chat commands need the
+					 * plain ones.
+					 */
+					if (v == 0x2018 || v == 0x2019)
+						v = '\'';
+					else if (v == 0x201C || v == 0x201D)
+						v = '"';
+					else if (v == 0x2013 || v == 0x2014)
+						v = '-';
 					c = v <= 0xFF ? v : '?';
 				}
 				post(w->tid, w->hwnd, WM_CHAR, c, 1);
@@ -1032,6 +1186,11 @@ static void pump(void)
 			if (!w)
 				break;
 			int on = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+
+			if (on != g_app_focused)
+				rt_log("[recomp] window: %s\n",
+				       on ? "in front" : "behind another app");
+			g_app_focused = on;
 			post(w->tid, w->hwnd, WM_ACTIVATEAPP, (uint32_t)on, 0);
 			post(w->tid, w->hwnd, WM_ACTIVATE, on ? 1u : 0u, 0);
 			post(w->tid, w->hwnd, on ? WM_SETFOCUS : WM_KILLFOCUS,
@@ -1080,9 +1239,12 @@ static void pump(void)
 		}
 	}
 #if COMPOSITOR_SIZES
-	/* a size asked through the limits (ask_size) and not had in time - after the events, which may
-     * say it was had: the compositor keeps its own */
-	uint64_t now = now_ms();
+	/*
+	 * A size asked through the limits (ask_size) and not given in time.
+	 * Checked after the events, which may say it was given. The compositor
+	 * keeps its own.
+	 */
+	uint64_t now = now_ns / 1000000u;
 	for (int i = 0; i < MAX_WINDOWS; ++i) {
 		Wnd *w = &g_wnds[i];
 		if (w->used && w->sdl && w->asked_until &&
@@ -1299,8 +1461,11 @@ static void destroy(Wnd *w)
 {
 	call_wndproc(w, WM_DESTROY, 0, 0);
 	call_wndproc(w, WM_NCDESTROY, 0, 0);
-	if (w->sdl)
+	if (w->sdl) {
+		if (user32_destroy_hook)
+			user32_destroy_hook(w->sdl);
 		SDL_DestroyWindow(w->sdl);
+	}
 	if (g_focus == w->hwnd)
 		g_focus = 0;
 	w->used = 0;
@@ -1344,7 +1509,10 @@ static void sh_ShowWindow(Guest *g)
 	RET((uint32_t)show_window(w, ARG(1) != 0), 2); /* SW_HIDE = 0 */
 }
 
-/* shows and activates (or hides) a window, with the messages Windows sends; returns whether it was visible */
+/*
+ * Shows and activates (or hides) a window, with the messages Windows sends.
+ * Returns whether it was visible.
+ */
 static int show_window(Wnd *w, int show)
 {
 	int was = w->visible;
@@ -1352,6 +1520,9 @@ static int show_window(Wnd *w, int show)
 		if (w->sdl && !user32_hidden()) {
 			SDL_ShowWindow(w->sdl);
 			SDL_RaiseWindow(w->sdl);
+			/* behind another app: no focus event until clicked */
+			g_app_focused = (SDL_GetWindowFlags(w->sdl) &
+					 SDL_WINDOW_INPUT_FOCUS) != 0;
 #ifdef FFXI_MOBILE
 			/* a phone's keyboard shows whenever text input is on (iOS's whatever the hint; Android's
              * kept, for the chat line): off (the sign-in's, on this same window, with it), and on only
@@ -1550,22 +1721,48 @@ static void sh_LoadCursorFromFileA(Guest *g)
 {
 	RET(0x00030002u, 1);
 }
+/*
+ * The system pointer shows, as on Windows, while ShowCursor's count is at
+ * least 0 and the cursor set is not NULL. The game's window class has no
+ * cursor, and with the Hardware Mouse off (0021 = 0, the default) the game
+ * draws its own and hides the system one with SetCursor(NULL); before, that
+ * was ignored and both pointers showed, one over the other. Over the
+ * addons' overlay, which covers the game's cursor, the system pointer
+ * shows anyway (user32_overlay_pointer).
+ */
+static int g_cursor_overlay;
+
+static void cursor_apply(void)
+{
+	if (!g_sdl_up)
+		return;
+	if (g_cursor_overlay || (g_cursor_count >= 0 && g_cursor))
+		SDL_ShowCursor();
+	else
+		SDL_HideCursor();
+}
+
+static void cursor_overlay(int on)
+{
+	on = on != 0;
+	if (on == g_cursor_overlay)
+		return;
+	g_cursor_overlay = on;
+	cursor_apply();
+}
+
 static void sh_SetCursor(Guest *g)
 {
 	uint32_t old = g_cursor;
 	g_cursor = ARG(0);
+	cursor_apply();
 	RET(old, 1);
 }
 
 static void sh_ShowCursor(Guest *g)
 {
 	g_cursor_count += ARG(0) ? 1 : -1;
-	if (g_sdl_up) {
-		if (g_cursor_count >= 0)
-			SDL_ShowCursor();
-		else
-			SDL_HideCursor();
-	}
+	cursor_apply();
 	RET((uint32_t)g_cursor_count, 1);
 }
 
@@ -1649,7 +1846,7 @@ static void write_msg(uint32_t p, const Msg *m)
 /* PeekMessageA(msg, hwnd, min, max, remove) */
 static void sh_PeekMessageA(Guest *g)
 {
-	pump();
+	pump(0);
 	Msg m;
 	if (!take(gt_self()->tid, ARG(1), ARG(2), ARG(3), (ARG(4) & 1) != 0,
 		  &m))
@@ -1664,7 +1861,7 @@ static void sh_GetMessageA(Guest *g)
 	Msg m;
 	uint32_t tid = gt_self()->tid;
 	for (;;) {
-		pump();
+		pump(1);
 		if (take(tid, ARG(1), ARG(2), ARG(3), 1, &m))
 			break;
 		gt_unlock();
@@ -1713,7 +1910,7 @@ static void sh_PostQuitMessage(Guest *g)
 
 static void sh_GetQueueStatus(Guest *g)
 {
-	pump();
+	pump(0);
 	unsigned n = queued(gt_self()->tid);
 	RET(n ? (ARG(0) << 16) | ARG(0) : 0, 1);
 }
@@ -1728,7 +1925,7 @@ static void sh_MsgWaitForMultipleObjects(Guest *g)
 	uint64_t deadline =
 		ms == 0xFFFFFFFFu ? ~0ull : rt_monotonic_ns() / 1000000u + ms;
 	for (;;) {
-		pump();
+		pump(1);
 		if (queued(tid))
 			RET(n, 5); /* WAIT_OBJECT_0 + n: input */
 		uint64_t now = rt_monotonic_ns() / 1000000u;
@@ -2172,10 +2369,12 @@ static void sh_MoveWindow(Guest *g)
 	RET(1, 6);
 }
 
-/* --- GDI: the device contexts, DIB sections and fonts the game draws text with -------------------------------
- * The objects are real (a DIB's bits are guest memory the game reads back); DrawText measures but
- * does not rasterise yet - text through GDI is for the IME's windows, which a US client never
- * opens. */
+/*
+ * --- GDI: device contexts, DIB sections and fonts the game draws text with ---
+ * The objects are real (a DIB's bits are guest memory the game reads back).
+ * DrawText measures but does not rasterise. Text through GDI is only for the
+ * IME's windows, which a US client never opens.
+ */
 enum {
 	GDI_FREE,
 	GDI_DC,
@@ -2249,7 +2448,13 @@ static void sh_CreateDIBSection(Guest *g)
 	b->width = (uint32_t)w, b->height = (uint32_t)(h < 0 ? -h : h),
 	b->bpp = bpp;
 	b->stride = (((uint32_t)w * bpp + 31) / 32) * 4;
+#ifdef FFXI_WII
+	memsites_label("GDI bitmaps (CreateDIBSection)");
+#endif
 	b->bits = gheap_alloc(b->stride * b->height, 1);
+#ifdef FFXI_WII
+	memsites_label(NULL);
+#endif
 	if (ARG(3))
 		wr32(ARG(3), b->bits);
 	RET(hb, 6);
@@ -2348,8 +2553,11 @@ static void sh_SetTextColor(Guest *g)
 	RET(old, 2);
 }
 
-/* DrawTextA/W(hdc, lpchText, cchText, lprc, format): measured with a fixed cell (half the font's
- * height wide), DT_CALCRECT (0x400) honoured; nothing is rasterised yet */
+/*
+ * DrawTextA/W(hdc, lpchText, cchText, lprc, format): measured with a fixed cell
+ * (half the font's height wide), DT_CALCRECT (0x400) honoured. Nothing is
+ * rasterised.
+ */
 static void draw_text(Guest *g, int wide)
 {
 	GdiObj *d = gdi(ARG(0), GDI_DC);
@@ -2575,6 +2783,11 @@ void user32_init(void)
 int user32_view_point(float *x, float *y)
 {
 	return view_map(wnd(g_focus), x, y);
+}
+
+int user32_focused(void)
+{
+	return g_app_focused;
 }
 
 void *user32_sdl_window(uint32_t hwnd)

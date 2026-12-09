@@ -5,10 +5,25 @@
 #include <string.h>
 
 #include "../gwin.h"
+#ifdef FFXI_WII
+#include "../memsites.h"
+#endif
 #include "pe.h"
 #include "../plat.h"
 #include "thunk.h"
 
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)
+/* The file's fields are little-endian; the Wii is not. */
+static uint32_t rd32b(const unsigned char *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+	       (uint32_t)p[3] << 24;
+}
+static uint16_t rd16b(const unsigned char *p)
+{
+	return (uint16_t)(p[0] | p[1] << 8);
+}
+#else
 static uint32_t rd32b(const unsigned char *p)
 {
 	uint32_t v;
@@ -21,6 +36,7 @@ static uint16_t rd16b(const unsigned char *p)
 	memcpy(&v, p, 2);
 	return v;
 }
+#endif
 
 /* The packed section: a flag byte per 8 items, MSB first; 1 = literal byte, 0 = b0 b1 with offset
  * ((b0<<8)|b1)&0xfff and length (b0>>4)+3; offset 0 ends the stream. (tools/unpack.py;
@@ -85,9 +101,13 @@ static unsigned apply_relocs(uint32_t base, uint32_t at, uint32_t limit,
 	return n;
 }
 
-/* Maps a pinned build at load_base: sections, the packed section into .text, relocations (when load_base is not
- * the preferred base: the PE directory, which covers .rdata/.data, and the unpacking stub's private
- * .text table at the start of .reloc - unless the directory is that table), imports to thunks. */
+/*
+ * Maps a pinned build at load_base: sections, the packed section into .text,
+ * relocations, and imports to thunks. Relocations apply when load_base is not
+ * the preferred base: the PE directory (covering .rdata/.data), and the
+ * unpacking stub's private .text table at the start of .reloc, unless the
+ * directory is that table.
+ */
 static int map_build(const char *path, const Build *b, uint32_t load_base)
 {
 	size_t size = 0;
@@ -109,11 +129,8 @@ static int map_build(const char *path, const Build *b, uint32_t load_base)
 		free(f);
 		return 0;
 	}
-	uint32_t site = gwin_tag(GWIN_SITE_IMAGE);
-	uint32_t at = gwin_reserve(load_base, image_size);
-
-	gwin_tag(site);
-	if (at != load_base || !gwin_commit(load_base, image_size)) {
+	if (gwin_reserve(load_base, image_size) != load_base ||
+	    !gwin_commit(load_base, image_size)) {
 		rt_log("[recomp] cannot map %s at %08x\n", b->name, load_base);
 		free(f);
 		return 0;
@@ -192,9 +209,22 @@ int pe_load(const char *retail_path)
 		    rt_image_text_rva,	 rt_image_text_size,
 		    rt_image_packed_rva, rt_image_packed_len,
 		    rt_image_reloc_rva };
+#ifdef FFXI_WII
+	memsites_label("the images (FFXiMain.dll, FFXi.dll)");
+	int mapped = map_build(retail_path, &b, rt_image_base);
+
+	memsites_label(NULL);
+	if (!mapped)
+		return 0;
+#else
 	if (!map_build(retail_path, &b, rt_image_base))
 		return 0;
+#endif
 	rt_set_image(rt_image_base); /* at the preferred base: RD = 0 */
+#if defined(XI_WII_TRANSLATION)
+	if (!rt_rdata_check())
+		return 0;
+#endif
 	return 1;
 }
 
@@ -204,8 +234,17 @@ int pe_load_module(const char *retail_path, const RtModule *m,
 	Build b = { m->name,	   m->base,	  m->timestamp,
 		    m->size,	   m->text_rva,	  m->text_size,
 		    m->packed_rva, m->packed_len, m->reloc_rva };
+#ifdef FFXI_WII
+	memsites_label("the images (FFXiMain.dll, FFXi.dll)");
+	int mapped = map_build(retail_path, &b, load_base);
+
+	memsites_label(NULL);
+	if (!mapped)
+		return 0;
+#else
 	if (!map_build(retail_path, &b, load_base))
 		return 0;
+#endif
 	rt_add_module(m, load_base);
 	return 1;
 }

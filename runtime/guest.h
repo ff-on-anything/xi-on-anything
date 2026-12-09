@@ -1,11 +1,13 @@
 ﻿/* Guest state and primitives shared by the runtime and every generated function.
  *
- * Generated code keeps registers and flags in C locals (see REGS_DECL/REGS_LOAD/REGS_STORE) and
- * writes them back to Guest only around calls and returns, so the C compiler can keep them in
- * host registers and drop flag computations nobody reads.
+ * Generated code keeps registers and flags in C locals (see
+ * REGS_DECL/REGS_LOAD/REGS_STORE) and writes them back to Guest only around
+ * calls and returns. The C compiler can then keep them in host registers and
+ * drop flag computations nobody reads.
  *
- * Guest memory is a 4 GB window at GUEST_BASE. On the R2 target (32-bit Windows) GUEST_BASE is 0:
- * guest addresses are host addresses, and the game's own pointers work unchanged.
+ * Guest memory is a 4 GB window at GUEST_BASE. On the R2 target (32-bit
+ * Windows) GUEST_BASE is 0: guest addresses are host addresses, and the game's
+ * own pointers work unchanged.
  */
 #pragma once
 
@@ -13,6 +15,9 @@
 #include <setjmp.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 /* The globals every translated function reads, defined in host64 itself. On desktop Linux, a
  * position-independent executable (#74), they would otherwise be read through the GOT: an extra load
@@ -44,16 +49,30 @@ extern RT_HOT_GLOBAL unsigned char *rt_guest_base;
 #define RT_INLINE static inline
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_LIKELY(x) __builtin_expect(!!(x), 1)
+#define RT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RT_LIKELY(x) (x)
+#define RT_UNLIKELY(x) (x)
+#endif
+
 /* The accessors take the window's base as an argument, RT_GB: the global, except in translated code built with
  * RT_LOCAL_BASE (the end of this file), where it is a copy each function makes on entry (REGS_DECL). The base
  * never changes once the window is reserved, and a store into guest memory (a char store, which may alias
  * anything) made the compiler load the global again before the next access: on the Switch, 352,000 such
  * reloads in the translated code, two accesses in three a dependent load longer (docs/switch.md). */
+#if defined(__APPLE__)
+#define RT_ASM_SYM(s) "_" s
+#else
+#define RT_ASM_SYM(s) s
+#endif
+
 #if defined(RT_GUEST_WINDOW) && defined(RT_LOCAL_BASE)
 /* Translated code built with RT_LOCAL_BASE (build_switch.py's generated files): RT_GB is rt_gb, at file scope the
  * global itself under a second name (an asm label), which is what the inline helpers here and in runtime.h use, and
  * in a translated function the copy REGS_DECL makes, which shadows it */
-extern RT_HOT_GLOBAL unsigned char *rt_gb __asm__("rt_guest_base");
+extern RT_HOT_GLOBAL unsigned char *rt_gb __asm__(RT_ASM_SYM("rt_guest_base"));
 #define RT_GB rt_gb
 #define RT_GB_DECL                                  \
 	unsigned char *const rt_gb = rt_guest_base; \
@@ -68,6 +87,11 @@ extern RT_HOT_GLOBAL unsigned char *rt_gb __asm__("rt_guest_base");
 #define RT_GB ((unsigned char *)0)
 #define GUEST_PTR_B(b, a) ((void)(b), GUEST_PTR(a))
 #endif
+#if (defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)) && defined(__BIG_ENDIAN__)
+#include "guest_swap.h"
+#elif defined(XI_WII_HOST_TEST) && defined(__BIG_ENDIAN__)
+#include "guest_swap.h"
+#else
 RT_INLINE uint8_t rd8_b(unsigned char *b, uint32_t a)
 {
 	return *GUEST_PTR_B(b, a);
@@ -126,6 +150,7 @@ RT_INLINE void wrf64_b(unsigned char *b, uint32_t a, double v)
 {
 	memcpy(GUEST_PTR_B(b, a), &v, 8);
 }
+#endif
 #define rd8(a) rd8_b(RT_GB, (a))
 #define rd16(a) rd16_b(RT_GB, (a))
 #define rd32(a) rd32_b(RT_GB, (a))
@@ -138,6 +163,146 @@ RT_INLINE void wrf64_b(unsigned char *b, uint32_t a, double v)
 #define rdf64(a) rdf64_b(RT_GB, (a))
 #define wrf32(a, v) wrf32_b(RT_GB, (a), (v))
 #define wrf64(a, v) wrf64_b(RT_GB, (a), (v))
+
+/*
+ * Fast paths for rep movs/stos when df == 0 and the range stays within the
+ * 4 GB guest window. Overlapping forward copies with edi > esi repeat the
+ * source pattern like x86, so they keep the element loop.
+ */
+RT_INLINE void rt_rep_movs(unsigned char *gb, uint32_t edi, uint32_t esi,
+			   uint32_t n, unsigned int df, uint32_t stride)
+{
+	uint64_t bytes = (uint64_t)n * stride;
+
+	if (!df && bytes <= (uint64_t)(size_t)-1 &&
+	    (uint64_t)edi + bytes <= 0x100000000ull &&
+	    (uint64_t)esi + bytes <= 0x100000000ull) {
+		if (edi == esi)
+			return;
+		if ((uint64_t)edi + bytes <= (uint64_t)esi ||
+		    (uint64_t)esi + bytes <= (uint64_t)edi) {
+			memcpy(GUEST_PTR_B(gb, edi), GUEST_PTR_B(gb, esi),
+			       (size_t)bytes);
+			return;
+		}
+		if (edi < esi) {
+			memmove(GUEST_PTR_B(gb, edi), GUEST_PTR_B(gb, esi),
+				(size_t)bytes);
+			return;
+		}
+	}
+	uint32_t step = df ? 0u - stride : stride;
+
+	if (stride == 1u) {
+		while (n--) {
+			wr8_b(gb, edi, rd8_b(gb, esi));
+			esi += step;
+			edi += step;
+		}
+	} else if (stride == 2u) {
+		while (n--) {
+			wr16_b(gb, edi, rd16_b(gb, esi));
+			esi += step;
+			edi += step;
+		}
+	} else {
+		while (n--) {
+			wr32_b(gb, edi, rd32_b(gb, esi));
+			esi += step;
+			edi += step;
+		}
+	}
+}
+
+RT_INLINE void rt_rep_stos8(unsigned char *gb, uint32_t edi, uint8_t v,
+			    uint32_t n, unsigned int df)
+{
+	if (!df && (uint64_t)edi + n <= 0x100000000ull) {
+		memset(GUEST_PTR_B(gb, edi), v, n);
+		return;
+	}
+	uint32_t step = df ? 0u - 1u : 1u;
+
+	while (n--) {
+		wr8_b(gb, edi, v);
+		edi += step;
+	}
+}
+
+RT_INLINE void rt_rep_stos16(unsigned char *gb, uint32_t edi, uint16_t v,
+			     uint32_t n, unsigned int df)
+{
+	uint64_t bytes = (uint64_t)n * 2u;
+
+	if (!df && bytes <= (uint64_t)(size_t)-1 &&
+	    (uint64_t)edi + bytes <= 0x100000000ull) {
+		if ((v & 0xFFu) == (v >> 8)) {
+			memset(GUEST_PTR_B(gb, edi), (int)(v & 0xFFu),
+			       (size_t)bytes);
+			return;
+		}
+		for (uint32_t i = 0; i < n; ++i)
+			wr16_b(gb, edi + i * 2u, v);
+		return;
+	}
+	uint32_t step = df ? 0u - 2u : 2u;
+
+	while (n--) {
+		wr16_b(gb, edi, v);
+		edi += step;
+	}
+}
+
+RT_INLINE void rt_rep_stos32(unsigned char *gb, uint32_t edi, uint32_t v,
+			     uint32_t n, unsigned int df)
+{
+	uint64_t bytes = (uint64_t)n * 4u;
+
+	if (!df && bytes <= (uint64_t)(size_t)-1 &&
+	    (uint64_t)edi + bytes <= 0x100000000ull) {
+		if (v == (uint32_t)(uint8_t)v * 0x01010101u) {
+			memset(GUEST_PTR_B(gb, edi), (int)(v & 0xFFu),
+			       (size_t)bytes);
+			return;
+		}
+		for (uint32_t i = 0; i < n; ++i)
+			wr32_b(gb, edi + i * 4u, v);
+		return;
+	}
+	uint32_t step = df ? 0u - 4u : 4u;
+
+	while (n--) {
+		wr32_b(gb, edi, v);
+		edi += step;
+	}
+}
+
+/* Bit scan helpers for bsf/bsr; caller guarantees v != 0. */
+RT_INLINE uint32_t rt_bsf32(uint32_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return (uint32_t)__builtin_ctz(v);
+#else
+	uint32_t i = 0;
+
+	while (!((v >> i) & 1u))
+		i++;
+	return i;
+#endif
+}
+
+RT_INLINE uint32_t rt_bsr32(uint32_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return 31u - (uint32_t)__builtin_clz(v);
+#else
+	uint32_t i = 31;
+
+	while (!((v >> i) & 1u))
+		i--;
+	return i;
+#endif
+}
 
 typedef struct Guest {
 	uint32_t eax, ecx, edx, ebx, esp, ebp, esi, edi;
@@ -162,15 +327,27 @@ typedef void (*GuestFn)(Guest *);
 extern RT_HOT_GLOBAL uint32_t rt_reloc_delta;
 extern uint32_t rt_image_lo, rt_image_hi; /* runtime range of the image */
 #if defined(RT_LOCAL_BASE)
-/* As the window's base above: a copy per translated function (REGS_DECL), since after every guest store the global
- * was loaded again (54 times in f_1002efe0 alone); rt_rd at file scope is the global under a second name */
-extern RT_HOT_GLOBAL uint32_t rt_rd __asm__("rt_reloc_delta");
+/*
+ * Like the window base above: a copy per translated function (REGS_DECL).
+ * Otherwise the global is reloaded after every guest store (54 times in
+ * f_1002efe0 alone). rt_rd at file scope is the global under a second name.
+ */
+extern RT_HOT_GLOBAL uint32_t rt_rd __asm__(RT_ASM_SYM("rt_reloc_delta"));
 #define RD rt_rd
 #define RT_RD_DECL                             \
 	const uint32_t rt_rd = rt_reloc_delta; \
 	(void)rt_rd;
 #else
+#if defined(FFXI_WII) && defined(XI_RD_ZERO)
+/*
+ * The Wii's translation of FFXiMain: the image always sits at its preferred
+ * base there, so RD is the constant 0 and each address costs two
+ * instructions less. The Wii's start-up refuses an image anywhere else.
+ */
+#define RD 0u
+#else
 #define RD rt_reloc_delta
+#endif
 #define RT_RD_DECL
 #endif
 
@@ -213,10 +390,14 @@ extern RT_HOT_GLOBAL uint32_t rt_rd __asm__("rt_reloc_delta");
 	g->of = (uint8_t)of; \
 	g->df = (uint8_t)df
 
-/* Around a call and at a return (recomp/x86c.py): the registers and DF, not the arithmetic flags. No compiled
- * code leaves a flag live across a call (the callee may change them all) or reads one at a function's entry, so
- * they were 12 memory accesses a call for nothing (docs/switch.md, the game thread's profile). A tail jump into
- * another function, where flags can be live, still stores them all (REGS_STORE). */
+/*
+ * Around a call and at a return (recomp/x86c.py): the registers and DF, not the
+ * arithmetic flags. No compiled code leaves a flag live across a call (the
+ * callee may change them all) or reads one at a function's entry. Storing them
+ * cost 12 memory accesses a call for nothing (docs/switch.md, the game thread's
+ * profile). A tail jump into another function, where flags can be live, still
+ * stores them all (REGS_STORE).
+ */
 #define REGS_STORE_CALL \
 	g->eax = eax;   \
 	g->ecx = ecx;   \
@@ -238,11 +419,18 @@ extern RT_HOT_GLOBAL uint32_t rt_rd __asm__("rt_reloc_delta");
 	edi = g->edi;  \
 	df = g->df
 
-/* Around a direct call and at a return (recomp/regs_across_calls.py): only the registers in m (a constant: eax 1,
- * ecx 2, edx 4, ebx 8, esp 0x10, ebp 0x20, esi 0x40, edi 0x80, the arithmetic flags 0x100), and DF. A call stores what
- * its callee may use or change and reloads what it may change; a return stores what the function may have changed.
- * RT_REGS_CHECK (a test build): REGS_PUT stores everything, and RT_REGS_CHECK_CALL after a call compares each register
- * it doesn't reload with what the callee left (rt_regs_off logs a difference: the analysis was wrong there). */
+/*
+ * Around a direct call and at a return (recomp/regs_across_calls.py): only the
+ * registers in m, plus DF. m is a constant: eax 1, ecx 2, edx 4, ebx 8, esp
+ * 0x10, ebp 0x20, esi 0x40, edi 0x80, arithmetic flags 0x100. A call stores
+ * what its callee may use or change and reloads what it may change. A return
+ * stores what the function may have changed.
+ *
+ * RT_REGS_CHECK (a test build): REGS_PUT stores everything, and
+ * RT_REGS_CHECK_CALL after a call compares each register it does not reload
+ * with what the callee left. rt_regs_off logs a difference, which means the
+ * analysis was wrong there.
+ */
 #if defined(RT_REGS_CHECK)
 #define REGS_PUT_M(m) 0x1FFu
 #else
@@ -319,6 +507,106 @@ void rt_regs_off(uint32_t at, unsigned reg, uint32_t mine, uint32_t left);
 #else
 #define RT_REGS_CHECK_CALL(m, at) ((void)0)
 #endif
+#if defined(XI_WII_TRANSLATION)
+
+/*
+ * The Wii's translation (recomp/wii_cuts.py, XI_TRANSLATE_WII=1) moves only
+ * what each sync point needs. The _NF forms leave the arithmetic flags out:
+ * no compiled code carries a flag across a call or a return, so the C
+ * compiler drops the flag arithmetic nobody reads.
+ */
+#define REGS_STORE_NF                \
+	do {                         \
+		g->eax = eax;        \
+		g->ecx = ecx;        \
+		g->edx = edx;        \
+		g->ebx = ebx;        \
+		g->esp = esp;        \
+		g->ebp = ebp;        \
+		g->esi = esi;        \
+		g->edi = edi;        \
+		g->df = (uint8_t)df; \
+	} while (0)
+#define REGS_LOAD_NF          \
+	do {                  \
+		eax = g->eax; \
+		ecx = g->ecx; \
+		edx = g->edx; \
+		ebx = g->ebx; \
+		esp = g->esp; \
+		ebp = g->ebp; \
+		esi = g->esi; \
+		edi = g->edi; \
+		df = g->df;   \
+	} while (0)
+
+/*
+ * The registers by mask m: eax 1, ecx 2, edx 4, ebx 8, esp 0x10, ebp 0x20,
+ * esi 0x40, edi 0x80, df 0x100. The locals are a cache of g. A store moves
+ * the registers written since the function last met g. A load moves the
+ * ones read before they are written again. The flags move apart.
+ */
+#define REGS_STORE_M(m)                      \
+	do {                                 \
+		if ((m) & 0x001u)            \
+			g->eax = eax;        \
+		if ((m) & 0x002u)            \
+			g->ecx = ecx;        \
+		if ((m) & 0x004u)            \
+			g->edx = edx;        \
+		if ((m) & 0x008u)            \
+			g->ebx = ebx;        \
+		if ((m) & 0x010u)            \
+			g->esp = esp;        \
+		if ((m) & 0x020u)            \
+			g->ebp = ebp;        \
+		if ((m) & 0x040u)            \
+			g->esi = esi;        \
+		if ((m) & 0x080u)            \
+			g->edi = edi;        \
+		if ((m) & 0x100u)            \
+			g->df = (uint8_t)df; \
+	} while (0)
+#define REGS_LOAD_M(m)                \
+	do {                          \
+		if ((m) & 0x001u)     \
+			eax = g->eax; \
+		if ((m) & 0x002u)     \
+			ecx = g->ecx; \
+		if ((m) & 0x004u)     \
+			edx = g->edx; \
+		if ((m) & 0x008u)     \
+			ebx = g->ebx; \
+		if ((m) & 0x010u)     \
+			esp = g->esp; \
+		if ((m) & 0x020u)     \
+			ebp = g->ebp; \
+		if ((m) & 0x040u)     \
+			esi = g->esi; \
+		if ((m) & 0x080u)     \
+			edi = g->edi; \
+		if ((m) & 0x100u)     \
+			df = g->df;   \
+	} while (0)
+#define FLAGS_STORE                  \
+	do {                         \
+		g->cf = (uint8_t)cf; \
+		g->pf = (uint8_t)pf; \
+		g->af = (uint8_t)af; \
+		g->zf = (uint8_t)zf; \
+		g->sf = (uint8_t)sf; \
+		g->of = (uint8_t)of; \
+	} while (0)
+#define FLAGS_LOAD          \
+	do {                \
+		cf = g->cf; \
+		pf = g->pf; \
+		af = g->af; \
+		zf = g->zf; \
+		sf = g->sf; \
+		of = g->of; \
+	} while (0)
+#endif
 
 /* PF: set when the low byte has an even number of 1 bits. 0x6996 is the parity of each nibble. */
 #define PARITY(v)                                                     \
@@ -339,20 +627,32 @@ void rt_fatal(Guest *g, uint32_t addr, const char *what);
 void rt_cpuid(Guest *g);
 void rt_rdtsc(Guest *g);
 
-/* The guest-wide lock: one guest thread runs
- * translated code at a time. The platform bridge releases it around every native call and takes
- * it on every host->guest entry; a loop that never calls out would starve the other guest threads,
- * so backward jumps are safepoints that yield when another thread is waiting. The same
- * hand-off is what gives arm64 x86's memory ordering for the guest. While a thread waits, only every
- * RT_SAFEPOINT_EVERY-th back edge in a function calls out, counted in a local so the check stays in
- * registers: the call at each one cost 7-10% of the game thread, as the sound threads keep the lock
- * contended nearly all the time. */
-extern RT_HOT_GLOBAL volatile uint32_t rt_lock_contended;
+/*
+ * The guest-wide lock: one guest thread runs translated code at a time. The
+ * platform bridge releases it around every native call and takes it on every
+ * host->guest entry. A loop that never calls out would starve other guest
+ * threads, so backward jumps are safepoints that yield when another thread
+ * waits. The same hand-off gives arm64 x86's memory ordering for the guest.
+ *
+ * While a thread waits, only every RT_SAFEPOINT_EVERY-th back edge in a
+ * function calls out, counted in a local so the check stays in registers. A
+ * call at every back edge cost 7-10% of the game thread, since the sound
+ * threads keep the lock contended nearly all the time.
+ */
+extern RT_HOT_GLOBAL uint32_t rt_lock_contended;
 void rt_safepoint(void);
+RT_INLINE uint32_t rt_load32_relaxed(const uint32_t *p)
+{
+#if defined(_MSC_VER)
+	return (uint32_t)__iso_volatile_load32((const int *)p);
+#else
+	return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
 #define RT_SAFEPOINT_EVERY 64u
 #define RT_SAFEPOINT                                          \
 	do {                                                  \
-		if (rt_lock_contended &&                      \
+		if (rt_load32_relaxed(&rt_lock_contended) &&  \
 		    !(++rt_sp_n & (RT_SAFEPOINT_EVERY - 1u))) \
 			rt_safepoint();                       \
 	} while (0)
@@ -391,6 +691,33 @@ void rt_longjmp_check(Guest *g, uint32_t target);
 		REGS_STORE;                          \
 		rt_fatal(g, (addr), "int3 reached"); \
 	} while (0)
+#if defined(XI_WII_TRANSLATION)
+/* The same with the registers written since g was last met (REGS_STORE_M). */
+#define RT_UNIMPL_M(m, addr, text)                           \
+	do {                                                 \
+		REGS_STORE_M(m);                             \
+		FLAGS_STORE;                                 \
+		rt_fatal(g, (addr), "unimplemented: " text); \
+	} while (0)
+#define RT_BADJUMP_M(m, addr)                                                  \
+	do {                                                                   \
+		REGS_STORE_M(m);                                               \
+		FLAGS_STORE;                                                   \
+		rt_fatal(g, (addr), "jump to an address with no translation"); \
+	} while (0)
+#define RT_DIVIDE_M(m, addr)                               \
+	do {                                               \
+		REGS_STORE_M(m);                           \
+		FLAGS_STORE;                               \
+		rt_fatal(g, (addr), "divide error (#DE)"); \
+	} while (0)
+#define RT_TRAP_M(m, addr)                           \
+	do {                                         \
+		REGS_STORE_M(m);                     \
+		FLAGS_STORE;                         \
+		rt_fatal(g, (addr), "int3 reached"); \
+	} while (0)
+#endif
 
 /* --- x87 ------------------------------------------------------------------------------------- */
 
@@ -418,6 +745,64 @@ RT_INLINE double fr(Guest *g, double x)
 {
 	return fr_cw(g->fcw, x);
 }
+#if defined(XI_WII_TRANSLATION)
+
+/*
+ * XI_RECOMP_FRCW: each x87 result is fr_keep(x), x itself. That equals
+ * fr_cw's value whenever PC is not 00, and the translation never lets PC be
+ * 00: every load of the control word from memory (fldcw, fldenv, frstor)
+ * checks it (RT_FCW_GUARD). Guest threads start at 53-bit. The empty asm
+ * keeps x one operation's result, as fr_cw's branch did. Without it GCC
+ * fuses a product into the next sum, rounding once where the x87 rounds
+ * twice. It costs no instruction.
+ */
+RT_INLINE double fr_keep(double x)
+{
+#if defined(__GNUC__) && (defined(__powerpc__) || defined(__PPC__))
+	__asm__("" : "+f"(x));
+#elif defined(__GNUC__) && \
+	(defined(__x86_64__) || (defined(__i386__) && defined(__SSE2_MATH__)))
+	__asm__("" : "+x"(x));
+#elif defined(__GNUC__) && defined(__aarch64__)
+	__asm__("" : "+w"(x));
+#elif defined(__GNUC__)
+	__asm__("" : "+m"(x));
+#endif
+	return x;
+}
+
+/*
+ * XI_RECOMP_RDATA: an x87 operand in the image's read-only data as the
+ * literal of its bytes. The loader checks each such word against the image
+ * (table.c rt_rdata_check).
+ */
+RT_INLINE float rt_kf32(uint32_t u)
+{
+	union {
+		uint32_t u;
+		float f;
+	} c = { u };
+	return c.f;
+}
+RT_INLINE double rt_kf64(uint64_t u)
+{
+	union {
+		uint64_t u;
+		double d;
+	} c = { u };
+	return c.d;
+}
+
+/* A 24-bit control word stops a translation made with XI_RECOMP_FRCW. */
+#define RT_FCW_GUARD(cw, a)                                                    \
+	do {                                                                   \
+		if (__builtin_expect(((unsigned int)(cw) & 0x300u) == 0u, 0))  \
+			rt_fatal(g, (a),                                       \
+				 "the x87 control word set 24-bit precision, " \
+				 "which this translation (XI_RECOMP_FRCW) "    \
+				 "does not round to");                         \
+	} while (0)
+#endif
 
 /* FCOM/FUCOM/FTST/FICOM: C3 C2 C0 = 000 greater, 001 less, 100 equal, 111 unordered. */
 RT_INLINE void fcom(Guest *g, double a, double b)
@@ -560,13 +945,16 @@ RT_INLINE int64_t fist64(Guest *g, double x)
 	return fist64_cw(g->fcw, x);
 }
 
-/* --- x87 in locals: what the recompiler emits for functions with x87 code (recomp/x86c.py) ------
- * g->st[(g->top + i) & 7] as the stack cannot stay in registers: every guest store goes through a
- * byte pointer that may alias g, so each ST(i) is a reload and an index computation. In these
- * functions ST(i) is the local x87_s<i> instead, always ST(0) first. A push or pop renames them
- * (the compiler's copy propagation makes the rotation free), and a pop moves the old ST(0) to
- * ST(7), as the physical register stack does, so the state written back is exact. g has it at
- * every REGS_STORE and REGS_LOAD, and around the few instructions that take all of it. */
+/*
+ * --- x87 in locals: emitted for functions with x87 code (recomp/x86c.py) ---
+ * g->st[(g->top + i) & 7] cannot stay in registers: every guest store goes
+ * through a byte pointer that may alias g, so each ST(i) is a reload and an
+ * index computation. In these functions ST(i) is the local x87_s<i> instead,
+ * ST(0) first. A push or pop renames them (copy propagation makes the rotation
+ * free). A pop moves the old ST(0) to ST(7), as the physical register stack
+ * does, so the state written back is exact. g has the full state at every
+ * REGS_STORE and REGS_LOAD, and around the few instructions that use all of it.
+ */
 #define X87_DECL                                                               \
 	double x87_s0, x87_s1, x87_s2, x87_s3, x87_s4, x87_s5, x87_s6, x87_s7, \
 		x87_t;                                                         \
@@ -611,11 +999,58 @@ RT_INLINE int64_t fist64(Guest *g, double x)
 	(x87_t = x87_s0, x87_s0 = x87_s1, x87_s1 = x87_s2, x87_s2 = x87_s3,  \
 	 x87_s3 = x87_s4, x87_s4 = x87_s5, x87_s5 = x87_s6, x87_s6 = x87_s7, \
 	 x87_s7 = x87_t, x87_top = (x87_top + 1) & 7u, x87_t)
+#if defined(XI_WII_TRANSLATION)
 
-/* x87 in fixed locals by depth (recomp/x87_slots.py): x87_r<k> is the value k pushes deep from the function's entry,
- * x87_t0 the top at its entry, x87_cw the control word. A call gives the callee the top and the control word and
- * reads back ST0 when it returned a float; RT_X87_CHECK then checks the top it left is the one the translation
- * expects (rt_x87_off logs it, once an address). */
+/*
+ * The locals as a cache of g's stack (XI_RECOMP_X87). x87_s<i> always stands
+ * for g->st[(x87_top + i) & 7], so g needs only the slots in m (bit i:
+ * x87_s<i>): the ones the function wrote since it last met g. After a call
+ * only what the callee can change comes back. X87_RESYNC follows a callee
+ * that takes no x87 argument but may leave a float: the top tells.
+ */
+#define X87_STORE_M(m)                                       \
+	do {                                                 \
+		g->top = x87_top;                            \
+		g->fcw = (uint16_t)x87_cw;                   \
+		if ((m) & 0x01u)                             \
+			g->st[x87_top] = x87_s0;             \
+		if ((m) & 0x02u)                             \
+			g->st[(x87_top + 1u) & 7u] = x87_s1; \
+		if ((m) & 0x04u)                             \
+			g->st[(x87_top + 2u) & 7u] = x87_s2; \
+		if ((m) & 0x08u)                             \
+			g->st[(x87_top + 3u) & 7u] = x87_s3; \
+		if ((m) & 0x10u)                             \
+			g->st[(x87_top + 4u) & 7u] = x87_s4; \
+		if ((m) & 0x20u)                             \
+			g->st[(x87_top + 5u) & 7u] = x87_s5; \
+		if ((m) & 0x40u)                             \
+			g->st[(x87_top + 6u) & 7u] = x87_s6; \
+		if ((m) & 0x80u)                             \
+			g->st[(x87_top + 7u) & 7u] = x87_s7; \
+	} while (0)
+#define X87_CW_LOAD (x87_cw = g->fcw)
+#define X87_RESYNC                                             \
+	do {                                                   \
+		unsigned int x87_nt_ = g->top & 7u;            \
+		if (x87_nt_ == x87_top) {                      \
+			x87_cw = g->fcw;                       \
+		} else if (x87_nt_ == ((x87_top - 1u) & 7u)) { \
+			X87_PUSH(g->st[x87_nt_]);              \
+			x87_cw = g->fcw;                       \
+		} else {                                       \
+			X87_LOAD;                              \
+		}                                              \
+	} while (0)
+#endif
+
+/*
+ * x87 in fixed locals by depth (recomp/x87_slots.py). x87_r<k> is the value k
+ * pushes deep from the function's entry, x87_t0 the top at entry, x87_cw the
+ * control word. A call gives the callee the top and the control word, and reads
+ * back ST0 when it returns a float. RT_X87_CHECK then checks the top it left is
+ * the one the translation expects (rt_x87_off logs it, once per address).
+ */
 #define X87S_DECL                                                              \
 	double x87_r0, x87_r1, x87_r2, x87_r3, x87_r4, x87_r5, x87_r6, x87_r7; \
 	unsigned x87_t0, x87_cw
@@ -704,10 +1139,15 @@ RT_INLINE void frstor(Guest *g, uint32_t a)
 /* 80-bit extended <-> double. */
 RT_INLINE double rdf80(uint32_t a)
 {
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST) || defined(XI_WII_HOST_TEST)
+	uint64_t m = rd64(a);
+	uint16_t se = rd16(a + 8);
+#else
 	uint64_t m;
 	uint16_t se;
 	memcpy(&m, GUEST_PTR(a), 8);
 	memcpy(&se, GUEST_PTR(a) + 8, 2);
+#endif
 	int s = se >> 15, e = se & 0x7FFF;
 	double v;
 	if (e == 0 && m == 0)
@@ -735,9 +1175,103 @@ RT_INLINE void wrf80(uint32_t a, double v)
 		m = (uint64_t)ldexp(f, 64);
 		se |= (uint16_t)(e - 1 + 16383);
 	}
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST) || defined(XI_WII_HOST_TEST)
+	wr64(a, m);
+	wr16(a + 8, se);
+#else
 	memcpy(GUEST_PTR(a), &m, 8);
 	memcpy(GUEST_PTR(a) + 8, &se, 2);
+#endif
 }
 
 /* native versions of hot game loops the translation calls (recomp/native_loops.py) */
 #include "native_skin.h"
+
+/*
+ * 4-way set-associative indirect-call cache for 64-bit guest-window builds.
+ * Translated code runs under the global guest lock, so one hidden table serves
+ * all threads without TLS or generation checks; rt_set_image and rt_add_module
+ * zero it.
+ */
+#if (defined(RT_FAST_INDIRECT) || defined(RT_RUNTIME_IMPL)) && \
+	defined(RT_GUEST_WINDOW) && !defined(FFXI_WII)
+#define RT_IC_BITS 10u
+#define RT_IC_SETS (1u << RT_IC_BITS)
+
+struct rt_ic_set {
+	uint32_t target[4];
+	GuestFn fn[4];
+	uint32_t next;
+	uint32_t pad[3];
+};
+
+extern RT_HOT_GLOBAL struct rt_ic_set rt_ic_cache[RT_IC_SETS];
+extern RT_HOT_GLOBAL int (*rt_native_fn)(Guest *g, uint32_t target);
+RT_HOT_GLOBAL void rt_call_indirect_slow(Guest *g, uint32_t target);
+
+RT_INLINE uint32_t rt_ic_index(uint32_t target)
+{
+	return (target * 2654435761u) >> (32u - RT_IC_BITS);
+}
+
+/* Caller guarantees target != 0 (empty slots hold 0). */
+RT_INLINE GuestFn rt_ic_probe(uint32_t target)
+{
+	const struct rt_ic_set *s = &rt_ic_cache[rt_ic_index(target)];
+#if defined(__SSE2__) || defined(_M_X64)
+	__m128i keys = _mm_load_si128((const __m128i *)s->target);
+	__m128i cmp = _mm_cmpeq_epi32(keys, _mm_set1_epi32((int)target));
+	uint32_t mask = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(cmp));
+
+	if (RT_LIKELY(mask != 0u))
+		return s->fn[rt_bsf32(mask)];
+	return NULL;
+#else
+	if (RT_LIKELY(s->target[0] == target))
+		return s->fn[0];
+	if (s->target[1] == target)
+		return s->fn[1];
+	if (s->target[2] == target)
+		return s->fn[2];
+	if (s->target[3] == target)
+		return s->fn[3];
+	return NULL;
+#endif
+}
+
+#if defined(RT_FAST_INDIRECT) && !defined(RT_WATERMARK) && \
+	!defined(RT_RUNTIME_IMPL)
+RT_INLINE void rt_call_indirect_fast(Guest *g, uint32_t target)
+{
+	if (RT_LIKELY((uint32_t)(target - 1u) < 0xFFEFFFFFu)) {
+		const struct rt_ic_set *s = &rt_ic_cache[rt_ic_index(target)];
+#if defined(__SSE2__) || defined(_M_X64)
+		__m128i keys = _mm_load_si128((const __m128i *)s->target);
+		__m128i cmp =
+			_mm_cmpeq_epi32(keys, _mm_set1_epi32((int)target));
+		uint32_t mask =
+			(uint32_t)_mm_movemask_ps(_mm_castsi128_ps(cmp));
+
+		if (RT_LIKELY(mask != 0u)) {
+			s->fn[rt_bsf32(mask)](g);
+			return;
+		}
+#else
+		GuestFn fn = rt_ic_probe(target);
+
+		if (RT_LIKELY(fn != NULL)) {
+			fn(g);
+			return;
+		}
+#endif
+	} else if (RT_LIKELY(target != 0u)) {
+		int (*nat)(Guest *g, uint32_t target) = rt_native_fn;
+
+		if (RT_LIKELY(nat != NULL && nat(g, target) != 0))
+			return;
+	}
+	rt_call_indirect_slow(g, target);
+}
+#define rt_call_indirect(g, target) rt_call_indirect_fast((g), (target))
+#endif
+#endif

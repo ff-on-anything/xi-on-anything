@@ -93,7 +93,11 @@
         "scene_env": "0x1065cb04",
         "scene_light_pool": "0x10632040",
         "particle_world_pos": "0x10044c40",
-        "particle_emit": "0x100496f0"
+        "particle_emit": "0x100496f0",
+        "frame_view_get": "0x10021b70",
+        "frame_view_dev": "0x1045666c",
+        "frame_view_set": "0x1000bd50",
+        "frame_view_keep": "0x100150d0"
       },
       "hooks": {
         "nameplate_scale": "0x100863d6",
@@ -127,7 +131,10 @@
         "fx_draw": "0x10046070",
         "model_draw": "0x1002b6e0",
         "skin_part": "0x1002ddf4",
-        "particle_op": "0x1004a9e1"
+        "particle_op": "0x1004a9e1",
+        "frame_view1": "0x100a5eb1",
+        "frame_view2": "0x100a5e46",
+        "frame_view3": "0x100a66d8"
       },
       "modern": {
         "mgr": "0x10621838",
@@ -200,6 +207,7 @@
         "strpbrk": "0x10322bb0"
       },
       "wraps": {
+        "config_set": "0x10193830",
         "parse_input": "0x10080dc0",
         "write_line": "0x100767c0",
         "chat_add": "0x10127c00",
@@ -663,6 +671,7 @@
         "strpbrk": "0x10321170"
       },
       "wraps": {
+        "config_set": "0x101922f0",
         "parse_input": "0x10080bd0",
         "write_line": "0x100765d0",
         "chat_add": "0x10127740",
@@ -872,9 +881,21 @@
         "scene_char_draw": "0x1002da20",
         "scene_char_draw_end": "0x1002eee3",
         "scene_env": "0x10627d5c",
+        "scene_clock": "0x10627d74",
         "scene_light_pool": "0x105fd298",
         "particle_world_pos": "0x10044a50",
-        "particle_emit": "0x10049500"
+        "particle_emit": "0x10049500",
+        "d3dx_fpu_cw": "0x1097d88c",
+        "scene_env_cube": "0x10454f44",
+        "scene_env_cube_xf": "0x10454fe8",
+        "scene_env_normal": "0x104552ac",
+        "scene_env_normal_xf": "0x10454f58"
+      },
+      "offsets": {
+        "km_table": "0x9860",
+        "km_table1": "0x988c",
+        "km_sizes": "0x19889",
+        "km_serial": "0x198c0"
       },
       "hooks": {
         "nameplate_scale": "0x100861e6",
@@ -970,6 +991,7 @@
         "strpbrk": "0x103209f0"
       },
       "wraps": {
+        "config_set": "0x10191f60",
         "parse_input": "0x10080bd0",
         "write_line": "0x100765d0",
         "chat_add": "0x10127720",
@@ -987,7 +1009,11 @@
         "frame_net": "0x100f9d70",
         "frame_net_wait": "0x100eda90",
         "mesh_draw": "0x10029e10",
-        "probe_test": "0x1006c110"
+        "probe_test": "0x1006c110",
+        "d3dx_load_surface": "0x102d06a8",
+        "dxt_encode_bc2": "0x102f15d4",
+        "dxt_encode_rgb": "0x102f0abb",
+        "tex_normal_map": "0x1001deb0"
       },
       "geometry": {
         "layout": 1,
@@ -1294,7 +1320,11 @@
         "scene_env": "0x1065cb04",
         "scene_light_pool": "0x10632040",
         "particle_world_pos": "0x10044c40",
-        "particle_emit": "0x100496f0"
+        "particle_emit": "0x100496f0",
+        "frame_view_get": "0x10021b70",
+        "frame_view_dev": "0x1045666c",
+        "frame_view_set": "0x1000bd50",
+        "frame_view_keep": "0x100150d0"
       },
       "hooks": {
         "nameplate_scale": "0x100863d6",
@@ -1328,9 +1358,13 @@
         "fx_draw": "0x10046070",
         "model_draw": "0x1002b6e0",
         "skin_part": "0x1002ddf4",
-        "particle_op": "0x1004a9e1"
+        "particle_op": "0x1004a9e1",
+        "frame_view1": "0x100a5eb1",
+        "frame_view2": "0x100a5e46",
+        "frame_view3": "0x100a66d8"
       },
       "wraps": {
+        "config_set": "0x10193830",
         "parse_input": "0x10080dc0",
         "write_line": "0x100767c0",
         "chat_add": "0x10127c00",
@@ -1871,10 +1905,15 @@
         "scene_char_draw": "0x1002dc10",
         "scene_char_draw_end": "0x1002f0d3",
         "scene_env": "0x1065dcbc",
+        "scene_clock": "0x1065dcd0",
         "scene_light_pool": "0x106331f8",
         "particle_world_pos": "0x10044c40",
         "particle_emit": "0x100496f0",
-        "d3dx_fpu_cw": "0x109b37ec"
+        "d3dx_fpu_cw": "0x109b37ec",
+        "frame_view_get": "0x10021b70",
+        "frame_view_dev": "0x1045781c",
+        "frame_view_set": "0x1000bd50",
+        "frame_view_keep": "0x100150d0"
       },
       "hooks": {
         "nameplate_scale": "0x100863d6",
@@ -1908,9 +1947,59 @@
         "fx_draw": "0x10046070",
         "model_draw": "0x1002b6e0",
         "skin_part": "0x1002ddf4",
-        "particle_op": "0x1004a9e1"
+        "particle_op": "0x1004a9e1",
+        "frame_gate1": "0x100a5ba9",
+        "frame_gate2": "0x100c6bbc",
+        "frame_gate3": "0x100c6be2",
+        "frame_gate4": "0x100c6c08",
+        "frame_gate5": "0x100c7100",
+        "frame_gate6": "0x100c8a74",
+        "frame_gate7": "0x100a51f5",
+        "frame_gate_back": "0x100a51fb",
+        "frame_kmul1": "0x100c65ee",
+        "frame_kmul2": "0x100c65ff",
+        "frame_kmul3": "0x100c660d",
+        "frame_karg1": "0x100c6994",
+        "frame_karg2": "0x100c6d76",
+        "frame_karg3": "0x100c490b",
+        "frame_karg4": "0x1002119d",
+        "frame_karg5": "0x1002121f",
+        "frame_kst": "0x100205d3",
+        "frame_klerp": "0x1002ad84",
+        "frame_vcount1": "0x100aab9d",
+        "frame_vstep1": "0x100aac24",
+        "frame_vcount2": "0x100aae1b",
+        "frame_vstep2": "0x100aae43",
+        "frame_remote1": "0x1008d35d",
+        "frame_remote2": "0x1008d5cd",
+        "frame_tick_mount": "0x1008ba1e",
+        "frame_tick_emote": "0x1008be92",
+        "frame_tick_caret": "0x101b9638",
+        "frame_tick_menu1": "0x10217ece",
+        "frame_tick_menu2": "0x10219899",
+        "frame_tick_menu3": "0x1024081c",
+        "frame_tick_menu4": "0x10241151",
+        "frame_tick_net": "0x10202919",
+        "frame_poll1": "0x102176c3",
+        "frame_poll2": "0x10217ae3",
+        "frame_turn_sub1": "0x1024f4f2",
+        "frame_turn_add1": "0x1024f4fa",
+        "frame_turn_sub2": "0x1024f5a8",
+        "frame_turn_add2": "0x1024f5b0",
+        "frame_wind": "0x1018a0af",
+        "frame_blend1": "0x10033ed6",
+        "frame_blend2": "0x10033fb0",
+        "frame_blend3": "0x100cb4f2",
+        "frame_ema_keep": "0x100c8b36",
+        "frame_ema_take": "0x100c8b3e",
+        "frame_quit1": "0x10014a65",
+        "frame_quit2": "0x10014a8f",
+        "frame_view1": "0x100a5eb1",
+        "frame_view2": "0x100a5e46",
+        "frame_view3": "0x100a66d8"
       },
       "wraps": {
+        "config_set": "0x10194e00",
         "parse_input": "0x10080dc0",
         "write_line": "0x100767c0",
         "chat_add": "0x10129090",
@@ -2327,7 +2416,19 @@
         "0x102469a6",
         "0x10246dc5"
       ],
-      "frame_net_clock": "0x10493fc0"
+      "frame_net_clock": "0x10493fc0",
+      "frame_once_sites": [
+        "0x100205b6",
+        "0x1002118a",
+        "0x100211c6",
+        "0x1002120c",
+        "0x10021248",
+        "0x1002ad5a",
+        "0x100c487d",
+        "0x100c65bf",
+        "0x100c6887",
+        "0x100c6c69"
+      ]
     },
     "2009-07-09": {
       "FFXiMain.dll": {

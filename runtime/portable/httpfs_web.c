@@ -1,15 +1,19 @@
-/* Files over HTTP for the browser build: the game install and host64's own files, read from the local
- * server (platforms/web/webserve.py) as the game asks for them. plat_posix.c sends paths under the mounts
- * here when XI_HTTP_URL is set (the page sets it; the Node build reads the disk instead):
+/*
+ * Files over HTTP for the browser build: the game install and host64's own
+ * files, read from the local server (platforms/web/webserve.py) on demand.
+ * plat_posix.c sends paths under these mounts here when XI_HTTP_URL is set (the
+ * page sets it; the Node build reads the disk instead):
  *
  *   /game/...  the install (the server's /dat/), read only
  *   /app/...   ffxi.reg and the texture packs (the server's /app/)
- *   /dats/N/.. the DAT overlay folders (the server's /dats/), for host64's --dats
+ *   /dats/N/.. the DAT overlay folders (the server's /dats/), for --dats
  *
- * Each mount's index (every file with its size, every folder) is fetched once: lookups, FindFirstFile
- * and stat need no request, and names match without case, as on Windows. Reads go through a cache of
- * 1 MB blocks, each block one Range request (a synchronous XMLHttpRequest: the game's threads are
- * workers, where that is allowed). */
+ * Each mount's index (every file with its size, every folder) is fetched once,
+ * so lookups, FindFirstFile and stat need no request. Names match without case,
+ * as on Windows. Reads go through a cache of 1 MB blocks, each block one Range
+ * request. That is a synchronous XMLHttpRequest, allowed because the game's
+ * threads are workers.
+ */
 #include "httpfs_web.h"
 
 #include <emscripten/emscripten.h>
@@ -25,16 +29,15 @@
 EM_JS(int, httpfs_xhr,
       (const char *url, double start, double n, uint8_t *dst, uint32_t cap), {
 	      const u = UTF8ToString(url),
-		    ch = (globalThis.xiDlChan ||
-			  = new BroadcastChannel('xi-dl'));
+		    ch = (globalThis.xiDlChan = globalThis.xiDlChan ||
+			  new BroadcastChannel('xi-dl'));
 	      const id = (globalThis.xiDlId = (globalThis.xiDlId || 0) + 1) +
 			 '.' +
 			 (typeof _pthread_self ==
-			  = 'function' ? _pthread_self() : 0);
+			  'function' ? _pthread_self() : 0);
 	      const t0 = performance.now();
 	      ch.postMessage({ s: 1, id, u, at: start, n });
-	      const end = (k) =
-		      >
+	      const end = (k) =>
 		      (ch.postMessage(
 			       { s: 0, id, u, k, ms: performance.now() - t0 }),
 		       k);
@@ -69,8 +72,8 @@ EM_JS(int, httpfs_cached,
       (const char *url, const char *key, double start, double n, double size,
        uint8_t *dst, uint32_t cap, int32_t *cell),
       {
-	      const ch = (globalThis.xiCacheChan ||
-			  = new BroadcastChannel('xi-cache'));
+	      const ch = (globalThis.xiCacheChan = globalThis.xiCacheChan ||
+			  new BroadcastChannel('xi-cache'));
 	      ch.postMessage({
 		      u: UTF8ToString(url),
 		      k: UTF8ToString(key),
@@ -94,7 +97,8 @@ EM_JS(int, httpfs_cached,
 
 /* is the cache worker there? It answers on cell at once, however busy its reads are: 1, or 0 after 2 s */
 EM_JS(int, httpfs_ping, (int32_t *cell), {
-	(globalThis.xiCacheChan || = new BroadcastChannel('xi-cache'))
+	(globalThis.xiCacheChan = globalThis.xiCacheChan ||
+	 new BroadcastChannel('xi-cache'))
 		.postMessage({ ping: 1, cell });
 	const c = new Int32Array(wasmMemory.buffer, cell, 2);
 	if (Atomics.load(c, 0) != 2)
@@ -104,7 +108,8 @@ EM_JS(int, httpfs_ping, (int32_t *cell), {
 
 /* the game opened a file: the cache worker starts on its first blocks (nothing waits for it) */
 EM_JS(void, httpfs_hint, (const char *url, const char *key, double size), {
-	(globalThis.xiCacheChan || = new BroadcastChannel('xi-cache'))
+	(globalThis.xiCacheChan = globalThis.xiCacheChan ||
+	 new BroadcastChannel('xi-cache'))
 		.postMessage({
 			open: 1,
 			u: UTF8ToString(url),

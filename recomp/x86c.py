@@ -1,18 +1,22 @@
-"""x86-32 -> C translation of one guest function.
+"""Translates one x86-32 guest function to C.
 
-Model (see runtime/guest.h):
-  * registers and flags are C locals, loaded from Guest at entry and stored around calls/returns;
-  * guest memory is accessed through rd8/16/32/64 and wr8/16/32/64 on 32-bit guest addresses;
-  * every instruction that is a branch target gets a label; jumps are gotos;
-  * direct calls push the return address on the guest stack and call the callee's C function,
-    `ret` pops and returns; a jump to another function's entry is a tail call;
-  * switches (`jmp [reg*4+table]`) read the table from guest memory and dispatch with a C switch
-    over the targets the metadata lists;
-  * x87 instructions are decoded from their opcode bytes (not the mnemonic: disassemblers
-    disagree on FSUBP/FSUBRP naming) and run on doubles with the control word's RC and PC.
+The model (see runtime/guest.h):
+  * Registers and flags are C locals. They load from Guest at entry and
+    are stored around calls and returns.
+  * Guest memory goes through rd8/16/32/64 and wr8/16/32/64 on 32-bit
+    guest addresses.
+  * Each branch target gets a label. Jumps are gotos.
+  * A direct call pushes the return address on the guest stack and calls
+    the callee's C function. `ret` pops and returns. A jump to another
+    function's entry is a tail call.
+  * A switch (`jmp [reg*4+table]`) reads its table from guest memory and
+    becomes a C switch over the targets the metadata lists.
+  * x87 instructions are decoded from their opcode bytes, not the
+    mnemonic, because disassemblers name FSUBP/FSUBRP differently. They
+    run on doubles with the control word's RC and PC.
 
-Anything not handled becomes RT_UNIMPL(addr, "text"), which traps at run time; the recompiler
-counts them so coverage can be measured over the whole binary.
+Anything not handled becomes RT_UNIMPL(addr, "text"), which traps at run
+time. The recompiler counts these to measure coverage.
 """
 import hashlib
 import os
@@ -24,19 +28,29 @@ from capstone import x86_const as X
 import flags_across_calls
 import native_loops
 import regs_across_calls
+import wii_cuts
 import x87_slots
 
-# The translation's faster forms, measured on the Switch: on with XI_TRANSLATE_FAST=1 (tools/build_switch.py sets it,
-# into a translation of its own), each on or off by its own variable as well; the other ports' translation stays as
-# it was.
+# Faster translation forms, measured on the Switch. XI_TRANSLATE_FAST=1
+# turns them all on (tools/build_switch.py sets it for its own
+# translation), and so does XI_TRANSLATE_WII=1 (wii_cuts.py). Each also has
+# its own variable. Other ports keep the default forms.
 def fast(name):
-    return os.environ.get(name, os.environ.get('XI_TRANSLATE_FAST', '0')) == '1'
+    on = os.environ.get('XI_TRANSLATE_FAST',
+                        os.environ.get('XI_TRANSLATE_WII', '0'))
+    return os.environ.get(name, on) == '1'
 
 
-# XI_X87_SLOTS=0: every function keeps x87_locals' rotating stack (to compare against recomp/x87_slots.py's)
-X87_SLOTS = fast('XI_X87_SLOTS')
+# XI_X87_SLOTS=0 keeps x87_locals' rotating stack in every function, to
+# compare with recomp/x87_slots.py. With the Wii's x87 cache on
+# (wii_cuts.py), slots are off unless asked for: the cache alone gives a
+# smaller translation.
+X87_SLOTS = fast('XI_X87_SLOTS') and (
+    'XI_X87_SLOTS' in os.environ or not wii_cuts.X87)
 REGS_CALLS = fast('XI_REGS_CALLS')  # recomp/regs_across_calls.py
-FLAGS_CALLS = fast('XI_FLAGS_CALLS')  # recomp/flags_across_calls.py: the arithmetic flags across a call only if read
+# recomp/flags_across_calls.py: pass arithmetic flags across a call only
+# when they are read.
+FLAGS_CALLS = fast('XI_FLAGS_CALLS')
 # XI_DIV32=1: a 32-bit `div`/`idiv` divides in 32 bits when edx holds only
 # eax's zero or sign extension, as it nearly always does. A 32-bit host
 # without a 64-bit divide (the 3DS's ARM11) otherwise calls a library
@@ -67,26 +81,34 @@ class Unsupported(Exception):
     pass
 
 
-# Emitted x87 statements that take the whole x87 state from g (runtime/guest.h): in a function with
-# the stack in locals, g is brought up to date before them and read back after.
+# Emitted x87 statements that use the whole x87 state in g (runtime/guest.h).
+# In a function with the stack in locals, g is synced before them and read
+# back after.
 X87_WHOLE = ('fenv_load(', 'fenv_store(', 'fsave(', 'frstor(', 'fxam(', 'g->top')
 
 
-def x87_locals(lines):
-    """A function's text with its x87 stack in locals (guest.h, "x87 in locals") instead of g->st."""
+def x87_locals(lines, placed=False, frcw=False):
+    """Rewrites a function to keep its x87 stack in locals, not g->st.
+
+    See "x87 in locals" in guest.h. placed: the moves through g are in the
+    text already (wii_cuts.py x87_place), so only the names change. frcw:
+    each result as it is (guest.h fr_keep), not by the precision control.
+    """
     out = []
     for line in lines:
         code = line.lstrip()
         if not code.startswith('/*') and any(k in code for k in X87_WHOLE):
-            out.append(line[:len(line) - len(code)] + 'X87_STORE; ' + code + ' X87_LOAD;')
+            if not placed:
+                line = (line[:len(line) - len(code)] + 'X87_STORE; ' + code +
+                        ' X87_LOAD;')
+            out.append(line)
             continue
-        s = line.replace('REGS_DECL;', 'REGS_DECL; X87_DECL;').replace('REGS_LOAD;', 'REGS_LOAD; X87_LOAD;')
-        s = s.replace('REGS_STORE;', 'REGS_STORE; X87_STORE;').replace('REGS_STORE_CALL;', 'REGS_STORE_CALL; X87_STORE;')
-        s = s.replace('REGS_LOAD_CALL;', 'REGS_LOAD_CALL; X87_LOAD;')
-        s = re.sub(r'(REGS_PUT\(0x[0-9A-F]+u\);)', r'\1 X87_STORE;', s)
-        s = re.sub(r'(REGS_GET\(0x[0-9A-F]+u\);)', r'\1 X87_LOAD;', s)
+        s = line.replace('REGS_DECL;', 'REGS_DECL; X87_DECL;')
+        if not placed:
+            s = x87_moves(s)
         s = re.sub(r'\bST\(([0-7])\)', r'x87_s\1', s)
-        s = s.replace('fpush(g, ', 'X87_PUSH(').replace('fpop(g)', 'X87_POP()').replace('fr(g, ', 'fr_cw(x87_cw, ')
+        s = s.replace('fpush(g, ', 'X87_PUSH(').replace('fpop(g)', 'X87_POP()')
+        s = s.replace('fr(g, ', 'fr_keep(' if frcw else 'fr_cw(x87_cw, ')
         for f in ('frnd', 'fist16', 'fist32', 'fist64'):
             s = s.replace(f + '(g, ', f + '_cw(x87_cw, ')
         s = s.replace('fstsw(g)', 'fstsw_top(g, x87_top)').replace('g->fcw', 'x87_cw')
@@ -94,13 +116,30 @@ def x87_locals(lines):
     return out
 
 
-# MSVC's _ftol (ST0 to the int64 in edx:eax, truncated), recognized by its bytes: push ebp; mov ebp, esp;
-# add esp, -0xc; wait; fnstcw [ebp-2]; wait; mov ax, [ebp-2]; or ah, 0xc; mov [ebp-4], ax; fldcw [ebp-4];
-# fistp qword [ebp-0xc]; fldcw [ebp-2]; mov eax, [ebp-0xc]; mov edx, [ebp-8]; leave; ret. FFXiMain calls it at
-# 961 places, and as a translated function each call stored and reloaded every register and the x87 stack
-# around a dozen instructions (1.5% of the game thread on the Switch). A call to it is translated inline: the
-# same result and flags (those of its `or ah, 0xc`), the control word unchanged; what it leaves below esp (its
-# frame and the return address) is not written.
+def x87_moves(s):
+    """s with the whole x87 stack moved through g at each sync point."""
+    for kind in ('STORE', 'LOAD'):
+        s = s.replace(f'REGS_{kind};', f'REGS_{kind}; X87_{kind};')
+        s = s.replace(f'REGS_{kind}_CALL;', f'REGS_{kind}_CALL; X87_{kind};')
+        # The Wii cuts' forms (wii_cuts.py place_sync).
+        s = s.replace(f'REGS_{kind}_NF;', f'REGS_{kind}_NF; X87_{kind};')
+        s = re.sub(rf'(REGS_{kind}_M\(0x[0-9A-F]+u\);(?: FLAGS_{kind};)?)',
+                   rf'\1 X87_{kind};', s)
+    s = re.sub(r'(REGS_PUT\(0x[0-9A-F]+u\);)', r'\1 X87_STORE;', s)
+    return re.sub(r'(REGS_GET\(0x[0-9A-F]+u\);)', r'\1 X87_LOAD;', s)
+
+
+# MSVC's _ftol: truncates ST0 to the int64 in edx:eax. It is found by its
+# bytes: push ebp; mov ebp, esp; add esp, -0xc; wait; fnstcw [ebp-2]; wait;
+# mov ax, [ebp-2]; or ah, 0xc; mov [ebp-4], ax; fldcw [ebp-4];
+# fistp qword [ebp-0xc]; fldcw [ebp-2]; mov eax, [ebp-0xc]; mov edx, [ebp-8];
+# leave; ret.
+#
+# FFXiMain calls it from 961 places. As a normal call, each one stores and
+# reloads every register and the x87 stack for a dozen instructions (1.5% of
+# the game thread on the Switch). So calls are inlined with the same result
+# and flags (from its `or ah, 0xc`) and the control word unchanged. Its frame
+# and return address below esp are not written.
 FTOL_BYTES = bytes.fromhex('558bec83c4f49bd97dfe9b668b45fe80cc0c668945fcd96dfcdf7df4d96dfe8b45f48b55f8c9c3')
 FTOL_INLINE = fast('XI_FTOL_INLINE')
 MAT_INLINE = fast('XI_MAT_INLINE')
@@ -111,9 +150,11 @@ def ftol_inline():
             '{ uint8_t r = (uint8_t)((g->fcw >> 8) | 0xCu); cf = 0; of = 0; af = 0; zf = 0; sf = r >> 7; pf = PARITY(r); }']
 
 
-# FFXiMain's point and direction transforms (thiscall: ecx the matrix; out and the vector on the stack, popped):
-# translated inline at each call as rt_xform3 (runtime/native_skin.h), the same results, eax and edx as they leave
-# them, the flags untouched (their x87 code changes none); nothing is written below esp.
+# FFXiMain's point and direction transforms. They are thiscalls: ecx is the
+# matrix, and out and the vector are on the stack, popped by the callee. Each
+# call is inlined as rt_xform3 (runtime/native_skin.h) with the same results
+# and the same eax and edx. Flags are untouched, as their x87 code changes
+# none. Nothing is written below esp.
 XFORM_BYTES = {
     1: bytes.fromhex('8b4424088b542404d94120d84808d94110d84804dec1d900d809dec1d84130d91ad94124d84808d94114d84804dec1'
                      'd94104d808dec1d84134d95a04d94128d84808d94118d84804dec1d94108d808dec1d84138d95a08c20800'),
@@ -127,10 +168,12 @@ def xform_inline(point):
             'eax = v_; edx = o_; esp += 8; }' % point]
 
 
-# FFXiMain's 4x4 matrix products and its matrix copy, translated inline at each call too, as rt_mat_mul and rt_mat_copy
-# (runtime/native_skin.h): length and SHA-256 of the function's bytes (its relocations, and the address it calls, zeroed;
-# a call is to the copy, a relocation the 0.0f a sum starts with). ecx is the matrix for the thiscalls; nothing is
-# written below esp, and the flags are left (no caller reads them).
+# FFXiMain's 4x4 matrix products and matrix copy, also inlined at each call,
+# as rt_mat_mul and rt_mat_copy (runtime/native_skin.h). Each entry holds the
+# length and SHA-256 of the function's bytes, with relocations and the call
+# target zeroed. The call is to the copy. The relocation is the 0.0f a sum
+# starts with. ecx is the matrix for the thiscalls. Nothing is written below
+# esp, and flags are left alone because no caller reads them.
 MAT_FNS = {
     'copy': (101, '887a0b8b7b4e2ec2e79fdb29777c6b7e4a27d6ac8d730546fb0d4cbb469f3424', (), None),          # this = arg (0x10027800 in 2025-12-26)
     'this_arg': (193, '040a39cae5c4192e67ce12646fcfa70eefa2cbbdd764bc525b90250f559b1c78', (), 0xb4),  # this = this * arg (0x10027b20)
@@ -146,7 +189,7 @@ def mat_inline(kind):
     do = {'copy': 'rt_mat_copy(RT_GB, ecx, a_);',
           'this_arg': 'rt_mat_mul(RT_GB, g->fcw, ecx, ecx, a_, RT_MAT_THIS_ARG);',
           'arg_this': 'rt_mat_mul(RT_GB, g->fcw, ecx, a_, ecx, RT_MAT_ARG_THIS);'}[kind]
-    # (eax and edx: the copy's last two elements)
+    # eax and edx get the copy's last two elements.
     return ['{ uint32_t a_ = rd32(esp); ' + do + ' eax = rd32(ecx + 0x3Cu); edx = rd32(ecx + 0x38u); esp += 4; }']
 
 
@@ -158,7 +201,13 @@ def hexu(v, bits=32):
     return '0x%Xu' % (v & mask(bits))
 
 
-class FunctionTranslator:
+_REGS_PUT_RE = re.compile(r'\bREGS_PUT\(0x([0-9A-F]+)u\);')
+_REGS_GET_RE = re.compile(r'\bREGS_GET\(0x([0-9A-F]+)u\);')
+
+
+class FunctionTranslator(wii_cuts.WiiCuts):
+    """Translates one guest function (see the module's docstring)."""
+
     def __init__(self, ctx, entry, ranges):
         self.ctx = ctx            # Program: image bytes, function entries, switches
         self.entry = entry
@@ -169,6 +218,46 @@ class FunctionTranslator:
         self.labels = set()
         self.uses_x87 = False     # then the function keeps the x87 stack in locals (x87_locals)
 
+    def is_call(self, ins, text):
+        return ins.mnemonic == 'call' and (
+            'REGS_STORE' in text or 'REGS_PUT(' in text)
+
+    def flags_live(self, infos, succ, nf):
+        if nf:
+            return super().flags_live(infos, succ, nf)
+        n = len(infos)
+        use, kill = [0] * n, [0] * n
+        fbit = regs_across_calls.FLAGS_BIT
+        for k, (ins, stmts, falls) in enumerate(infos):
+            text = ' '.join(stmts)
+            u, d = self.stmt_flags(stmts)
+            reads_fl = ('REGS_STORE;' in text or any(
+                int(m, 16) & fbit for m in _REGS_PUT_RE.findall(text)))
+            if self.is_call(ins, text):
+                writes_fl = ('REGS_LOAD;' in text or any(
+                    int(m, 16) & fbit for m in _REGS_GET_RE.findall(text)))
+                u = wii_cuts.ALL_FLAGS if reads_fl else 0
+                d = wii_cuts.ALL_FLAGS if writes_fl else 0
+            elif (reads_fl or 'RT_UNIMPL' in text or 'RT_BADJUMP' in text or
+                  'RT_DIVIDE' in text or 'RT_TRAP' in text or
+                  self.falls_out(ins, falls)):
+                u = wii_cuts.ALL_FLAGS
+            if ins.address in self.ctx.hooks:
+                u = wii_cuts.ALL_FLAGS
+            use[k], kill[k] = u, d
+        live = [0] * n
+        changed = True
+        while changed:
+            changed = False
+            for k in range(n - 1, -1, -1):
+                out = 0
+                for s in succ[k]:
+                    out |= live[s]
+                v = use[k] | (out & ~kill[k])
+                if v != live[k]:
+                    live[k], changed = v, True
+        return live
+
     # ------------------------------------------------------------------ decoding
 
     def decode(self):
@@ -178,10 +267,12 @@ class FunctionTranslator:
             for ins in md.disasm(code, lo):
                 self.insns.append(ins)
         self.addrs = set(i.address for i in self.insns)
-        # The metadata's ranges come from Ghidra, which stops a body where another function begins.
-        # Code this function jumps to beyond its ranges (not another function's entry) is part of
-        # it: decode it by following control flow, so the translation never depends on those cuts
-        # (e.g. 0x10320813 jumps to 0x10320917, past a function Ghidra started inside its body).
+        # Ghidra's ranges stop a body where another function begins. Code
+        # this function jumps to past its ranges, if not another function's
+        # entry, is still part of it. Follow control flow to decode it, so
+        # the translation does not depend on those cuts. Example: 0x10320813
+        # jumps to 0x10320917, past a function Ghidra started inside its
+        # body.
         work = [t for i in self.insns for t in self.jump_targets(i)]
         while work:
             pc = work.pop()
@@ -320,12 +411,13 @@ class FunctionTranslator:
     # ------------------------------------------------------------------ control flow helpers
 
     def goto(self, target, from_addr):
-        """C statement(s) transferring control to a guest address from inside this function."""
+        """C statements that jump to a guest address from this function."""
         if self.inside(target):
             self.labels.add(target)
             if from_addr is not None and target <= from_addr:
-                # A backward jump closes a loop: a safepoint, so a guest thread spinning on a
-                # variable still lets the others run under the guest lock.
+                # A backward jump closes a loop. Make it a safepoint so a
+                # guest thread spinning on a variable lets the others run
+                # under the guest lock.
                 return '{ RT_SAFEPOINT; goto L_%08x; }' % target
             return 'goto L_%08x;' % target
         if target in self.ctx.entries:
@@ -336,19 +428,27 @@ class FunctionTranslator:
     def call(self, target, ret_addr):
         self.ctx.referenced.add(target)
         if target in getattr(self.ctx, 'setjmp', ()):
-            # The CRT's _setjmp3 (recomp.py SETJMP3): the guest's longjmp jumps back to ret_addr,
-            # mid-function, which only the host setjmp here can reach (guest.h RT_SETJMP).
+            # The CRT's _setjmp3 (recomp.py SETJMP3). The guest's longjmp
+            # jumps back to ret_addr, mid-function. Only the host setjmp
+            # here can reach it (guest.h RT_SETJMP).
             self.ctx.setjmp_sites.append(ret_addr)
             return ['esp -= 4; wr32(esp, %s + RD);' % hexu(ret_addr),
                     'REGS_STORE; %s%08x(g); RT_SETJMP(%s + RD); REGS_LOAD;' % (self.ctx.prefix, target, hexu(ret_addr))]
-        # the arithmetic flags go in only to a function that reads them at entry, and come back only where the code
-        # after the call may read them (guest.h, REGS_STORE_CALL; recomp/flags_across_calls.py); returns store them
-        # all, a tail jump (goto above) too
+        if getattr(self.ctx, 'wii_sync', False):
+            # The Wii cuts place each move later (wii_cuts.py).
+            return [f'esp -= 4; wr32(esp, {hexu(ret_addr)} + RD);',
+                    f'REGS_STORE; {self.ctx.prefix}{target:08x}(g); '
+                    'REGS_LOAD;']
+        # Arithmetic flags go in only to a function that reads them at entry.
+        # They come back only where the code after the call may read them
+        # (guest.h REGS_STORE_CALL, recomp/flags_across_calls.py). Returns
+        # and tail jumps (goto above) store them all.
         flags_in = target in self.flag_entry()
         rw = self.regs()
         if rw is not None and target in rw[0]:
-            # only the registers the callee may use or change go in, only those it may change come back
-            # (recomp/regs_across_calls.py, guest.h REGS_PUT); the flags as before
+            # Pass in only the registers the callee may use or change, and
+            # read back only those it may change (recomp/regs_across_calls.py,
+            # guest.h REGS_PUT). Flags work as above.
             w, u = rw[0][target], rw[1][target]
             put = w | u | regs_across_calls.ESP | (regs_across_calls.FLAGS_BIT if flags_in else 0)
             clean = flags_across_calls.scan(self.ctx, ret_addr) == flags_across_calls.CLEAN
@@ -361,7 +461,10 @@ class FunctionTranslator:
                 '%s %s%08x(g); %s' % (store, self.ctx.prefix, target, self.load_after(ret_addr))]
 
     def regs(self):
-        """(W, U) of every function (recomp/regs_across_calls.py), once per translation; None when off"""
+        """Returns (W, U) for every function, or None when REGS_CALLS is off.
+
+        Computed once per translation by recomp/regs_across_calls.py.
+        """
         if not REGS_CALLS:
             return None
         if getattr(self.ctx, 'regs_w', None) is None:
@@ -412,18 +515,21 @@ class FunctionTranslator:
 
     def flag_entry(self):
         if getattr(self.ctx, 'flag_entry', None) is None:
-            # (FLAGS_CALLS off: every function as if it read them, so every call stores them all)
+            # With FLAGS_CALLS off, treat every function as a reader, so
+            # every call stores all flags.
             self.ctx.flag_entry = flags_across_calls.entry_readers(self.ctx) if FLAGS_CALLS else _Every()
         return self.ctx.flag_entry
 
     def load_after(self, ret_addr):
+        if getattr(self.ctx, 'wii_sync', False):
+            return 'REGS_LOAD;'
         clean = FLAGS_CALLS and flags_across_calls.scan(self.ctx, ret_addr) == flags_across_calls.CLEAN
         return 'REGS_LOAD_CALL;' if clean else 'REGS_LOAD;'
 
     # ------------------------------------------------------------------ translation
 
     def emit(self):
-        """each instruction's statements: [(ins, statements, whether it falls through)]"""
+        """Returns [(ins, statements, falls_through)] for each instruction."""
         self.decode()
         emitted = []
         for ins in self.insns:
@@ -437,8 +543,11 @@ class FunctionTranslator:
         return emitted
 
     def native_loops(self, emitted):
-        """the game loops with a native version (recomp/native_loops.py): called after their first instruction,
-        going on at their exit when it ran"""
+        """Calls native versions of game loops (recomp/native_loops.py).
+
+        The call goes after the loop's first instruction. When it ran, the
+        code goes on at the loop's exit.
+        """
         found = native_loops.sites(self.ctx)
         if not found:
             return emitted
@@ -458,7 +567,10 @@ class FunctionTranslator:
         return out
 
     def mat_entry(self, emitted):
-        """a matrix product called through a pointer too (MAT_FNS): native from its entry on, to its ret"""
+        """Runs a MAT_FNS product natively from its entry to its ret.
+
+        This covers calls through a pointer, which are not inlined.
+        """
         kind = self.mat_kind(self.entry) if MAT_INLINE else None
         if kind in (None, 'copy'):
             return emitted
@@ -469,14 +581,17 @@ class FunctionTranslator:
         out = []
         for ins, stmts, falls in emitted:
             if ins.address == self.entry:
-                # (the arguments above the return address, which ret takes with them)
+                # Skip the return address. ret pops the arguments above it.
                 stmts = ['{ uint32_t sp_ = esp; esp += 4; ' + ' '.join(mat_inline(kind)) +
                          ' esp = sp_; goto L_%08x; }' % ret] + stmts
             out.append((ins, stmts, falls))
         return out
 
     def x87_effect(self, target):
-        """what the function at target does to the x87 stack's depth (x87_slots.net_effect), None if unknown"""
+        """Returns the change in x87 stack depth from calling target.
+
+        See x87_slots.net_effect. None if unknown.
+        """
         cache = self.ctx.__dict__.setdefault('x87_effects', {})
         if target not in cache:
             cache[target] = None
@@ -490,18 +605,27 @@ class FunctionTranslator:
                     lambda ins: [x for x in t.jump_targets(ins) if x in t.addrs], self.ctx.prefix)
         return cache[target]
 
+    def slots_plan(self, emitted):
+        """x87_slots.py's plan for the function, or None."""
+        if not self.uses_x87 or not X87_SLOTS or any(
+                i.address in self.ctx.hooks for i in self.insns):
+            return None
+        return x87_slots.plan(
+            self.entry, self.insns, {i.address: s for i, s, _ in emitted},
+            {i.address: f for i, _, f in emitted},
+            lambda ins: [t for t in self.jump_targets(ins) if t in self.addrs],
+            self.ctx.prefix, self.x87_effect)
+
     def translate(self):
         emitted = self.emit()
         emitted = self.native_loops(emitted)
         emitted = self.mat_entry(emitted)
-        # the x87 stack in fixed locals by its depth, where the function allows it (recomp/x87_slots.py); else
-        # x87_locals' rotating ones, below
-        plan = None
-        if self.uses_x87 and X87_SLOTS and not any(i.address in self.ctx.hooks for i in self.insns):
-            plan = x87_slots.plan(self.entry, self.insns, {i.address: s for i, s, _ in emitted},
-                                  {i.address: f for i, _, f in emitted},
-                                  lambda ins: [t for t in self.jump_targets(ins) if t in self.addrs], self.ctx.prefix,
-                                  self.x87_effect)
+        if getattr(self.ctx, 'wii', False):
+            return self.wii_translate(emitted, self.slots_plan, x87_locals)
+        # Keep the x87 stack in fixed locals by depth where the function
+        # allows it (recomp/x87_slots.py). Otherwise use x87_locals' rotating
+        # ones, below.
+        plan = self.slots_plan(emitted)
         body = []
         prev_falls_to = None
         prev = None
@@ -565,7 +689,7 @@ class FunctionTranslator:
         opc = self.x87_opcode(ins)
         if opc is not None:
             self.uses_x87 = True
-            return self.x87(ins, opc), True
+            return self.x87(ins, opc) + self.fcw_guard(ins, opc), True
 
         if mn in ('nop', 'wait', 'fwait', 'pause'):
             return [], True
@@ -711,8 +835,12 @@ class FunctionTranslator:
             d, s = ops
             if self.bits_of(d) != 32:
                 raise Unsupported('16-bit bsf/bsr')
-            loop = 'for (i = 0; !((v >> i) & 1u); i++) ;' if mn == 'bsf' else 'for (i = 31; !((v >> i) & 1u); i--) ;'
-            return pro + ['{ uint32_t v = %s; zf = v == 0; if (v) { unsigned i; %s %s } }' % (self.rd(ins, s), loop, self.wr(ins, d, 'i'))], True
+            fn = 'rt_bsf32' if mn == 'bsf' else 'rt_bsr32'
+            return pro + [
+                '{ uint32_t v = %s; zf = v == 0; if (v) { '
+                'uint32_t i = %s(v); %s } }'
+                % (self.rd(ins, s), fn, self.wr(ins, d, 'i'))
+            ], True
         if mn == 'bswap':
             d, = ops
             b = self.rd(ins, d)
@@ -780,16 +908,18 @@ class FunctionTranslator:
                         return mat_inline(mat), True
                     return self.call(tgt, nxt), True
                 return ['RT_BADJUMP(%s);' % hexu(tgt)], False
-            # (the flags go in: some of the functions that read them at entry are called through pointers)
+            # Flags go in, as some functions that read them at entry are
+            # called through pointers.
             return pro + ['{ uint32_t t = %s; esp -= 4; wr32(esp, %s + RD); REGS_STORE; rt_call_indirect(g, t); %s }'
                           % (self.rd(ins, t, 32), hexu(nxt), self.load_after(nxt))], True
         if mn == 'ret':
             n = ops[0].imm if ops else 0
             rw = self.regs()
-            if rw is not None and self.entry in rw[0]:
-                # the registers this function may have changed, those it (or a callee) may have left in the guest's
-                # changed (regs_across_calls.dirtied: put in for a call, then restored), and the flags (returns store
-                # them all)
+            sync = getattr(self.ctx, 'wii_sync', False)
+            if rw is not None and self.entry in rw[0] and not sync:
+                # Store the registers this function may change, the ones it or
+                # a callee may leave changed in the guest (regs_across_calls
+                # .dirtied: put in for a call, then restored), and all flags.
                 return ['esp += %d; REGS_PUT(0x%Xu); return;' % (4 + n, rw[0][self.entry] | self.ctx.regs_d[self.entry]
                                                                   | regs_across_calls.ESP |
                                                                   regs_across_calls.FLAGS_BIT)], False
@@ -932,9 +1062,10 @@ class FunctionTranslator:
     def bittest(self, ins, mn):
         d, s = ins.operands
         if d.type == X.X86_OP_MEM and s.type != X.X86_OP_IMM:
-            # Bit string: the register offset is signed and not limited to the operand, so it
-            # addresses the byte at A + (offset >> 3), bit offset & 7 (byte granularity has the
-            # same effect as the CPU's dword access). CRT character-set builders use this
+            # Bit string. The register offset is signed and not limited to
+            # the operand. It addresses the byte at A + (offset >> 3), bit
+            # offset & 7. Byte access gives the same result as the CPU's
+            # dword access. CRT character-set builders use this
             # (`bts dword ptr [esp], eax` at 0x10322c0b).
             sb = self.bits_of(s)
             off = '(int32_t)(%s)%s' % (ST_[sb], self.rd(ins, s))
@@ -980,7 +1111,21 @@ class FunctionTranslator:
                 T, w, w, T, ' '.join(self.flags_sub('a', 'b', 'r', w)), step, step)
         if prefix is None:
             return [body]
-        if prefix == 'rep' and kind in ('movs', 'stos', 'lods'):
+        if prefix == 'rep' and kind == 'movs':
+            return [
+                'if (ecx) { uint32_t n_ = ecx; '
+                'rt_rep_movs(RT_GB, edi, esi, n_, df, %du); '
+                'uint32_t d_ = df ? (uint32_t)-(n_ * %du) : n_ * %du; '
+                'esi += d_; edi += d_; ecx = 0; }' % (n, n, n)
+            ]
+        if prefix == 'rep' and kind == 'stos':
+            return [
+                'if (ecx) { uint32_t n_ = ecx; '
+                'rt_rep_stos%d(RT_GB, edi, (%s)%s, n_, df); '
+                'edi += df ? (uint32_t)-(n_ * %du) : n_ * %du; ecx = 0; }'
+                % (w, T, acc, n, n)
+            ]
+        if prefix == 'rep' and kind == 'lods':
             return ['while (ecx) { %s ecx--; }' % body]
         if prefix in ('rep', 'repe', 'repz') and kind in ('scas', 'cmps'):
             return ['while (ecx) { %s ecx--; if (!zf) break; }' % body]
@@ -1014,7 +1159,15 @@ class FunctionTranslator:
                 src = {0xD8: 'rdf32(A)', 0xDC: 'rdf64(A)', 0xDA: '(double)(int32_t)rd32(A)', 0xDE: '(double)(int16_t)rd16(A)'}[op]
                 if reg in (2, 3):
                     return A + ['fcom(g, ST(0), %s);' % src] + (['fpop(g);'] if reg == 3 else [])
+                kind = {0xD8: 'f32', 0xDC: 'f64', 0xDA: 'i32', 0xDE: 'i16'}
+                src = self.konst(memop, kind[op]) or src
                 return A + [ARITH[reg].format(d='ST(0)', s=src)]
+            if reg == 0 and op in (0xD9, 0xDD, 0xDB, 0xDF):
+                # fld m32/m64, fild m32/m16 of a read-only constant
+                kind = {0xD9: 'f32', 0xDD: 'f64', 0xDB: 'i32', 0xDF: 'i16'}
+                k = self.konst(memop, kind[op])
+                if k:
+                    return A + [f'fpush(g, {k});']
             if op == 0xD9:
                 return A + self.pick(ins, reg, {0: ['fpush(g, rdf32(A));'], 2: ['wrf32(A, (float)ST(0));'], 3: ['wrf32(A, (float)fpop(g));'],
                             4: ['fenv_load(g, A);'], 5: ['g->fcw = rd16(A);'],

@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""The addons' Direct3D 8, D3DX and Win32 through ffi (host/addons/d3d_ffi.c, win32_ffi.c) and the
-gdifonts renderer (gdifont_ffi.c), in the addon harness with Ashita's own libs/d3d8 declarations.
+"""Tests the addons' Direct3D 8, D3DX, Win32 and gdifonts through ffi.
+
+Covers host/addons/d3d_ffi.c, win32_ffi.c and the gdifonts renderer
+(gdifont_ffi.c), in the addon harness with Ashita's own libs/d3d8
+declarations.
 
     python3 tests/addons/d3d8_ffi.py --game <FINAL FANTASY XI> [--ashita <dir with addons/libs>]
                                      [--gdifonts <ThornyFFXI's gdifonts folder>]...
 
---ashita defaults to the installed data dir's ashita/ (tools/addons/addons_fetch.py puts Ashita's addons
-and libs there). gdifonts is not in this repository: without --gdifonts (or /tmp/gdifonts) its test
-is skipped. Addons carry versions of it (tTimers ThornyFFXI's, fancychat's with colour markers,
-balloon's with regions and clipping): each --gdifonts is tested in turn. A scratch data dir gets the libs and the test addons (tests/addons/d3d8test, gditest);
-build/host64 runs d3d8_ffi.txt and gdifonts.txt. Fails on any FAIL line, a Lua error, or a DONE
-line that isn't all passed."""
+- --ashita defaults to the installed data dir's ashita/, where
+  tools/addons/addons_fetch.py puts Ashita's addons and libs.
+- gdifonts is not in this repository. Without --gdifonts (or /tmp/gdifonts)
+  its test is skipped. Addons carry their own versions (tTimers ThornyFFXI's,
+  fancychat's with colour markers, balloon's with regions and clipping), and
+  each --gdifonts is tested in turn.
+- A scratch data dir gets the libs and the test addons (tests/addons/d3d8test,
+  gditest), and build/host64 runs d3d8_ffi.txt and gdifonts.txt.
+
+Fails on any FAIL line, a Lua error, or a DONE line that isn't all passed.
+"""
 import argparse
 import os
 import re
@@ -24,9 +32,9 @@ HERE = os.path.join(ROOT, 'tests', 'addons')
 
 
 def default_ashita():
-    if sys.platform == 'darwin':
-        return os.path.expanduser('~/Library/Application Support/FFXIRecompile/FFXI/ashita')
-    return os.path.join(os.environ.get('APPDATA', ''), 'FFXIRecompile', 'FFXI', 'ashita')
+    sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    import paths  # pylint: disable=import-outside-toplevel
+    return os.path.join(paths.game_data(), 'ashita')
 
 
 def run(a, data, script):

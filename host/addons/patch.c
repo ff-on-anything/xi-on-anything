@@ -1,15 +1,20 @@
-/* Code patches: addons that write into FFXiMain's code (Ashita's libs/memory/patch.lua, ffi pointers,
- * write_array over a pattern's address).
+/*
+ * Code patches: addons that write into FFXiMain's code. Examples are Ashita's
+ * libs/memory/patch.lua, ffi pointers, and write_array over a pattern's
+ * address.
  *
- * The bytes land in guest memory, but the recompiled C is what runs, so by themselves they change
- * nothing. Every patch is reported in one machine-readable line,
+ * The bytes land in guest memory, but the recompiled C is what runs, so the
+ * bytes alone change nothing. Each patch is logged in one machine-readable
+ * line:
  *
  *   [addons] codepatch <addon> at=<addr> fn=<entry> old=<hex> new=<hex>
  *
- * so the known ones can be given translated variants (the function with the patch applied, chosen
- * while the patched bytes are there). Writes through xi.memory are reported as they happen, with
- * the addon that made them; anything else (a raw ffi store) is found by comparing the code with a
- * snapshot every half second. */
+ * Known patches can then get translated variants: the function with the patch
+ * applied, chosen while the patched bytes are in place. Writes through
+ * xi.memory are logged as they happen, with the addon that made them. Other
+ * writes, such as a raw ffi store, are found by checking known patch sites
+ * and sweeping the code snapshot in small chunks while addons are loaded.
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,10 +31,6 @@ uint32_t xi_code_changes(void)
 {
 	return g_changes;
 }
-int xi_code_watched(void)
-{
-	return g_snap != NULL;
-}
 
 static void snapshot(void)
 {
@@ -43,7 +44,13 @@ static void snapshot(void)
 		memcpy(g_snap, GUEST_PTR(g_text), g_size);
 }
 
-/* The translated function whose entry is the nearest at or below a code address. */
+int xi_code_watched(void)
+{
+	snapshot();
+	return g_snap != NULL;
+}
+
+/* The translated function with the nearest entry at or below a code address. */
 static uint32_t function_of(uint32_t a)
 {
 	uint32_t best = 0;
@@ -58,10 +65,13 @@ static uint32_t function_of(uint32_t a)
 	return best;
 }
 
-/* The groups whose bytes are all in place select their translated variants; the rest don't. */
+/*
+ * Groups whose bytes are all in place select their translated variants. The
+ * rest do not.
+ */
 static void update_variants(uint32_t lo, uint32_t hi)
 {
-	for (unsigned i = 0; i < rt_patch_count; ++i) {
+	for (unsigned int i = 0; i < rt_patch_count; ++i) {
 		const RtPatch *p = &rt_patches[i];
 		if (!p->group || p->addr + p->size <= lo || p->addr >= hi)
 			continue;
@@ -108,34 +118,37 @@ void xi_code_patch(Addon *a, uint32_t addr, const uint8_t *bytes, uint32_t n)
 		return; /* the same bytes again */
 	report(a ? a->name : "?", lo, old, bytes + (lo - addr), hi - lo);
 	++g_changes;
-	/* the snapshot follows, so the watcher doesn't report it a second time */
+	/*
+	 * Update the snapshot so the watcher does not report this write again.
+	 */
 	memcpy(g_snap + (lo - g_text), bytes + (lo - addr), hi - lo);
 	g_pending_lo = lo < g_pending_lo ? lo : g_pending_lo;
 	g_pending_hi = hi > g_pending_hi ? hi : g_pending_hi;
 }
 
-void xi_patch_watch(void)
+/* Sweeps 256 KB every 60 ms (~4 MB/s, ~1 s full .text sweep). */
+#define WATCH_INTERVAL_NS 60000000ull
+#define WATCH_CHUNK_BYTES 262144u
+
+static int any_patch_active(void)
 {
-	static unsigned frame;
-	snapshot(); /* the first frame, before any addon has run */
-	if (g_pending_hi) {
-		/* after the write (xi_code_patch runs before it): the variants the new bytes select */
-		update_variants(g_pending_lo, g_pending_hi);
-		g_pending_lo = 0xFFFFFFFFu, g_pending_hi = 0;
-	}
-	if (++frame % 30)
+	for (unsigned int i = 0; i < rt_patch_count; ++i)
+		if (rt_patches[i].on && *rt_patches[i].on)
+			return 1;
+	return 0;
+}
+
+static void watch_range(const uint8_t *now, uint32_t lo, uint32_t hi)
+{
+	if (!memcmp(now + lo, g_snap + lo, hi - lo))
 		return;
-	if (!g_snap)
-		return;
-	const uint8_t *now = GUEST_PTR(g_text);
-	if (!memcmp(now, g_snap, g_size))
-		return;
-	for (uint32_t i = 0; i < g_size;) {
+	for (uint32_t i = lo; i < hi;) {
 		if (now[i] == g_snap[i]) {
 			++i;
 			continue;
 		}
 		uint32_t j = i;
+
 		while (j < g_size &&
 		       (now[j] != g_snap[j] ||
 			(j + 1 < g_size && now[j + 1] != g_snap[j + 1])))
@@ -146,4 +159,52 @@ void xi_patch_watch(void)
 		update_variants(g_text + i, g_text + j);
 		i = j;
 	}
+}
+
+void xi_patch_watch(void)
+{
+	static uint64_t last_scan;
+	static uint32_t cursor;
+
+	if (g_pending_hi) {
+		/*
+		 * Runs after the write (xi_code_patch runs before it). Select
+		 * the variants the new bytes match.
+		 */
+		update_variants(g_pending_lo, g_pending_hi);
+		g_pending_lo = 0xFFFFFFFFu;
+		g_pending_hi = 0;
+	}
+	int addons_on = xi_addon_count() != 0;
+
+	if (!addons_on && !any_patch_active())
+		return;
+	snapshot();
+	if (!g_snap)
+		return;
+	uint64_t now_ns = rt_monotonic_ns();
+
+	if (last_scan && now_ns - last_scan < WATCH_INTERVAL_NS)
+		return;
+	last_scan = now_ns;
+	const uint8_t *now = GUEST_PTR(g_text);
+
+	for (unsigned int i = 0; i < rt_patch_count; ++i) {
+		const RtPatch *p = &rt_patches[i];
+
+		if (p->addr >= g_text && p->addr + p->size <= g_text + g_size) {
+			uint32_t off = p->addr - g_text;
+
+			watch_range(now, off, off + p->size);
+		}
+	}
+	if (!addons_on)
+		return;
+	uint32_t end = cursor + WATCH_CHUNK_BYTES;
+
+	if (end > g_size)
+		end = g_size;
+	if (cursor < end)
+		watch_range(now, cursor, end);
+	cursor = end < g_size ? end : 0;
 }

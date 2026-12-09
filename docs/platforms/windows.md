@@ -4,8 +4,8 @@
 screen and Config > Advanced pages as on the Mac. There are two ways to get it:
 
 1. **The launcher.** Download
-   [XI-on-Anything-windows-x64-setup.exe](https://github.com/rubymatrix/xi-on-anything/releases/latest/download/XI-on-Anything-windows-x64-setup.exe)
-   from the [latest release](https://github.com/rubymatrix/xi-on-anything/releases/latest) and run
+   [XI-on-Anything-windows-x64-setup.exe](https://github.com/ff-on-anything/xi-on-anything/releases/latest/download/XI-on-Anything-windows-x64-setup.exe)
+   from the [latest release](https://github.com/ff-on-anything/xi-on-anything/releases/latest) and run
    it. It installs and updates the game.
 2. **Build from source**, as below.
 
@@ -32,16 +32,19 @@ screen and Config > Advanced pages as on the Mac. There are two ways to get it:
 - Your `FINAL FANTASY XI` folder: a retail install
   (`C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI`) or one from your server.
   The game writes its `USER\` folder (settings, macros) there, unless you pass `--user-dir`.
+  If it can't (Program Files needs an administrator), `USER\` moves to the data folder, with the
+  settings you had copied over once.
   Folder names outside ASCII (`C:\Users\Jürgen`, `C:\ゲーム`) work on Windows 10 version 1903
   and later. host64 runs with UTF-8 as its code page. On older Windows only ASCII paths work.
-  The game folder's path must stay under 256 bytes in UTF-8.
+  The game folder's path must stay under 223 bytes in UTF-8. From a longer path the game quits
+  at once.
 
 ## Build
 
 In PowerShell or Command Prompt:
 
 ```bat
-git clone https://github.com/rubymatrix/xi-on-anything.git
+git clone https://github.com/ff-on-anything/xi-on-anything.git
 cd xi-on-anything
 python tools\prepare.py --game "C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI"
 ```
@@ -67,8 +70,7 @@ python tools\build_mingw.py host64
 `host64.exe`, `SDL3.dll`, `runtime.json` and the FSR DLLs land in `build\mingw` (`--out` to change
 it). This build opens no console window.
 
-Builds are incremental; run
-`prepare` again when your server hands out a new game version.
+Builds are incremental. Run `prepare` again when your server hands out a new game version.
 
 ## Run
 
@@ -96,7 +98,7 @@ pages.
 
 | Where | What |
 | --- | --- |
-| `%APPDATA%\FFXIRecompile\FFXI\` | `signin.cfg`, `settings.reg`, `saved.reg`, `modern.cfg`, `addons.cfg`, addons (`xi\`, `ashita\`, `windower\`), optional `textures\`, and `patch.<version>.ver` for an install without a `patch.ver` |
+| `%APPDATA%\xi-on-anything\FFXI\` | `signin.cfg`, `settings.reg`, `saved.reg`, `modern.cfg`, `addons.cfg`, addons (`xi\`, `ashita\`, `windower\`), optional `textures\`, and `patch.<version>.ver` for an install without a `patch.ver` |
 | `%LOCALAPPDATA%\FFXI\` | `fx.txt` (the saved graphics settings) and caches (shaders and the like) |
 | beside `host64.exe` | `patch.<version>.ver`, only when there is no data folder (no sign-in screen and no `--data-dir`) |
 

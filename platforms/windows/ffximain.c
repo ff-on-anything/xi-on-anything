@@ -1,9 +1,12 @@
-/* The stand-in FFXiMain.dll: exports the four COM server entry points and runs the game as its
- * translation. On first use it maps the retail DLL (loader.c), runs the game's own CRT
- * DllMain(PROCESS_ATTACH) through the bridge, then forwards each export to the retail export's
- * address, whose patched entry leads to the translation.
+/*
+ * The stand-in FFXiMain.dll. It exports the four COM server entry points and
+ * runs the game as its translation. On first use it maps the retail DLL
+ * (loader.c) and runs the game's own CRT DllMain(PROCESS_ATTACH) through the
+ * bridge. Then each export forwards to the retail export's address, whose
+ * patched entry leads to the translation.
  *
- * Where the retail DLL is: %FFXI_RECOMP_RETAIL% if set, else FFXiMain.retail.dll next to this DLL.
+ * The retail DLL is %FFXI_RECOMP_RETAIL% if set, else FFXiMain.retail.dll
+ * next to this DLL.
  */
 #include <windows.h>
 
@@ -60,11 +63,13 @@ static void fatal_box(uint32_t addr, const char *what)
 		msg, sizeof msg,
 		"The recompiled FFXiMain stopped at guest address %08X:\n\n%s\n\nDetails are in FFXiMain.recomp.log.",
 		addr, what);
-	MessageBoxA(NULL, msg, "FFXIRecompile", MB_OK | MB_ICONERROR);
+	MessageBoxA(NULL, msg, "xi-on-anything", MB_OK | MB_ICONERROR);
 }
 
-/* Which translated function a host address in this DLL belongs to: the nearest function start
- * below it, from rt_table's host pointers. */
+/*
+ * Which translated function a host address in this DLL belongs to: the
+ * nearest function start below it, from rt_table's host pointers.
+ */
 static uint32_t guest_function_at(uintptr_t host)
 {
 	uintptr_t best = 0;

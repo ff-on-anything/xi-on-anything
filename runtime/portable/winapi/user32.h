@@ -23,6 +23,8 @@ void user32_set_view(float x, float y, float w, float h);
 /* A point in the window's units -> the focused client's pixels, when a view is set: 1; else 0, the
  * point unchanged. */
 int user32_view_point(float *x, float *y);
+/* 0 while another app has the keyboard focus */
+int user32_focused(void);
 /* The SDL_Window behind a guest HWND (for the graphics layer), or NULL. */
 void *user32_sdl_window(uint32_t hwnd);
 /* A window's client size (unchanged if hwnd is not ours); the desktop's mode. */
@@ -57,6 +59,13 @@ extern int (*user32_event_hook)(const void *sdl_event, int window_w,
 				int window_h);
 /* Called on the window's thread each time it pumps (dsound.c's report) */
 extern void (*user32_pump_hook)(void);
+/*
+ * Set by the addon host: 1 while the pointer is over one of the overlay's
+ * windows, or the overlay holds it. The overlay draws over the game's own
+ * cursor, so the system pointer shows there even when the game hides it.
+ * Asked on the window's thread each time it pumps.
+ */
+extern int (*user32_overlay_pointer)(void);
 /* Set by host64: the app is going to the background (SDL_EVENT_WILL_ENTER_BACKGROUND: Android, iOS),
  * called from the pump on the game's thread before SDL pauses it, where Android may then end the app
  * without a logout: the game's own save of the character's files. */
@@ -64,16 +73,26 @@ extern void (*user32_background_hook)(void);
 /* Set by Config > Modern: a key (SDL scancode) before anyone else sees it; 1 keeps it from the overlay,
  * DirectInput and the game (Escape cancelling Gamepad's stick recording, not closing the page). */
 extern int (*user32_key_filter)(int scancode, int down);
+/*
+ * Set by Config > Modern: an SDL_Event* after the ImGui overlay, before addon
+ * binds, DirectInput and window messages; 1 consumes it.
+ */
+extern int (*user32_game_event_hook)(const void *sdl_event);
 /* Set by the addon host: runs once when the player quits (the window closing), before the process
  * ends. */
 extern void (*user32_quit_hook)(void);
+/* Runs right before SDL_DestroyWindow tears down a native window. */
+extern void (*user32_destroy_hook)(void *sdl_window);
 /* Set by Config > Modern: hwnd's window (a window, not full screen; desktop Linux) has a size other
  * than the game gave it - the compositor refused it, or resized or tiled the window since - and the
  * game should draw at it. The game has been sent WM_SIZE; the window already has the size. Runs on
  * the window's thread, from its message pump. */
 extern void (*user32_resize_hook)(uint32_t hwnd, int width, int height);
-/* where the game was given the cursor, 0..1 of its window across and down: i = 0 the latest, up to
- * USER32_MOUSE_GIVEN back. Returns 1 when it was given as it is (over the world), 0 unsqueezed (over
- * the interface), -1 when there is no such point. */
+/*
+ * Where the game was given the cursor, 0..1 of its window across and down. i =
+ * 0 is the latest, up to USER32_MOUSE_GIVEN back. Returns 1 when given raw
+ * (over the world), 0 when unsqueezed (over the interface), -1 when there is no
+ * such point.
+ */
 #define USER32_MOUSE_GIVEN 8
 int user32_mouse_given(int i, float *fx, float *fy);

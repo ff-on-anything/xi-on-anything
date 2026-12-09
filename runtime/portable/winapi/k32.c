@@ -10,7 +10,9 @@
 
 #include "../gthread.h"
 #include "../gwin.h"
-#include "../watermark.h"
+#ifdef FFXI_WII
+#include "../memsites.h"
+#endif
 #include "k32.h"
 #include "pe.h"
 #include "../plat.h"
@@ -129,8 +131,10 @@ static void sh_GetModuleHandleA(Guest *g)
 	RET(h, 1);
 }
 
-/* whether a missing library was reported already: the game retries some (xinputdll.dll) every
- * few frames */
+/*
+ * whether a missing library was already reported: the game retries some
+ * (xinputdll.dll) every few frames
+ */
 static int reported_missing(const char *name)
 {
 	static char seen[16][260];
@@ -239,11 +243,17 @@ static void sh_HeapDestroy(Guest *g)
 }
 static void sh_HeapAlloc(Guest *g)
 {
-	uint32_t site = gwin_tag(watermark_site(g, ARG(2)));
-	uint32_t p = gheap_alloc(ARG(2), (ARG(1) & HEAP_ZERO_MEMORY) != 0);
+#ifdef FFXI_WII
+	uint32_t p;
 
-	gwin_tag(site);
+	/* FFXI_MEM_SITES: who asked. */
+	memsites_enter(g);
+	p = gheap_alloc(ARG(2), (ARG(1) & HEAP_ZERO_MEMORY) != 0);
+	memsites_leave();
 	RET(p, 3);
+#else
+	RET(gheap_alloc(ARG(2), (ARG(1) & HEAP_ZERO_MEMORY) != 0), 3);
+#endif
 }
 static void sh_HeapFree(Guest *g)
 {
@@ -266,13 +276,19 @@ static void sh_HeapCompact(Guest *g)
 static void sh_HeapReAlloc(Guest *g)
 {
 	uint32_t flags = ARG(1);
-	uint32_t site = gwin_tag(watermark_site(g, ARG(3)));
-	uint32_t p = gheap_realloc(ARG(2), ARG(3),
-				   (flags & HEAP_ZERO_MEMORY) != 0,
-				   (flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0);
+#ifdef FFXI_WII
+	uint32_t p;
 
-	gwin_tag(site);
+	memsites_enter(g);
+	p = gheap_realloc(ARG(2), ARG(3), (flags & HEAP_ZERO_MEMORY) != 0,
+			  (flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0);
+	memsites_leave();
 	RET(p, 4);
+#else
+	RET(gheap_realloc(ARG(2), ARG(3), (flags & HEAP_ZERO_MEMORY) != 0,
+			  (flags & HEAP_REALLOC_IN_PLACE_ONLY) != 0),
+	    4);
+#endif
 }
 
 #define MEM_COMMIT 0x1000u
@@ -285,10 +301,13 @@ static void sh_VirtualAlloc(Guest *g)
 	uint32_t addr = ARG(0), size = ARG(1), type = ARG(2);
 	uint32_t a = addr;
 	if (type & MEM_RESERVE) {
-		uint32_t site = gwin_tag(watermark_site(g, ~0u));
-
+#ifdef FFXI_WII
+		memsites_enter(g);
+#endif
 		a = gwin_reserve(addr & ~0xFFFFu, size + (addr & 0xFFFFu));
-		gwin_tag(site);
+#ifdef FFXI_WII
+		memsites_leave();
+#endif
 		if (!a)
 			RET(0, 4);
 		if (addr)
@@ -494,9 +513,11 @@ static void sh_InterlockedCompareExchange(Guest *g)
 	RET(o, 3);
 }
 
-/* --- code pages and character types: Windows-1252 ----------------------------------------------
- * Bytes map to the code points of the same value (1252's 0x80-0x9F punctuation is not
- * distinguished yet). */
+/*
+ * --- code pages and character types: Windows-1252 ---
+ * Bytes map to the code points of the same value. 1252's 0x80-0x9F punctuation
+ * is not distinguished.
+ */
 static void sh_GetACP(Guest *g)
 {
 	RET(1252, 0);
@@ -794,32 +815,83 @@ static void sh_GetSystemTimeAsFileTime(Guest *g)
 	RET(0, 1);
 }
 
-/* FFXI_SLEEP1_US: Sleep(1) as that many microseconds instead (an experiment). The game thread waits for its worker
- * threads by polling each and sleeping 1 ms between polls (0x100394b0), so a worker done sooner still costs the
- * whole millisecond or more. */
-static uint32_t sleep1_us(void)
+/*
+ * FFXI_SLEEP1_US: Sleep(1) as that many microseconds instead. The game thread
+ * polls its worker threads with Sleep(1) (0x100394b0), so a 1 ms OS sleep
+ * stalls every frame even when the worker finishes in tens of microseconds.
+ * Unset on desktop Linux, the game thread sleeps 50 us for the first few
+ * back-to-back Sleep(1) calls and ramps up to 1 ms during sustained idle loops.
+ * FFXI_SLEEP1_US=0 restores the 1 ms sleep.
+ */
+static int32_t sleep1_env_us(void)
 {
-	static int32_t us = -1;
-	if (us < 0) {
+	static int32_t us = -2;
+
+	if (us == -2) {
 		const char *e = getenv("FFXI_SLEEP1_US");
-		us = e ? atoi(e) : 0;
-		if (us < 0)
-			us = 0;
+
+		if (!e || !*e) {
+			us = -1;
+		} else {
+			us = atoi(e);
+			if (us < 0)
+				us = 0;
+		}
 	}
-	return (uint32_t)us;
+	return us;
 }
 
 static void sh_Sleep(Guest *g)
 {
 	uint32_t ms = ARG(0);
+	int32_t env_us = ms == 1 ? sleep1_env_us() : 0;
+#ifdef FFXI_WII
+	/* The game thread's sleep, and its wait for the guest lock after. */
+	int game = gt_is_game();
+	uint64_t t0 = game ? rt_monotonic_ns() : 0, t1;
+#elif defined(__linux__) && !defined(__ANDROID__)
+	static RT_TLS uint64_t t_sleep1_last;
+	static RT_TLS uint32_t t_sleep1_run;
+	int game = gt_is_game();
+	uint32_t auto_us = 0;
+
+	if (ms == 1 && env_us < 0 && game) {
+		uint64_t now = rt_monotonic_ns();
+
+		if (t_sleep1_last && now - t_sleep1_last < 500000ull) {
+			if (t_sleep1_run < 20)
+				t_sleep1_run++;
+		} else {
+			t_sleep1_run = 0;
+		}
+		if (t_sleep1_run < 8)
+			auto_us = 50;
+		else if (t_sleep1_run < 20)
+			auto_us = 200;
+	}
+#endif
 	gt_unlock();
-	if (ms == 1 && sleep1_us())
-		plat_sleep_us(sleep1_us());
+	if (ms == 1 && env_us > 0)
+		plat_sleep_us((uint32_t)env_us);
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(FFXI_WII)
+	else if (ms == 1 && auto_us)
+		plat_sleep_us(auto_us);
+#endif
 	else if (ms)
 		plat_sleep_ms(ms);
 	else
 		plat_yield();
+#ifdef FFXI_WII
+	t1 = game ? rt_monotonic_ns() : 0;
+#endif
 	gt_lock();
+#ifdef FFXI_WII
+	if (game)
+		gt_game_sleep_note(t1 - t0, rt_monotonic_ns() - t1);
+#elif defined(__linux__) && !defined(__ANDROID__)
+	if (ms == 1 && env_us < 0 && game)
+		t_sleep1_last = rt_monotonic_ns();
+#endif
 	RET(0, 1);
 }
 

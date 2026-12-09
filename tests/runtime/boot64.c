@@ -1,9 +1,11 @@
-/* Boot test for the R3.1 portable runtime on a 64-bit host (Windows x64 now, arm64 macOS later).
+/*
+ * Boot test for the R3.1 portable runtime on a 64-bit host.
  *
- * The same steps as tests/runtime/boot.c - the game's CRT DllMain(PROCESS_ATTACH), then
- * DllGetClassObject(GameMain), CreateInstance and Release - but with no x86 anywhere: the retail
- * image is mapped into the 4 GB guest window by our own loader, every import is a thunk to a
- * shim, and the host reaches guest code only through guest_call.
+ * It runs the same steps as tests/runtime/boot.c: the game's CRT
+ * DllMain(PROCESS_ATTACH), then DllGetClassObject(GameMain), CreateInstance
+ * and Release. But there is no x86 anywhere. Our own loader maps the retail
+ * image into the 4 GB guest window, every import is a thunk to a shim, and
+ * the host reaches guest code only through guest_call.
  *
  * usage: boot64.exe <retail FFXiMain.dll> [game folder]
  */
@@ -74,7 +76,11 @@ int main(int argc, char **argv)
 		printf("cannot reserve the guest window\n");
 		return 1;
 	}
+#ifdef FFXI_FLAT_GUEST
+	printf("guest window at 0\n");
+#else
 	printf("guest window at %p\n", (void *)rt_guest_base);
+#endif
 	gt_init();
 	k32_init(
 		game_dir,

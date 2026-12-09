@@ -1,11 +1,14 @@
-/* Win32 kernel objects for the guest (R3): one handle table for everything the guest holds a
- * HANDLE to, and the waitable objects - events, mutexes, semaphores, threads - with Win32 wait
- * semantics.
+/*
+ * Win32 kernel objects for the guest (R3): one handle table for everything the
+ * guest holds a HANDLE to, and the waitable objects (events, mutexes,
+ * semaphores, threads) with Win32 wait semantics.
  *
- * Object state is guarded by its own small lock, not the guest lock: host code signals objects
- * too (a socket's network event, a thread ending). A waiter releases the guest lock and sleeps
- * on a single epoch that every signal advances, then re-checks; the guest has a handful of
- * threads, so the broadcast costs nothing that matters. */
+ * Object state has its own small lock, not the guest lock, because host code
+ * signals objects too (a socket's network event, a thread ending). A waiter
+ * releases the guest lock, sleeps on a single epoch that every signal advances,
+ * then re-checks. The guest has a handful of threads, so the broadcast is
+ * cheap.
+ */
 #pragma once
 
 #include <stdint.h>
@@ -34,6 +37,10 @@ uint32_t k_duplicate(uint32_t h);
 /* Waitables. */
 uint32_t k_event(int manual, int initial);
 int k_event_set(uint32_t h, int state); /* 1 set, 0 reset */
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+/* Set unless the objects' lock is held: 1 set, 0 busy, -1 none. */
+int k_event_try_set(uint32_t h);
+#endif
 uint32_t k_mutex(int owned);
 int k_mutex_release(uint32_t h);
 uint32_t k_semaphore(int32_t initial, int32_t max);

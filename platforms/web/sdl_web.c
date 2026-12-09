@@ -1,9 +1,14 @@
-/* The SDL3 calls the runtime makes (user32.c, input.c, dsound.c), for the browser build, where SDL3
- * is not linked: the port of sdl_uwp.c (the Xbox's) to POSIX threads. There is one window, the
- * page's canvas; its input arrives through web_bridge.h from the shell (platforms/web/) and leaves here
- * as SDL events. Audio is a thread that pulls the mix every 10 ms, as SDL's device would - dsound.c
- * moves the DirectSound cursors, and signals the game's notification events, from that callback -
- * and hands it to the shell. Compiled against SDL3's headers for its types. */
+/*
+ * The SDL3 calls the runtime makes (user32.c, input.c, dsound.c), for the
+ * browser build, where SDL3 is not linked. A port of the Xbox's sdl_uwp.c to
+ * POSIX threads. Compiled against SDL3's headers for its types.
+ *
+ * There is one window, the page's canvas. Its input arrives through
+ * web_bridge.h from the shell (platforms/web/) and leaves here as SDL events.
+ * An audio thread pulls the mix every 10 ms, as SDL's device would, and
+ * hands it to the shell. From that callback dsound.c moves the DirectSound
+ * cursors and signals the game's notification events.
+ */
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -97,8 +102,10 @@ bool SDL_InitSubSystem(SDL_InitFlags flags)
 	(void)flags;
 	return true;
 }
-/* nothing is reported initialized: callers that check (modern.c's display modes, the addons' sounds)
- * take their paths for no SDL */
+/*
+ * Nothing is reported initialized. Callers that check (modern.c's display
+ * modes, the addons' sounds) take their no-SDL paths.
+ */
 SDL_InitFlags SDL_WasInit(SDL_InitFlags flags)
 {
 	(void)flags;
@@ -108,6 +115,10 @@ Uint64 SDL_GetTicks(void)
 {
 	return (Uint64)emscripten_get_now();
 } /* 64-bit: see SDL_GetWindowFlags */
+Uint64 SDL_GetTicksNS(void)
+{
+	return (Uint64)(emscripten_get_now() * 1000000.0);
+}
 bool SDL_SetClipboardText(const char *text)
 {
 	(void)text;
@@ -147,6 +158,15 @@ static int push(const SDL_Event *e)
 	return ok;
 }
 
+bool SDL_PushEvent(SDL_Event *event)
+{
+	if (!event)
+		return false;
+	if (!event->common.timestamp)
+		event->common.timestamp = SDL_GetTicksNS();
+	return push(event);
+}
+
 bool SDL_PollEvent(SDL_Event *e)
 {
 	lock(&g_qlock);
@@ -168,6 +188,7 @@ struct SDL_Window {
 static SDL_Window g_window;
 static volatile int g_view_w = 1920, g_view_h = 1080;
 static int g_have_window;
+static int g_keyboard_focus = 1;
 
 SDL_Window *SDL_CreateWindow(const char *title, int w, int h,
 			     SDL_WindowFlags flags)
@@ -231,11 +252,20 @@ bool SDL_ShowWindow(SDL_Window *w)
 		w->flags &= ~SDL_WINDOW_HIDDEN;
 	return true;
 }
-/* SDL_WindowFlags is 64-bit: defined here, not left to Emscripten's SDL 1/2 JavaScript, which hands back a
- * Number where the wasm wants a BigInt and throws */
+/*
+ * SDL_WindowFlags is 64-bit, so it is defined here. Emscripten's SDL 1/2
+ * JavaScript returns a Number where the wasm wants a BigInt, and throws.
+ */
 SDL_WindowFlags SDL_GetWindowFlags(SDL_Window *w)
 {
 	return w ? w->flags : 0;
+}
+SDL_Window *SDL_GetKeyboardFocus(void)
+{
+	if (!g_have_window ||
+	    !__atomic_load_n(&g_keyboard_focus, __ATOMIC_SEQ_CST))
+		return NULL;
+	return &g_window;
 }
 bool SDL_SetWindowTitle(SDL_Window *w, const char *title)
 {
@@ -342,8 +372,11 @@ EMSCRIPTEN_KEEPALIVE void web_view_size(int w, int h)
 			__atomic_store_n(&g_view_h, h, __ATOMIC_SEQ_CST);
 }
 
-/* the page was resized: the canvas's new size in device pixels and the menus' for it (the page picks the UI
- * scale); the game's thread takes it (web_take_resize) and changes the game's resolution between frames */
+/*
+ * The page was resized: the canvas's new size in device pixels and the menu
+ * size for it (the page picks the UI scale). The game's thread takes it
+ * (web_take_resize) and changes the game's resolution between frames.
+ */
 EMSCRIPTEN_KEEPALIVE void web_resize(int w, int h, int menu_w, int menu_h)
 {
 	web_view_size(w, h);
@@ -388,6 +421,7 @@ EMSCRIPTEN_KEEPALIVE void web_key(int scancode, int down, int repeat)
 	e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
 	e.key.windowID = WINDOW_ID;
 	e.key.scancode = (SDL_Scancode)scancode;
+	e.key.mod = SDL_GetModState();
 	e.key.down = down != 0;
 	e.key.repeat = repeat != 0;
 	push(&e);
@@ -456,6 +490,8 @@ EMSCRIPTEN_KEEPALIVE void web_mouse_wheel(float dy)
 EMSCRIPTEN_KEEPALIVE void web_focus(int on)
 {
 	SDL_Event e;
+
+	__atomic_store_n(&g_keyboard_focus, on != 0, __ATOMIC_SEQ_CST);
 	memset(&e, 0, sizeof e);
 	e.type = on ? SDL_EVENT_WINDOW_FOCUS_GAINED :
 		      SDL_EVENT_WINDOW_FOCUS_LOST;
@@ -484,6 +520,8 @@ SDL_Keymod SDL_GetModState(void)
 			m |= SDL_KMOD_SHIFT;
 		if (k[SDL_SCANCODE_LALT] || k[SDL_SCANCODE_RALT])
 			m |= SDL_KMOD_ALT;
+		if (k[SDL_SCANCODE_LGUI] || k[SDL_SCANCODE_RGUI])
+			m |= SDL_KMOD_GUI;
 	}
 	return m;
 }
@@ -662,9 +700,12 @@ void web_set_audio_sink(WebAudioSink sink)
 	g_sink = sink;
 }
 
-/* The page's audio: a ring of interleaved stereo floats in the shared memory that the page's AudioWorklet
- * (platforms/web/audio-worklet.js) reads straight from - no thread of the page's touches the samples.
- * Header: write index, read index (frames, each only moved by its side), size in frames. */
+/*
+ * The page's audio: a ring of interleaved stereo floats in shared memory.
+ * The page's AudioWorklet (platforms/web/audio-worklet.js) reads it directly,
+ * so no page thread touches the samples. Header: write index, read index
+ * (in frames, each moved only by its own side), size in frames.
+ */
 #define RING_FRAMES 16384 /* about 340 ms */
 #define RING_TARGET \
 	4800 /* frames ahead of the worklet the mix keeps at most: 100 ms */
@@ -764,8 +805,11 @@ bool SDL_PutAudioStreamData(SDL_AudioStream *s, const void *buf, int len)
 	return true;
 }
 
-/* The addons' sounds (Windower's and Ashita's play_sound): no WAV loads, so none plays and no stream
- * of theirs is made; the game's own audio stream above is never destroyed. */
+/*
+ * Addon sounds (Windower's and Ashita's play_sound): no WAV loads, so none
+ * plays and no stream is made for them. The game's own audio stream above is
+ * never destroyed.
+ */
 bool SDL_LoadWAV(const char *path, SDL_AudioSpec *spec, Uint8 **buf,
 		 Uint32 *len)
 {
@@ -788,8 +832,11 @@ void SDL_DestroyAudioStream(SDL_AudioStream *s)
 }
 
 /* --- the rest host64 and its screens use ------------------------------------------------------------- */
-/* The data folder: FFXI_DATA_DIR, else xi-data/ in the working folder (Node), else /xi-data/ (the page's
- * file system, kept by the shell). host64's --data-dir wins over all of these. */
+/*
+ * The data folder: FFXI_DATA_DIR, else xi-data/ in the working folder
+ * (Node), else /xi-data/ (the page's file system, kept by the shell).
+ * host64's --data-dir wins over all of these.
+ */
 char *SDL_GetPrefPath(const char *org, const char *app)
 {
 	(void)org, (void)app;
@@ -886,8 +933,10 @@ SDL_Window **SDL_GetWindows(int *count)
 		*count = n;
 	return w;
 }
-/* the one mode: the canvas (Config's resolutions list it, and the sizes the game asks for are drawn
- * scaled to it) */
+/*
+ * The one display mode is the canvas. Config's resolution list shows it, and
+ * the sizes the game asks for are drawn scaled to it.
+ */
 SDL_DisplayMode **SDL_GetFullscreenDisplayModes(SDL_DisplayID id, int *count)
 {
 	SDL_DisplayMode **list = (SDL_DisplayMode **)calloc(
@@ -905,8 +954,11 @@ SDL_DisplayMode **SDL_GetFullscreenDisplayModes(SDL_DisplayID id, int *count)
 	return list;
 }
 
-/* The sign-in screen's sounds (host/sewave.c) want a device of their own: none here (the shell's
- * audio comes through the game's stream above), so the sign-in is silent. */
+/*
+ * The sign-in screen's sounds (host/sewave.c) want their own device. There is
+ * none here (the shell's audio comes through the game's stream above), so
+ * the sign-in is silent.
+ */
 SDL_AudioDeviceID SDL_OpenAudioDevice(SDL_AudioDeviceID dev,
 				      const SDL_AudioSpec *spec)
 {

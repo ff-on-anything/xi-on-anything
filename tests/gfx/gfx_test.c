@@ -1,13 +1,17 @@
-/* The graphics back end without the game (R3.2): renders into an offscreen target through gfx.h,
- * reads the pixels back and checks them - clears, D3D's pixel-center rules for XYZRHW vertices,
- * texturing and the texture formats, fixed-function lighting, fog, alpha test, blending, the
- * vs.1.1 / ps.1.1 translation - then builds a sweep of fixed-function keys (every texture op,
- * argument modifier, fog mode, light type, texture coordinate source) so a generator change that
- * emits bad MSL fails here rather than in the game.
+/*
+ * The graphics back end without the game (R3.2). Renders offscreen through
+ * gfx.h, reads the pixels back and checks them: clears, D3D's pixel-center
+ * rules for XYZRHW vertices, texturing and texture formats, fixed-function
+ * lighting, fog, alpha test, blending, and the vs.1.1 / ps.1.1 translation.
+ * Then it builds a sweep of fixed-function keys (every texture op, argument
+ * modifier, fog mode, light type, texture coordinate source), so a generator
+ * change that emits bad MSL fails here, not in the game.
  *
- * usage: gfx_test            (exit status 0 when every check passes)
- *        gfx_test --window   the same on a device made for an SDL window, then two seconds of
- *                            frames presented to it (the CAMetalLayer path) */
+ * usage: gfx_test            exit status 0 when every check passes
+ *        gfx_test --window   the same on a device made for an SDL window,
+ *                            then two seconds of frames presented to it
+ *                            (the CAMetalLayer path)
+ */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -232,6 +236,66 @@ static void test_texture(void)
 	gfx_tex_destroy(t);
 }
 
+static void test_sdf(void)
+{
+	if (!gfx_sdf_supported())
+		return;
+	/*
+	 * 8x1 step: R=0 left half, R=255 right half, grey B=0xCC. Over 32 px
+	 * (4 px/texel, dFdx = 0.25), D3D integer pixel centers put u=0.5 at
+	 * x=16, while x=15 (sd.r=0.25) and x=17 (sd.r=0.75) verify 1-pixel
+	 * gradient sharpening.
+	 */
+	uint32_t ramp[8] = {
+		0x000000CCu, 0x000000CCu, 0x000000CCu, 0x000000CCu,
+		0x00FF00CCu, 0x00FF00CCu, 0x00FF00CCu, 0x00FF00CCu
+	};
+	GfxTex *t = gfx_tex_create(GFX_TEX_2D, 21, 8, 1, 1, GFX_USE_SAMPLE);
+	GfxDraw d;
+	UiVert v[4];
+
+	gfx_tex_upload(t, 0, 0, ramp, 32);
+	defaults(&d);
+	layout_ui(&d);
+	d.tex[0] = t;
+	d.samp[0].min = 2;
+	d.samp[0].mag = 2;
+	d.samp[0].addr_u = 3;
+	d.samp[0].addr_v = 3;
+	d.fs.st[0].tex = 3;
+	quad(v, 0, 0, 32, 32, 0xFFFFFFFFu, 0.5f);
+	gfx_clear(0, NULL, 3, 0x00000000u, 1.0f, 0, VP);
+	draw_ui(&d, v);
+	readback();
+	CHECK(px(4, 8) == 0x00000000u, "sdf outside: %08x", px(4, 8));
+	CHECK(px(15, 8) == 0x00000000u, "sdf sharp out: %08x", px(15, 8));
+	CHECK(near(px(16, 8), 0x40CCCCCCu, 3), "sdf edge: %08x", px(16, 8));
+	CHECK(near(px(17, 8), 0x80CCCCCCu, 2), "sdf sharp in: %08x", px(17, 8));
+	CHECK(near(px(28, 8), 0x80CCCCCCu, 2), "sdf inside: %08x", px(28, 8));
+
+	/* tex 4: premultiplied by coverage before the 0-128 alpha scale */
+	d.fs.st[0].tex = 4;
+	gfx_clear(0, NULL, 3, 0x00000000u, 1.0f, 0, VP);
+	draw_ui(&d, v);
+	readback();
+	CHECK(near(px(16, 8), 0x40666666u, 3), "sdfa edge: %08x", px(16, 8));
+	CHECK(near(px(28, 8), 0x80CCCCCCu, 2), "sdfa inside: %08x", px(28, 8));
+	gfx_tex_destroy(t);
+
+	/* rim-only pixel (R=0x20, G=0xE0, B=0xCC, A=0x80): black, half alpha */
+	uint32_t rim = 0x8020E0CCu;
+
+	t = gfx_tex_create(GFX_TEX_2D, 21, 1, 1, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(t, 0, 0, &rim, 4);
+	d.tex[0] = t;
+	d.fs.st[0].tex = 3;
+	gfx_clear(0, NULL, 3, 0x00000000u, 1.0f, 0, VP);
+	draw_ui(&d, v);
+	readback();
+	CHECK(near(px(16, 8), 0x40000000u, 2), "sdf rim: %08x", px(16, 8));
+	gfx_tex_destroy(t);
+}
+
 static void test_alpha(void)
 {
 	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
@@ -308,6 +372,35 @@ static void test_lighting(void)
 	readback();
 	/* 0.25 ambient + 0.5 diffuse = 0.75 */
 	CHECK(near(px(16, 16), 0xFFBFBFBFu, 2), "lighting: %08x", px(16, 16));
+	/* specular with Power == 0 and l == -V: must stay finite, not NaN */
+	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
+	float vert2[4][6] = { { -1, 1, 0.5f, 0, 0, 1 },
+			      { 1, 1, 0.5f, 0, 0, 1 },
+			      { -1, -1, 0.5f, 0, 0, 1 },
+			      { 1, -1, 0.5f, 0, 0, 1 } };
+	d.vs.specular = 1;
+	d.fs.specular_add = 1;
+	d.u.params[0] = 0.0f;
+	d.u.mat_s[0] = d.u.mat_s[1] = d.u.mat_s[2] = d.u.mat_s[3] = 1;
+	d.u.light[0].specular[0] = d.u.light[0].specular[1] =
+		d.u.light[0].specular[2] = 1;
+	d.u.light[0].dir[2] = 1;
+	d.data[0] = vert2;
+	d.size[0] = sizeof(vert2);
+	gfx_draw(&d);
+	readback();
+	CHECK(near(px(16, 16), 0xFFBFBFBFu, 2), "lighting specular edge: %08x",
+	      px(16, 16));
+	/* specular with Power == 0 and ndh > 0: (N.H)^0 == 1 -> +0.125 */
+	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
+	d.u.mat_s[0] = d.u.mat_s[1] = d.u.mat_s[2] = 0.125f;
+	d.u.light[0].dir[2] = -1;
+	d.data[0] = vert;
+	d.size[0] = sizeof(vert);
+	gfx_draw(&d);
+	readback();
+	CHECK(near(px(16, 16), 0xFFDFDFDFu, 2),
+	      "lighting specular power 0: %08x", px(16, 16));
 }
 
 /* A point light just before the middle of a large quad: lit per pixel (light 2) its pool shows in
@@ -375,6 +468,14 @@ static void test_fog(void)
 	draw_ui(&d, v);
 	readback();
 	CHECK(near(px(16, 16), 0xFF808080u, 2), "fog: %08x", px(16, 16));
+	/* degenerate linear fog (start == end == w): finite, fully fogged */
+	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
+	d.u.params[2] = 1;
+	d.u.params[3] = 1;
+	draw_ui(&d, v);
+	readback();
+	CHECK(near(px(16, 16), 0xFFFFFFFFu, 2), "fog equal start/end: %08x",
+	      px(16, 16));
 }
 
 static void test_shaders(void)
@@ -865,13 +966,13 @@ static void test_scene_shadow(void)
 	gfx_fx_set("ao_quality", 0.0f);
 }
 
-/* The sun's shadow map: a post 10 ahead, 3 high, the sun beyond it and up at about 27 degrees - its
- * shadow reaches 6 along the floor toward the camera, far past what contact shadows see; beside it
- * the floor is lit, and with the sun behind the camera the floor before it is lit too. */
-/* No acne: a floor alone, under a low sun, casts no shadow on itself anywhere out to 20 units, with
- * nothing (sun_min 0) to ignore near-surface casters. A position rebuilt from depth without undoing
- * the half-pixel fixup sat below the floor by centimetres that grew with distance, and the floor past
- * a few units went black. */
+/*
+ * No acne: a floor alone, under a low sun, casts no shadow on itself out to
+ * 20 units, with nothing (sun_min 0) to ignore near-surface casters. A
+ * position rebuilt from depth without undoing the half-pixel fixup sits below
+ * the floor by centimetres that grow with distance, which turns the floor
+ * black past a few units.
+ */
 static void test_scene_no_acne(void)
 {
 	const float beyond[3] = { 0, 0.5f, 1 };
@@ -893,6 +994,12 @@ static void test_scene_no_acne(void)
 	gfx_fx_set("temporal", 0.85f);
 }
 
+/*
+ * The sun's shadow map: a post 10 ahead, 3 high, the sun beyond it and up at
+ * about 27 degrees. Its shadow reaches 6 along the floor toward the camera,
+ * far past what contact shadows see. Beside it the floor is lit, and with the
+ * sun behind the camera the floor before it is lit too.
+ */
 static void test_scene_sun_map(void)
 {
 	const float beyond[3] = { 0, 0.5f, 1 }, behind[3] = { 0, 0.5f, -1 };
@@ -1127,12 +1234,18 @@ static void test_scene_sun_cache(void)
 	gfx_buf_destroy(b);
 }
 
-/* A texture the game destroys: a card a unit behind the camera, drawn with it for its alpha test, out of
- * view and drawn from the cache (shaded the frame after). The texture destroyed between frames, the
- * cached card goes; destroyed partway through the scene that drew it, the card goes into no cache.
- * Either way no later frame draws it, which would read the texture that went (#83: on Vulkan, a
- * destroyed image view). gfx_metal.m's cache holds its own reference to the texture, so there the card
- * still casts until its entry goes. A card with no alpha test casts with no texture: it stays. */
+/*
+ * A texture the game destroys. A card a unit behind the camera is drawn with
+ * it for its alpha test, out of view, and drawn from the cache (shaded the
+ * frame after).
+ * - Texture destroyed between frames: the cached card goes.
+ * - Destroyed partway through the scene that drew it: the card goes into no
+ *   cache.
+ * Either way no later frame draws it, since that would read the destroyed
+ * texture (#83: on Vulkan, a destroyed image view). gfx_metal.m's cache holds
+ * its own reference to the texture, so there the card still casts until its
+ * entry goes. A card with no alpha test casts with no texture, so it stays.
+ */
 static void test_scene_sun_cache_tex(void)
 {
 	const float behind[3] = { 0, 0.5f, -1 };
@@ -1282,11 +1395,14 @@ static void test_scene_sun_sharp(void)
 	gfx_fx_set("temporal", 0.85f);
 }
 
-/* The scene filter: a 1024x1024 scene of 8-pixel stripes drawn at 32x32 onto a large target (512x512, as the
- * world onto the back buffer) is gray, where one bilinear sample per pixel (every pixel lands on a white row)
- * is white - the shimmer. Onto a small target (this test's 32x32, as the game's 256x256 ones) it is that one
- * sample, filter or not: the game never filtered those, and rebuilding the scene's mips for each was a crowd's
- * whole frame. */
+/*
+ * The scene filter. A 1024x1024 scene of 8-pixel stripes drawn at 32x32 onto
+ * a large target (512x512, as the world onto the back buffer) is gray. One
+ * bilinear sample per pixel would be white (every pixel lands on a white
+ * row): the shimmer. Onto a small target (this test's 32x32, as the game's
+ * 256x256 ones) it is that one sample, filter or not. The game never filtered
+ * those, and rebuilding the scene's mips for each costs a crowd's whole frame.
+ */
 static void test_scene_filter(void)
 {
 	enum { B = 1024, L = 512 };
@@ -1663,6 +1779,24 @@ static void test_fx_settings(void)
 	CHECK(gfx_fx_get("aniso") == 16.0f,
 	      "fx settings: aniso %g (want its default, 16)",
 	      gfx_fx_get("aniso"));
+	/*
+	 * The older effects on the game's own draws stay off unless the
+	 * environment turns them on. So where no scene renderer draws, the
+	 * sun's shadows cannot hold the game's own at Off
+	 * (host/modern.c game_shadows_follow).
+	 */
+	static const char *const older[] = { "light",  "sun",  "ao",	"gi",
+					     "shadow", "rays", "bloom", "fog" };
+	for (size_t i = 0; i < SDL_arraysize(older); ++i)
+		CHECK(gfx_fx_get(older[i]) == 0.0f,
+		      "fx settings: %s %g (want 0: the older effects are off)",
+		      older[i], gfx_fx_get(older[i]));
+	if (!gfx_world_supported())
+		CHECK(!gfx_sun_shadows_on(),
+		      "fx settings: the sun's shadows on with no scene renderer");
+	CHECK(gfx_fx_get("water_lift") == 0.15f,
+	      "fx settings: water_lift %g (want its default, 0.15)",
+	      gfx_fx_get("water_lift"));
 	float was = gfx_fx_get("bloom");
 	gfx_fx_set("bloom", 1.25f);
 	CHECK(gfx_fx_get("bloom") == 1.25f,
@@ -1673,6 +1807,47 @@ static void test_fx_settings(void)
 	CHECK(gfx_fx_get("no_such_setting") == 0.0f,
 	      "fx settings: an unknown key reads %g",
 	      gfx_fx_get("no_such_setting"));
+}
+
+/* The test's own fx.txt beside gfx_test (FFXI_FX_FILE), never the player's. */
+static char g_fx_file[1024];
+
+/*
+ * A settings file cannot turn on what no menu sets any more. A file with the
+ * older effects on leaves them off, while a key the menus still set takes the
+ * file's value.
+ */
+static void test_fx_file(void)
+{
+#ifndef FFXI_ANDROID_VULKAN
+	static const char *const older[] = { "light",  "sun",  "ao",	"gi",
+					     "shadow", "rays", "bloom", "fog" };
+	FILE *f = fopen(g_fx_file, "w");
+
+	CHECK(f, "fx file: cannot write %s", g_fx_file);
+	if (!f)
+		return;
+	fputs("light=2\nsun=0.45\nao=0.8\ngi=1\nshadow=0.3\nrays=0.6\n"
+	      "bloom=0.3\nfog=0.004\nwater_lift=0.3\n",
+	      f);
+	fclose(f);
+	/*
+	 * fx_reload looks at most twice a second, and some back ends call it
+	 * every 30 frames.
+	 */
+	SDL_Delay(600);
+	for (int i = 0; i < 30; ++i)
+		gfx_present(NULL);
+	for (size_t i = 0; i < SDL_arraysize(older); ++i)
+		CHECK(gfx_fx_get(older[i]) == 0.0f,
+		      "fx file: %s %g (want 0: the file cannot turn it on)",
+		      older[i], gfx_fx_get(older[i]));
+	CHECK(gfx_fx_get("water_lift") == 0.3f,
+	      "fx file: water_lift %g (want the file's 0.3)",
+	      gfx_fx_get("water_lift"));
+	remove(g_fx_file);
+	gfx_fx_set("water_lift", 0.15f);
+#endif
 }
 
 static void test_scene_effects(void)
@@ -1726,8 +1901,13 @@ int main(int argc, char **argv)
 	gfx_set_sync_pipelines(1);
 	setenv("FFXI_FX", "1",
 	       1); /* the scene effects run only where a test asks (test_scene_effects) */
-	setenv("FFXI_FX_FILE", "/nonexistent/fx.txt",
-	       1); /* not the player's settings */
+	const char *base = SDL_GetBasePath();
+
+	snprintf(g_fx_file, sizeof(g_fx_file), "%sgfx_test_fx.txt",
+		 base ? base : "");
+	remove(g_fx_file);
+	/* The test's own settings file (test_fx_file), not the player's. */
+	setenv("FFXI_FX_FILE", g_fx_file, 1);
 	if (!gfx_init(win, 1)) {
 		printf("no graphics back end\n");
 		return 1;
@@ -1736,10 +1916,12 @@ int main(int argc, char **argv)
 	g_ds = gfx_tex_create(GFX_TEX_2D, 75, W, H, 1, GFX_USE_DEPTH);
 	gfx_set_targets(g_rt, 0, 0, g_ds);
 	test_fx_settings();
+	test_fx_file();
 	test_clear();
 	test_rhw_edges();
 	test_cull();
 	test_texture();
+	test_sdf();
 	test_alpha();
 	test_depth();
 	test_lighting();

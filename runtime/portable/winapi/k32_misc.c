@@ -7,7 +7,9 @@
 
 #include "../gthread.h"
 #include "../gwin.h"
-#include "../watermark.h"
+#ifdef FFXI_WII
+#include "../memsites.h"
+#endif
 #include "k32.h"
 #include "pe.h"
 #include "thunk.h"
@@ -131,11 +133,16 @@ static void sh_IsBadCodePtr(Guest *g)
 /* --- global memory: fixed blocks, the handle is the pointer ----------------------------------------- */
 static void sh_GlobalAlloc(Guest *g)
 {
-	uint32_t site = gwin_tag(watermark_site(g, ARG(1)));
-	uint32_t p = gheap_alloc(ARG(1) ? ARG(1) : 1, (ARG(0) & 0x40) != 0);
+#ifdef FFXI_WII
+	uint32_t p;
 
-	gwin_tag(site);
+	memsites_enter(g);
+	p = gheap_alloc(ARG(1) ? ARG(1) : 1, (ARG(0) & 0x40) != 0);
+	memsites_leave();
 	RET(p, 2);
+#else
+	RET(gheap_alloc(ARG(1) ? ARG(1) : 1, (ARG(0) & 0x40) != 0), 2);
+#endif
 } /* GMEM_ZEROINIT */
 static void sh_GlobalLock(Guest *g)
 {
@@ -330,12 +337,15 @@ static void sh_CompareStringW(Guest *g)
 	compare_common(g, 1);
 }
 
-/* --- structured exception handling --------------------------------------------------------------- *
- * The CRT's __global_unwind2 calls RtlUnwind to run the __finally/cleanup handlers on the SEH
- * chain (fs:[0], in the TEB) down to a target frame. That works here: handlers are guest
- * functions. What does not yet is RaiseException dispatching to a handler that resumes somewhere
- * else (a C++ catch, an __except block): that needs guest SEH support in the translation (R3 open
- * item), so it stops with the exception code rather than running on wrongly. */
+/*
+ * --- structured exception handling ---
+ * The CRT's __global_unwind2 calls RtlUnwind to run the __finally/cleanup
+ * handlers on the SEH chain (fs:[0], in the TEB) down to a target frame. That
+ * works here, since handlers are guest functions. RaiseException dispatching to
+ * a handler that resumes elsewhere (a C++ catch, an __except block) does not.
+ * That needs guest SEH support in the translation (R3 open item), so it stops
+ * with the exception code instead of running on wrongly.
+ */
 #define EH_UNWINDING 2u
 #define EH_EXIT_UNWIND 4u
 

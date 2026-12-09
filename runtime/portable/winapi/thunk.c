@@ -15,10 +15,17 @@
 #define stricmp_ strcasecmp
 #endif
 
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+
 typedef struct Thunk {
-	char name[96]; /* DLL!name */
 	Shim shim;
 	ThunkPre pre; /* run before the shim (thunk_pre_rule) */
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	void (*table_pre)(void); /* thunk_register_pre's */
+#endif
+	char name[96]; /* DLL!name */
 	uint64_t prof_ns,
 		prof_calls; /* the game thread's time in it since the last report */
 	uint64_t frame_ns; /* ... in this frame (thunk_frame_end), when frame_tag is the frame's */
@@ -33,6 +40,9 @@ static Thunk *g_thunks;
 static unsigned g_count, g_cap;
 static const ShimDef *g_tables[32];
 static unsigned g_ntables;
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+static void (*g_table_pres[32])(void);
+#endif
 static struct {
 	const char *dll;
 	ThunkPre pre;
@@ -77,6 +87,34 @@ void thunk_register(const ShimDef *defs)
 		g_tables[g_ntables++] = defs;
 }
 
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+/* The pre of the table that holds this thunk's shim, or NULL. */
+static void (*table_pre_for(const char *full, Shim shim))(void)
+{
+	const char *bang = strchr(full, '!');
+
+	if (!bang || !shim)
+		return NULL;
+	for (unsigned int t = 0; t < g_ntables; ++t)
+		for (const ShimDef *d = g_tables[t]; d->name && g_table_pres[t];
+		     ++d)
+			if (d->fn == shim && !strcmp(d->name, bang + 1))
+				return g_table_pres[t];
+	return NULL;
+}
+
+void thunk_register_pre(const ShimDef *defs, void (*pre)(void))
+{
+	for (unsigned int t = 0; t < g_ntables; ++t)
+		if (g_tables[t] == defs)
+			g_table_pres[t] = pre;
+	/* Thunks made before this call get it too. */
+	for (unsigned int i = 0; i < g_count; ++i)
+		g_thunks[i].table_pre =
+			table_pre_for(g_thunks[i].name, g_thunks[i].shim);
+}
+
+#endif
 static Shim find_shim(const char *dll, const char *name)
 {
 	for (unsigned t = 0; t < g_ntables; ++t)
@@ -105,6 +143,9 @@ uint32_t thunk_for(const char *dll, const char *name)
 	strcpy(t->name, full);
 	t->shim = find_shim(dll, name);
 	t->pre = pre_for(full);
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	t->table_pre = table_pre_for(full, t->shim);
+#endif
 	return THUNK_BASE + g_count++ * THUNK_STRIDE;
 }
 
@@ -126,6 +167,7 @@ const char *thunk_name(uint32_t addr)
 static int g_trace = -1;
 
 void (*thunk_timer)(uint64_t ns);
+void (*thunk_scope)(const char *name, int enter);
 uint32_t thunk_prof_thread;
 static _Thread_local int t_depth;
 
@@ -163,8 +205,11 @@ void thunk_prof_report(void)
 		g_thunks[i].prof_ns = g_thunks[i].prof_calls = 0;
 }
 
-/* A frame of the game thread's ended (gfx_queue.c, at its present): one that took long (FFXI_PROFILE) is logged with
- * the shims it spent the most time in, and its waits; the rest of it was translated code */
+/*
+ * A game-thread frame ended (gfx_queue.c, at its present). A slow one
+ * (FFXI_PROFILE) is logged with the shims it spent the most time in and its
+ * waits. The rest of the frame was translated code.
+ */
 void thunk_frame_end(uint32_t frame, uint64_t frame_ns, uint64_t render_wait_ns,
 		     uint64_t lock_wait_ns)
 {
@@ -224,69 +269,110 @@ void thunk_frame_end(uint32_t frame, uint64_t frame_ns, uint64_t render_wait_ns,
 	g_frame_tag++, g_ntouched = 0;
 }
 
-int thunk_dispatch(Guest *g, uint32_t target)
+static int dispatch(Guest *g, uint32_t target, uint32_t idx)
 {
-	const char *name = thunk_name(target);
-	if (!name)
-		return 0;
-	Shim s = g_thunks[(target - THUNK_BASE) / THUNK_STRIDE].shim;
-	ThunkPre pre = g_thunks[(target - THUNK_BASE) / THUNK_STRIDE].pre;
+	const Thunk *t = &g_thunks[idx];
+	Shim s = t->shim;
+	ThunkPre pre = t->pre;
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	void (*table_pre)(void) = t->table_pre;
+
+	if (table_pre)
+		table_pre();
+#endif
+	if (gt_hold_log)
+		gt_shim_in(g_thunks[idx].name);
 	if (pre && s)
-		pre((target - THUNK_BASE) / THUNK_STRIDE);
+		pre(idx);
 	if (!s) {
 		char buf[160];
-		snprintf(buf, sizeof buf,
-			 "no shim yet for %s (called from %08x)", name,
-			 rd32(g->esp));
+
+		snprintf(buf, sizeof(buf),
+			 "no shim yet for %s (called from %08x)",
+			 g_thunks[idx].name, rd32(g->esp));
 		rt_fatal(g, target, buf);
 	}
-	if (g_trace < 0) {
-		const char *e = getenv("FFXI_RECOMP_TRACE");
-		g_trace = e && *e == '1';
+	if (g_trace != 0) {
+		if (g_trace < 0) {
+			const char *e = getenv("FFXI_RECOMP_TRACE");
+
+			g_trace = e && *e == '1';
+		}
+		if (g_trace) {
+			uint32_t site = rd32(g->esp), a0 = rd32(g->esp + 4),
+				 a1 = rd32(g->esp + 8), a2 = rd32(g->esp + 12),
+				 a3 = rd32(g->esp + 16);
+
+			s(g);
+			rt_log("[trace] %08x %-44s (%08x %08x %08x %08x) = %08x\n",
+			       site, g_thunks[idx].name, a0, a1, a2, a3,
+			       g->eax);
+			return 1;
+		}
 	}
-	if (g_trace) {
-		uint32_t site = rd32(g->esp), a0 = rd32(g->esp + 4),
-			 a1 = rd32(g->esp + 8), a2 = rd32(g->esp + 12),
-			 a3 = rd32(g->esp + 16);
+	if (!thunk_timer) {
+		/*
+		 * Depth belongs to the timer; on the Switch each TLS read is a
+		 * helper call.
+		 */
 		s(g);
-		rt_log("[trace] %08x %-44s (%08x %08x %08x %08x) = %08x\n",
-		       site, name, a0, a1, a2, a3, g->eax);
 		return 1;
 	}
-	if (thunk_timer && !t_depth) {
+	if (!t_depth) {
 		uint64_t t0 = rt_monotonic_ns();
+		uint64_t ns;
+
 		t_depth++;
 		s(g);
 		t_depth--;
-		uint64_t ns = rt_monotonic_ns() - t0;
+		ns = rt_monotonic_ns() - t0;
 		thunk_timer(ns);
-		gt_note_shim(name, ns);
+		gt_note_shim(g_thunks[idx].name, ns);
 		if (plat_thread_id() == thunk_prof_thread) {
-			Thunk *t =
-				&g_thunks[(target - THUNK_BASE) / THUNK_STRIDE];
-			t->prof_ns += ns, t->prof_calls++;
-			if (t->frame_tag != g_frame_tag) {
-				t->frame_tag = g_frame_tag, t->frame_ns = 0,
-				t->frame_calls = 0;
-				if (g_ntouched <
-				    sizeof g_touched / sizeof g_touched[0])
-					g_touched[g_ntouched++] =
-						(target - THUNK_BASE) /
-						THUNK_STRIDE;
+			Thunk *pt = &g_thunks[idx];
+
+			pt->prof_ns += ns;
+			pt->prof_calls++;
+			if (pt->frame_tag != g_frame_tag) {
+				pt->frame_tag = g_frame_tag;
+				pt->frame_ns = 0;
+				pt->frame_calls = 0;
+				if (g_ntouched < ARRAY_SIZE(g_touched))
+					g_touched[g_ntouched++] = idx;
 			}
-			t->frame_ns += ns, t->frame_calls++;
+			pt->frame_ns += ns;
+			pt->frame_calls++;
 		}
-		return 1;
-	}
-	if (!thunk_timer) /* (the depth is the timer's; a thread-local's every access is a call on the Switch) */
-	{
-		s(g);
 		return 1;
 	}
 	t_depth++;
 	s(g);
 	t_depth--;
 	return 1;
+}
+
+int thunk_dispatch(Guest *g, uint32_t target)
+{
+	uint32_t off = target - THUNK_BASE;
+	uint32_t idx;
+	/*
+	 * Read once: a trace can stop while a shim blocks (a guest thread's
+	 * wait), and the leave must not read the cleared pointer.
+	 */
+	void (*scope)(const char *, int) = thunk_scope;
+	int r;
+
+	if (target < THUNK_BASE || (off & (THUNK_STRIDE - 1u)))
+		return 0;
+	idx = off / THUNK_STRIDE;
+	if (idx >= g_count)
+		return 0;
+	if (!scope)
+		return dispatch(g, target, idx);
+	scope(g_thunks[idx].name, 1);
+	r = dispatch(g, target, idx);
+	scope(g_thunks[idx].name, 0);
+	return r;
 }
 
 unsigned thunk_report_missing(void)

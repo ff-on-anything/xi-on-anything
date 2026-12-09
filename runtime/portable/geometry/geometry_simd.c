@@ -15,6 +15,13 @@
 #pragma fp_contract(off)
 #endif
 
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST) || defined(XI_WII_HOST_TEST)
+/*
+ * The kernels read guest floats natively, wrong on the big-endian Wii and
+ * its builds under qemu-ppc.
+ */
+#define GEOMETRY_NONE 1
+#else
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #define GEOMETRY_NEON 1
@@ -27,6 +34,7 @@
 	1 /* the browser: geometry_guest.c keeps the kernels off */
 #else
 #error geometry_simd requires ARM64 NEON or x86 SSE2
+#endif
 #endif
 
 #if defined(GEOMETRY_NONE)
@@ -129,10 +137,13 @@ static void exceptional(const float *a, const float *b, const float *s,
 	}
 }
 
-/* The vector kernels read their inputs where the caller keeps them and write each output's 12 bytes
- * directly. (Copying the inputs to the stack first let clang reload the copies with 16-byte loads that
- * straddle two of its own stores, which stalls store-to-load forwarding on every vertex.) Every input is
- * read before the first output byte is written, so the outputs may alias the inputs. */
+/*
+ * The vector kernels read their inputs in place and write each output's 12
+ * bytes directly. Copying the inputs to the stack first let clang reload them
+ * with 16-byte loads that straddle two of its own stores, which stalls
+ * store-to-load forwarding on every vertex. Every input is read before the
+ * first output byte is written, so outputs may alias inputs.
+ */
 #if !defined(GEOMETRY_SIMD_SCALAR)
 #if defined(GEOMETRY_NEON)
 typedef float32x4_t Vec;

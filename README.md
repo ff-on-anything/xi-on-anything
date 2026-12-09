@@ -1,4 +1,4 @@
-<a href="https://discord.gg/4vUKPgyvEp"><img src="docs/images/discord_banner.webp" alt="XI on Anything: join the community on Discord"></a>
+<a href="https://discord.gg/4vUKPgyvEp"><img src="docs/images/discord_banner_watercolor.webp" alt="XI on Anything: join the community on Discord"></a>
 
 # XI on Anything
 
@@ -18,13 +18,13 @@ here.
 ### Start playing
 
 **Windows PC:** download and run the
-[launcher installer](https://github.com/rubymatrix/xi-on-anything/releases/latest/download/XI-on-Anything-windows-x64-setup.exe)
-from the [latest release](https://github.com/rubymatrix/xi-on-anything/releases/latest).
+[launcher installer](https://github.com/ff-on-anything/xi-on-anything/releases/latest/download/XI-on-Anything-windows-x64-setup.exe)
+from the [latest release](https://github.com/ff-on-anything/xi-on-anything/releases/latest).
 
 **Mac (Apple silicon, M1 or later), Steam Deck or Linux PC (x86_64):** open Terminal and paste:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rubymatrix/xi-on-anything/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ff-on-anything/xi-on-anything/main/install.sh | bash
 ```
 
 That installs the [launcher](docs/install.md#the-launcher-players), which does the rest. You don't
@@ -49,6 +49,7 @@ Find your device, then follow its guide. Each guide goes from nothing to the tit
 | **Android** (ARM64) | Experimental, tested on a Pixel Fold | Debug APK | [Android](docs/platforms/android.md) |
 | **PS4** | Experimental | Jailbroken console, fake PKG (branch `port/ps4`) | [PS4](docs/platforms/ps4.md) |
 | **Nintendo Switch** | Experimental | Homebrew `.nro` for a console running Atmosphère | [Switch](docs/platforms/switch.md) |
+| **Nintendo Wii** | Experimental | Homebrew Channel app, built on your PC | [Wii](docs/platforms/wii.md) |
 
 Every device needs two things: your own copy of the game (a `FINAL FANTASY XI` folder from a
 [supported version](docs/new-client-version.md#supported-builds), with `FFXiMain.dll` and `ROM` in
@@ -73,12 +74,13 @@ Max, or tune each row yourself.
   occlusion, and highlights on wet surfaces
 - **Atmosphere:** modern fog with ground fog, drifting mist and lamp halos; sun shafts; bloom;
   depth of field
-- **Water:** modern water with reflections, sun highlights and foam
+- **Nature:** modern water with reflections, sun highlights and foam; grass that grows on grassy
+  ground around you and sways in the wind
 - **Interface:** nameplate shape and size, hiding Trust, Mounts and Geomancy menus, and addon scale
 - **Widescreen and ultrawide:** the 3D view widens with the window instead of stretching, and
   nameplates keep their shape
 
-Some effects are not on every platform or game version yet (several need Metal or Vulkan).
+Some effects are not on every platform or game version (several need Metal or Vulkan).
 
 Every setting, in game and out, is in the [options catalog](docs/options.md).
 
@@ -165,6 +167,11 @@ In short: this repo holds our tools, never the game. The game stays yours, on yo
 - **LandSandBoat packet captures** are committed too, as the maintainers agreed: the replay suite's
   recordings in `tools/replay/scenes/`, so every machine and CI plays the same scenes. They are what
   a server sent, not game files.
+
+## Thanks
+
+- **Vekien**, for [VanaCore](https://github.com/CatsAndBoats/VanaCore)'s Mass Grass. Our grass
+  follows its idea: tufts grown on the zone's grassy ground around the player.
 
 ## License
 

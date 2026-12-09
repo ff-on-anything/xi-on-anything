@@ -1,18 +1,28 @@
-/* The addon host's core: addons, their Lua states, events, errors and crash guards.
+/*
+ * The addon host's core: addons, their Lua states, events, errors and
+ * crash guards.
  *
- * One LuaJIT state per addon. Setup order: the standard libraries and LuaJIT's, the native xi
- * table (lua_xi.c), xi.lua (events, tasks, print; it returns the hooks table the host calls), the
- * kind's compatibility layer (ashita.lua, windower.lua), then the addon's own file.
+ * Each addon gets one LuaJIT state, set up in this order:
+ * 1. The standard libraries and LuaJIT's.
+ * 2. The native xi table (lua_xi.c).
+ * 3. xi.lua: events, tasks, print. It returns the hooks table the host
+ *    calls.
+ * 4. The kind's compatibility layer (ashita.lua, windower.lua).
+ * 5. The addon's own file.
  *
- * Every entry into Lua is on a thread holding the guest lock, with the lock's safepoint yields
- * off (gt_noyield): no other guest thread can reach an addon while one runs, so the states need
- * no lock of their own. Lua never calls the game synchronously in a way that raises events
- * (chat lines and commands from Lua are queued), so dispatch never nests into a running state
- * except through the command path, which is handled as a nested call on the same state.
+ * Every entry into Lua is on a thread holding the guest lock, with the
+ * lock's safepoint yields off (gt_noyield). No other guest thread can
+ * reach an addon while one runs, so the states need no lock of their own.
+ * Lua never calls the game in a way that raises events at once: chat
+ * lines and commands from Lua are queued. So dispatch never nests into a
+ * running state, except through the command path, which is handled as a
+ * nested call on the same state.
  *
- * A native fault inside an addon (an ffi access out of bounds) is caught by a signal guard around
- * the call: the addon is marked dead and its state abandoned (never closed: it may be corrupt), and
- * the game carries on. */
+ * A signal guard around each call catches a native fault inside an addon,
+ * such as an ffi access out of bounds. The addon is marked dead and its
+ * state abandoned, never closed, since it may be corrupt. The game
+ * carries on.
+ */
 #include <ctype.h>
 #include <math.h>
 #include <setjmp.h>
@@ -32,6 +42,10 @@
 #include "plat.h"
 #include "../modern.h"
 
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+
 #include "lauxlib.h"
 #include "lua.h"
 #include "lualib.h"
@@ -46,7 +60,7 @@
 
 const char *const xi_kind_name[XI_KINDS] = { "xi", "ashita", "windower" };
 
-/* --- logging --------------------------------------------------------------------------------- */
+/* --- logging -------------------------------------------------------------- */
 
 void xi_log(const char *fmt, ...)
 {
@@ -83,7 +97,7 @@ void xi_log_once(const char *key, const char *fmt, ...)
 	xi_log("%s", line);
 }
 
-/* --- guest memory ---------------------------------------------------------------------------- */
+/* --- guest memory --------------------------------------------------------- */
 
 int xi_mapped(uint32_t a, uint32_t n)
 {
@@ -140,12 +154,21 @@ static int hexval(int c)
 	return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
 }
 
-/* Scans whose match lies in the image's headers or code are cached. Addons scan on every frame
- * (hgather's moon phase and weather, rest's menu check: a few MB each time). The code changes only
- * by a code patch (xi_code_changes: a write through xi.memory at once, any other store when the
- * watcher next looks, within 30 frames); the headers are compared with a copy taken at the first
- * scan; the bytes at the match are checked again on every hit. A scan that fails, or matches in
- * data, is never cached, nor is any while the code isn't watched. */
+/*
+ * Scans whose match lies in the image's headers or code are cached.
+ * Addons scan every frame (hgather's moon phase and weather, rest's menu
+ * check), a few MB each time.
+ *
+ * The cache stays valid because:
+ * - The code changes only by a code patch. xi_code_changes counts a write
+ *   through xi.memory at once, and any other store when the watcher next
+ *   looks, once a second.
+ * - The headers are compared with a copy taken at the first scan.
+ * - The bytes at the match are checked again on every hit.
+ *
+ * A scan that fails or matches in data is never cached. Nor is any scan
+ * while the code isn't watched.
+ */
 typedef struct FindEntry {
 	uint32_t start, size, count, at, changes;
 	int32_t offset;
@@ -157,7 +180,10 @@ static uint8_t *
 	g_headers; /* the image's headers, [base, text), as at the first scan */
 static uint32_t g_headers_size;
 
-/* Whether the image's headers are as they were at the first scan (they precede the code). */
+/*
+ * Whether the image's headers, which precede the code, are as they were
+ * at the first scan.
+ */
 static int headers_same(uint32_t base, uint32_t text)
 {
 	if (!g_headers) {
@@ -197,7 +223,10 @@ uint32_t xi_find_pattern(uint32_t start, uint32_t size, const char *pattern,
 	const uint8_t *mem = GUEST_PTR(start);
 	uint32_t base, image_size, text, text_size;
 	xi_image(&base, &image_size, &text, &text_size);
-	/* only inside the image, which stays mapped: a hit skips xi_mapped's walk over its pages */
+	/*
+	 * Only inside the image, which stays mapped, so a hit can skip
+	 * xi_mapped's walk over its pages.
+	 */
 	int cacheable = strlen(pattern) < sizeof g_finds[0].pattern &&
 			start >= base &&
 			(uint64_t)start + size <= (uint64_t)base + image_size &&
@@ -222,7 +251,10 @@ uint32_t xi_find_pattern(uint32_t start, uint32_t size, const char *pattern,
 	}
 	if (!xi_mapped(start, size))
 		return 0;
-	/* candidates by the first byte that isn't a wildcard (memchr), the rest compared at each */
+	/*
+	 * Find candidates by the first byte that isn't a wildcard (memchr),
+	 * then compare the rest at each.
+	 */
 	uint32_t nth = count;
 	size_t lead = 0;
 	while (lead < n && any[lead])
@@ -256,7 +288,7 @@ uint32_t xi_find_pattern(uint32_t start, uint32_t size, const char *pattern,
 	return 0;
 }
 
-/* --- paths ----------------------------------------------------------------------------------- */
+/* --- paths ---------------------------------------------------------------- */
 
 static char g_data_dir[1024], g_game_dir[1024], g_kind_root[XI_KINDS][1100];
 
@@ -294,7 +326,10 @@ static void make_dirs(const char *path)
 }
 
 #if !defined(_WIN32)
-/* One component that doesn't exist as written, looked up without case in its folder. */
+/*
+ * Looks up, without case, one path component that doesn't exist as
+ * written in its folder.
+ */
 static int fix_case(char *path, size_t start)
 {
 	struct stat st;
@@ -331,7 +366,10 @@ char *xi_host_path(const char *in, char *out, size_t n)
 	if (!n)
 		return out;
 	{
-		/* C:\Windows\Fonts\<file>: a font of this system's that stands in (gui.cpp) */
+		/*
+		 * C:\Windows\Fonts\<file> maps to a font of this system's
+		 * that stands in for it (gui.cpp).
+		 */
 		extern int xi_gui_windows_font(const char *file, char *out,
 					       size_t n);
 		const char *p = in;
@@ -345,10 +383,16 @@ char *xi_host_path(const char *in, char *out, size_t n)
 	size_t o = 0;
 	const char *p = in;
 #if defined(_WIN32)
-	/* our own paths are Windows paths here: keep the drive letter, every separator a backslash */
+	/*
+	 * Our own paths are Windows paths here. Keep the drive letter and
+	 * make every separator a backslash.
+	 */
 	const char sep = '\\';
 #else
-	/* a drive letter an addon put in front of our own paths (they are never Windows paths) */
+	/*
+	 * Drop a drive letter an addon put in front of our own paths. They
+	 * are never Windows paths here.
+	 */
 	const char sep = '/';
 	if (isalpha((unsigned char)p[0]) && p[1] == ':' &&
 	    (p[2] == '\\' || p[2] == '/'))
@@ -369,7 +413,10 @@ char *xi_host_path(const char *in, char *out, size_t n)
 	}
 	out[o] = 0;
 #if !defined(_WIN32)
-	/* strip "./" pieces the concatenations leave; resolve case only below our own folders */
+	/*
+	 * Strip "./" pieces the concatenations leave. Resolve case only
+	 * below our own folders.
+	 */
 	size_t root = strlen(g_data_dir);
 	if (!strncmp(out, g_data_dir, root))
 		fix_case(out, root ? root - 1 : 0);
@@ -377,12 +424,13 @@ char *xi_host_path(const char *in, char *out, size_t n)
 	return out;
 }
 
-/* --- addons ---------------------------------------------------------------------------------- */
+/* --- addons --------------------------------------------------------------- */
 
 #define MAX_ADDONS 256
 static Addon *g_addons[MAX_ADDONS];
 static unsigned g_naddons;
-static int g_depth; /* Lua calls in progress (nested: a command from an addon) */
+/* Lua calls in progress. They nest when an addon runs a command. */
+static int g_depth;
 static Addon *g_running[64]; /* the addon each depth is running */
 static int g_pending_unloads;
 
@@ -407,7 +455,7 @@ Addon *xi_addon_find(const char *name)
 	return NULL;
 }
 
-/* chat mode for the host's own messages: 207 (the system's white on most themes) */
+/* Chat mode for the host's own messages: white on most themes. */
 #define XI_CHAT_MODE 207
 
 static void chatf(const char *fmt, ...)
@@ -428,7 +476,7 @@ void xi_addon_error(Addon *a, const char *where, const char *msg)
 	xi_log("%s: %s: %s", a ? a->name : "?", where, msg);
 	if (!a)
 		return;
-	/* the chat log gets each distinct first line once while it keeps repeating */
+	/* The chat log gets each distinct first line once while it repeats. */
 	if (strncmp(a->err_text, msg, first) ||
 	    a->err_text[first < sizeof a->err_text ? first :
 						     sizeof a->err_text - 1]) {
@@ -441,7 +489,10 @@ void xi_addon_error(Addon *a, const char *where, const char *msg)
 		xi_chat_write(XI_CHAT_MODE, line);
 	} else
 		a->err_repeats++;
-	/* continuous errors (less than a second apart) for 5 s: unloaded */
+	/*
+	 * Errors less than a second apart for 5 s in a row unload the
+	 * addon.
+	 */
 	if (!a->err_since || now - a->err_last > 1000)
 		a->err_since = now;
 	a->err_last = now;
@@ -451,7 +502,7 @@ void xi_addon_error(Addon *a, const char *where, const char *msg)
 	}
 }
 
-/* --- the crash guard --------------------------------------------------------------------------- */
+/* --- the crash guard ------------------------------------------------------ */
 
 #if !defined(_WIN32)
 static RT_TLS sigjmp_buf *t_guard;
@@ -461,12 +512,18 @@ static struct sigaction g_old_segv, g_old_bus;
 
 static void on_fault(int sig, siginfo_t *si, void *ctx)
 {
-	if (t_guard) {
+	sigjmp_buf *jb = t_guard;
+
+	if (jb) {
+		t_guard = NULL;
 		t_fault_sig = sig;
 		t_fault_addr = (uintptr_t)si->si_addr;
-		siglongjmp(*t_guard, 1);
+		siglongjmp(*jb, 1);
 	}
-	/* not ours: whoever had it before (the default: a crash report) */
+	/*
+	 * Not ours. Pass it to whoever had it before, by default a crash
+	 * report.
+	 */
 	struct sigaction *old = sig == SIGBUS ? &g_old_bus : &g_old_segv;
 	if (old->sa_flags & SA_SIGINFO)
 		old->sa_sigaction(sig, si, ctx);
@@ -487,7 +544,17 @@ static void guard_install(void)
 	struct sigaction sa;
 	memset(&sa, 0, sizeof sa);
 	sa.sa_sigaction = on_fault;
+#if defined(__linux__)
+	/*
+	 * SA_NODEFER leaves SIGSEGV/SIGBUS unblocked across siglongjmp so
+	 * guarded_pcall can use sigsetjmp(jb, 0) without a sigprocmask
+	 * syscall on every Lua entry. Kept to Linux because XNU clears
+	 * SS_ONSTACK only when sigsetjmp saves the signal mask.
+	 */
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+#else
 	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+#endif
 	sigemptyset(&sa.sa_mask);
 	sigaction(SIGSEGV, &sa, &g_old_segv);
 	sigaction(SIGBUS, &sa, &g_old_bus);
@@ -495,7 +562,10 @@ static void guard_install(void)
 
 static void guard_altstack(void)
 {
-	/* a stack overflow in an addon (runaway C recursion through ffi) needs somewhere to run */
+	/*
+	 * A stack overflow in an addon (runaway C recursion through ffi)
+	 * needs another stack for the handler to run on.
+	 */
 	static RT_TLS int done;
 	if (done)
 		return;
@@ -508,9 +578,13 @@ static void guard_altstack(void)
 		sigaltstack(&ss, NULL);
 }
 #elif !defined(_MSC_VER)
-/* mingw-w64 (clang): no __try, so the POSIX guard's shape over a vectored handler. A hardware fault
- * while guarded resumes in guard_escape, off the handler, which jumps back to guarded_pcall; LuaJIT's
- * own errors and C++ exceptions pass through, as the MSVC build's __except filter lets them. */
+/*
+ * mingw-w64 (clang) has no __try, so this is the POSIX guard's shape over
+ * a vectored handler. A hardware fault while guarded resumes in
+ * guard_escape, off the handler, which jumps back to guarded_pcall.
+ * LuaJIT's own errors and C++ exceptions pass through, as the MSVC
+ * build's __except filter lets them.
+ */
 static RT_TLS void **t_guard; /* __builtin_setjmp's five words */
 static RT_TLS volatile DWORD t_fault_code;
 
@@ -543,19 +617,27 @@ static void guard_install(void)
 }
 #endif
 
-/* lua_pcall under the crash guard; returns the pcall status, or -1 when the addon faulted (its
- * state must not be used again). */
+/*
+ * lua_pcall under the crash guard. Returns the pcall status, or -1 when
+ * the addon faulted and its state must not be used again.
+ */
 static int guarded_pcall(Addon *a, lua_State *L, int nargs, int nres,
 			 int errfunc)
 {
-	/* what the guest code this hook interrupted expects back, should a guest call fault (gthread.h) */
+	/*
+	 * Guest state the interrupted guest code expects back if a guest
+	 * call faults (gthread.h).
+	 */
 	GtSaved guest;
 	gt_save(&guest);
 #if !defined(_WIN32)
 	sigjmp_buf jb, *saved = t_guard;
 	guard_altstack();
+#if defined(__linux__)
+	if (sigsetjmp(jb, 0)) {
+#else
 	if (sigsetjmp(jb, 1)) {
-		t_guard = saved;
+#endif
 		gt_restore(&guest);
 		char msg[200];
 		snprintf(msg, sizeof msg,
@@ -565,6 +647,7 @@ static int guarded_pcall(Addon *a, lua_State *L, int nargs, int nres,
 		xi_log("%s: %s", a->name, msg);
 		chatf("[%s] crashed in native code and was stopped (the game carries on)",
 		      a->name);
+		t_guard = saved;
 		return -1;
 	}
 	t_guard = &jb;
@@ -620,13 +703,55 @@ static int traceback(lua_State *L)
 	return 1;
 }
 
-/* Calls the function under the top nargs values on a's state, protected and guarded. On error the
- * message is reported; returns 1 on success with nres results left on the stack. */
+/* Registry lightuserdata keys for cached traceback and hook closures. */
+static char k_traceback, k_hook_frame, k_hook_raise, k_hook_present,
+	k_hook_postrender;
+
+static void push_traceback(lua_State *L)
+{
+	lua_pushlightuserdata(L, &k_traceback);
+	lua_rawget(L, LUA_REGISTRYINDEX);
+	if (!lua_isfunction(L, -1)) {
+		lua_pop(L, 1);
+		lua_pushcfunction(L, traceback);
+	}
+}
+
+static void cache_hook(lua_State *L, int hooks_ref, const char *name, void *key)
+{
+	lua_rawgeti(L, LUA_REGISTRYINDEX, hooks_ref);
+	lua_getfield(L, -1, name);
+	if (lua_isfunction(L, -1)) {
+		lua_pushlightuserdata(L, key);
+		lua_insert(L, -2);
+		lua_rawset(L, LUA_REGISTRYINDEX);
+	} else {
+		lua_pop(L, 1);
+	}
+	lua_pop(L, 1);
+}
+
+static int push_hook_key(Addon *a, void *key)
+{
+	lua_pushlightuserdata(a->L, key);
+	lua_rawget(a->L, LUA_REGISTRYINDEX);
+	if (lua_isfunction(a->L, -1))
+		return 1;
+	lua_pop(a->L, 1);
+	return 0;
+}
+
+/*
+ * Calls the function under the top nargs values on a's state, protected
+ * and guarded. On error the message is reported. Returns 1 on success,
+ * with nres results left on the stack.
+ */
 static int call(Addon *a, int nargs, int nres, const char *where)
 {
 	lua_State *L = a->L;
 	int base = lua_gettop(L) - nargs;
-	lua_pushcfunction(L, traceback);
+
+	push_traceback(L);
 	lua_insert(L, base);
 	if (g_depth >= (int)(sizeof g_running / sizeof *g_running)) {
 		lua_settop(L, base - 1);
@@ -636,10 +761,15 @@ static int call(Addon *a, int nargs, int nres, const char *where)
 	g_running[g_depth++] = a;
 	if (g_depth == 1)
 		gt_noyield(1);
+	int prof = xi_prof_active();
 	XiProfMark mark;
-	xi_prof_begin(&mark, a);
+
+	if (prof)
+		xi_prof_begin(&mark, a);
 	int r = guarded_pcall(a, L, nargs, nres, base);
-	xi_prof_end(&mark, a, where);
+
+	if (prof)
+		xi_prof_end(&mark, a, where);
 	if (--g_depth == 0)
 		gt_noyield(0);
 	if (r == -1)
@@ -655,6 +785,50 @@ static int call(Addon *a, int nargs, int nres, const char *where)
 	return 1;
 }
 
+/* Calls a cached zero-argument hook without lua_insert/lua_remove churn. */
+static int call_hook_0(Addon *a, void *key, const char *where)
+{
+	lua_State *L = a->L;
+	int top = lua_gettop(L);
+	int base = top + 1;
+
+	push_traceback(L);
+	if (!push_hook_key(a, key)) {
+		lua_settop(L, top);
+		return 0;
+	}
+	if (g_depth >= (int)ARRAY_SIZE(g_running)) {
+		lua_settop(L, top);
+		xi_addon_error(a, where, "calls nested too deeply");
+		return 0;
+	}
+	g_running[g_depth++] = a;
+	if (g_depth == 1)
+		gt_noyield(1);
+	int prof = xi_prof_active();
+	XiProfMark mark;
+
+	if (prof)
+		xi_prof_begin(&mark, a);
+	int r = guarded_pcall(a, L, 0, 0, base);
+
+	if (prof)
+		xi_prof_end(&mark, a, where);
+	if (--g_depth == 0)
+		gt_noyield(0);
+	if (r == -1)
+		return 0;
+	if (r) {
+		xi_addon_error(a, where,
+			       lua_tostring(L, -1) ? lua_tostring(L, -1) :
+						     "error");
+		lua_settop(L, top);
+		return 0;
+	}
+	lua_settop(L, top);
+	return 1;
+}
+
 /* Pushes hooks[name] (a function) on a's state; 0 if there is none. */
 static int push_hook(Addon *a, const char *name)
 {
@@ -667,8 +841,11 @@ static int push_hook(Addon *a, const char *name)
 	return 0;
 }
 
-/* The API an addon's file is written for, from what it names: vana-style detection by counting
- * identifiers not preceded by a word character or '.'. -1: undecided. */
+/*
+ * Guesses the API an addon's file is written for from the names it uses.
+ * Like vana, it counts identifiers not preceded by a word character or
+ * '.'. Returns -1 if undecided.
+ */
 static int detect_kind(const char *src, size_t n)
 {
 	static const struct {
@@ -745,10 +922,13 @@ extern int luaopen_lfs(lua_State *L);
 extern int luaopen_lsqlite3(lua_State *L);
 
 #if !defined(_WIN32)
-/* os.clock as Windows' C runtime gives it, wall time, here counted from the first addon state.
- * Elsewhere C's clock() is the process's CPU time, which runs several times slower than real
- * time in a mostly idle game, so addons that time actions with os.clock (LuAshitacast's midcast
- * delays, for one) wait far longer than they asked. */
+/*
+ * os.clock as Windows' C runtime gives it: wall time, here counted from
+ * the first addon state. Elsewhere C's clock() is the process's CPU time,
+ * which runs several times slower than real time in a mostly idle game.
+ * Addons that time actions with os.clock, such as LuAshitacast's midcast
+ * delays, would wait far longer than they asked.
+ */
 static uint64_t g_clock_origin;
 
 static int os_clock(lua_State *L)
@@ -777,8 +957,10 @@ static void preload(lua_State *L, const char *name, lua_CFunction f)
 	lua_pop(L, 2);
 }
 
-/* Runs an embedded script (host/addons/lua/<name>.lua) with nargs arguments under it; leaves
- * nres results. */
+/*
+ * Runs an embedded script (host/addons/lua/<name>.lua) with the nargs
+ * arguments on the stack. Leaves nres results.
+ */
 static int run_embedded(Addon *a, const char *name, int nargs, int nres)
 {
 	size_t n;
@@ -817,8 +999,11 @@ int xi_addon_load(const char *name, int kind)
 		chatf("addon: bad name");
 		return 0;
 	}
-	/* recomp/meta/features.json addons: Ashita's and Windower's libraries assume today's client (its packets,
-     * resources and memory), so on older builds only the host's own built-in addons load */
+	/*
+	 * Ashita's and Windower's libraries assume today's client: its
+	 * packets, resources and memory. So on older builds only the host's
+	 * own built-in addons load (recomp/meta/features.json, addons).
+	 */
 	if (!FFXI_FEATURE_ADDONS && !g_builtin) {
 		static int told;
 		if (!told++) {
@@ -891,6 +1076,9 @@ int xi_addon_load(const char *name, int kind)
 	}
 	a->L = L;
 	luaL_openlibs(L);
+	lua_pushlightuserdata(L, &k_traceback);
+	lua_pushcfunction(L, traceback);
+	lua_rawset(L, LUA_REGISTRYINDEX);
 #if !defined(_WIN32)
 	wall_os_clock(L);
 #endif
@@ -902,7 +1090,7 @@ int xi_addon_load(const char *name, int kind)
 	g_addons[g_naddons++] =
 		a; /* registered before it runs: its load code may raise events */
 
-	/* xi.lua(native xi, addon info) -> hooks */
+	/* xi.lua(native xi, addon info) returns the hooks. */
 	xi_lua_open(L, a);
 	lua_pushvalue(L, -1);
 	lua_setglobal(L, "xi");
@@ -920,11 +1108,20 @@ int xi_addon_load(const char *name, int kind)
 	lua_pushstring(L, g_data_dir);
 	lua_setfield(L, -2, "data_dir");
 	int ok = run_embedded(a, "xi", 2, 1) && lua_istable(L, -1);
+
 	if (ok)
 		a->hooks = luaL_ref(L, LUA_REGISTRYINDEX);
 	if (ok && a->kind != XI_KIND_XI) {
 		lua_rawgeti(L, LUA_REGISTRYINDEX, a->hooks);
 		ok = run_embedded(a, xi_kind_name[a->kind], 1, 0);
+	}
+	if (ok && !a->dead) {
+		cache_hook(L, a->hooks, "frame", &k_hook_frame);
+		cache_hook(L, a->hooks, "raise", &k_hook_raise);
+		cache_hook(L, a->hooks, "present", &k_hook_present);
+		cache_hook(L, a->hooks, "postrender", &k_hook_postrender);
+		/* Snapshot .text before any addon code can patch it. */
+		(void)xi_code_watched();
 	}
 	if (ok && !a->dead) {
 		if (luaL_loadbuffer(L, src, size,
@@ -1003,7 +1200,7 @@ void xi_addon_reload(Addon *a)
 	int kind = a->kind;
 	snprintf(name, sizeof name, "%s", a->name);
 	if (g_depth) {
-		/* later, from the frame: unload and load again */
+		/* Unload and load again later, from the frame. */
 		a->unloading = 2;
 		g_pending_unloads = 1;
 		return;
@@ -1033,7 +1230,7 @@ static void process_unloads(void)
 	}
 }
 
-/* --- events ---------------------------------------------------------------------------------- */
+/* --- events --------------------------------------------------------------- */
 
 static void push_event(lua_State *L, const XiEvent *e)
 {
@@ -1119,14 +1316,39 @@ static void pull_event(lua_State *L, int t, XiEvent *e)
 	}
 }
 
-/* Whether an addon has a handler for an event (native.listen keeps the list). */
+/*
+ * Whether an addon has a handler for an event. native.listen keeps the
+ * list.
+ */
 static int listens(const Addon *a, const char *name)
 {
 	if (a->listen_all)
 		return 1;
 	for (unsigned i = 0; i < a->nlisten; ++i)
-		if (!strcmp(a->listen[i], name))
+		if (a->listen[i][0] == name[0] && !strcmp(a->listen[i], name))
 			return 1;
+	return 0;
+}
+
+int xi_any_listens(const char *name)
+{
+	for (unsigned int i = 0; i < g_naddons; ++i) {
+		const Addon *a = g_addons[i];
+
+		if (!a->dead && !a->unloading && listens(a, name))
+			return 1;
+	}
+	return 0;
+}
+
+int xi_any_imgui_listener(void)
+{
+	for (unsigned int i = 0; i < g_naddons; ++i) {
+		const Addon *a = g_addons[i];
+
+		if (!a->dead && !a->unloading && listens(a, "__imgui"))
+			return 1;
+	}
 	return 0;
 }
 
@@ -1149,6 +1371,8 @@ void xi_listen(Addon *a, const char *name, int on)
 
 void xi_raise_kind(XiEvent *e, int kind)
 {
+	if (!g_naddons)
+		return;
 	for (unsigned i = 0; i < g_naddons; ++i) {
 		Addon *a = g_addons[i];
 		if (a->dead || a->unloading || (kind >= 0 && a->kind != kind) ||
@@ -1156,7 +1380,8 @@ void xi_raise_kind(XiEvent *e, int kind)
 			continue;
 		lua_State *L = a->L;
 		int top = lua_gettop(L);
-		if (!push_hook(a, "raise"))
+
+		if (!push_hook_key(a, &k_hook_raise))
 			continue;
 		push_event(L, e);
 		lua_pushvalue(L, -1);
@@ -1164,9 +1389,12 @@ void xi_raise_kind(XiEvent *e, int kind)
 		int drawing = !strcmp(e->name, "present");
 		if (drawing)
 			xi_gui_addon_begin();
-		const XiEvent *outer = xi_prof_event(e);
+		int prof = xi_prof_active();
+		const XiEvent *outer = prof ? xi_prof_event(e) : NULL;
 		int ok = call(a, 1, 1, e->name);
-		xi_prof_event(outer);
+
+		if (prof)
+			xi_prof_event(outer);
 		if (drawing)
 			xi_gui_addon_end(a);
 		if (ok) {
@@ -1186,7 +1414,7 @@ void xi_raise(XiEvent *e)
 	xi_raise_kind(e, -1);
 }
 
-/* --- frame and lifetime ---------------------------------------------------------------------- */
+/* --- frame and lifetime --------------------------------------------------- */
 
 static int g_started, g_shut;
 int xi_headless;
@@ -1238,9 +1466,11 @@ void addons_init(const AddonsSetup *s)
 	xi_input_init();
 	xi_gui_init();
 	xi_log("data in %s", g_data_dir);
-	/* the host's addresses go to Lua as numbers, and ffi.cast takes one below 4 GB for the game's:
-     * host64 and its heap must lie above it (on Linux, a
-     * position-independent executable: #74) */
+	/*
+	 * The host's addresses go to Lua as numbers, and ffi.cast takes one
+	 * below 4 GB for the game's. So host64 and its heap must lie above
+	 * 4 GB. On Linux that needs a position-independent executable (#74).
+	 */
 	void *heap = malloc(16);
 	if ((uintptr_t)&g_data_dir < 0x100000000ull ||
 	    (heap && (uintptr_t)heap < 0x100000000ull))
@@ -1255,7 +1485,10 @@ void addons_frame(void)
 	if (g_shut)
 		return;
 	if (!g_started) {
-		/* FFXI_CONTROL=<port> (1: the default): the control port (lua/control.lua, tools/debug/xi_mcp.py) */
+		/*
+		 * FFXI_CONTROL=<port> (1 for the default) opens the control
+		 * port (lua/control.lua, tools/debug/xi_mcp.py).
+		 */
 		const char *c = getenv("FFXI_CONTROL");
 		if (c && *c && strcmp(c, "0"))
 			xi_addon_load_builtin("control");
@@ -1268,11 +1501,15 @@ void addons_frame(void)
 	xi_hooks_frame();
 	for (unsigned i = 0; i < g_naddons; ++i) {
 		Addon *a = g_addons[i];
-		if (!a->dead && !a->unloading && push_hook(a, "frame"))
-			call(a, 0, 0, "frame");
+
+		if (!a->dead && !a->unloading)
+			call_hook_0(a, &k_hook_frame, "frame");
 	}
 	process_unloads();
-	/* the drawing events, inside the overlay's frame: Ashita's d3d_present, Windower's prerender */
+	/*
+	 * The drawing events, inside the overlay's frame: Ashita's
+	 * d3d_present, Windower's prerender.
+	 */
 	uint32_t w = 0, h = 0;
 	xi_ui_size(&w, &h);
 	if (xi_headless && !w)
@@ -1304,10 +1541,32 @@ void xi_ui_size(uint32_t *w, uint32_t *h)
 /* The frame's drawing events, inside the overlay's frame. */
 void xi_frame_draw(const char *name)
 {
-	XiEvent e;
-	memset(&e, 0, sizeof e);
-	e.name = name;
-	xi_raise(&e);
+	if (!g_naddons)
+		return;
+	int present = !strcmp(name, "present");
+	void *key = present			? &k_hook_present :
+		    !strcmp(name, "postrender") ? &k_hook_postrender :
+						  NULL;
+	if (!key) {
+		XiEvent e;
+
+		memset(&e, 0, sizeof(e));
+		e.name = name;
+		xi_raise(&e);
+		return;
+	}
+	for (unsigned int i = 0; i < g_naddons; ++i) {
+		Addon *a = g_addons[i];
+
+		if (a->dead || a->unloading || !listens(a, name))
+			continue;
+		if (present)
+			xi_gui_addon_begin();
+		call_hook_0(a, key, name);
+		if (present)
+			xi_gui_addon_end(a);
+	}
+	process_unloads();
 }
 
 void addons_shutdown(void)

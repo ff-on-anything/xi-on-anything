@@ -2,7 +2,7 @@
 
 Building by hand. Players don't need this: the [launcher](install.md) builds it for them (on
 Windows, the
-[setup](https://github.com/rubymatrix/xi-on-anything/releases/latest/download/XI-on-Anything-windows-x64-setup.exe)).
+[setup](https://github.com/ff-on-anything/xi-on-anything/releases/latest/download/XI-on-Anything-windows-x64-setup.exe)).
 Each platform has a [guide](platforms/README.md). To run the result, see [Running `host64`](running.md).
 
 ## Inputs
@@ -53,11 +53,14 @@ More defaults: `--fullscreen-space 0|1`, `--nameplates fix|off`, `--nameplate-sc
 `--ui-aspect <w:h|off>`, `--draw-distance <k>`, `--lod near|game`, `--cexi off|items|full`,
 `--dats <folder>`.
 
-The values go into the built app only. The app is signed with `--sign-identity`,
-`FFXI_SIGN_IDENTITY`, or `FFXI Local Code Signing` if the login keychain has it; else ad hoc. Ad
-hoc, macOS sees every rebuild as a new app and asks again before it reads the saved password. With
-one certificate, "Always Allow" holds. `tools/setup.py` makes the certificate on its first run. To
-make it by hand (once; self-signed, no trust settings needed), write a `cs.cnf`:
+The values go into the built app only.
+
+The app is signed with `--sign-identity`, `FFXI_SIGN_IDENTITY`, or `FFXI Local Code Signing` if the
+login keychain has it, and ad hoc otherwise. Ad hoc, macOS sees every rebuild as a new app and asks
+again before it reads the saved password. With one certificate, "Always Allow" holds.
+
+`tools/setup.py` makes the certificate on its first run. To make it by hand (once; self-signed, no
+trust settings needed), write a `cs.cnf`:
 
 ```
 [req]
@@ -81,7 +84,7 @@ security import cs.p12 -k ~/Library/Keychains/login.keychain-db -P x -T /usr/bin
 rm key.pem cs.p12
 ```
 
-## Linux (x86_64)
+## Linux (x86_64, aarch64)
 
 Needs Vulkan 1.3 (`runtime/portable/gfx/gfx_vulkan.c`), the system's SDL3 (3.2 or later, through
 pkg-config) and glslang. `platforms/linux/Dockerfile` has all of it, plus Mesa's software Vulkan for the
@@ -95,6 +98,11 @@ docker run --rm -v "$PWD":/src -v "<FINAL FANTASY XI>":/game:ro -w /src xi-linux
     # FFXI_VK_VALIDATION=1: the Khronos validation layer
 ```
 
+On a Mac, `XI_GFX=vulkan python3 tools/build_posix.py host64 --game <FINAL FANTASY XI>` builds
+`build/host64-vk` with Vulkan (MoltenVK or KosmicKrisp) beside the Metal `build/host64`. It needs glslang in
+`XI_DEPS`, Homebrew's prefix or `/usr/local` (the Vulkan SDK's), and the Vulkan headers in `XI_DEPS` or
+Homebrew's prefix. With the headers there, the vendored SDL3 is built with Vulkan windows, for both builds.
+
 `python3 tools/build_posix.py desktop --game <FINAL FANTASY XI>` then adds `build/host64` to the
 applications menu (`~/.local/share/applications/xi-on-anything.desktop`, named for host64's app
 id), so docks and window switchers show the game's icon.
@@ -102,6 +110,9 @@ id), so docks and window switchers show the game's icon.
 The launcher builds the Steam Deck's client from a kit, `platforms/linux/kit.sh` (zig, static SDL3 and
 glslang; CI publishes it as the `kit-linux` pre-release). It holds everything but the game,
 prebuilt, so the player needs only zig and python3 to build `host64` (`build_posix.py host64 --kit`).
+The kit is built for the machine it runs on: `xi-kit-linux-x86_64.tar.gz` with `kit.json`, and
+`xi-kit-linux-aarch64.tar.gz` with `kit-aarch64.json`. For the arm64 one, pass
+`--platform linux/arm64` to both docker commands.
 
 ## Windows
 
@@ -123,17 +134,26 @@ python tools\build_mingw.py host64 [--out <folder>]   # the same with llvm-mingw
 library). The Windows SDK's `dxc` is optional; without it, no ray tracing. `host64` downloads AMD's
 FSR DLLs (about 57 MB); offline, it uses FSR 1.
 
+`python tools/build.py heaptest` checks concurrent guest heap allocations.
+It needs no game data.
+
+`python tools/build.py sdltest` checks Xbox SDL focus,
+nanosecond ticks and queued-event delivery on Windows without starting the app.
+`build_web.py --node` runs those checks for the web stand-in.
+
 ## Android (experimental)
 
 See [platforms/android-dev.md](platforms/android-dev.md).
 
 ## PlayOnline sign-in on iPhone, iPad and Android
 
-With no launcher to sign in first, the game's own sign-in screen can sign in to PlayOnline. First
-it updates the install, as the launcher and the PlayOnline Viewer do, because PlayOnline's lobby
-takes only the newest client. That sign-in and update are not in this repository. A build includes
-them when `XI_POL` names their folder. Its `xi-build.json` lists the C sources to compile (one
-implements [`host/signin/signin_pol.h`](../host/signin/signin_pol.h)) and a Rust crate to link.
+With no launcher to sign in first, the game's own sign-in screen can sign in to PlayOnline. It
+first updates the install, as the launcher and the PlayOnline Viewer do, because PlayOnline's lobby
+takes only the newest client.
+
+That sign-in and update are not in this repository. A build includes them when `XI_POL` names
+their folder. Its `xi-build.json` lists the C sources to compile (one implements
+[`host/signin/signin_pol.h`](../host/signin/signin_pol.h)) and a Rust crate to link.
 
 ```sh
 XI_POL=/path/to/pol python3 tools/build_ios.py app

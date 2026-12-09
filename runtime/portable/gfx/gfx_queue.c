@@ -20,30 +20,47 @@
 #include <pthread.h>
 #endif
 
-/* The back end can be called only from the render thread: WebGPU in the browser (the page gives it the
- * canvas), OpenGL, whose context is current there alone (gfx_gl.c), and deko3d (gfx_deko3d.c). Its device is brought up there,
- * and the calls that answer the game (reads, finish, failures) go over to it (call_wait) rather than
- * running on the game's thread once it has caught up (drain). Elsewhere the back ends may be called from
- * any thread. */
+/*
+ * Back ends that may be called only from the render thread: WebGPU in the
+ * browser (the page gives it the canvas), OpenGL (its context is current only
+ * there, gfx_gl.c) and deko3d (gfx_deko3d.c). Their device is brought up there.
+ * Calls that answer the game (reads, finish, failures) are sent over to it
+ * (call_wait) instead of running on the game thread after a drain. Other back
+ * ends may be called from any thread.
+ */
 #if defined(__EMSCRIPTEN__) || defined(GFX_GL) || defined(GFX_DEKO3D)
 #define GFXQ_OWNED 1
 #endif
 
 #if defined(__APPLE__)
-/* gfx_metal.m's calls make autoreleased objects; a thread of our own drains them per batch */
+/*
+ * gfx_metal.m's calls make autoreleased objects; our own thread drains them per
+ * batch.
+ */
 void *objc_autoreleasePoolPush(void);
 void objc_autoreleasePoolPop(void *pool);
 #endif
 
-/* --- handles ------------------------------------------------------------------------------------------ */
-/* What d3d8.c holds as a GfxTex* or GfxBuf*: the back end's object once the render thread has made it. */
+/* --- handles --- */
+/*
+ * What d3d8.c holds as a GfxTex* or GfxBuf*: the back end's object, once the
+ * render thread has made it.
+ */
+#define QASYNC_PROBES 16u
+
 typedef struct QTex {
 	GfxTex *real;
 	uint32_t fmt, w, h;
-	/* the async read's answers: three copies the render thread fills in turn; pub is the newest + 1 */
-	uint8_t *async[3];
-	uint32_t async_size, async_key;
-	volatile uint32_t async_pub;
+	/*
+	 * Async read answers: one slot per read within a frame so multiple
+	 * probes on the same target keep separate histories. async_lock guards
+	 * the short buffer copy between the game and render threads.
+	 */
+	uint8_t *async_buf[QASYNC_PROBES];
+	uint8_t async_ready[QASYNC_PROBES];
+	uint8_t *async_tmp;
+	uint32_t async_size, async_key, async_frame, async_count;
+	uint32_t async_lock;
 } QTex;
 
 typedef struct QBuf {
@@ -59,7 +76,7 @@ static GfxBuf *real_buf(GfxBuf *b)
 	return b ? ((QBuf *)b)->real : NULL;
 }
 
-/* --- formats: how many bytes of the game's memory an upload reads -------------------------------- */
+/* --- formats: how many bytes of game memory an upload reads --- */
 #define FOURCC(a, b, c, d)                                          \
 	((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | \
 	 (uint32_t)(d) << 24)
@@ -130,13 +147,16 @@ static uint32_t vertex_count(uint32_t prim, uint32_t n)
 	case GFX_TRIANGLESTRIP:
 		return n + 2;
 	case GFX_TRIANGLEFAN:
-		return n * 3;
+		return n + 2;
 	default:
 		return 0;
 	}
 }
 
-/* the bytes of GfxU the back ends read for a draw (gfx_metal.m's and gfx_d3d12.c's rule) */
+/*
+ * Bytes of GfxU the back ends read for a draw (the rule of gfx_metal.m and
+ * gfx_d3d12.c).
+ */
 static size_t u_need(const GfxDraw *d)
 {
 	if (d->fs.prog)
@@ -146,8 +166,10 @@ static size_t u_need(const GfxDraw *d)
 	return offsetof(GfxU, light) + (size_t)d->vs.nlights * sizeof(GfxLight);
 }
 
-/* Shader tokens outlive the draw: the back ends build pipelines from them later, off the thread.
- * One copy per shader hash, kept for good (a few dozen shaders). */
+/*
+ * Shader tokens outlive the draw: back ends build pipelines from them later, on
+ * another thread. One copy per shader hash, kept forever (a few dozen shaders).
+ */
 typedef struct Tokens {
 	uint32_t hash;
 	const uint32_t *src;
@@ -178,7 +200,7 @@ static const uint32_t *intern_tokens(uint32_t hash, const uint32_t *t)
 	return c;
 }
 
-/* --- batches of recorded calls ------------------------------------------------------------------------ */
+/* --- batches of recorded calls --- */
 enum {
 	OP_RESIZE = 1,
 	OP_BUF_CREATE,
@@ -201,21 +223,38 @@ enum {
 	OP_SET_MOGHOUSE,
 	OP_CALL,
 	OP_CHARS_DRAW,
+	OP_WORLD_DRAW,
+	OP_LAMPS,
+	OP_SHADOW_BEGIN,
+	OP_SET_FIXED_LIGHT,
+	OP_SET_WEATHER,
+	OP_GI_FRAME,
+	OP_WORLD_TIME,
 };
 
-/* a call the game's thread waits on (the browser's way to run something where the back end lives) */
+/*
+ * A call the game thread waits on. The browser uses it to run something where
+ * the back end lives.
+ */
 struct GfxqCall {
 	void (*fn)(GfxqCall *c);
 	void *p[4];
 	uint32_t u[6];
 	int result;
 	volatile uint32_t done;
+	void (*user_fn)(void *arg);
 };
 
 typedef struct Cmd {
 	uint32_t op,
 		size; /* size: this header and its body, a multiple of 16 */
 } Cmd;
+
+struct present_op {
+	GfxTex *bb;
+	uint32_t tag;
+	uint64_t at_ns;
+};
 
 typedef struct Batch {
 	uint8_t *p;
@@ -239,15 +278,21 @@ static int g_threaded;
 static volatile uint32_t g_presents_done;
 static uint32_t g_presents_sent;
 
-/* profile (FFXI_PROFILE): the game thread's waits on the render thread, the render thread's work */
+/*
+ * Profile (FFXI_PROFILE): the game thread's waits on the render thread, and the
+ * render thread's work.
+ */
 static uint64_t g_wait_pace_ns, g_wait_sync_ns, g_bytes, g_since_ns;
 static uint64_t
 	g_game_wait_all; /* every wait of the game's thread for the render thread, all along (adapt_interval) */
 static uint64_t g_batched_in,
 	g_batched_out; /* FFXI_PROFILE: draws that went into batches of two or more, and those batches */
 #if defined(__SWITCH__)
-/* The adaptive cap (adapt_interval): the vblanks a frame is shown for (1: 60 fps, 2: 30), the game thread's to
- * choose; the render thread's time running batches all along, of it the time in its presents, and its last swap */
+/*
+ * Adaptive cap (adapt_interval): vblanks per frame shown (1: 60 fps, 2: 30),
+ * set by the game thread. Then the render thread's total time running batches,
+ * the part spent presenting, and its last swap.
+ */
 static volatile uint32_t g_interval_want = 1;
 static uint32_t g_interval_have = 1;
 static volatile uint64_t g_rt_busy_all, g_rt_present_all;
@@ -278,7 +323,10 @@ static void batch_flush(void);
 static int
 	g_batching; /* a batch's draw being recorded (batch_flush): not a reason to flush it */
 
-/* the targets last recorded (gfxq_set_targets), while only draws have been recorded after them */
+/*
+ * Targets last recorded (gfxq_set_targets), valid while only draws have been
+ * recorded since.
+ */
 static struct {
 	GfxTex *color, *depth;
 	uint32_t face, level;
@@ -349,7 +397,10 @@ static void flush(void)
 	plat_wake_all32(&g_head);
 }
 
-/* after a recorded call: in place without the thread, else maybe hand the batch over */
+/*
+ * After a recorded call: run it in place without the thread, else maybe hand
+ * the batch over.
+ */
 static void done(void)
 {
 	if (!g_threaded || g_cur->cmds >= FLUSH_CMDS || g_cur->n >= FLUSH_BYTES)
@@ -364,12 +415,16 @@ static void nop_call(GfxqCall *c)
 	gfxq_call_done(c);
 }
 
-/* everything recorded so far has run: the back end may be called from this thread (not where it is the
- * render thread's alone, GFXQ_OWNED: there, calls go over with call_wait) */
+/*
+ * Everything recorded so far has run, so this thread may call the back end. Not
+ * for back ends owned by the render thread (GFXQ_OWNED); their calls go over
+ * with call_wait.
+ */
 static void drain(void)
 {
 	if (gfxq_record_hook)
 		gfxq_record_hook();
+	batch_flush();
 #if defined(GFXQ_OWNED)
 	if (g_threaded) {
 		GfxqCall c = { nop_call };
@@ -395,7 +450,7 @@ static void drain(void)
 	g_syncs++;
 }
 
-/* --- the render thread ------------------------------------------------------------------------------- */
+/* --- the render thread --- */
 #define U_PIECE 64u /* u_delta's pieces of GfxU */
 /* GfxDraw.u_ver's blocks of GfxU, in order */
 static const struct {
@@ -407,31 +462,49 @@ static const struct {
 };
 
 typedef struct DrawRec {
-	uint64_t umask; /* the 64-byte pieces of u (within need) that follow, the changed ones (u_delta) */
+	uint64_t umask; /* changed 64-byte pieces of u that follow (u_delta) */
 	uint32_t need, tail_off, data_off[GFX_NSTREAMS], idx_off;
-	/* the draw up to u (u's needed bytes, the rest after u, and the payloads follow). Only those bytes: as a whole
-     * GfxDraw it was 4 KB a draw, most of it the constants left unused, 6 MB a frame through the queue in a crowd */
+	/*
+	 * The draw up to u. u's needed bytes, the rest after u, and the
+	 * payloads follow. Only those bytes are sent: a whole GfxDraw was 4 KB
+	 * per draw, mostly unused constants, 6 MB a frame through the queue in
+	 * a crowd.
+	 */
 	uint8_t head[offsetof(GfxDraw, u)];
 } DrawRec;
 
 static void run_chars(const uint8_t *body);
+static void run_world(const uint8_t *body);
+static void run_shadow_begin(const uint8_t *body);
+static void run_gi_frame(const uint8_t *body);
 
 static void run_draw(const uint8_t *body)
 {
 	static GfxDraw d; /* the render thread's */
 	const DrawRec *r = (const DrawRec *)body;
 	memcpy(&d, r->head, sizeof r->head);
-	{
-		/* u: the pieces that changed since the draw before (u_delta); the render thread's d keeps the rest */
+	if (r->umask) {
+		size_t np = (r->need + U_PIECE - 1) / U_PIECE;
+		uint64_t all = np >= 64 ? ~0ull : ((1ull << np) - 1ull);
 		const uint8_t *src = body + sizeof(DrawRec);
-		for (size_t at = 0, i = 0; at < r->need; at += U_PIECE, ++i)
-			if (r->umask >> i & 1u) {
-				size_t len = r->need - at < U_PIECE ?
-						     r->need - at :
-						     U_PIECE;
-				memcpy((uint8_t *)&d.u + at, src, len);
-				src += len;
-			}
+
+		if (r->umask == all) {
+			memcpy(&d.u, src, r->need);
+		} else {
+			/*
+			 * u: the pieces changed since the last draw (u_delta).
+			 * The render thread's d keeps the rest.
+			 */
+			for (size_t at = 0, i = 0; at < r->need;
+			     at += U_PIECE, ++i)
+				if (r->umask >> i & 1u) {
+					size_t len = r->need - at < U_PIECE ?
+							     r->need - at :
+							     U_PIECE;
+					memcpy((uint8_t *)&d.u + at, src, len);
+					src += len;
+				}
+		}
 	}
 	memcpy(&d.tex, body + r->tail_off,
 	       sizeof(GfxDraw) - offsetof(GfxDraw, tex));
@@ -470,15 +543,30 @@ typedef struct CreateRec {
 	uint32_t fmt, w, h_, levels, size;
 } CreateRec;
 
-static void run_async_read(QTex *t, uint32_t face, uint32_t level,
-			   uint32_t pitch)
+static void qasync_lock(QTex *t)
 {
-	uint32_t pub = t->async_pub,
-		 next = pub % 3; /* pub is 1..3 or 0: write the one after it */
-	if (!t->async[next])
-		t->async[next] = (uint8_t *)malloc(t->async_size);
-	gfx_tex_read_async(t->real, face, level, t->async[next], pitch);
-	plat_atomic_cas32(&t->async_pub, pub, next + 1);
+	while (plat_atomic_cas32(&t->async_lock, 0, 1) != 0)
+		plat_pause();
+}
+
+static void qasync_unlock(QTex *t)
+{
+	plat_atomic_cas32(&t->async_lock, 1, 0);
+}
+
+static void run_async_read(QTex *t, uint32_t slot, uint32_t face,
+			   uint32_t level, uint32_t pitch)
+{
+	if (slot >= QASYNC_PROBES || !t->async_size || !t->async_buf[slot])
+		return;
+	if (!t->async_tmp)
+		t->async_tmp = (uint8_t *)calloc(1, t->async_size);
+	if (!t->async_tmp)
+		return;
+	gfx_tex_read_async(t->real, face, level, t->async_tmp, pitch);
+	qasync_lock(t);
+	memcpy(t->async_buf[slot], t->async_tmp, t->async_size);
+	qasync_unlock(t);
 }
 
 void gfxq_call_result(GfxqCall *c, int result)
@@ -497,7 +585,8 @@ static void call_wait(GfxqCall *c)
 	c->done = 0;
 	*(GfxqCall **)rec(OP_CALL, sizeof(void *)) = c;
 	flush();
-	if (!g_threaded) /* ran in place: a read finishing later can't happen without the page's thread */
+	/* ran in place: a later read needs the page's thread */
+	if (!g_threaded)
 		return;
 	uint64_t t0 = gfx_now_ns();
 	int said = 0;
@@ -564,8 +653,9 @@ static void run_batch(Batch *b)
 			QTex *q = *(QTex *const *)body;
 			if (q->real)
 				gfx_tex_destroy(q->real);
-			for (int i = 0; i < 3; ++i)
-				free(q->async[i]);
+			for (uint32_t i = 0; i < QASYNC_PROBES; ++i)
+				free(q->async_buf[i]);
+			free(q->async_tmp);
 			free(q);
 			break;
 		}
@@ -587,7 +677,7 @@ static void run_batch(Batch *b)
 		case OP_TEX_READ_ASYNC: {
 			const TexUp *r = (const TexUp *)body;
 			if (r->t->real)
-				run_async_read(r->t, r->face, r->level,
+				run_async_read(r->t, r->x, r->face, r->level,
 					       r->pitch);
 			break;
 		}
@@ -632,24 +722,37 @@ static void run_batch(Batch *b)
 			gfx_fx_set((const char *)(body + 4), v);
 			break;
 		}
-		case OP_PRESENT:
+		case OP_PRESENT: {
+			struct present_op p;
+
+			memcpy(&p, body, sizeof(p));
+			gfxq_present_tag = p.tag;
+			gfxq_present_at_ns = p.at_ns;
 #if defined(__SWITCH__)
-		{
-			/* held to 30 or not (adapt_interval), on the window; the present's time is not work */
-			uint64_t t = gfx_now_ns();
-			if (g_interval_want != g_interval_have)
-				g_interval_have = g_interval_want,
-				gfx_nx_swap_interval((int)g_interval_have);
-			gfx_present(real_tex(*(GfxTex *const *)body));
-			g_rt_present_all += gfx_now_ns() - t;
-		}
+			{
+				/*
+				 * held to 30 or not (adapt_interval), on the
+				 * window; present time is not work
+				 */
+				uint64_t t = gfx_now_ns();
+
+				if (g_interval_want != g_interval_have)
+					g_interval_have = g_interval_want,
+					gfx_nx_swap_interval(
+						(int)g_interval_have);
+				gfx_present(real_tex(p.bb));
+				g_rt_present_all += gfx_now_ns() - t;
+			}
 #else
-			gfx_present(real_tex(*(GfxTex *const *)body));
+			gfx_present(real_tex(p.bb));
 #endif
+			gfxq_present_tag = 0;
+			gfxq_present_at_ns = 0;
 			g_ran_present = 1;
 			plat_atomic_add32(&g_presents_done, 1);
 			plat_wake_all32(&g_presents_done);
 			break;
+		}
 		case OP_SET_SYNC_PIPELINES:
 			gfx_set_sync_pipelines(*(const int *)body);
 			break;
@@ -668,6 +771,31 @@ static void run_batch(Batch *b)
 		}
 		case OP_CHARS_DRAW:
 			run_chars(body);
+			break;
+		case OP_WORLD_DRAW:
+			run_world(body);
+			break;
+		case OP_LAMPS: {
+			uint32_t n = *(const uint32_t *)body;
+
+			gfx_lamps(n ? (const GfxWorldLight *)(body + 16) : NULL,
+				  n);
+			break;
+		}
+		case OP_SHADOW_BEGIN:
+			run_shadow_begin(body);
+			break;
+		case OP_SET_FIXED_LIGHT:
+			gfx_set_fixed_light(*(const int *)body);
+			break;
+		case OP_SET_WEATHER:
+			gfx_set_weather(*(const int *)body);
+			break;
+		case OP_GI_FRAME:
+			run_gi_frame(body);
+			break;
+		case OP_WORLD_TIME:
+			gfx_world_time(*(const int *)body);
 			break;
 		}
 #if defined(__SWITCH__)
@@ -720,9 +848,10 @@ static void consume(uint32_t t)
 			g_render_busy_ns += gfx_now_ns() - t0;
 		plat_atomic_add32(&g_tail, 1);
 		plat_wake_all32(&g_tail);
-		/* one grown for a large texture upload made small again: kept at that size, the batches held 51 MB after a
-         * long session (heap_sites.c, the Switch's) */
-#if defined(__SWITCH__)
+		/*
+		 * Shrink one grown for a large texture upload so recycled
+		 * batches do not retain tens of megabytes for the whole run.
+		 */
 		if (b->cap > FLUSH_BYTES * 4) {
 			uint8_t *p = (uint8_t *)malloc(FLUSH_BYTES * 2);
 			if (p) {
@@ -730,7 +859,6 @@ static void consume(uint32_t t)
 				b->p = p, b->cap = FLUSH_BYTES * 2;
 			}
 		}
-#endif
 		if (g_fhead - g_ftail < NSLOTS) {
 			g_free[g_fhead % NSLOTS] = b;
 			plat_atomic_add32(&g_fhead, 1);
@@ -750,7 +878,8 @@ static void render_thread(void *unused)
 #endif
 	for (;;) {
 		uint32_t t = g_tail;
-		while (g_head == t)
+
+		while (plat_atomic_add32(&g_head, 0) == t)
 			plat_wait32(&g_head, t);
 		consume(t);
 	}
@@ -765,10 +894,14 @@ int gfxq_pump(void)
 }
 
 #if defined(__EMSCRIPTEN__)
-/* The browser's render thread: a worker of its own that returns to its event loop between frames (WebGPU
- * presents, and answers its callbacks, only then), running what the game recorded from its animation
- * frames, a Present at most each. Not the page's main thread: a worker's printf waits for the main
- * thread, which must never wait on anything a worker holds. */
+/*
+ * The browser's render thread: its own worker that returns to its event loop
+ * between frames, since WebGPU presents and answers callbacks only then. It
+ * runs what the game recorded from its animation frames, at most one Present
+ * each. It is not the page's main thread, because a worker's printf waits for
+ * the main thread, and the main thread must never wait on anything a worker
+ * holds.
+ */
 static void web_frame(void)
 {
 	static int said;
@@ -793,13 +926,16 @@ extern void web_give_canvas(uintptr_t thread); /* platforms/web/gfx.js */
 static void *web_render_thread(void *unused)
 {
 	(void)unused;
-	/* animation frames where the worker has them (a page); else (Node) 60 a second */
+	/*
+	 * animation frames where the worker has them (a page); else (Node) 60 a
+	 * second
+	 */
 	emscripten_set_main_loop(web_frame, web_frame_rate(), 1);
 	return NULL;
 }
 #endif
 
-/* --- the calls --------------------------------------------------------------------------------------- */
+/* --- the calls --- */
 static void init_call(GfxqCall *c)
 {
 #if defined(__EMSCRIPTEN__)
@@ -833,7 +969,9 @@ int gfxq_init(void *sdl_window, int vsync)
 		rt_log("[recomp] gfx: render thread on, drawing from its animation frames\n");
 	return c.result;
 #elif defined(GFXQ_OWNED)
-	/* the thread first: the device (its context) is made there, and stays there */
+	/*
+	 * Thread first: the device (its context) is made there and stays there.
+	 */
 	if (!g_threaded) {
 		const char *e = getenv("FFXI_RENDER_THREAD");
 		if (!(e && *e == '0') &&
@@ -971,29 +1109,51 @@ void gfxq_tex_read_async(GfxTex *t, uint32_t face, uint32_t level, void *dst,
 	QTex *q = (QTex *)t;
 	if (!q)
 		return;
+	if (!g_threaded) {
+		drain();
+		gfx_tex_read_async(real_tex(t), face, level, dst, pitch);
+		return;
+	}
 	uint32_t key = face << 16 | level, lh = level_dim(q->h, level);
 	uint32_t size = (uint32_t)((size_t)pitch *
 				   (fmt_block(q->fmt) ? (lh + 3) / 4 : lh));
-	uint32_t pub = q->async_pub;
-	if (!g_threaded || !pub || q->async_key != key ||
-	    q->async_size != size) {
-		/* the first read of this level (or no thread): in place, as the back end would (once the render thread is
-         * done with a read of the old one still queued: it fills these buffers) */
-		drain();
-		for (int i = 0; i < 3; ++i)
-			free(q->async[i]), q->async[i] = NULL;
-		q->async_key = key, q->async_size = size, q->async_pub = 0;
-		gfxq_tex_read(
-			t, face, level, dst,
-			pitch); /* waits: the first answer is a real one */
-		q->async[0] = (uint8_t *)malloc(size);
-		memcpy(q->async[0], dst, size);
-		q->async_pub = 1;
+
+	if (q->async_frame != g_presents_sent) {
+		q->async_frame = g_presents_sent;
+		q->async_count = 0;
+	}
+	uint32_t slot = q->async_count++;
+
+	if (slot >= QASYNC_PROBES) {
+		gfxq_tex_read(t, face, level, dst, pitch);
 		return;
 	}
-	memcpy(dst, q->async[pub - 1], size);
+	if (q->async_key != key || q->async_size != size) {
+		drain();
+		for (uint32_t i = 0; i < QASYNC_PROBES; ++i) {
+			free(q->async_buf[i]);
+			q->async_buf[i] = NULL;
+			q->async_ready[i] = 0;
+		}
+		free(q->async_tmp);
+		q->async_tmp = NULL;
+		q->async_key = key;
+		q->async_size = size;
+	}
+	if (!q->async_ready[slot]) {
+		gfxq_tex_read(t, face, level, dst, pitch);
+		q->async_buf[slot] = (uint8_t *)malloc(size);
+		if (q->async_buf[slot]) {
+			memcpy(q->async_buf[slot], dst, size);
+			q->async_ready[slot] = 1;
+		}
+		return;
+	}
+	qasync_lock(q);
+	memcpy(dst, q->async_buf[slot], size);
+	qasync_unlock(q);
 	TexUp *r = (TexUp *)rec(OP_TEX_READ_ASYNC, sizeof *r);
-	*r = (TexUp){ q, face, level, 0, 0, 0, 0, pitch };
+	*r = (TexUp){ q, face, level, slot, 0, 0, 0, pitch };
 	done();
 }
 
@@ -1010,15 +1170,15 @@ void gfxq_copy(GfxTex *src, uint32_t sface, uint32_t slevel, uint32_t sx,
 void gfxq_set_targets(GfxTex *color, uint32_t face, uint32_t level,
 		      GfxTex *depth)
 {
-	/* d3d8.c sets the targets before every draw: the same ones again, with only draws recorded since (draws don't
-     * change them), need no command - which would also end a batch (above) at every draw. (The Switch's: elsewhere
-     * each is recorded, as before) */
-#if defined(__SWITCH__)
+	/*
+	 * d3d8.c sets the targets before every draw. The same targets again,
+	 * with only draws recorded since (draws don't change them), need no
+	 * command.
+	 */
 	if (g_targets_valid && g_targets.color == color &&
 	    g_targets.depth == depth && g_targets.face == face &&
 	    g_targets.level == level)
 		return;
-#endif
 	uint8_t *p = (uint8_t *)rec(OP_SET_TARGETS, 2 * sizeof(void *) + 8);
 	g_targets.color = color, g_targets.depth = depth, g_targets.face = face,
 	g_targets.level = level;
@@ -1047,13 +1207,21 @@ void gfxq_clear(uint32_t nrects, const int32_t *rects, uint32_t flags,
 
 static void record_draw(const GfxDraw *d);
 
-/* --- batching: consecutive draws from the game's own memory (DrawPrimitiveUP) with the same state -------------
- * FFXI draws its interface and text as hundreds of small quads a frame (600 DrawPrimitiveUP calls at 22,000 a
- * second, 82% of them with the same state as the one before: docs/switch.md). Such a draw is held here instead
- * of recorded: the next one with the same state - all but its vertices and primitive count - adds its vertices
- * to it, strips and fans made a triangle list with 16-bit indices, and the batch is recorded as one draw when
- * anything else is (rec), so nothing is reordered. Only stream 0 in memory, no indices, from vertex 0, a
- * triangle primitive. FFXI_BATCH=0 records every draw as it comes (the default off except on the Switch). */
+/*
+ * --- batching: consecutive same-state draws from game memory ---
+ *
+ * FFXI draws its interface and text as hundreds of small quads a frame
+ * (DrawPrimitiveUP: 600 calls a frame, 22,000 a second, 82% with the same state
+ * as the one before; docs/switch.md). Such a draw is held here instead of
+ * recorded. The next draw with the same state (all but vertices and primitive
+ * count) adds its vertices to it, with strips and fans turned into a triangle
+ * list with 16-bit indices. The batch is recorded as one draw when anything
+ * else is recorded (rec), so nothing is reordered.
+ *
+ * Only stream 0 in memory, no indices, from vertex 0, triangle primitives.
+ * FFXI_BATCH=0 records every draw as it comes. Off by default except on the
+ * Switch.
+ */
 #define BATCH_VERTS 65535u
 static struct {
 	int on; /* -1 not read yet */
@@ -1080,7 +1248,10 @@ static int batch_on(void)
 	return g_batch.on;
 }
 
-/* a draw a batch can take: its vertices in memory in stream 0 alone, no indices, a triangle primitive */
+/*
+ * A draw a batch can take: vertices in memory in stream 0 only, no indices, a
+ * triangle primitive.
+ */
 static int batchable(const GfxDraw *d)
 {
 	if (!d->data[0] || d->buf[0] || d->indices || d->ibuf ||
@@ -1097,14 +1268,22 @@ static int batchable(const GfxDraw *d)
 	       (size_t)n * (uint32_t)d->u.stride[0] <= d->size[0];
 }
 
-/* the same state as the batch's: keys, the uniforms the back ends read, textures, samplers, viewport, scissor */
+/*
+ * Same state as the batch: keys, the uniforms back ends read, textures,
+ * samplers, viewport, scissor.
+ */
 static int same_state(const GfxDraw *a, const GfxDraw *b, size_t need)
 {
 	if (memcmp(a, b, offsetof(GfxDraw, u)) ||
 	    memcmp(&a->tex, &b->tex,
 		   offsetof(GfxDraw, data) - offsetof(GfxDraw, tex)))
 		return 0;
-	/* u within need, less the blocks both have one version of (equal by the heads: u_ver is in them) */
+	if (a->u_gen)
+		return 1;
+	/*
+	 * u within need, minus the blocks where both have the same version
+	 * (u_ver is in the heads, so equal heads mean equal versions).
+	 */
 	size_t at = 0;
 	for (int k = 0; k < GFX_NUV; ++k) {
 		size_t lo = g_uv_block[k].at, hi = lo + g_uv_block[k].n;
@@ -1136,7 +1315,7 @@ static void *grow(void *p, size_t *cap, size_t want)
 	return q;
 }
 
-/* d's vertices and its triangles' indices onto the batch */
+/* append d's vertices and its triangles' indices to the batch */
 static void batch_add(const GfxDraw *d)
 {
 	uint32_t n = vertex_count(d->prim, d->count),
@@ -1172,7 +1351,10 @@ static void batch_add(const GfxDraw *d)
 	g_batch.draws++;
 }
 
-/* the batch as one draw: a single draw as it came, more as a triangle list over the vertices gathered */
+/*
+ * Record the batch as one draw: a single draw as it came, more as a triangle
+ * list over the gathered vertices.
+ */
 static void batch_flush(void)
 {
 	if (!g_batch.active)
@@ -1212,8 +1394,10 @@ void gfxq_draw(const GfxDraw *d)
 		return;
 	}
 	batch_flush();
-	/* a new batch, its vertices copied now: they are the game's memory, which it may write again as soon as the
-     * call returns (DrawPrimitiveUP's) */
+	/*
+	 * New batch. Copy its vertices now: they are game memory, which the
+	 * game may write again as soon as DrawPrimitiveUP returns.
+	 */
 	g_batch.d = *d;
 	g_batch.need = u_need(d);
 	g_batch.stride = (uint32_t)d->u.stride[0];
@@ -1222,8 +1406,11 @@ void gfxq_draw(const GfxDraw *d)
 	g_batch.active = 1;
 }
 
-/* FFXI_PROFILE: the vertex bytes draws copy, and of them those of a range (the same memory, the same size) already
- * copied this frame - what copying each range once a frame would save at most (the game may write it in between) */
+/*
+ * FFXI_PROFILE: vertex bytes draws copy, and how many of them are a range (same
+ * memory, same size) already copied this frame. That is the most that copying
+ * each range once a frame would save, since the game may write it in between.
+ */
 static uint64_t g_vtx_bytes, g_vtx_again;
 static uint32_t g_vtx_frame = 1;
 static struct {
@@ -1251,17 +1438,24 @@ static void count_vertex_copy(const void *p, size_t n)
 	}
 }
 
-/* The constants (GfxU, ~2.5 KB a draw: 3 MB a frame in a crowd) mostly repeat from one draw to the next: a draw
- * records only the 64-byte pieces of them (within its need) that differ from what the render thread's draw already
- * has, which g_u_shadow mirrors. The render thread runs the draws in the order recorded, so the two agree. */
+/*
+ * Constants (GfxU, ~2.5 KB a draw, 3 MB a frame in a crowd) mostly repeat
+ * between draws. A draw records only the 64-byte pieces (within its need) that
+ * differ from the render thread's copy, which g_u_shadow mirrors. The render
+ * thread runs draws in recorded order, so the two agree.
+ */
 typedef char u_pieces_fit[(sizeof(GfxU) + U_PIECE - 1) / U_PIECE <= 64 ? 1 : -1];
+#if defined(__SWITCH__)
 static GfxU g_u_shadow;
 static int g_u_shadow_ok;
-/* the versions (GfxDraw.u_ver) of the blocks g_u_shadow holds, 0 for not known: a piece wholly in a block whose
- * version a draw has too is the same, not compared (a block's version is its content's own number, d3d8.c) */
+/*
+ * Versions (GfxDraw.u_ver) of the blocks g_u_shadow holds, 0 if unknown. A
+ * piece wholly inside a block whose version the draw shares is the same and is
+ * not compared. A block's version identifies its content (d3d8.c).
+ */
 static uint32_t g_shadow_ver[GFX_NUV];
 
-/* the pieces wholly inside a block of d's whose version the shadow has */
+/* pieces wholly inside a block of d's whose version the shadow has */
 static uint64_t u_known_same(const GfxDraw *d)
 {
 	uint64_t m = 0;
@@ -1291,7 +1485,10 @@ static size_t u_delta(const GfxDraw *d, size_t need, uint64_t *mask)
 		if (same >> i & 1u) {
 			differs = 0;
 			g_u_known += len;
-			/* FFXI_U_CHECK=1: compare it anyway, and say where a version was wrong (a write d3d8.c missed) */
+			/*
+			 * FFXI_U_CHECK=1: compare anyway, and report where a
+			 * version was wrong (a write d3d8.c missed).
+			 */
 			static int check = -1;
 			if (check < 0)
 				check = getenv("FFXI_U_CHECK") &&
@@ -1305,7 +1502,10 @@ static size_t u_delta(const GfxDraw *d, size_t need, uint64_t *mask)
 			}
 		} else if (len == U_PIECE) {
 			g_u_compared += len;
-			/* a whole piece as eight words, inline (memcmp's call per piece was 1.7% of the game thread) */
+			/*
+			 * Compare a whole piece as eight words inline. A memcmp
+			 * call per piece was 1.7% of the game thread.
+			 */
 			uint64_t x = 0;
 			for (unsigned k = 0; k < U_PIECE / 8u; ++k) {
 				uint64_t p, q;
@@ -1316,16 +1516,16 @@ static size_t u_delta(const GfxDraw *d, size_t need, uint64_t *mask)
 			differs = x != 0;
 		} else
 			differs = memcmp(a + at, b + at, len) != 0;
-#if !defined(__SWITCH__)
-		differs =
-			1; /* (measured on the Switch alone: elsewhere every piece is sent, as before) */
-#endif
 		if (!g_u_shadow_ok || differs)
 			m |= 1ull << i, bytes += len;
 	}
 	*mask = m;
 	return bytes;
 }
+#else
+static uint64_t g_u_shadow_gen;
+static size_t g_u_shadow_need;
+#endif
 
 static void record_draw(const GfxDraw *d)
 {
@@ -1333,7 +1533,21 @@ static void record_draw(const GfxDraw *d)
 	       tail = sizeof(GfxDraw) - offsetof(GfxDraw, tex);
 	size_t data_bytes[GFX_NSTREAMS] = { 0 }, idx_bytes = 0;
 	uint64_t umask;
-	size_t usent = u_delta(d, need, &umask);
+	size_t usent;
+#if defined(__SWITCH__)
+	usent = u_delta(d, need, &umask);
+#else
+	if (d->u_gen && d->u_gen == g_u_shadow_gen && g_u_shadow_need >= need) {
+		umask = 0;
+		usent = 0;
+		g_u_known += need;
+	} else {
+		size_t np = (need + U_PIECE - 1) / U_PIECE;
+
+		umask = np >= 64 ? ~0ull : ((1ull << np) - 1ull);
+		usent = need;
+	}
+#endif
 	size_t off = ALIGN16(sizeof(DrawRec) + usent);
 	size_t tail_off = off;
 	off = ALIGN16(off + tail);
@@ -1360,6 +1574,7 @@ static void record_draw(const GfxDraw *d)
 	r->need = (uint32_t)need, r->tail_off = (uint32_t)tail_off;
 	g_u_bytes += usent + tail;
 	r->umask = umask;
+#if defined(__SWITCH__)
 	{
 		uint8_t *dst = body + sizeof(DrawRec);
 		for (size_t at = 0, i = 0; at < need; at += U_PIECE, ++i)
@@ -1372,13 +1587,23 @@ static void record_draw(const GfxDraw *d)
 				dst += len;
 			}
 		g_u_shadow_ok = 1;
-		/* the shadow's blocks now: those wholly within need are d's; one partly within, not known */
+		/*
+		 * Shadow blocks now: those wholly within need are d's; one
+		 * partly within is unknown.
+		 */
 		for (int k = 0; k < GFX_NUV; ++k)
 			if (g_uv_block[k].at + g_uv_block[k].n <= need)
 				g_shadow_ver[k] = d->u_ver[k];
 			else if (g_uv_block[k].at < need)
 				g_shadow_ver[k] = 0;
 	}
+#else
+	if (usent) {
+		memcpy(body + sizeof(DrawRec), &d->u, need);
+		g_u_shadow_gen = d->u_gen;
+		g_u_shadow_need = d->u_gen ? need : 0;
+	}
+#endif
 	memcpy(body + tail_off, &d->tex, tail);
 	for (int s = 0; s < GFX_NSTREAMS; ++s) {
 		r->data_off[s] = 0;
@@ -1408,8 +1633,11 @@ void gfxq_scene_done(GfxTex *color, const GfxScene *s)
 	done();
 }
 
-/* the scene renderer's characters (gfx_chars_draw): the frame, then its palette, states and items copied after it;
- * the items' buffers and texture are the game's handles until the render thread runs it */
+/*
+ * Scene renderer characters (gfx_chars_draw): the frame, then its palette,
+ * states and items copied after it. The items' buffers and texture stay the
+ * game's handles until the render thread runs it.
+ */
 void gfxq_chars_draw(const GfxCharFrame *f)
 {
 	if (!f->nitem || !f->nbones)
@@ -1454,14 +1682,403 @@ static void run_chars(const uint8_t *body)
 	gfx_chars_draw(&f);
 }
 
-void gfxq_fx_set(const char *key, float v)
+/*
+ * Scene renderer zone batch (gfx_world_draw): copies the frame header,
+ * instances, items, and point lights. Handles are resolved on the render
+ * thread, preserving NULL textures for untextured submeshes.
+ */
+int gfxq_world_draw(const GfxWorldFrame *f)
 {
-	size_t n = strlen(key) + 1;
-	uint8_t *p = (uint8_t *)rec(OP_FX_SET, 4 + n);
-	memcpy(p, &v, 4);
-	memcpy(p + 4, key, n);
+	uint32_t ninst, nlight;
+	size_t hz, inz, itz, lz;
+	uint8_t *p;
+	GfxWorldFrame hdr;
+
+	if (!f || !f->nitem || !f->item)
+		return 0;
+	ninst = f->inst ? f->ninst : 0;
+	nlight = f->light ? f->nlight : 0;
+	hz = ALIGN16(sizeof(*f));
+	inz = ALIGN16((size_t)ninst * sizeof(GfxWorldInst));
+	itz = ALIGN16((size_t)f->nitem * sizeof(GfxWorldItem));
+	lz = (size_t)nlight * sizeof(GfxWorldLight);
+	p = (uint8_t *)rec(OP_WORLD_DRAW, hz + inz + itz + lz);
+	hdr = *f;
+	hdr.ninst = ninst;
+	hdr.nlight = nlight;
+	hdr.inst = NULL;
+	hdr.item = NULL;
+	hdr.light = NULL;
+	memcpy(p, &hdr, sizeof(hdr));
+	if (ninst)
+		memcpy(p + hz, f->inst, (size_t)ninst * sizeof(GfxWorldInst));
+	memcpy(p + hz + inz, f->item, (size_t)f->nitem * sizeof(GfxWorldItem));
+	if (nlight)
+		memcpy(p + hz + inz + itz, f->light, lz);
+	done();
+	return 1;
+}
+
+static void run_world(const uint8_t *body)
+{
+	GfxWorldFrame f;
+	size_t hz, inz, itz;
+	GfxWorldItem *it;
+
+	memcpy(&f, body, sizeof(f));
+	hz = ALIGN16(sizeof(f));
+	inz = ALIGN16((size_t)f.ninst * sizeof(GfxWorldInst));
+	itz = ALIGN16((size_t)f.nitem * sizeof(GfxWorldItem));
+	f.inst = f.ninst ? (const GfxWorldInst *)(body + hz) : NULL;
+	it = (GfxWorldItem *)(uintptr_t)(body + hz + inz);
+	for (uint32_t i = 0; i < f.nitem; ++i) {
+		it[i].vb = real_buf(it[i].vb);
+		it[i].tex = real_tex(it[i].tex);
+	}
+	f.item = it;
+	f.light = f.nlight ? (const GfxWorldLight *)(body + hz + inz + itz) :
+			     NULL;
+	gfx_world_draw(&f);
+}
+
+void gfxq_lamps(const GfxWorldLight *l, uint32_t n)
+{
+	size_t bytes;
+	uint8_t *p;
+
+	if (!l)
+		n = 0;
+	bytes = (size_t)n * sizeof(GfxWorldLight);
+	p = (uint8_t *)rec(OP_LAMPS, 16 + bytes);
+	*(uint32_t *)p = n;
+	if (n)
+		memcpy(p + 16, l, bytes);
 	done();
 }
+
+struct shadow_rec {
+	uint32_t valid;
+	uint32_t has_chars;
+	uint32_t wz, iz;
+	uint32_t chz, cpz, csz, ciz;
+};
+
+void gfxq_shadow_begin(const GfxShadowFrame *f)
+{
+	int need_zone;
+	uint32_t nw, ni, cb = 0, cs = 0, ci = 0;
+	size_t hz, wz, iz, chz = 0, cpz = 0, csz = 0, ciz = 0, off;
+	uint8_t *p;
+	struct shadow_rec *r;
+	GfxShadowFrame sf;
+
+	if (!f) {
+		r = (struct shadow_rec *)rec(OP_SHADOW_BEGIN, sizeof(*r));
+		memset(r, 0, sizeof(*r));
+		done();
+		return;
+	}
+	need_zone = f->redraw >= 0 || f->redraw_mask != 0;
+	nw = need_zone && f->world ? f->nworld : 0;
+	ni = need_zone && f->item ? f->nitem : 0;
+	hz = ALIGN16(sizeof(*r) + sizeof(sf));
+	wz = ALIGN16((size_t)nw * 64);
+	iz = ALIGN16((size_t)ni * sizeof(GfxWorldItem));
+	if (f->chars) {
+		chz = ALIGN16(sizeof(GfxCharFrame));
+		cb = f->chars->palette ? f->chars->nbones : 0;
+		cs = f->chars->state ? f->chars->nstate : 0;
+		ci = f->chars->item ? f->chars->nitem : 0;
+		cpz = ALIGN16((size_t)cb * 64);
+		csz = ALIGN16((size_t)cs * sizeof(GfxCharState));
+		ciz = (size_t)ci * sizeof(GfxCharItem);
+	}
+	p = (uint8_t *)rec(OP_SHADOW_BEGIN,
+			   hz + wz + iz + chz + cpz + csz + ciz);
+	r = (struct shadow_rec *)p;
+	r->valid = 1;
+	r->has_chars = f->chars != NULL;
+	r->wz = (uint32_t)wz;
+	r->iz = (uint32_t)iz;
+	r->chz = (uint32_t)chz;
+	r->cpz = (uint32_t)cpz;
+	r->csz = (uint32_t)csz;
+	r->ciz = (uint32_t)ciz;
+	sf = *f;
+	sf.nworld = nw;
+	sf.nitem = ni;
+	sf.world = NULL;
+	sf.item = NULL;
+	sf.chars = NULL;
+	memcpy(p + sizeof(*r), &sf, sizeof(sf));
+	off = hz;
+	if (nw)
+		memcpy(p + off, f->world, (size_t)nw * 64);
+	off += wz;
+	if (ni)
+		memcpy(p + off, f->item, (size_t)ni * sizeof(GfxWorldItem));
+	off += iz;
+	if (f->chars) {
+		GfxCharFrame cf = *f->chars;
+
+		cf.nbones = cb;
+		cf.nstate = cs;
+		cf.nitem = ci;
+		cf.nenv = 0;
+		cf.palette = NULL;
+		cf.state = NULL;
+		cf.item = NULL;
+		cf.env = NULL;
+		memcpy(p + off, &cf, sizeof(cf));
+		off += chz;
+		if (cb)
+			memcpy(p + off, f->chars->palette, (size_t)cb * 64);
+		off += cpz;
+		if (cs)
+			memcpy(p + off, f->chars->state,
+			       (size_t)cs * sizeof(GfxCharState));
+		off += csz;
+		if (ci)
+			memcpy(p + off, f->chars->item, ciz);
+	}
+	done();
+}
+
+static void run_shadow_begin(const uint8_t *body)
+{
+	const struct shadow_rec *r = (const struct shadow_rec *)body;
+	GfxShadowFrame f;
+	GfxCharFrame cf;
+	size_t off;
+
+	if (!r->valid) {
+		gfx_shadow_begin(NULL);
+		return;
+	}
+	memcpy(&f, body + sizeof(*r), sizeof(f));
+	off = ALIGN16(sizeof(*r) + sizeof(f));
+	if (f.nworld)
+		f.world = (const float *)(body + off);
+	off += r->wz;
+	if (f.nitem) {
+		GfxWorldItem *zit = (GfxWorldItem *)(uintptr_t)(body + off);
+
+		for (uint32_t i = 0; i < f.nitem; ++i) {
+			zit[i].vb = real_buf(zit[i].vb);
+			zit[i].tex = real_tex(zit[i].tex);
+		}
+		f.item = zit;
+	}
+	off += r->iz;
+	if (r->has_chars) {
+		memcpy(&cf, body + off, sizeof(cf));
+		off += r->chz;
+		if (cf.nbones)
+			cf.palette = (const float *)(body + off);
+		off += r->cpz;
+		if (cf.nstate)
+			cf.state = (const GfxCharState *)(body + off);
+		off += r->csz;
+		if (cf.nitem) {
+			GfxCharItem *cit =
+				(GfxCharItem *)(uintptr_t)(body + off);
+
+			for (uint32_t i = 0; i < cf.nitem; ++i) {
+				cit[i].vb = real_buf(cit[i].vb);
+				cit[i].uv = real_buf(cit[i].uv);
+				cit[i].ib = real_buf(cit[i].ib);
+				cit[i].tex = real_tex(cit[i].tex);
+				cit[i].env = 0;
+				cit[i].env_tex = NULL;
+			}
+			cf.item = cit;
+		}
+		f.chars = &cf;
+	}
+	gfx_shadow_begin(&f);
+}
+
+void gfxq_set_fixed_light(int fixed)
+{
+	*(int *)rec(OP_SET_FIXED_LIGHT, sizeof(int)) = fixed;
+	done();
+}
+
+void gfxq_set_weather(int weather)
+{
+	*(int *)rec(OP_SET_WEATHER, sizeof(int)) = weather;
+	done();
+}
+
+static void gi_zone_call(GfxqCall *c)
+{
+	const GfxGiZone *z = (const GfxGiZone *)c->p[0];
+
+	if (!z) {
+		gfx_gi_zone(NULL);
+	} else {
+		GfxGiZone tmp = *z;
+		GfxWorldItem *it = NULL;
+
+		if (tmp.nitem && tmp.item) {
+			it = (GfxWorldItem *)malloc((size_t)tmp.nitem *
+						    sizeof(*it));
+			if (it) {
+				memcpy(it, tmp.item,
+				       (size_t)tmp.nitem * sizeof(*it));
+				for (uint32_t i = 0; i < tmp.nitem; ++i) {
+					it[i].vb = real_buf(it[i].vb);
+					it[i].tex = real_tex(it[i].tex);
+				}
+				tmp.item = it;
+			} else {
+				tmp.nitem = 0;
+				tmp.item = NULL;
+			}
+		}
+		gfx_gi_zone(&tmp);
+		free(it);
+	}
+	gfxq_call_done(c);
+}
+
+void gfxq_gi_zone(const GfxGiZone *z)
+{
+	GfxqCall c = { gi_zone_call, { (void *)z } };
+
+	call_wait(&c);
+}
+
+void gfxq_gi_frame(const GfxGiFrame *f)
+{
+	uint32_t nl;
+	size_t hz, lz;
+	uint8_t *p;
+	GfxGiFrame hdr;
+
+	if (!f) {
+		p = (uint8_t *)rec(OP_GI_FRAME, 16);
+		*(uint32_t *)p = 0;
+		done();
+		return;
+	}
+	nl = f->light ? f->nlight : 0;
+	hz = ALIGN16(16 + sizeof(hdr));
+	lz = (size_t)nl * sizeof(GfxWorldLight);
+	p = (uint8_t *)rec(OP_GI_FRAME, hz + lz);
+	*(uint32_t *)p = 1;
+	hdr = *f;
+	hdr.nlight = nl;
+	hdr.light = NULL;
+	memcpy(p + 16, &hdr, sizeof(hdr));
+	if (nl)
+		memcpy(p + hz, f->light, lz);
+	done();
+}
+
+static void run_gi_frame(const uint8_t *body)
+{
+	GfxGiFrame f;
+	size_t hz;
+
+	if (!*(const uint32_t *)body) {
+		gfx_gi_frame(NULL);
+		return;
+	}
+	memcpy(&f, body + 16, sizeof(f));
+	hz = ALIGN16(16 + sizeof(f));
+	f.light = f.nlight ? (const GfxWorldLight *)(body + hz) : NULL;
+	gfx_gi_frame(&f);
+}
+
+void gfxq_world_time(int pass)
+{
+	*(int *)rec(OP_WORLD_TIME, sizeof(int)) = pass;
+	done();
+}
+
+static void rt_supported_call(GfxqCall *c)
+{
+	c->result = gfx_rt_supported();
+	gfxq_call_done(c);
+}
+
+int gfxq_rt_supported(void)
+{
+	GfxqCall c = { rt_supported_call };
+
+	call_wait(&c);
+	return c.result;
+}
+
+static void fx_set_call(GfxqCall *c)
+{
+	float v;
+
+	memcpy(&v, &c->u[0], 4);
+	gfx_fx_set((const char *)c->p[0], v);
+	gfxq_call_done(c);
+}
+
+static void fx_default_call(GfxqCall *c)
+{
+	float v;
+
+	memcpy(&v, &c->u[0], 4);
+	gfx_fx_default((const char *)c->p[0], v);
+	gfxq_call_done(c);
+}
+
+static void drain_user_call(GfxqCall *c)
+{
+	c->user_fn(c->p[0]);
+	gfxq_call_done(c);
+}
+
+void gfxq_drain_call(void (*fn)(void *), void *arg)
+{
+	if (!g_threaded) {
+		drain();
+		fn(arg);
+		return;
+	}
+	GfxqCall c = { .fn = drain_user_call, .user_fn = fn, .p = { arg } };
+
+	call_wait(&c);
+}
+
+void gfxq_fx_set(const char *key, float v)
+{
+	/*
+	 * Keep the per-frame zone-in veil async; every other setting syncs so
+	 * immediate gfx_fx_get / menu save reads back the new value.
+	 */
+	if (g_threaded && strcmp(key, "scene_veil") == 0) {
+		size_t n = strlen(key) + 1;
+		uint8_t *p = (uint8_t *)rec(OP_FX_SET, 4 + n);
+
+		memcpy(p, &v, 4);
+		memcpy(p + 4, key, n);
+		done();
+		return;
+	}
+	GfxqCall c = { .fn = fx_set_call, .p = { (void *)key } };
+
+	memcpy(&c.u[0], &v, 4);
+	call_wait(&c);
+}
+
+void gfxq_fx_default(const char *key, float v)
+{
+	GfxqCall c = { .fn = fx_default_call, .p = { (void *)key } };
+
+	memcpy(&c.u[0], &v, 4);
+	call_wait(&c);
+}
+
+void (*gfxq_present_main_hook)(void);
+uint32_t gfxq_present_tag;
+uint64_t gfxq_present_at_ns;
 
 static void profile_line(void)
 {
@@ -1505,14 +2122,23 @@ static void profile_line(void)
 }
 
 #if defined(__SWITCH__)
-/* FFXI_FPS_ADAPT=1 (opt in: the settings app's "Uncapped, 30 when slow"): uncapped, a frame over 16.7 ms waits for
- * the next vblank, so in a crowd frames took 33 ms, then 50, then 33: 20 to 30 fps, never even. Below 40 fps - the frames of 30 at a time (each counted to 50 ms
- * at most: a zone's loading is one long frame) averaging over 25 ms, twice running - each frame is shown for two
- * vblanks instead (the render thread's OP_PRESENT, on the window): an even 30. Uncapped again is tried after a while
- * at 30, when a frame's work looks like it fits 22 ms (the game's time between presents less its waits for the
- * render thread, and the render thread's running its batches less its presents). That estimate is hopeful at 30 (in
- * the field it read 1 to 2 ms where uncapped ran at 44 to 57 fps), so a try that falls below 40 again within 10 s
- * waits twice as long for the next one (4 s, 8, ... 64); one that holds starts the wait over. */
+/*
+ * FFXI_FPS_ADAPT=1 (opt in: the settings app's "Uncapped, 30 when slow").
+ *
+ * Uncapped, a frame over 16.7 ms waits for the next vblank, so in a crowd
+ * frames took 33 ms, then 50, then 33: 20 to 30 fps, never even. So below 40
+ * fps (frames of 30 at a time, each capped at 50 ms since a zone load is one
+ * long frame, averaging over 25 ms twice in a row), each frame is shown for two
+ * vblanks instead (the render thread's OP_PRESENT, on the window): an even 30.
+ *
+ * After a while at 30, uncapped is tried again when a frame's work looks like
+ * it fits in 22 ms. Work is the game's time between presents minus its waits
+ * for the render thread, plus the render thread's batch time minus its
+ * presents. That estimate is optimistic at 30 (in the field it read 1 to 2 ms
+ * where uncapped ran at 44 to 57 fps). So a try that drops below 40 again
+ * within 10 s doubles the wait for the next (4 s, 8, ... 64). One that holds
+ * resets the wait.
+ */
 static void adapt_interval(uint64_t enter, uint64_t leave)
 {
 	static int on = -1;
@@ -1520,8 +2146,11 @@ static void adapt_interval(uint64_t enter, uint64_t leave)
 		rt_last, since, wait_ns = 4000000000ull;
 	static uint32_t n, over;
 	if (on < 0) {
-		/* (off unless asked for: since the busy towns hold 30 by themselves - the d3d8 worker and the GPU's characters -
-         * uncapped's 30 to 60 reads better than a held 30) */
+		/*
+		 * Off unless asked for. Busy towns hold 30 on their own (the
+		 * d3d8 worker and GPU characters), and uncapped's 30 to 60
+		 * reads better than a held 30.
+		 */
 		const char *e = getenv("FFXI_FPS_ADAPT");
 		on = e && *e && *e != '0';
 		rt_last = g_rt_busy_all - g_rt_present_all;
@@ -1551,7 +2180,10 @@ static void adapt_interval(uint64_t enter, uint64_t leave)
 	if (g_interval_want == 1) {
 		over = fms > 25.0 ? over + 1 : 0;
 		if (over >= 2) {
-			/* a try at uncapped that didn't hold: the next waits twice as long */
+			/*
+			 * an uncapped try that didn't hold: the next waits
+			 * twice as long
+			 */
 			wait_ns = leave - since < 10000000000ull ?
 					  (wait_ns < 64000000000ull ?
 						   wait_ns * 2 :
@@ -1570,12 +2202,14 @@ static void adapt_interval(uint64_t enter, uint64_t leave)
 }
 #endif
 
-void gfxq_present(GfxTex *backbuffer)
+static void present_enqueue(GfxTex *backbuffer, uint32_t tag, uint64_t at_ns)
 {
 #if defined(__SWITCH__)
 	uint64_t enter = gfx_now_ns();
 #endif
-	*(GfxTex **)rec(OP_PRESENT, sizeof(void *)) = backbuffer;
+	struct present_op p = { backbuffer, tag, at_ns };
+
+	memcpy(rec(OP_PRESENT, sizeof(p)), &p, sizeof(p));
 	flush();
 	if (!g_threaded)
 		return;
@@ -1583,7 +2217,7 @@ void gfxq_present(GfxTex *backbuffer)
 	uint64_t t0 = gfx_now_ns();
 	int said = 0;
 	for (;;) {
-		uint32_t d = g_presents_done;
+		uint32_t d = plat_atomic_add32(&g_presents_done, 0);
 		if (g_presents_sent - d <= AHEAD)
 			break;
 		plat_wait32_ms(&g_presents_done, d, 500);
@@ -1592,12 +2226,18 @@ void gfxq_present(GfxTex *backbuffer)
 			rt_log("[recomp] gfx: Present has waited 3 s for the render thread (head %u tail %u)\n",
 			       g_head, g_tail);
 	}
-	g_wait_pace_ns += gfx_now_ns() - t0;
-	g_game_wait_all += gfx_now_ns() - t0;
+	uint64_t waited = gfx_now_ns() - t0;
+
+	g_wait_pace_ns += waited;
+	g_game_wait_all += waited;
+	GFX_TRACE_ADD64(&gfx_trace.queue_ns, waited);
 #if defined(__SWITCH__)
 	adapt_interval(enter, gfx_now_ns());
 	{
-		/* the frame that ended: a long one logged with what it did (thunk.c), and the sampler's frame marks */
+		/*
+		 * End of frame: log a long one with what it did (thunk.c), and
+		 * mark the sampler's frame.
+		 */
 		static uint64_t last, rt_was, lock_was;
 		uint64_t now = gfx_now_ns(), lock = gt_wait_ns();
 		if (last && gfx_profiling)
@@ -1625,6 +2265,23 @@ void gfxq_present(GfxTex *backbuffer)
 #endif
 	if (gfx_profiling)
 		profile_line();
+}
+
+void gfxq_present(GfxTex *backbuffer)
+{
+	uint32_t tag = gfx_present_tag;
+	uint64_t at_ns = gfx_present_at_ns;
+
+	gfx_present_tag = 0;
+	gfx_present_at_ns = 0;
+	if (gfxq_present_main_hook)
+		gfxq_present_main_hook();
+	present_enqueue(backbuffer, tag, at_ns);
+}
+
+void gfxq_present_worker(GfxTex *backbuffer, uint32_t tag, uint64_t at_ns)
+{
+	present_enqueue(backbuffer, tag, at_ns);
 }
 
 static void finish_call(GfxqCall *c)

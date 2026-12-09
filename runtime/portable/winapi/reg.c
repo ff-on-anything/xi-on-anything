@@ -1,14 +1,21 @@
-/* ADVAPI32's registry for 64-bit hosts (R3.1): an in-memory tree loaded from .reg files.
+/*
+ * ADVAPI32's registry for 64-bit hosts (R3.1): an in-memory tree loaded from
+ * .reg files.
  *
- * The game keeps its settings in HKLM\SOFTWARE\<vendor>\SquareEnix\FinalFantasyXI (values
- * 0000-0044, padmode000 ...; <vendor> is the game's registry key); the vendor keys hold install
- * paths; statically linked D3D code probes SOFTWARE\Microsoft\Direct3D and expects "not found".
- * A Mac has no registry, so the tree is read from files in `reg export` format - what a player
- * produces on Windows with
+ * The game keeps its settings in
+ * HKLM\SOFTWARE\<vendor>\SquareEnix\FinalFantasyXI (values 0000-0044,
+ * padmode000 ...; <vendor> is the game's registry key). The vendor keys hold
+ * install paths. Statically linked D3D code probes SOFTWARE\Microsoft\Direct3D
+ * and expects "not found".
+ *
+ * A Mac has no registry, so the tree is read from files in `reg export` format,
+ * which a player makes on Windows with
  *     reg export "HKLM\SOFTWARE\WOW6432Node\<vendor>" ffxi.reg
- * (UTF-16 "Windows Registry Editor Version 5.00" or ANSI REGEDIT4; WOW6432Node is folded away,
- * since the 32-bit game sees the key without it). Changes the game makes are written, as REGEDIT4,
- * to a separate overlay file, loaded last: the imported file is never rewritten. */
+ * UTF-16 "Windows Registry Editor Version 5.00" and ANSI REGEDIT4 both load.
+ * WOW6432Node is folded away, since the 32-bit game sees the key without it.
+ * Changes the game makes are written as REGEDIT4 to a separate overlay file,
+ * loaded last. The imported file is never rewritten.
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -211,7 +218,13 @@ static void parse_value(RegKey *k, const char *line)
 		unquote(p + 1, s, sizeof s);
 		set_value(k, name, REG_SZ, s, (uint32_t)strlen(s) + 1);
 	} else if (!strncmp(p, "dword:", 6)) {
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)
+		/* A value holds the guest's little-endian bytes. */
+		uint32_t v =
+			__builtin_bswap32((uint32_t)strtoul(p + 6, NULL, 16));
+#else
 		uint32_t v = (uint32_t)strtoul(p + 6, NULL, 16);
+#endif
 		set_value(k, name, REG_DWORD, &v, 4);
 	} else if (!strncmp(p, "hex", 3)) {
 		uint32_t type = REG_BINARY;
@@ -281,6 +294,9 @@ static void save_key(FILE *f, RegKey *k, const char *path)
 			if (v->type == REG_DWORD && v->size == 4) {
 				uint32_t d;
 				memcpy(&d, v->data, 4);
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)
+				d = __builtin_bswap32(d);
+#endif
 				fprintf(f, "dword:%08x\n", d);
 			} else if (v->type == REG_SZ && v->size &&
 				   !memchr(v->data, '"', v->size) &&
@@ -427,8 +443,12 @@ static void sh_RegQueryValueExA(Guest *g)
 				if (!size_p || rd32(size_p) < 4)
 					r = ERROR_MORE_DATA;
 				else
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)
+					wr32(data, g_over[i].v);
+#else
 					memcpy(GUEST_PTR(data), &g_over[i].v,
 					       4);
+#endif
 			}
 			if (size_p)
 				wr32(size_p, 4);
@@ -627,6 +647,9 @@ void reg_set_string(const char *path, const char *name, const char *value)
 
 void reg_set_dword(const char *path, const char *name, uint32_t v)
 {
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)
+	v = __builtin_bswap32(v);
+#endif
 	RegKey *k = key_from_header(path, 1);
 	if (k)
 		set_value(k, name, REG_DWORD, &v, 4);
@@ -644,5 +667,8 @@ int reg_get_dword(const char *path, const char *name, uint32_t *out)
 	if (!v || v->size != 4)
 		return 0;
 	memcpy(out, v->data, 4);
+#if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)
+	*out = __builtin_bswap32(*out);
+#endif
 	return 1;
 }

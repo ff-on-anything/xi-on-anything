@@ -18,7 +18,7 @@ controller. Works on the LCD and OLED Decks. SteamOS has what it needs (glibc 2.
 3. Paste (Ctrl+Shift+V) and press Enter:
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/rubymatrix/xi-on-anything/main/install.sh | bash
+   curl -fsSL https://raw.githubusercontent.com/ff-on-anything/xi-on-anything/main/install.sh | bash
    ```
 
    It installs the launcher as `~/Applications/XI-on-Anything.AppImage` and adds **XI on Anything**
@@ -63,7 +63,7 @@ the shortcut, so you can map the back buttons or trackpads to the game's keys.
 - Updates are automatic. To reinstall, run the install line again in Desktop Mode.
 - To remove: delete `~/Applications/XI-on-Anything.AppImage`, remove the shortcut in Steam (its
   gear, Manage, Remove non-Steam game from your library), and delete
-  `~/.local/share/FFXIRecompile` and `~/.cache/FFXI`. Your game folder is never written to.
+  `~/.local/share/xi-on-anything` and `~/.cache/FFXI`. Your game folder is never written to.
 
 ## Troubleshooting
 

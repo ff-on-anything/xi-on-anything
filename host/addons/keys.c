@@ -1,12 +1,16 @@
-/* Input for the addon host: every SDL event reaches user32_event_hook first (user32.c).
+/*
+ * Input for the addon host. Every SDL event reaches user32_event_hook first
+ * (user32.c).
  *
- * FFXI reads the keyboard and mouse through DirectInput, not window messages, so whatever the
- * overlay or an addon takes must be kept from both: returning 1 here does that for presses, wheel
- * turns and typed text. Releases and motion always go through (a key held before the overlay took
- * the keyboard doesn't stick; the game's cursor follows the mouse).
+ * FFXI reads the keyboard and mouse through DirectInput, not window messages.
+ * So whatever the overlay or an addon takes must be kept from both. Returning 1
+ * here does that for presses, wheel turns and typed text. Releases and motion
+ * always go through, so a key held before the overlay took the keyboard does
+ * not stick, and the game's cursor follows the mouse.
  *
- * Order: ImGui (when it wants the mouse or keyboard), binds, then the addons' key and mouse
- * events (Ashita's key/mouse, Windower's keyboard/mouse). */
+ * Order: ImGui (when it wants the mouse or keyboard), then binds, then the
+ * addons' key and mouse events (Ashita's key/mouse, Windower's keyboard/mouse).
+ */
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +27,7 @@
 
 #define CHAT_MODE 207
 
-/* --- key names (DIK codes) -------------------------------------------------------------------- */
+/* --- key names (DIK codes) ------------------------------------------------ */
 
 static const struct {
 	const char *name;
@@ -107,7 +111,8 @@ void xi_key_inject(uint32_t dik, int down)
 		input_inject_key((uint8_t)dik, down);
 }
 
-/* --- a test gamepad: an SDL virtual Xbox 360 pad the control port presses (control.lua's pad) -- */
+/* --- test gamepad --------------------------------------------------------- */
+/* An SDL virtual Xbox 360 pad the control port presses (control.lua's pad). */
 
 static SDL_JoystickID g_test_pad_id;
 static SDL_Joystick *g_test_pad;
@@ -180,7 +185,7 @@ int xi_pad_inject(const char *name, int down)
 	return 0;
 }
 
-/* --- binds ------------------------------------------------------------------------------------ */
+/* --- binds ---------------------------------------------------------------- */
 
 enum {
 	MOD_CTRL = 1,
@@ -320,7 +325,7 @@ static int is_modifier(uint8_t dik)
 	       dik == 0x2A || dik == 0x36 || dik == 0xDB || dik == 0xDC;
 }
 
-/* A bound key: its command runs, and the game doesn't see the key. */
+/* A bound key runs its command, and the game does not see the key. */
 static int run_binds(uint8_t dik, int down)
 {
 	if (is_modifier(dik))
@@ -339,7 +344,7 @@ static int run_binds(uint8_t dik, int down)
 	return hit;
 }
 
-/* --- the hook --------------------------------------------------------------------------------- */
+/* --- the hook ------------------------------------------------------------- */
 
 static float g_sx = 1,
 	     g_sy = 1; /* window points -> the addons' pixels (xi_ui_size) */
@@ -352,14 +357,16 @@ static void scale_for(int ww, int wh)
 	g_sy = wh > 0 && bh ? (float)bh / (float)wh : 1.0f;
 }
 
-/* The mouse through ImGui and the addons: 1 to keep it from the game. */
+/*
+ * Pass the mouse to ImGui and the addons. Returns 1 to keep it from the game.
+ */
 static int mouse(int msg, float px, float py, int delta)
 {
 	int x = (int)(px * g_sx), y = (int)(py * g_sy);
 	float vx = px, vy = py;
 	if (user32_view_point(
 		    &vx,
-		    &vy)) /* presented into part of the window (iOS's safe area): back buffer pixels */
+		    &vy)) /* iOS safe area: vx, vy become back buffer pixels */
 	{
 		float s = xi_ui_scale();
 		x = (int)(vx / s), y = (int)(vy / s);
@@ -374,7 +381,7 @@ static int mouse(int msg, float px, float py, int delta)
 	return taken || e.blocked || e.handled;
 }
 
-/* A press the overlay took is the overlay's until it is released. */
+/* A press the overlay took stays the overlay's until it is released. */
 static uint8_t g_mouse_taken;
 
 static int hook(const void *ev, int ww, int wh)
@@ -414,6 +421,12 @@ static int hook(const void *ev, int ww, int wh)
 		int down = e->type == SDL_EVENT_KEY_DOWN;
 		uint8_t dik = input_dik(e->key.scancode);
 		int taken = xi_gui_key((uint32_t)e->key.scancode, down, dik);
+		int game_taken = 0;
+
+		if ((!down || !taken) && user32_game_event_hook)
+			game_taken = user32_game_event_hook(e);
+		if (game_taken)
+			taken = 1;
 		if (dik) {
 			if (!e->key.repeat)
 				g_down[dik] = (uint8_t)down;
@@ -424,7 +437,11 @@ static int hook(const void *ev, int ww, int wh)
 			k.name = "key";
 			k.key = dik, k.down = down, k.blocked = taken;
 			k.vk = (uint32_t)e->key.key;
-			/* the message's lParam layout: repeat 1, scan code 16-23, extended 24, previous 30, up 31 */
+			/*
+			 * Window message lParam layout: repeat count bit 0,
+			 * scan code 16-23, extended 24, previous state 30, up
+			 * 31.
+			 */
 			k.flags = 1u | ((uint32_t)(dik & 0x7F) << 16) |
 				  ((dik & 0x80) ? 1u << 24 : 0) |
 				  (down ? (e->key.repeat ? 1u << 30 : 0) :
@@ -433,13 +450,18 @@ static int hook(const void *ev, int ww, int wh)
 			if (k.blocked || k.handled)
 				taken = 1;
 		}
-		return down && taken;
+		return (down && taken) || (!down && game_taken);
 	}
 	case SDL_EVENT_TEXT_INPUT:
-		return xi_gui_text(e->text.text);
+		if (xi_gui_text(e->text.text))
+			return 1;
+		return user32_game_event_hook ? user32_game_event_hook(e) : 0;
 	case SDL_EVENT_WINDOW_FOCUS_GAINED:
 	case SDL_EVENT_WINDOW_FOCUS_LOST:
 		xi_gui_focus(e->type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+		if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST &&
+		    user32_game_event_hook)
+			user32_game_event_hook(e);
 		return 0;
 	case SDL_EVENT_WINDOW_MOUSE_LEAVE:
 		xi_gui_mouse_leave();
@@ -449,96 +471,132 @@ static int hook(const void *ev, int ww, int wh)
 	}
 }
 
-/* The first pad as its own driver shows it to DirectInput (input_pad_dinput), read when the game reads
- * it: each change of a button or the D-pad is a dinput_button event (key = its DIJOYSTATE offset, 48 +
- * the button or 32 the POV; id = 0x80 or 0, or the POV's hundredths of a degree, 0xFFFFFFFF centred),
- * and each read a dinput_state event (data = the DIJOYSTATE). A press an addon blocks is kept from the
- * game until released, as xinput_button's are: its XPad bits, cleared in the pad the game gets. */
-static uint32_t dinput_pad(void)
+/*
+ * The first pad, as its own driver shows it to DirectInput (input_pad_dinput).
+ * Runs when the game reads the pad.
+ *
+ * Each change of a button or the D-pad is a dinput_button event. key is its
+ * DIJOYSTATE offset: 48 + the button, or 32 for the POV. id is 0x80 or 0 for a
+ * button, or the POV's hundredths of a degree (0xFFFFFFFF when centred). Each
+ * read is also a dinput_state event, with data = the DIJOYSTATE.
+ *
+ * A press an addon blocks is kept from the game until released, as with
+ * xinput_button: its XPad bits are cleared in the pad the game gets.
+ */
+static uint8_t g_di_last[80];
+static uint32_t g_di_held[33]; /* per button, and the POV's [32] */
+static int g_di_connected;
+
+static uint32_t dinput_pad(int want_btn, int want_st)
 {
-	static uint8_t last[80];
-	static uint32_t held_bits[33]; /* per button, and the POV's [32] */
-	static int connected;
 	uint8_t now[80];
 	uint32_t xbits[32];
 	if (!input_pad_dinput(0, now, xbits)) {
-		connected = 0;
-		memset(held_bits, 0, sizeof held_bits);
+		g_di_connected = 0;
+		memset(g_di_held, 0, sizeof(g_di_held));
 		return 0;
 	}
-	if (!connected) /* nothing pressed, the D-pad centred, as when it was last seen */
-	{
-		connected = 1;
-		memset(last, 0, sizeof last);
-		memset(last + 32, 0xFF, 16);
+	if (want_btn) {
+		if (!g_di_connected) {
+			/* Nothing pressed, D-pad centred. */
+			g_di_connected = 1;
+			memset(g_di_last, 0, sizeof(g_di_last));
+			memset(g_di_last + 32, 0xFF, 16);
+		}
+		for (unsigned int i = 0; i < 33; ++i) {
+			unsigned int ofs = i < 32 ? 48 + i : 32;
+			uint32_t v = 0, was = 0;
+
+			memcpy(&v, now + ofs, i < 32 ? 1 : 4);
+			memcpy(&was, g_di_last + ofs, i < 32 ? 1 : 4);
+			if (v == was)
+				continue;
+			XiEvent e;
+
+			memset(&e, 0, sizeof(e));
+			e.name = "dinput_button";
+			e.key = ofs, e.id = v,
+			e.down = i < 32 ? v != 0 : v != 0xFFFFFFFFu;
+			xi_raise(&e);
+			if (e.down && (e.blocked || e.handled))
+				g_di_held[i] = i < 32 ? xbits[i] : 0x000F;
+			if (!e.down)
+				g_di_held[i] = 0;
+		}
+		memcpy(g_di_last, now, sizeof(g_di_last));
+	} else if (g_di_connected) {
+		g_di_connected = 0;
+		memset(g_di_held, 0, sizeof(g_di_held));
 	}
-	for (unsigned i = 0; i < 33; ++i) {
-		unsigned ofs = i < 32 ? 48 + i : 32;
-		uint32_t v = 0, was = 0;
-		memcpy(&v, now + ofs, i < 32 ? 1 : 4);
-		memcpy(&was, last + ofs, i < 32 ? 1 : 4);
-		if (v == was)
-			continue;
-		XiEvent e;
-		memset(&e, 0, sizeof e);
-		e.name = "dinput_button";
-		e.key = ofs, e.id = v,
-		e.down = i < 32 ? v != 0 : v != 0xFFFFFFFFu;
-		xi_raise(&e);
-		if (e.down && (e.blocked || e.handled))
-			held_bits[i] =
-				i < 32 ? xbits[i] :
-					 0x000F; /* the POV: the D-pad's bits */
-		if (!e.down)
-			held_bits[i] = 0;
+	if (want_st) {
+		XiEvent st;
+
+		memset(&st, 0, sizeof(st));
+		st.name = "dinput_state";
+		st.data = now;
+		st.size = sizeof(now);
+		xi_raise(&st);
 	}
-	memcpy(last, now, sizeof last);
-	XiEvent st;
-	memset(&st, 0, sizeof st);
-	st.name = "dinput_state";
-	st.data = now, st.size = sizeof now;
-	xi_raise(&st);
+	if (!want_btn)
+		return 0;
 	uint32_t held = 0;
 	for (unsigned i = 0; i < 33; ++i)
-		held |= held_bits[i];
+		held |= g_di_held[i];
 	return held;
 }
 
-/* XInput, as the game reads it (dinput_xpad_hook): each button change is an xinput_button event
- * (key = the bit in wButtons, down); a press an addon blocks is kept from the game until released. */
+/*
+ * XInput, as the game reads it (dinput_xpad_hook). Each button change is an
+ * xinput_button event (key = the bit in wButtons, down). A press an addon
+ * blocks is kept from the game until released.
+ */
 static void xpad(uint32_t user, XPad *pad)
 {
 	static uint16_t last[4], held[4];
 	if (user > 3)
 		return;
-	if (user == 0 &&
-	    xi_addon_count()) /* no addon, no DIJOYSTATE to build each read */
-	{
-		uint32_t kept = dinput_pad();
-		pad->buttons &= (uint16_t)~kept;
-		if (kept & INPUT_XPAD_LT)
-			pad->lt = 0;
-		if (kept & INPUT_XPAD_RT)
-			pad->rt = 0;
+	if (user == 0) {
+		int want_btn = xi_any_listens("dinput_button");
+		int want_st = xi_any_listens("dinput_state");
+
+		if (want_btn || want_st) {
+			uint32_t kept = dinput_pad(want_btn, want_st);
+
+			pad->buttons &= (uint16_t)~kept;
+			if (kept & INPUT_XPAD_LT)
+				pad->lt = 0;
+			if (kept & INPUT_XPAD_RT)
+				pad->rt = 0;
+		} else if (g_di_connected) {
+			g_di_connected = 0;
+			memset(g_di_held, 0, sizeof(g_di_held));
+		}
 	}
 	uint16_t now = pad->buttons, changed = (uint16_t)(now ^ last[user]);
-	for (unsigned b = 0; changed && b < 16; ++b) {
-		uint16_t m = (uint16_t)(1u << b);
-		if (!(changed & m))
-			continue;
-		int down = (now & m) != 0;
-		XiEvent e;
-		memset(&e, 0, sizeof e);
-		e.name = "xinput_button";
-		e.key = b, e.down = down, e.id = user;
-		xi_raise(&e);
-		if (down && (e.blocked || e.handled))
-			held[user] |= m;
-		if (!down)
-			held[user] &= (uint16_t)~m;
+
+	if (xi_any_listens("xinput_button")) {
+		for (unsigned int b = 0; changed && b < 16; ++b) {
+			uint16_t m = (uint16_t)(1u << b);
+
+			if (!(changed & m))
+				continue;
+			int down = (now & m) != 0;
+			XiEvent e;
+
+			memset(&e, 0, sizeof(e));
+			e.name = "xinput_button";
+			e.key = b, e.down = down, e.id = user;
+			xi_raise(&e);
+			if (down && (e.blocked || e.handled))
+				held[user] |= m;
+			if (!down)
+				held[user] &= (uint16_t)~m;
+		}
+		pad->buttons &= (uint16_t)~held[user];
+	} else {
+		held[user] = 0;
 	}
 	last[user] = now;
-	pad->buttons &= (uint16_t)~held[user];
 }
 
 static void quit(void)
@@ -548,10 +606,10 @@ static void quit(void)
 
 void xi_input_init(void)
 {
-	if (SDL_getenv(
-		    "FFXI_TEST_PAD")) /* the test gamepad there from the start, before the game looks */
+	if (SDL_getenv("FFXI_TEST_PAD")) /* pad present before the game looks */
 		test_pad_attach();
 	user32_event_hook = hook;
+	user32_overlay_pointer = xi_gui_wants_mouse;
 	user32_quit_hook = quit;
 	dinput_xpad_hook = xpad;
 	(void)name_of_dik;

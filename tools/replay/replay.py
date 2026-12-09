@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Runs recorded scenes with nobody at the screen: tools/replay/replayserver.py, host64 driven through its
-control port (FFXI_CONTROL: the lobby's keys, chat commands, frame captures), the xireplay addon's
-frame log, and tools/replay/replayreport.py's report.
+"""Runs recorded scenes with nobody at the screen.
+
+Uses tools/replay/replayserver.py, host64 driven through its control port
+(FFXI_CONTROL: lobby keys, chat commands, frame captures), the xireplay
+addon's frame log, and tools/replay/replayreport.py's report.
 
   python3 tools/replay/replay.py run tools/replay/default.txt          every scene, then a report
   python3 tools/replay/replay.py run suite.txt --play "weather crowd"  some
@@ -13,13 +15,17 @@ frame log, and tools/replay/replayreport.py's report.
   python3 tools/replay/replay.py keep generated/replay/*.jsonl --lsb <commit> --build <build>
                                                                 the recordings, as the reference set
 
-Results go to --out (default generated/runs/<date>-<suite>/): server.log, client.log, frames.csv,
-report.txt, report.json, for shots the captures, and for prof the captures with each scene's
-NN-<scene>.prof.json beside them and prof.txt / prof.json for the whole run. The addon (tools/replay/xireplay) is copied into
-the data folder's ashita/addons and loaded through the control port; the game's settings are its own.
---huffman (or FFXI_HUFFMAN) as for replayserver.py; arguments after "--" go to host64. --auth-port,
---data-port, --view-port and --zone-port move the replay server off LandSandBoat's ports (and another
-replay or static server's); --control-port moves host64's control port.
+Results go to --out (default logs/runs/<date>-<suite>/): server.log,
+client.log, frames.csv, report.txt and report.json. shots adds the captures.
+prof adds the captures, each scene's NN-<scene>.prof.json, and prof.txt /
+prof.json for the whole run.
+
+The addon (tools/replay/xireplay) is copied into the data folder's
+ashita/addons and loaded through the control port. The game's settings are
+its own. --huffman (or FFXI_HUFFMAN) as for replayserver.py. Arguments after
+"--" go to host64. --auth-port, --data-port, --view-port and --zone-port move
+the replay server off LandSandBoat's ports (and another replay or static
+server's). --control-port moves host64's control port.
 """
 import argparse
 import glob
@@ -40,6 +46,7 @@ ROOT = os.path.dirname(os.path.dirname(TOOLS))
 sys.path.insert(0, TOOLS)
 sys.path.insert(1, os.path.dirname(TOOLS))  # tools/: buildinfo
 import buildinfo  # noqa: E402
+import paths  # noqa: E402  # pylint: disable=wrong-import-position
 import replayreport  # noqa: E402
 import replayscene  # noqa: E402
 import replayserver  # noqa: E402
@@ -53,12 +60,8 @@ RUN_TIMEOUT = 3600   # seconds the scenes may take once in the zone
 
 
 def default_data_dir():
-    """host64's own default (SDL_GetPrefPath("FFXIRecompile", "FFXI"))."""
-    if sys.platform == 'darwin':
-        return os.path.expanduser('~/Library/Application Support/FFXIRecompile/FFXI')
-    if sys.platform == 'win32':
-        return os.path.join(os.environ.get('APPDATA', ''), 'FFXIRecompile', 'FFXI')
-    return os.path.join(os.environ.get('XDG_DATA_HOME', os.path.expanduser('~/.local/share')), 'FFXIRecompile', 'FFXI')
+    """host64's own default (host/prefpath.h)."""
+    return os.path.join(paths.data_root(), 'FFXI')
 
 
 def wait_port_free(port, wait=60):
@@ -153,6 +156,8 @@ def launch(a, data, log_path, login, env=None):
     """host64 started with the control port on, and connected to: the process and its Control."""
     wait_port_free(a.control_port)
     env = dict(os.environ, FFXI_CONTROL=str(a.control_port), FFXI_DISCORD='0', **(env or {}))
+    # a test's window is often behind another app
+    env.setdefault('FFXI_BG_FPS', '0')
     cmd = [a.client, '--game', a.game, '--data-dir', data] + login + a.client_args
     with open(log_path, 'w') as log:
         client = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -210,8 +215,9 @@ class Events:
 
 
 def session(a, autoplay, on_event=None, wait_done=True):
-    out = a.out or os.path.join(ROOT, 'generated', 'runs', time.strftime('%Y%m%d-%H%M%S') + '-' +
-                                os.path.splitext(os.path.basename(a.suite))[0])
+    name = time.strftime('%Y%m%d-%H%M%S') + '-' + os.path.splitext(
+        os.path.basename(a.suite))[0]
+    out = a.out or os.path.join(paths.LOGS, 'runs', name)
     os.makedirs(out, exist_ok=True)
     data = os.path.abspath(a.data_dir)
     install_addon(data)
@@ -342,9 +348,12 @@ PROF_HEAD = re.compile(r'fx prof: GPU ms a frame over ([\d.]+) s \((\d+) frames\
 
 
 def prof_parse(lines):
-    """The windows in /fx prof's lines in a log (gfx_pass_report's, as cmd.c logs them): a header, then
-    the passes that ran, a few to a line. Each a dict: secs, frames, frame (the command buffers' GPU time,
-    which overcounts), effects, and passes {name: ms}."""
+    """Parses the /fx prof windows in a log (gfx_pass_report's, via cmd.c).
+
+    Each window is a header, then the passes that ran, a few per line.
+    Returns a dict per window: secs, frames, frame (the command buffers' GPU
+    time, which overcounts), effects, and passes {name: ms}.
+    """
     windows = []
     for line in lines:
         m = PROF_HEAD.search(line)
@@ -377,10 +386,16 @@ def prof_mean(windows):
 
 
 class Prof(Shots):
-    """At each scene's READY: the GPU's ms a frame per effects pass (/fx prof, from host64's log), then a
-    frame capture. The first /fx prof (at the first scene's BEGIN) turns the timing on; at READY, after
-    SETTLE, it is asked windows + 1 times, PROF_WINDOW apart, the first dropped (it may hold frames from
-    before READY), and the windows saved as NN-<scene>.prof.json beside the capture."""
+    """At each scene's READY, times each effects pass, then takes a capture.
+
+    The time is the GPU's ms per frame for each pass.
+
+    Timing comes from /fx prof in host64's log. The first /fx prof (at the
+    first scene's BEGIN) turns timing on. At READY, after SETTLE, it is
+    asked windows + 1 times, PROF_WINDOW apart. The first window is dropped,
+    since it may hold frames from before READY. The windows are saved as
+    NN-<scene>.prof.json beside the capture.
+    """
 
     def __init__(self, windows):
         super().__init__()
@@ -529,9 +544,13 @@ def client_build(label):
 
 
 def keep_file(src, dst, meta):
-    """A recording as the reference set keeps it: what playback reads (Scene.load), the character named
-    Replay, trimmed (replayscene.trim), its id the set's (REFERENCE_CHARACTER, once trimmed: the trim
-    tells its actions by it), and meta added to its meta line. Returns the counts."""
+    """Converts a recording to the form the reference set keeps.
+
+    Keeps what playback reads (Scene.load), names the character Replay,
+    trims it (replayscene.trim), and sets its id to the set's
+    (REFERENCE_CHARACTER, after the trim, which tells its actions by the old
+    id). Adds meta to its meta line. Returns the counts.
+    """
     s = replayscene.Scene.load(src)
     renamed = s.rename('Replay')
     dropped, held = replayscene.trim(s)

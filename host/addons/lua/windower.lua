@@ -1,23 +1,31 @@
 --[==[
-The Windower 4 layer: the windower.* API over xi.*, so unmodified Windower addons and their own
-libraries (addons/libs: config, texts, images, packets, resources, ...) run.
+The Windower 4 layer: the windower.* API over xi.*. It lets unmodified
+Windower addons and their own libraries (addons/libs: config, texts, images,
+packets, resources, ...) run.
 
-    hooks = ...           -- what xi.lua returned (run in the addon's state before the addon)
+    hooks = ...   -- what xi.lua returned (run in the addon's state before
+                  -- the addon)
 
-Split in modules (require('xi.<name>')):
-    windower.lua          this file: the windower table, events, commands, chat, files, misc
-    windower_ui.lua       windower.text / windower.prim (the texts and images libraries)
-    windower_ffxi.lua     windower.ffxi (the game's state) and windower.packets
-    windower_events.lua   (separate) the packet-derived events and state (action, zone change,
-                          gain buff, ...): it gets `raise` / `has` from here, see install below
+Modules (require('xi.<name>')):
+    windower.lua         this file: the windower table, events, commands,
+                         chat, files, misc
+    windower_ui.lua      windower.text and windower.prim (the texts and
+                         images libraries)
+    windower_ffxi.lua    windower.ffxi (the game's state) and
+                         windower.packets
+    windower_events.lua  a separate module for the packet-derived events and
+                         state (action, zone change, gain buff, ...). It gets
+                         `raise` and `has` from here; see install below.
 
-Events: windower.register_event(name, ..., fn) -> id, ...; handlers run as coroutines (they may
-coroutine.sleep), raw_register_event's run plain. Raised here: load, unload, prerender,
-postrender, addon command, unhandled command, keyboard, mouse, incoming text, outgoing text,
-ipc message; everything else comes from windower_events.
+Events: windower.register_event(name, ..., fn) -> id, .... Handlers run as
+coroutines, so they may coroutine.sleep. raw_register_event's handlers run as
+plain calls. This file raises load, unload, prerender, postrender, addon
+command, unhandled command, keyboard, mouse, incoming text, outgoing text and
+ipc message. The rest come from windower_events.
 
-Gaps are loud: an unimplemented member raises "windower.X is not supported yet"; every hit, and
-every lookup of a name Windower doesn't have, is logged as "unsupported: ..." for the survey.
+Gaps are loud. An unimplemented member raises "windower.X is not supported
+yet". Every hit, and every lookup of a name Windower doesn't have, is logged
+as "unsupported: ..." for the survey.
 --]==]
 
 local hooks = ...
@@ -31,7 +39,7 @@ local co_create, co_resume, co_status, co_yield, co_running =
     coroutine.create, coroutine.resume, coroutine.status, coroutine.yield, coroutine.running
 local select, type, tostring, tonumber, pairs, ipairs = select, type, tostring, tonumber, pairs, ipairs
 
--------------------------------------------------------------------------------- unsupported
+-------------------------------------------------------------------- unsupported
 
 local logged = {}
 local function unsupported(what, loud)
@@ -49,7 +57,8 @@ local function stub(path)
     return function() unsupported(path) end
 end
 
--- Tables whose unknown members are logged (and read as nil: addons feature-test them).
+-- Tables whose unknown members are logged (and read as nil: addons feature-test
+-- them).
 local function partial(t, path)
     return setmetatable(t, {
         __index = function(_, k)
@@ -59,20 +68,22 @@ local function partial(t, path)
     })
 end
 
--------------------------------------------------------------------------------- the pack library
+--------------------------------------------------------------- the pack library
 
--- Windower's string.pack / string.unpack ('I':pack(n), data:unpack('H', 3)); require('pack')
+-- Windower's string.pack and string.unpack ('I':pack(n), data:unpack('H', 3)),
+-- also as require('pack').
 string.pack = wn.pack
 string.unpack = wn.unpack
 package.loaded['pack'] = string
 package.preload['pack'] = function() return string end
 
--- Windower's other native modules (DLLs in its install): not here, and loud about it
+-- Windower's other native modules are DLLs in its install. They don't exist
+-- here, and requiring one fails loudly.
 for _, name in ipairs({ 'ssl.core', 'ssl.context', 'ssl.x509', 'ssl.config' }) do
     package.preload[name] = function() unsupported("require('" .. name .. "') (Windower's native module)") end
 end
 
--------------------------------------------------------------------------------- windower
+----------------------------------------------------------------------- windower
 
 windower = {}
 local windower = windower
@@ -85,8 +96,9 @@ end
 windower.addon_path = slash(info.path)
 windower.windower_path = slash(info.root)
 
--- Windower's resources (res/*.lua, read by libs/resources.lua) come from its Resources repository:
--- without them every res.<table> is nil and addons fail deep inside. Say so once, plainly.
+-- Windower's resources (res/*.lua, read by libs/resources.lua) come from its
+-- Resources repository. Without them every res.<table> is nil and addons fail
+-- deep inside, so say so once, plainly.
 do
     local f = io.open(info.root .. 'res/items.lua', 'rb')
     if f then
@@ -99,16 +111,123 @@ end
 windower.ffxi_path = slash(xi.paths.game)
 windower.pol_path = windower.ffxi_path
 
--- _addon: the addon fills it (name, version, author, command(s), language)
+---------------------------------------------------------------------- item DATs
+
+-- Windower's addons read the item DATs as 0xC00-byte records (equipviewer's
+-- icon_extractor seeks to (id - first) * 0xC00 + 0x2BD). Current clients
+-- store 0x1400-byte records. The icon sits at +0x280 in both. Opened for
+-- reading, such a file shows the addon each record's first 0xC00 bytes, so
+-- the old offsets land on the right item.
+do
+    local OLD, NEW = 0xC00, 0x1400
+    local open = io.open
+    local floor, min = math.floor, math.min
+    local bit = require('bit')
+
+    -- Bytes are stored rotated right by 5.
+    local function plain(b)
+        return bit.band(bit.bor(bit.rshift(b, 5), bit.lshift(b, 3)), 0xFF)
+    end
+
+    local function id_at(f, at)
+        f:seek('set', at)
+        local s = f:read(4)
+        if not s or #s < 4 then return nil end
+        local id = 0
+        for i = 4, 1, -1 do id = id * 256 + plain(s:byte(i)) end
+        return id
+    end
+
+    -- Each record ends in 0xFF, and the second follows the first's id.
+    local function new_records(f)
+        local size = f:seek('end')
+        if not size or size == 0 or size % NEW ~= 0 then return false end
+        f:seek('set', NEW - 1)
+        local b = f:read(1)
+        if not b or plain(b:byte()) ~= 0xFF then return false end
+        local first = id_at(f, 0)
+        return size == NEW or (first ~= nil and id_at(f, NEW) == first + 1), size
+    end
+
+    local view = {}
+    view.__index = view
+
+    function view:seek(whence, offset)
+        local base = ({ set = 0, cur = self.pos, ['end'] = self.size })[whence or 'cur']
+        if not base then error("bad argument #1 to 'seek' (invalid option '" .. tostring(whence) .. "')", 2) end
+        local pos = base + (offset or 0)
+        if pos < 0 then return nil, 'Invalid argument', 22 end
+        self.pos = pos
+        return pos
+    end
+
+    local function read_n(self, n)
+        if self.pos >= self.size then return nil end
+        local parts = {}
+        while n > 0 and self.pos < self.size do
+            local k = min(n, OLD - self.pos % OLD, self.size - self.pos)
+            self.file:seek('set', floor(self.pos / OLD) * NEW + self.pos % OLD)
+            local s = self.file:read(k)
+            if not s then break end
+            parts[#parts + 1] = s
+            self.pos = self.pos + #s
+            n = n - #s
+            if #s < k then break end
+        end
+        return table.concat(parts)
+    end
+
+    function view:read(...)
+        local formats = select('#', ...) == 0 and { '*l' } or { ... }
+        local out = {}
+        for i, fmt in ipairs(formats) do
+            if type(fmt) == 'number' then
+                out[i] = read_n(self, fmt)
+            elseif fmt == '*a' or fmt == 'a' then
+                out[i] = read_n(self, self.size - self.pos) or ''
+            else
+                error("item DAT view: read('" .. tostring(fmt) .. "') is not supported", 2)
+            end
+            if out[i] == nil then break end
+        end
+        return unpack(out, 1, #formats)
+    end
+
+    function view:close() return self.file:close() end
+    function view:setvbuf() return true end
+    function view:flush() return true end
+
+    local reading = { r = true, rb = true }
+    io.open = function(p, mode)
+        local f, err, code = open(p, mode)
+        if not f or not reading[mode or 'r'] or not tostring(p):upper():match('%.DAT$') then
+            return f, err, code
+        end
+        local is_new, size = new_records(f)
+        f:seek('set', 0)
+        if not is_new then return f end
+        return setmetatable({ file = f, pos = 0, size = size / NEW * OLD }, view)
+    end
+
+    local io_type = io.type
+    io.type = function(f)
+        if getmetatable(f) == view then return io_type(f.file) end
+        return io_type(f)
+    end
+end
+
+-- The addon fills _addon (name, version, author, command(s), language).
 _addon = _addon or {}
 _libs = _libs or {}
 
--------------------------------------------------------------------------------- coroutines
+--------------------------------------------------------------------- coroutines
 
--- A coroutine that yielded (coroutine.sleep: xi.lua's scheduler token) goes on as a task: the
--- task re-yields the same token to xi.lua's scheduler and resumes the coroutine when it's due.
+-- A coroutine that yielded xi.lua's scheduler token (coroutine.sleep) goes on
+-- as a task. The task re-yields the same token to xi.lua's scheduler and
+-- resumes the coroutine when it's due.
 local scheduled = setmetatable({}, { __mode = 'k' }) -- coroutine -> task
--- xi.lua's sleep, kept before an addon replaces coroutine.sleep (GearSwap does)
+-- xi.lua's sleep, saved before an addon replaces coroutine.sleep (GearSwap
+-- does).
 local co_sleep = coroutine.sleep
 
 local function report(err, where)
@@ -158,7 +277,8 @@ local function run_raw(fn, where, ...)
     return a, b
 end
 
--- Windower's coroutine.schedule(fn, seconds) -> coroutine; coroutine.close cancels it.
+-- Windower's coroutine.schedule(fn, seconds) -> coroutine; coroutine.close
+-- cancels it.
 function coroutine.schedule(fn, time)
     local co = co_create(fn)
     local t = xi.tasks.spawn(function()
@@ -174,7 +294,10 @@ function coroutine.schedule(fn, time)
     return co
 end
 
+-- Windower's close takes nil and other non-coroutines without complaint.
+-- Addons close their timer slots before the first one is set.
 function coroutine.close(co)
+    if type(co) ~= 'thread' then return false end
     local t = scheduled[co]
     if t then
         xi.tasks.cancel(t)
@@ -184,7 +307,7 @@ function coroutine.close(co)
     return co_status(co) == 'dead'
 end
 
--------------------------------------------------------------------------------- events
+------------------------------------------------------------------------- events
 
 local handlers = {} -- name -> { {id, fn, raw}, ... }
 local by_id = {}    -- id -> name
@@ -259,8 +382,9 @@ local function fire(name, ...)
     return any
 end
 
--- The chunk events: (id, original, modified, injected, blocked), threaded through the handlers
--- (each sees the one before's change). Returns true if blocked, else the new bytes if changed.
+-- The chunk events take (id, original, modified, injected, blocked). They are
+-- threaded through the handlers, so each sees the change the one before made.
+-- Returns true if blocked, else the new bytes if changed.
 local function fire_chunk(name, id, original, modified, injected, blocked)
     local list = handlers[name]
     if not list or #list == 0 then return nil end
@@ -288,17 +412,43 @@ local function raise(name, ...)
     return fire(name, ...)
 end
 
--------------------------------------------------------------------------------- xi events
+---------------------------------------------------------------------- xi events
 
 local on = xi.events.on
 
-on('load', function() fire('load') end)
+-- Fixes for addon bugs that Windower has too, applied after the addon's
+-- file runs.
+local fixes = {}
+
+-- DressUp sets a player's settings to a plain {} on first use and on
+-- "clear self". Loading a profile then calls :update on it and fails
+-- until the addon is reloaded. Give the table Windower's table methods.
+function fixes.dressup()
+    local load_profile = rawget(_G, 'load_profile')
+    if type(load_profile) ~= 'function' then return end
+    _G.load_profile = function(...)
+        local p = windower.ffxi.get_player()
+        local s = rawget(_G, 'settings')
+        local t = p and type(s) == 'table' and s[p.name:lower()]
+        if type(t) == 'table' and getmetatable(t) == nil then
+            setmetatable(t, _meta and _meta.T or { __index = table })
+        end
+        return load_profile(...)
+    end
+end
+
+on('load', function()
+    local fix = type(_addon.name) == 'string' and fixes[_addon.name:lower()]
+    if fix then fix() end
+    fire('load')
+end)
 on('unload', function() fire('unload') end)
 on('present', function() fire('prerender') end)
 on('postrender', function() fire('postrender') end)
 
--- incoming text(original, modified, original_mode, modified_mode, blocked): a string replaces the
--- text, true blocks; (string, mode) changes the mode too
+-- incoming text(original, modified, original_mode, modified_mode, blocked).
+-- A returned string replaces the text and true blocks it. (string, mode)
+-- changes the mode too.
 on('text_in', function(e)
     local list = handlers['incoming text']
     if not list or #list == 0 then return end
@@ -344,8 +494,8 @@ on('key', function(e)
     end
 end)
 
--- mouse(type, x, y, delta, blocked): the type is the window message less WM_MOUSEMOVE (0 move,
--- 1/2 left down/up, 4/5 right, 7/8 middle, 10 wheel)
+-- mouse(type, x, y, delta, blocked). type is the window message minus
+-- WM_MOUSEMOVE: 0 move, 1/2 left down/up, 4/5 right, 7/8 middle, 10 wheel.
 on('mouse', function(e)
     if not has('mouse') then return end
     local t = (e.message or 0x200) - 0x200
@@ -354,9 +504,10 @@ on('mouse', function(e)
     end
 end)
 
--------------------------------------------------------------------------------- commands
+----------------------------------------------------------------------- commands
 
--- Windower's argument splitting: spaces separate, double quotes group (and are removed).
+-- Windower's argument splitting: spaces separate, double quotes group (and are
+-- removed).
 local function split_args(s)
     local args = {}
     local i, n = 1, #s
@@ -404,9 +555,10 @@ on('command', function(e)
         e.blocked = true
         return true
     end
-    -- unhandled command: a console command no loaded addon is named for. Handed to the addons
-    -- listening for one, it is theirs: Windower's handlers return nothing (shortcuts casts //cocoon
-    -- that way), so a handler having run is what makes it handled, not what it returned.
+    -- unhandled command: a console command no loaded addon is named for.
+    -- Once handed to the addons listening for it, it is theirs. Windower's
+    -- handlers return nothing (shortcuts casts //cocoon that way), so a
+    -- handler running is what makes it handled, not its return value.
     if has('unhandled command') then
         for _, a in ipairs(xi.addons.list()) do
             if a.name:lower() == lw then return end
@@ -417,12 +569,13 @@ on('command', function(e)
     end
 end)
 
--- ipc message: Windower sends to the other game instances running the same addon, never to the
--- sender. There is one instance here, so there is nobody to deliver to.
+-- Windower sends an ipc message to the other game instances running the same
+-- addon, never to the sender. There is one instance here, so nobody gets it.
 function windower.send_ipc_message(msg) end
 
--- send_command: Windower console syntax. ';' separates commands (not inside quotes), "wait n"
--- delays the rest, "input <line>" is a line for the game, anything else is a console command.
+-- send_command takes Windower console syntax. ';' separates commands (not
+-- inside quotes). "wait n" delays the rest. "input <line>" is a line for the
+-- game. Anything else is a console command.
 local function split_commands(s)
     local out, cur, q = {}, {}, false
     for i = 1, #s do
@@ -463,7 +616,8 @@ run_commands = function(list, from)
             elseif lw == 'unalias' then
                 native.chat.alias('//' .. rest:match('^(%S*)'), nil)
             elseif lw == 'load' or lw == 'unload' or lw == 'reload' then
-                -- the console's load/unload are for Windower's plugins (DLLs): none here
+                -- the console's load/unload are for Windower's plugins (DLLs):
+                -- none here
                 local plugin = rest:match('^(%S*)')
                 unsupported('Windower plugin ' .. plugin, false)
                 native.chat.write(('[%s] Windower plugins are not supported (%s %s)'):format(info.name, lw, plugin), 207)
@@ -482,10 +636,11 @@ function windower.send_command(s)
     run_commands(split_commands(s), 1)
 end
 
--------------------------------------------------------------------------------- chat
+--------------------------------------------------------------------------- chat
 
--- print: Windower's goes to its console, which reads \cs(r,g,b) / \cr colour codes; there is no
--- console here, so the lines go to the chat log without them.
+-- Windower's print goes to its console, which reads \cs(r,g,b) and \cr colour
+-- codes. There is no console here, so the lines go to the chat log without
+-- them.
 do
     local xi_print = print
     print = function(...)
@@ -540,7 +695,7 @@ windower.console = partial({
     set_position = function() end,
 }, 'windower.console')
 
--------------------------------------------------------------------------------- files
+-------------------------------------------------------------------------- files
 
 local function host(p) return native.fs.path(tostring(p)) end
 
@@ -574,7 +729,7 @@ function windower.create_dir(path)
     return false, 'Could not create ' .. tostring(path)
 end
 
--------------------------------------------------------------------------------- misc
+--------------------------------------------------------------------------- misc
 
 function windower.has_focus() return true end
 function windower.take_focus() end
@@ -612,17 +767,18 @@ end
 function windower.from_shift_jis(s) return native.sjis_to_utf8(tostring(s)) end
 function windower.to_shift_jis(s) return native.utf8_to_sjis(tostring(s)) end
 
--- auto-translate phrases (FD kind lang b2 b3 FD) as the game's text
+-- Auto-translate phrases (FD kind lang b2 b3 FD) as the game's text.
 function windower.convert_auto_trans(s)
     s = tostring(s)
     return (s:gsub('\253(....)\253', function(code)
-        -- in the reader's language, and one we cannot read as a ? (see ashita_core.lua's
-        -- ParseAutoTranslate)
+        -- In the reader's language, and '?' for one we cannot read. See
+        -- ashita_core.lua's ParseAutoTranslate.
         return native.res.auto_translate(code:byte(1), 0, code:byte(3), code:byte(4)) or '?'
     end))
 end
 
--- wc_match(str, pattern): '*' any run, '?' one character, '|' alternatives; case-insensitive
+-- wc_match(str, pattern), case-insensitive. '*' matches any run, '?' one
+-- character, and '|' separates alternatives.
 local wc_cache = {}
 function windower.wc_match(str, pattern)
     if str == nil or pattern == nil then return false end
@@ -644,7 +800,8 @@ end
 
 -- Windower's regular expressions: ECMAScript (std::regex), windower_regex.cpp.
 windower.regex = partial({
-    -- match(str, pattern) -> { {[0] = whole, captures...}, ... } for every match, or nil
+    -- match(str, pattern) -> { {[0] = whole, captures...}, ... } for every
+    -- match, or nil.
     match = function(str, pattern)
         str = tostring(str)
         local all = wn.regex_find_all(str, tostring(pattern))
@@ -696,7 +853,8 @@ windower.regex = partial({
     end,
 }, 'windower.regex')
 
--- Screen and UI sizes: the addons' pixels (the back buffer's over Addon Scale, xi_ui_size).
+-- Screen and UI sizes in the addons' pixels: the back buffer's over Addon
+-- Scale (xi_ui_size).
 function windower.get_windower_settings()
     local w, h = native.ui.screen()
     if not w or w == 0 then w, h = 1920, 1080 end
@@ -708,12 +866,13 @@ function windower.get_windower_settings()
     }
 end
 
--------------------------------------------------------------------------------- modules
+------------------------------------------------------------------------ modules
 
 require('xi.windower_ui')(windower, { unsupported = unsupported, stub = stub, partial = partial })
 require('xi.windower_ffxi')(windower, { unsupported = unsupported, stub = stub, partial = partial })
 
--- The packet-derived events and state: windower_events (its own module, may be absent).
+-- The packet-derived events and state live in windower_events, which may be
+-- absent.
 local ok, wev = pcall(require, 'xi.windower_events')
 if ok and type(wev) == 'table' then
     windower.__events = wev
@@ -722,7 +881,7 @@ if ok and type(wev) == 'table' then
     end
 else
     xi.log('windower_events is not available: no packet-derived events (' .. tostring(wev):match('[^\n]*') .. ')')
-    -- the chunk events at least, straight from the packets
+    -- Without it, raise at least the chunk events, straight from the packets.
     local function chunk(dir)
         return function(e)
             local r = fire_chunk(dir, e.id, e.data, e.modified, e.injected, e.blocked)

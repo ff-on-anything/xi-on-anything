@@ -1,4 +1,4 @@
-"""Build driver (MSVC).
+"""Build driver for Windows (MSVC).
 
   python tools/build.py difftest   translate the CRT slice, build and run tests/runtime/difftest.c (x86)
   python tools/build.py host       translate everything, build the stand-in FFXiMain.dll and
@@ -17,10 +17,13 @@
   python tools/build.py gfxtest    the Direct3D 12 back end and the D3D8 front end, offscreen, without
                                    the game (tests/gfx/gfx_test.c, tests/gfx/d3d8_test.c); needs no prepare
 
-Needs generated/FFXiMain.unpacked.dll and generated/build.json (python tools/prepare.py), which
-pick the retail build; its addresses go to generated/build.h. Incremental: the recompiler rewrites
-funcs.h and funcs_NNN.c only when their text changed, and an object is compiled again when its
-source or a header it includes is newer (compile_stale).
+Needs generated/FFXiMain.unpacked.dll and generated/build.json from
+python tools/prepare.py, which picks the retail build. Its addresses go to
+generated/build.h.
+
+Builds are incremental. The recompiler rewrites funcs.h and funcs_NNN.c only
+when their text changes. An object is recompiled when its source or an
+included header is newer (compile_stale).
 """
 import json
 import os
@@ -42,13 +45,92 @@ BUILD_H = os.path.join(ROOT, 'generated', 'build.h')
 SLICE = BUILD and ','.join(BUILD['crt'].values())  # the CRT functions tests/runtime/difftest.c compares
 CFLAGS = ['/nologo', '/O2', '/MT', '/W3', '/std:c11', '/bigobj', '/I', 'runtime', '/I', 'runtime\\win32', '/I',
           'generated']
-# 64-bit hosts: guest memory is a window (guest.h) and the runtime is runtime/portable
-CFLAGS64 = ['/nologo', '/O2', '/MT', '/W3', '/std:c11', '/bigobj', '/DRT_GUEST_WINDOW', '/I', 'runtime', '/I',
-            'runtime\\portable', '/I', 'generated']
+# 64-bit hosts: guest memory is a window (guest.h) and the runtime is
+# runtime/portable. gfx_fx.c needs C11 atomics.
+CFLAGS64 = ['/nologo', '/O2', '/MT', '/W3', '/std:c11',
+            '/experimental:c11atomics', '/bigobj', '/DRT_GUEST_WINDOW',
+            '/I', 'runtime', '/I', 'runtime\\portable', '/I', 'generated']
 
-# Struct offsets the runtime reads, as every build since 2025 has them; a build's "offsets" in
-# recomp/meta/builds.json overrides them (2010-03-16's character list sits 0x970 earlier).
-OFFSETS = {'chars_table': 0x13820}
+# Struct offsets the runtime reads, as 2026 builds have them; a build's
+# "offsets" in recomp/meta/builds.json overrides them.
+OFFSETS = {
+    'chars_table': 0x13820,
+    'km_table': 0x9868,
+    'km_table1': 0x9894,
+    'km_sizes': 0x19891,
+    'km_serial': 0x198c8,
+}
+
+# Wii-originated addresses, hooks and wraps. Desktop loads the portable
+# fast-path subset; XI_TRANSLATE_WII=1 loads all of them.
+WII_META = os.path.join(ROOT, 'recomp', 'meta', 'wii.json')
+PORTABLE_WII_WRAPS = frozenset({
+    'calc_light', 'env_clip', 'env_dist', 'env_fog', 'env_light', 'ftol',
+    'km_proc', 'kz_draw', 'kz_pose', 'mat_mul', 'mat_rot_x', 'mat_rot_y',
+    'mat_rot_z', 'name2_line', 'pose', 'shadow_ground', 'ui_build', 'ui_build2',
+    'ui_glyph', 'ui_scaled', 'ui_sprite', 'vec_xform',
+})
+PORTABLE_WII_HOOKS = frozenset({'name2_draw'})
+PORTABLE_WII_ADDR_PREFIXES = (
+    'calclight_', 'env_', 'km_', 'kz_', 'kzdraw_', 'name2_',
+    'shadow_ground_', 'uipkt_',
+)
+PORTABLE_WII_ADDRS = frozenset({
+    'chars_b_double', 'chars_b_env_xf', 'chars_b_half', 'chars_b_prims',
+    'chars_b_project', 'chars_b_reflect_xf', 'pose_camera', 'ui_rect',
+})
+
+
+def section(name):
+    """Returns BUILD[name] merged with recomp/meta/wii.json entries.
+
+    XI_TRANSLATE_WII=1 gets every Wii entry. Desktop builds opt into the
+    portable native fast-path subset via XI_TRANSLATE_PORTABLE_WII=1 (set on
+    Linux by tools/build_posix.py).
+    """
+    items = BUILD.get(name, {})
+    with open(WII_META, encoding='utf-8') as f:
+        wii = json.load(f)['builds'].get(BUILD['build'], {}).get(name, {})
+    if not wii:
+        return items
+    if os.environ.get('XI_TRANSLATE_WII', '0') == '1':
+        return dict(items, **wii)
+    if os.environ.get('XI_TRANSLATE_PORTABLE_WII', '0') != '1':
+        return items
+    if name == 'wraps':
+        extra = {k: v for k, v in wii.items() if k in PORTABLE_WII_WRAPS}
+    elif name == 'hooks':
+        extra = {k: v for k, v in wii.items() if k in PORTABLE_WII_HOOKS}
+    elif name == 'addresses':
+        extra = {
+            k: v
+            for k, v in wii.items()
+            if k in PORTABLE_WII_ADDRS
+            or k.startswith(PORTABLE_WII_ADDR_PREFIXES)
+        }
+    else:
+        extra = {}
+    return dict(items, **extra)
+
+
+def wii_cut_defines():
+    """The Wii translation's cuts that change its results, as build.h
+    defines. host/levers.inc reports them, and the Wii's tests run a
+    24-bit x87 control word at 53 bits under FFXI_FRCW, as that
+    translation never rounds to single precision. Empty for other ports."""
+    if os.environ.get('XI_TRANSLATE_WII', '0') != '1':
+        return []
+    sys.path.insert(0, os.path.join(ROOT, 'recomp'))
+    import wii_cuts  # pylint: disable=import-outside-toplevel
+    cuts = (('X87CMP', wii_cuts.X87CMP, 'x87 compare chains fused'),
+            ('FRCW', wii_cuts.FRCW, 'no x87 result rounded by the precision '
+             'control: a 24-bit control word stops it (RT_FCW_GUARD)'),
+            ('RDATA', wii_cuts.RDATA, 'x87 operands in read-only data as '
+             'literals'),
+            ('FTOLSUM', wii_cuts.FTOL, 'a call of _ftol moves only what it '
+             'reads and changes'))
+    return [f'#define FFXI_{name} 1 /* {why} */'
+            for name, on, why in cuts if on]
 
 
 def write_build_h():
@@ -58,13 +140,13 @@ def write_build_h():
              '#define FFXI_VERSION "%s" /* the version string patch.ver carries */' % BUILD['version']]
     if BUILD.get('ffximain_sha'):
         lines.append('#define FFXI_SHA256 "%s" /* the FFXiMain.dll this client is recompiled from */' % BUILD['ffximain_sha'])
-    for k, v in BUILD['addresses'].items():
+    for k, v in section('addresses').items():
         lines.append('#define FFXI_%s 0x%08xu' % (k.upper(), int(v, 16)))
     for k, v in dict(OFFSETS, **{k: int(v, 16) for k, v in BUILD.get('offsets', {}).items()}).items():
         lines.append('#define FFXI_OFFSET_%s 0x%xu' % (k.upper(), v))
-    for k, v in BUILD['hooks'].items():
+    for k, v in section('hooks').items():
         lines.append('#define FFXI_HOOK_%s 0x%08xu /* rt_hook_%s runs here */' % (k.upper(), int(v, 16), k))
-    for k, v in BUILD['wraps'].items():
+    for k, v in section('wraps').items():
         lines.append('#define FFXI_WRAP_%s 0x%08xu /* rt_wrap_%s may replace this function */' % (k.upper(), int(v, 16), k))
     # host/frame.c: the frame delta's callers that truncate it (tools/version/frame_sites.py)
     sites = BUILD.get('frame_int_sites', [])
@@ -74,6 +156,11 @@ def write_build_h():
     once = BUILD.get('frame_cam_once', []) + BUILD.get('frame_look_once', [])
     if len(once) == 4:
         lines.append('#define FFXI_FRAME_CAM_ONCE ' + ', '.join('0x%08xu' % int(v, 16) for v in once))
+    once = BUILD.get('frame_once_sites', [])
+    if once:
+        lines.append(f'#define FFXI_FRAME_ONCE_SITE_COUNT {len(once)}')
+        lines.append('#define FFXI_FRAME_ONCE_SITES ' +
+                     ', '.join(f'0x{int(v, 16):08x}u' for v in once))
     waits = BUILD.get('frame_wait_sites', [])
     if waits:
         lines.append('#define FFXI_FRAME_WAIT_SITE_COUNT %d' % len(waits))
@@ -103,6 +190,7 @@ def write_build_h():
     lines.append('#define FFXI_FEATURE_COUNT %d' % len(feats))
     lines.append('#define FFXI_FEATURE_TABLE ' + ', '.join(
         '{ %s, %s, %d, %s }' % (json.dumps(f['id']), json.dumps(f['title']), f['on'], json.dumps(f['why'])) for f in feats))
+    lines += wii_cut_defines()
     text = '\n'.join(lines) + '\n'
     try:
         with open(BUILD_H) as f:
@@ -151,9 +239,13 @@ def run(cmd, env=None):
 
 
 def compile_stale(env, sources, objdir, extra, cflags=CFLAGS):
-    """Compiles every source whose object is out of date: missing, older than its source or than any header cl read
-    for it, or without that list (cl /sourceDependencies writes it beside the object as <source name>.json).
-    Returns the objects."""
+    """Compiles every out-of-date source and returns the objects.
+
+    An object is out of date when it is missing, older than its source or
+    any header cl read for it, or has no header list. cl
+    /sourceDependencies writes that list beside the object as
+    <source name>.json.
+    """
     os.makedirs(os.path.join(ROOT, objdir), exist_ok=True)
     times = {}  # (the headers sources share, read once)
 
@@ -182,11 +274,15 @@ def compile_stale(env, sources, objdir, extra, cflags=CFLAGS):
 
 
 def depfile_paths(text):
-    """The files a GCC or clang depfile (-MMD) lists an object as built from. Its paths are the host's: on Windows
-    D:\\work\\... with a drive's colon and backslashes, which a split at the first colon and shlex both mangle
-    (every dependency missing, so every object stale). Escaped as make reads them: a space or '#' after a backslash
-    (the backslashes before it doubled), '$' as "$$"; any other backslash is the path's, and one before a line's
-    end continues it."""
+    """Returns the files a GCC or clang depfile (-MMD) lists for an object.
+
+    Paths are the host's. On Windows that means D:\\work\\... with a drive
+    colon and backslashes. Splitting at the first colon or using shlex mangles
+    them, so every dependency looks missing and every object stale. Escapes
+    follow make: a space or '#' after a backslash (earlier backslashes
+    doubled), and '$' as "$$". Any other backslash belongs to the path, and
+    one at the end of a line continues it.
+    """
     body = text.split('.o:', 1)[-1]  # after the target (it is the .o; a drive's colon comes before)
     body = re.sub(r'\\\r?\n', ' ', body)
     unescape = lambda m: m.group(1)[:len(m.group(1)) // 2] + m.group(2) if m.group(2) else '$'
@@ -194,9 +290,14 @@ def depfile_paths(text):
 
 
 def gcc_out_of_date(root, obj, deps):
-    """compile_stale's rule for GCC and clang (build_posix.py, build_mingw.py, build_switch.py), whose compiles
-    write deps with -MMD -MF: obj is out of date when it or deps is missing (an older build's object) or any file
-    deps lists (the source and every header it read) is newer or gone. Relative paths are root's."""
+    """compile_stale's rule for GCC and clang.
+
+    Used by build_posix.py, build_mingw.py and build_switch.py, whose
+    compiles write deps with -MMD -MF. obj is out of date when it or deps is
+    missing (an older build's object), or when any file deps lists (the
+    source and every header it read) is newer or gone. Relative paths are
+    relative to root.
+    """
     if not os.path.exists(obj) or not os.path.exists(deps):
         return True
     built = os.path.getmtime(obj)
@@ -210,8 +311,9 @@ def gcc_out_of_date(root, obj, deps):
 
 
 def recomp(out, extra):
-    hooks = ','.join('%s=%s' % kv for kv in BUILD['hooks'].items())  # host hook points (recomp.py --hooks)
-    wraps = ','.join('%s=%s' % kv for kv in BUILD['wraps'].items())  # host-replaceable functions (--wraps)
+    # host hook points (recomp.py --hooks), host-replaceable functions (--wraps)
+    hooks = ','.join(f'{k}={v}' for k, v in section('hooks').items())
+    wraps = ','.join(f'{k}={v}' for k, v in section('wraps').items())
     # addons' code patches, translated as variants (--patches): generated/patches.json
     patches = os.path.join(ROOT, 'generated', 'patches.json')
     text = json.dumps(BUILD['patches'], indent=1, sort_keys=True)
@@ -261,19 +363,33 @@ FFXI_META = BUILD and BUILD['ffxi_meta']
 FFXI_IMAGE = os.path.join(ROOT, 'generated', 'FFXi.unpacked.dll')  # written by tools/prepare.py
 FFXI_RETAIL = os.path.join(ROOT, 'generated', 'FFXi.retail.dll')
 SDL3 = os.environ.get('SDL3_DIR', r'C:\Dev\SDL3\SDL3-3.4.16')  # the SDL3 VC development package, unpacked
-# the graphics back end on Windows: Direct3D 12, its shaders generated as HLSL and compiled at run time
-GFX_SOURCES = ['runtime\\portable\\gfx\\gfx_hlsl.c', 'runtime\\portable\\gfx\\gfx_hlsl_shaders.c', 'runtime\\portable\\gfx\\gfx_d3d12.c']
-# gfx_rt.hlsl's entry points and their targets: ray tracing (inline ray queries, the heap read directly)
-# wants shader model 6.6 and dxc, the Windows SDK's, at build time; the rest of the shaders are built at
-# run time (D3DCompile)
+# the graphics back end on Windows: Direct3D 12, its shaders generated as
+# HLSL and compiled at run time, and the scene settings (gfx_fx.c)
+GFX_SOURCES = ['runtime\\portable\\gfx\\gfx_fx.c',
+               'runtime\\portable\\gfx\\gfx_hlsl.c',
+               'runtime\\portable\\gfx\\gfx_hlsl_shaders.c',
+               'runtime\\portable\\gfx\\gfx_d3d12.c']
+# Direct3D 11 (gfx_d3d11.c) beside Direct3D 12 in one host, for adapters
+# Direct3D 12 cannot use. --gfx picks one, and gfx_select.c falls back to the
+# other when the first fails.
+MULTI_SOURCES = ['runtime\\portable\\gfx\\gfx_d3d11.c',
+                 'runtime\\portable\\gfx\\gfx_select.c']
+MULTI_CFLAGS = ['/DGFX_MULTI']
+# gfx_rt.hlsl's entry points and their targets. Ray tracing (inline ray
+# queries, the heap read directly) needs shader model 6.6 and the Windows
+# SDK's dxc at build time. The other shaders are built at run time
+# (D3DCompile).
 RT_SHADERS = [('rt_vs', 'vs_6_6'), ('rt_clay', 'ps_6_6'), ('rt_gi', 'ps_6_6'), ('rt_ao', 'ps_6_6'), ('rt_giblur', 'ps_6_6'),
               ('rt_nclear', 'cs_6_6'), ('rt_nsum', 'cs_6_6'), ('rt_nresolve', 'cs_6_6')]
 
 
 def rt_shaders(env):
-    """generated/gfx_rt_dxil.h: gfx_rt.hlsl's entry points as DXIL, a byte array each (RT_<entry>), or
-    GFX_RT_NONE when dxc is not there or fails (the game then traces no rays). A changed header makes
-    gfx_d3d12.c's objects stale."""
+    """Writes generated/gfx_rt_dxil.h: gfx_rt.hlsl's entry points as DXIL.
+
+    Each is a byte array (RT_<entry>). The header holds GFX_RT_NONE instead
+    when dxc is missing or fails, and the game then traces no rays. A
+    changed header makes gfx_d3d12.c's objects stale.
+    """
     src = os.path.join(ROOT, 'runtime', 'portable', 'gfx', 'gfx_rt.hlsl')
     out = os.path.join(ROOT, 'generated', 'gfx_rt_dxil.h')
     dxc = shutil.which('dxc', path=env['PATH'])
@@ -301,17 +417,23 @@ def rt_shaders(env):
             for name in ('gfx_d3d12.obj', 'gfx_d3d12.o'):  # build.py's, build_mingw.py's
                 if name in files:
                     os.remove(os.path.join(d, name))
-GFX_LIBS = ['d3d12.lib', 'dxgi.lib', 'd3dcompiler.lib', 'dxguid.lib']
+GFX_LIBS = ['d3d12.lib', 'd3d11.lib', 'dxgi.lib', 'd3dcompiler.lib',
+            'dxguid.lib']
 # the OpenGL 4.3 back end (the Switch's, docs/platforms/switch-dev.md), built here to be tested without one: SDL3's GL
-# context, its functions loaded through SDL (no GL library to link); gfx_fx.c wants C11 atomics
+# context, its functions loaded through SDL (no GL library to link)
 GL_SOURCES = ['runtime\\portable\\gfx\\gfx_gl.c', 'runtime\\portable\\gfx\\gfx_msl.c', 'runtime\\portable\\gfx\\gfx_msl_shaders.c',
               'runtime\\portable\\gfx\\gfx_fx.c']
-GL_CFLAGS = ['/experimental:c11atomics', '/DGFX_GL']
+GL_CFLAGS = ['/DGFX_GL']
 HOST_BASE = ['runtime\\portable\\winapi\\user32.c', 'runtime\\portable\\winapi\\d3d8.c', 'runtime\\portable\\winapi\\dsound.c',
              'runtime\\portable\\winapi\\input.c', 'runtime\\portable\\winapi\\dinput.c', 'runtime\\portable\\winapi\\ws2.c', 'host\\host64.c',
              'host\\signin\\lsb_login.c', 'host\\ui\\datui.c', 'host\\ui\\uidraw.c', 'host\\modern.c', 'host\\padmap.c', 'host\\cexi.c', 'host\\discord.c', 'host\\frame.c', 'host\\scene.c', 'host\\ps2fix.c', 'host\\texload.c', 'host\\texcache.c', 'host\\signin\\signin.c', 'host\\sewave.c', 'host\\ui\\ui_art.c', 'host\\ui\\vicons.c',
              'host\\signin\\keychain.c', 'host\\appdefaults.c', 'runtime\\portable\\sampler_win.c',
-             'runtime\\portable\\geometry\\geometry_hooks.c']
+             'runtime\\portable\\geometry\\geometry_hooks.c',
+             'host\\frametrace.c', 'host\\pace.c',
+             'host\\kzpose.c', 'host\\kzpose_core.c', 'host\\kzpose_fast.c',
+             'host\\kzpose_trace.c', 'host\\calclight.c', 'host\\envfast.c',
+             'host\\mathfast.c', 'host\\ftol.c', 'host\\uifast.c',
+             'host\\uipkt.c', 'host\\kzdraw.c']
 # the zone dump for the 3DS viewer (tools/zone3ds.py)
 HOST_BASE += ['host\\zone_dump.c']
 HOST_SOURCES = HOST_BASE + GFX_SOURCES
@@ -323,9 +445,10 @@ SIGNIN_SCREEN = ['host\\signin\\signin.c', 'host\\sewave.c', 'host\\modern.c', '
 HOST_LIBS = ['synchronization.lib', 'ws2_32.lib', 'advapi32.lib', 'bcrypt.lib', 'secur32.lib'] + GFX_LIBS
 
 
-# The addon host (host/addons/, docs/addons.md): its C and C++ sources, the embedded Lua
-# (tools/embed_lua.py), and the vendored libraries it links: LuaJIT (its own msvcbuild.bat, in a copy of
-# its tree), Dear ImGui, LuaSocket (Winsock back end) and LuaFileSystem.
+# The addon host (host/addons/, docs/addons.md): its C and C++ sources, the
+# embedded Lua (tools/embed_lua.py), and the vendored libraries it links:
+# LuaJIT (built by its own msvcbuild.bat in a copy of its tree), Dear ImGui,
+# LuaSocket (Winsock back end) and LuaFileSystem.
 ADDON_DIR = os.path.join(ROOT, 'host', 'addons')
 IMGUI = ['third_party\\imgui\\' + f for f in ('imgui.cpp', 'imgui_draw.cpp', 'imgui_tables.cpp', 'imgui_widgets.cpp',
                                                 'imgui_demo.cpp')] + ['third_party\\imgui\\misc\\cpp\\imgui_stdlib.cpp']
@@ -338,9 +461,13 @@ ADDON_INCLUDES = ['/I', 'host\\addons', '/I', 'third_party\\luajit\\src', '/I', 
 
 
 def luajit(env, uwp):
-    """LuaJIT as a static library (with our parser patch, Lua 5.2 compatibility), built by its own
-    msvcbuild.bat in a copy of third_party/luajit. The UWP app's has the dynamic CRT and no JIT: a
-    packaged app without the codeGeneration capability may not make executable memory."""
+    """Builds LuaJIT as a static library.
+
+    Includes our parser patch and Lua 5.2 compatibility. Built by its own
+    msvcbuild.bat in a copy of third_party/luajit. The UWP app's copy has
+    the dynamic CRT and no JIT, because a packaged app without the
+    codeGeneration capability may not make executable memory.
+    """
     work = os.path.join(ROOT, 'build', 'third_party', 'luajit-uwp' if uwp else 'luajit-win')
     lib = os.path.join(work, 'src', 'lua51.lib')
     src_tree = os.path.join(ROOT, 'third_party', 'luajit')
@@ -419,9 +546,11 @@ def host_resources(env, objdir):
     return res
 
 
-# AMD's FSR SDK DLLs for upscale 2 (gfx_d3d12.c fsr_sdk_load): FSR 4 on a Radeon RX 6000 or later, FSR 3.1
-# elsewhere. Too large for the repository (the upscaler is 57 MB), so taken from the SDK's tag, checked
-# against the tag's git blob hashes, and kept in generated/fsr_sdk/. MIT license (third_party/fsr_sdk).
+# AMD's FSR SDK DLLs for upscale 2 (gfx_d3d12.c fsr_sdk_load): FSR 4 on a
+# Radeon RX 6000 or later, FSR 3.1 elsewhere. Too large for the repository
+# (the upscaler is 57 MB), so they come from the SDK's tag, are checked
+# against the tag's git blob hashes, and are kept in generated/fsr_sdk/. MIT
+# license (third_party/fsr_sdk).
 FSR_SDK_TAG = 'v2.4.0'
 FSR_SDK_DLLS = {
     'amd_fidelityfx_loader_dx12.dll': 'f1afee09dd3bcded005c722b1e94befb3ee3f9e6',
@@ -467,14 +596,17 @@ def host64(env, name='host64', extra=(), game=None, more=()):
     rt_shaders(env)
     cflags = CFLAGS64 + list(extra)
     objdir = 'build\\' + name
-    objs += compile_stale(env, PORTABLE + HOST_SOURCES + list(more), objdir,
-                          sdl_inc + HOST_INCLUDES, cflags)
+    objs += compile_stale(env, PORTABLE + HOST_SOURCES + MULTI_SOURCES
+                          + list(more), objdir, sdl_inc + HOST_INCLUDES,
+                          cflags + MULTI_CFLAGS)
     objs += addon_objects(env, cflags, objdir)
-    # Addons' ffi.C looks in the exe's own exports first, then the CRT, kernel32, user32 and gdi32: the
-    # D3DX and gdifonts stand-ins (host/addons/d3d_ffi.c, gdifont_ffi.c) are __declspec(dllexport), so
-    # host64.exe exports them (link also writes an import .lib/.exp nobody needs). Win32 functions are the
-    # real ones (win32_ffi.c is empty on Windows); ones in other DLLs (winmm's PlaySound, shell32) need
-    # xi.lua to ffi.load the real DLL there rather than map it to ffi.C.
+    # Addons' ffi.C looks in the exe's own exports first, then the CRT,
+    # kernel32, user32 and gdi32. The D3DX and gdifonts stand-ins
+    # (host/addons/d3d_ffi.c, gdifont_ffi.c) are __declspec(dllexport), so
+    # host64.exe exports them. link also writes an unused import .lib/.exp.
+    # Win32 functions are the real ones (win32_ffi.c is empty on Windows).
+    # Functions in other DLLs (winmm's PlaySound, shell32) need xi.lua to
+    # ffi.load the real DLL instead of mapping them to ffi.C.
     objs.append(host_resources(env, objdir))
     # /MAP: tools/debug/sample_report.py reads FFXI_SAMPLE's samples against it
     run(['link', '/nologo', f'/OUT:build\\{name}.exe', '/MANIFEST:NO',
@@ -486,17 +618,6 @@ def host64(env, name='host64', extra=(), game=None, more=()):
     game = BUILD['game']
     print(f'built build\\{name}.exe; '
           f'run: build\\{name}.exe --game "{game}" ...')
-
-
-def host64_watermark(env):
-    """host64 with -DRT_WATERMARK, for sizing small targets.
-
-    It builds build/host64-wm.exe from objects of its own, so the normal
-    build stays as it is. It logs stack depth and guest memory
-    (runtime/portable/watermark.c), and at each new peak the guest memory
-    in use by the site that made it.
-    """
-    host64(env, 'host64-wm', ['/DRT_WATERMARK'])
 
 
 def host64_capture(env):
@@ -566,10 +687,13 @@ def host64_headless(env):
     print('built build\\host64-headless.exe')
 
 
-# The UWP app (platforms/xbox/) links the game as a library: the dynamic CRT (/MD) that UWP apps must use, no
-# SDL3 (sdl_uwp.c in its place; SDL3's headers still give the types), the sign-in's TLS from the app,
-# and host64's main renamed host_main for the app to call. Which Win32 calls UWP allows is checked
-# when the app links, against WindowsApp.lib alone.
+# The UWP app (platforms/xbox/) links the game as a library:
+#   - the dynamic CRT (/MD), which UWP apps must use
+#   - no SDL3: sdl_uwp.c replaces it, and SDL3's headers still give the types
+#   - the sign-in's TLS from the app
+#   - host64's main renamed host_main for the app to call
+# The app's link against WindowsApp.lib alone checks which Win32 calls UWP
+# allows.
 UWP_CFLAGS = [f for f in CFLAGS64 if f != '/MT'] + ['/MD', '/DFFXI_UWP']
 
 
@@ -610,25 +734,53 @@ def gfxtest_gl(env):
     """gfx_test on the OpenGL back end (offscreen, in a hidden window's context): the scene effects' checks
     are left out, as the back end has none yet."""
     sdl_inc, sdl_lib = sdl3()
-    objs = compile_stale(env, GL_SOURCES + ['tests\\gfx\\gfx_test.c'], 'build\\gfxtest-gl', sdl_inc, CFLAGS64 + GL_CFLAGS)
-    run(['link', '/nologo', '/OUT:build\\gfx_test_gl.exe', '/MACHINE:X64', sdl_lib] + objs, env)
+    # gfx_gl.c's FFXI_GL_PROGRAM_LOG writes through plat_win.c's file functions
+    sources = GL_SOURCES + ['runtime\\portable\\plat_win.c',
+                            'tests\\gfx\\gfx_test.c']
+    objs = compile_stale(env, sources, 'build\\gfxtest-gl', sdl_inc,
+                         CFLAGS64 + GL_CFLAGS)
+    run(['link', '/nologo', '/OUT:build\\gfx_test_gl.exe', '/MACHINE:X64',
+         sdl_lib, 'synchronization.lib'] + objs, env)
     shutil.copy(os.path.join(SDL3, 'lib', 'x64', 'SDL3.dll'), os.path.join(ROOT, 'build'))
     run(['build\\gfx_test_gl.exe'] + sys.argv[2:], env)
+
+
+def heaptest(env):
+    """Tests contended guest heap allocation without game data."""
+    sources = ['runtime\\portable\\plat_win.c',
+               'runtime\\portable\\gwin.c', 'tests\\runtime\\heap_lock_test.c']
+    objs = compile_stale(env, sources, 'build\\heaptest', [], CFLAGS64)
+    run(['link', '/nologo', '/OUT:build\\heap_lock_test.exe',
+         '/MACHINE:X64', 'synchronization.lib'] + objs, env)
+    run(['build\\heap_lock_test.exe'], env)
+
+
+def sdltest(env):
+    """Tests Xbox SDL focus, ticks and events without starting the app."""
+    sdl_inc, _ = sdl3()
+    objs = compile_stale(env, ['platforms\\xbox\\sdl_uwp.c',
+                               'tests\\runtime\\sdl_uwp_test.c'],
+                         'build\\sdltest', sdl_inc, CFLAGS64)
+    run(['link', '/nologo', '/OUT:build\\sdl_uwp_test.exe',
+         '/MACHINE:X64'] + objs, env)
+    run(['build\\sdl_uwp_test.exe'], env)
 
 
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else 'difftest'
     targets = {'difftest': difftest, 'host': host, 'boot64': boot64, 'host64': host64, 'host64-gl': host64_gl,
-               'host64-headless': host64_headless, 'uwp-lib': uwp_lib, 'gfxtest': gfxtest, 'gfxtest-gl': gfxtest_gl}
-    targets['host64-watermark'] = host64_watermark
-    targets['host64-capture'] = host64_capture
+               'host64-headless': host64_headless, 'uwp-lib': uwp_lib,
+               'gfxtest': gfxtest, 'gfxtest-gl': gfxtest_gl,
+               'heaptest': heaptest, 'sdltest': sdltest,
+               'host64-capture': host64_capture}
     if what not in targets:
         raise SystemExit('targets: ' + ', '.join(targets))
-    x64 = ('boot64', 'host64', 'host64-gl', 'host64-watermark',
-           'host64-capture', 'host64-headless', 'uwp-lib', 'gfxtest',
-           'gfxtest-gl')
-    env = msvc_env('x64' if what in x64 else 'x86')
-    if what not in ('gfxtest', 'gfxtest-gl'):  # the others translate the game: they need the build prepare.py chose
+    env = msvc_env('x64' if what in ('boot64', 'host64', 'host64-gl',
+                                     'host64-capture', 'host64-headless', 'uwp-lib', 'gfxtest',
+                                     'gfxtest-gl', 'heaptest',
+                                     'sdltest') else 'x86')
+    # the others translate the game: they need the build prepare.py chose
+    if what not in ('gfxtest', 'gfxtest-gl', 'heaptest', 'sdltest'):
         if BUILD is None:
             buildinfo.current()  # exits: run tools/prepare.py first
         write_build_h()

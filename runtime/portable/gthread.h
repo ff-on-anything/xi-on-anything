@@ -1,11 +1,14 @@
-/* Guest threads, the guest lock, and calls from the host into guest code (R3).
+/*
+ * Guest threads, the guest lock, and host calls into guest code (R3).
  *
- * The portable counterpart of runtime/win32/bridge.c. There, guest stacks and TEBs were host
- * memory and the host reached guest code through patched entry stubs; here both live in the
- * guest window, and the host calls a translation directly (guest_call). The guest lock keeps the
- * policy measured on Windows: FIFO hand-off,
- * a ~2 ms quantum, released around calls that may block. On arm64 the hand-off is also what
- * gives the guest x86's memory ordering. */
+ * The portable counterpart of runtime/win32/bridge.c. There, guest stacks and
+ * TEBs are host memory and the host reaches guest code through patched entry
+ * stubs. Here both live in the guest window, and the host calls a translation
+ * directly (guest_call). The guest lock goes to a running waiter, the game
+ * thread first (FFXI_LOCK_FIFO=1: in ticket order, as measured on Windows),
+ * with a quantum, and is released around calls that may block. On arm64 the
+ * hand-off also gives the guest x86's memory ordering.
+ */
 #pragma once
 
 #include "runtime.h"
@@ -30,8 +33,25 @@ void gt_init(void);
 void gt_lock(void);
 void gt_unlock(void);
 int gt_holds(void);
+/* Whether this is the game's thread (the one that called gt_init). */
+int gt_is_game(void);
+#ifdef FFXI_WII
+/*
+ * The game thread's Sleep calls since the start, in microseconds asleep and
+ * waiting for the guest lock after. 32-bit: read differences. The loading
+ * join polls Sleep(1), so this is where its time goes.
+ */
+void gt_game_sleep_note(uint64_t slept_ns, uint64_t lock_ns);
+void gt_game_sleep_stats(uint32_t *calls, uint32_t *slept_us,
+			 uint32_t *lock_us);
+#endif
 uint64_t
 gt_wait_ns(void); /* the calling thread's time waiting in gt_lock, all along */
+/* 1 when lock waits spin through the scheduler (FFXI_LOCK_YIELD, the Wii) */
+int gt_spin_yields(void);
+/* FFXI_GT_HOLD_LOG: on, shims are named to the lock as they start */
+extern int gt_hold_log;
+void gt_shim_in(const char *name);
 /* Who kept the game thread waiting (FFXI_PROFILE's long frames, thunk.c): with a thread watched, the longest any other
  * thread held the lock since the last take, and the shim it spent longest in meanwhile (thunk_dispatch notes them) */
 typedef struct GtHold {
