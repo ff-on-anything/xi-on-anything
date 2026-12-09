@@ -66,6 +66,7 @@
 #include "emote.h"
 #include "fish.h"
 #include "logchan.h"
+#include "../../third_party/qrcodegen/qrcodegen.h"
 #include "qrscan.h"
 #include "tabslots.h"
 #include "strip.h"
@@ -9094,6 +9095,8 @@ void list_move(u32 down, int n, int rows, int *at, int *top)
 #define LIST_X 8
 #define LIST_Y 30
 #define LIST_W 304
+/* a failure or a warning, in lists and messages */
+#define BAD_COLOUR 0xFF6E5AFFu
 #define TEXT_X (LIST_X + 30)
 #define LIT 0xFFD87038u
 static int g_ui;
@@ -12212,6 +12215,8 @@ enum {
 	MAIN_XMATE, /* one squad mate */
 	MAIN_XCAMP, /* the camp and who pulls */
 	MAIN_XHELP, /* !help's topics */
+	MAIN_XCOOP, /* hosting friends' visits */
+	MAIN_XQR, /* the invite, as a QR code */
 	MAIN_XTEXT, /* one topic's lines */
 	/* Chronicle's pages last: they are told apart by >= MAIN_CHR_HOME */
 	MAIN_CHR_HOME, /* Chronicle's: a tab's areas, what is under way */
@@ -17018,7 +17023,7 @@ static void chr_pad(u32 down)
  * comes as "squadpanel:" lines (squad.lua). Those are read here and
  * never reach the log.
  */
-enum { XHOME_SQUAD, XHOME_CAMP, XHOME_HELP, XHOME_ROWS };
+enum { XHOME_SQUAD, XHOME_CAMP, XHOME_HELP, XHOME_COOP, XHOME_ROWS };
 enum {
 	XC_STATE,
 	XC_SET,
@@ -17276,9 +17281,170 @@ static int panel_line(const char *text)
 
 static void xhome_row(int k, struct row *r)
 {
-	static const char *const what[] = { "Squad", "Camp", "Help" };
+	static const char *const what[] = { "Squad", "Camp", "Help", "Co-op" };
 
 	snprintf(r->left, sizeof(r->left), "%s", what[k]);
+}
+
+/*
+ * Co-op: friends visiting this world, as the launcher's CO-OP page hosts
+ * them. The service runs the kit's host, for the world's own account
+ * only, and answers with the invite and the visitors.
+ */
+struct co_visitor {
+	char guest[40], name[16], state[12];
+	int online;
+};
+static struct co_visitor g_co_v[8];
+static int g_co_nv, g_co_hosting, g_co_closing;
+static int g_co_doomed = -1; /* the visitor A asked to kick, once more */
+static char g_co_invite[300], g_co_world[32], g_co_said[160];
+enum { CO_HOST, CO_INVITE, CO_ROWS };
+/* the largest QR code the invite takes: 57 modules a side */
+#define CO_QR_MOST 10
+
+static int co_ask(const char *fields)
+{
+	static char reply[4096];
+	const char *at = NULL;
+	char o[256], err[160];
+
+	g_co_doomed = -1;
+	g_co_said[0] = 0;
+	if (!net_xifo(&g_login, fields, reply, sizeof(reply), err,
+		      sizeof(err))) {
+		snprintf(g_co_said, sizeof(g_co_said), "%s", err);
+		return 0;
+	}
+	g_co_hosting = json_true(reply, "hosting");
+	g_co_closing = json_true(reply, "closing");
+	json_str(reply, "invite", g_co_invite, sizeof(g_co_invite));
+	json_str(reply, "world", g_co_world, sizeof(g_co_world));
+	g_co_nv = 0;
+	while (g_co_nv < (int)ARRAY_SIZE(g_co_v) &&
+	       json_each(reply, "visitors", &at, o, sizeof(o))) {
+		struct co_visitor *v = &g_co_v[g_co_nv++];
+
+		memset(v, 0, sizeof(*v));
+		json_str(o, "guest", v->guest, sizeof(v->guest));
+		json_str(o, "name", v->name, sizeof(v->name));
+		json_str(o, "state", v->state, sizeof(v->state));
+		v->online = json_true(o, "online");
+	}
+	at = NULL;
+	if (json_find(reply, "still") &&
+	    json_each(reply, "still", &at, o, sizeof(o)))
+		snprintf(g_co_said, sizeof(g_co_said),
+			 "Visitors still playing go home when they log out.");
+	return 1;
+}
+
+static void xcoop_row(int k, struct row *r)
+{
+	const struct co_visitor *v = &g_co_v[k - CO_ROWS];
+
+	switch (k) {
+	case CO_HOST:
+		snprintf(r->left, sizeof(r->left), "Hosting");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_co_hosting ? "On" :
+			 g_co_closing ? "Closing" :
+					"Off");
+		r->colour = UI_GOLD;
+		return;
+	case CO_INVITE:
+		snprintf(r->left, sizeof(r->left), "Invite");
+		snprintf(r->right, sizeof(r->right), "%s",
+			 g_co_hosting ? "A: show the code" : "Hosting is off");
+		r->colour = g_co_hosting ? UI_WHITE : UI_GREY;
+		return;
+	default:
+		break;
+	}
+	if (k - CO_ROWS >= g_co_nv) {
+		snprintf(r->left, sizeof(r->left), "%.63s", g_co_said);
+		r->colour = UI_GREY;
+		return;
+	}
+	snprintf(r->left, sizeof(r->left), "%s", v->name);
+	snprintf(r->right, sizeof(r->right), "%s",
+		 k - CO_ROWS == g_co_doomed ? "A again: kick" :
+		 v->online		    ? "Playing" :
+		 !strcmp(v->state, "left")  ? "Going home" :
+					      "Away");
+	r->colour = k - CO_ROWS == g_co_doomed ? BAD_COLOUR : UI_WHITE;
+}
+
+static int xcoop_rows(void)
+{
+	return CO_ROWS + g_co_nv + (g_co_said[0] != 0);
+}
+
+static void xcoop_pad(u32 down)
+{
+	char f[96], name[16];
+	int k = g_main_at - CO_ROWS;
+
+	if (down & KEY_Y) {
+		co_ask("\"do\":\"host_status\"");
+	} else if (!(down & KEY_A)) {
+		return;
+	} else if (g_main_at == CO_HOST) {
+		co_ask(g_co_hosting ? "\"do\":\"host_off\"" :
+				      "\"do\":\"host_on\"");
+	} else if (g_main_at == CO_INVITE) {
+		if (g_co_hosting) {
+			page_leave();
+			page_enter(MAIN_XQR);
+		}
+	} else if (k < g_co_nv && g_co_doomed != k) {
+		g_co_doomed = k;
+	} else if (k < g_co_nv) {
+		snprintf(f, sizeof(f),
+			 "\"do\":\"host_kick\",\"guest\":\"%.40s\"",
+			 g_co_v[k].guest);
+		snprintf(name, sizeof(name), "%s", g_co_v[k].name);
+		if (co_ask(f))
+			snprintf(g_co_said, sizeof(g_co_said),
+				 "%s is being kicked.", name);
+	}
+	show_main();
+}
+
+/* the invite as a QR code, for a friend's 3DS or phone to read */
+static void page_xqr(void)
+{
+	static uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(CO_QR_MOST)];
+	uint8_t work[sizeof(qr)];
+	float x0, y0, s;
+	int n;
+
+	backdrop(g_co_world, "");
+	if (!qrcodegen_encodeText(g_co_invite, work, qr, qrcodegen_Ecc_LOW,
+				  qrcodegen_VERSION_MIN, CO_QR_MOST,
+				  qrcodegen_Mask_AUTO, true)) {
+		ui_print(12, 40, "The invite is too long for a code.",
+			 BAD_COLOUR);
+	} else {
+		n = qrcodegen_getSize(qr);
+		/* whole pixels a module, with four modules of white round */
+		s = (float)(176 / (n + 8));
+		x0 = (UI_W - s * (n + 8)) / 2;
+		y0 = 32;
+		ui_fill(x0, y0, x0 + s * (n + 8), y0 + s * (n + 8),
+			0xFFFFFFFFu);
+		for (int y = 0; y < n; ++y)
+			for (int x = 0; x < n; ++x)
+				if (qrcodegen_getModule(qr, x, y))
+					ui_fill(x0 + s * (x + 4),
+						y0 + s * (y + 4),
+						x0 + s * (x + 5),
+						y0 + s * (y + 5), 0x000000FFu);
+	}
+	ui_print(12, 218,
+		 keys_named("Friends scan it in Visit a friend's world"),
+		 UI_GREY);
+	ui_show(1);
 }
 
 static const char *puller_name(int k)
@@ -17424,6 +17590,10 @@ static int xifo_rows(void)
 		return XC_ROWS;
 	case MAIN_XHELP:
 		return (int)ARRAY_SIZE(g_help_topic);
+	case MAIN_XCOOP:
+		return xcoop_rows();
+	case MAIN_XQR:
+		return 0;
 	default:
 		return g_nxt;
 	}
@@ -17456,6 +17626,14 @@ static void page_xifo(void)
 		page_list("Help", "", ARRAY_SIZE(g_help_topic), g_main_at,
 			  g_main_top, xhelp_row, "",
 			  "A: read  B: back  X: close");
+	} else if (g_main == MAIN_XCOOP) {
+		page_list("Co-op", g_co_world, xcoop_rows(), g_main_at,
+			  g_main_top, xcoop_row, "",
+			  g_main_at >= CO_ROWS ?
+				  "A twice: kick  Y: refresh" :
+				  "A: choose  Y: refresh  B: back");
+	} else if (g_main == MAIN_XQR) {
+		page_xqr();
 	} else {
 		page_list(g_help_title, "", g_nxt, g_main_at, g_main_top,
 			  xtext_row, "Asking the server...",
@@ -17594,15 +17772,21 @@ static void xmate_pad(u32 down)
 /* the Forever Offline pages' buttons */
 static void xifo_pad(u32 down)
 {
-	static const int home[] = { MAIN_XSQUAD, MAIN_XCAMP, MAIN_XHELP };
+	static const int home[] = { MAIN_XSQUAD, MAIN_XCAMP, MAIN_XHELP,
+				    MAIN_XCOOP };
 	char item[40];
 
 	if (down & KEY_B) {
 		page_leave();
 		page_enter(g_main == MAIN_XMATE ? MAIN_XSQUAD :
 			   g_main == MAIN_XTEXT ? g_xt_back :
+			   g_main == MAIN_XQR	? MAIN_XCOOP :
 			   g_main == MAIN_XIFO	? MAIN_TOP :
 						  MAIN_XIFO);
+		return;
+	}
+	if (g_main == MAIN_XCOOP) {
+		xcoop_pad(down);
 		return;
 	}
 	if (g_main == MAIN_XMATE) {
@@ -17613,12 +17797,14 @@ static void xifo_pad(u32 down)
 		xcamp_pad(down);
 		return;
 	}
-	if (!(down & KEY_A) || g_main == MAIN_XTEXT)
+	if (!(down & KEY_A) || g_main == MAIN_XTEXT || g_main == MAIN_XQR)
 		return;
 	if (g_main == MAIN_XIFO) {
 		page_leave();
 		page_enter(home[g_main_at]);
-		if (g_main != MAIN_XHELP)
+		if (g_main == MAIN_XCOOP)
+			co_ask("\"do\":\"host_status\"");
+		else if (g_main != MAIN_XHELP)
 			xq_send("!squad panel");
 	} else if (g_main == MAIN_XHELP) {
 		xq_ask(g_help_topic[g_main_at][1], MAIN_XHELP, "!help %s",
@@ -18723,7 +18909,6 @@ static struct hb_slot menu_slot(void)
  * the world (crossbar(), rbar()) and are kept in HOTBAR_FILE.
  */
 #define HOTBAR_FILE "sdmc:/3ds/xinet/hotbar.cfg"
-#define BAD_COLOUR 0xFF6E5AFFu
 static struct hotbar g_hb;
 static int g_hb_layer = -1; /* the layer held, or -1 */
 /* the Hotbar page's tab, and the macro its Edit page shows */

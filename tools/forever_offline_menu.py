@@ -21,6 +21,11 @@ own launcher_coop: the 3DS gets the guest sign-in it plays there with.
 While a character is away, the service looks in on its visit every 20
 seconds, as the launcher does. A friend's invite code holds that
 world's secret, so the 3DS is told only the friends' world names.
+
+Hosting (friends visiting this world) runs the kit's own Host, here, for
+the world's own account only: the one the launcher plays with. Its
+first setup, a backup and the Windows Firewall rule, stays with the
+launcher's CO-OP page.
 """
 import argparse
 import hashlib
@@ -53,6 +58,9 @@ class Kit:
         self.sq = importlib.import_module('launcher_squad')
         self.hc = importlib.import_module('launcher_hardcore')
         self.coop = importlib.import_module('launcher_coop')
+        self.pp = importlib.import_module('launcher_passport')
+        self.host = None
+        self.address = '127.0.0.1'
         self.bcrypt = importlib.import_module('bcrypt')
         self.server_dir = self.cfg.get('server_dir', '')
         self.sq.read_subjob_ratio(self.server_dir)
@@ -400,7 +408,8 @@ def do_visit(kit, conn, accid, what, req):
 def keep_visits(kit):
     """The launcher's look at each visit, for as long as the service
     runs: fresh copies of the character, and its return when the host
-    sent it home."""
+    sent it home. A host that stopped taking visitors closes once the
+    last of them fetched its character."""
     while True:
         time.sleep(KEEP_SECONDS)
         try:
@@ -408,8 +417,78 @@ def keep_visits(kit):
                 for row in kit.coop.away(kit.cfg):
                     kit.coop.keep_visit(kit.cfg, kit.dir, row,
                                         log=lambda s: print(s, flush=True))
+                host = kit.host
+                if host and host.closing and not host.waiting():
+                    host.stop()
+                    kit.host = None
         except Exception as e:  # pylint: disable=broad-except
             print(f'keep_visit: {type(e).__name__}: {e}', flush=True)
+
+
+def owner(kit, login):
+    if login.lower() != str(kit.cfg.get('game_user', '')).lower():
+        raise Refused('Only the account the launcher plays with can host '
+                      'this world.')
+
+
+def host_status(kit, conn):
+    host = kit.host
+    out = {'hosting': bool(host and not host.closing),
+           'closing': bool(host and host.closing), 'invite': '',
+           'world': kit.pp.world_identity(conn)['name'], 'visitors': []}
+    if host:
+        s = host.settings
+        out['invite'] = kit.coop.make_invite(s['address'], s['port'],
+                                             s['secret'], out['world'])
+        out['visitors'] = [{'guest': g['guest_id'], 'name': g['local'],
+                            'online': g['online'], 'state': g['state']}
+                           for g in host.guests()]
+    return out
+
+
+def host_on(kit, conn):
+    coop = kit.coop
+    if kit.host and not kit.host.closing:
+        return host_status(kit, conn)
+    settings = coop.load_settings(kit.dir)
+    if not settings.get('backup_done'):
+        raise Refused('Host once from the CO-OP page of the launcher first: '
+                      'it backs the world up and lets the server through '
+                      'Windows Firewall.')
+    if kit.address == '127.0.0.1':
+        raise Refused('Friends cannot reach this world: start the server '
+                      'with --lan.')
+    if kit.host:
+        kit.host.stop()
+    settings.update(hosting=True, address=kit.address)
+    host = coop.Host(kit.cfg, kit.dir, settings,
+                     log=lambda s: print(s, flush=True))
+    port = settings['port']
+    try:
+        host.start()
+    except OSError as e:
+        raise Refused(f'Port {port} is taken: is the launcher '
+                      'hosting?') from e
+    kit.host = host
+    return host_status(kit, conn)
+
+
+def host_off(kit, conn):
+    """No more arrivals, and each visitor out of the game is saved for
+    the trip home. The host answers until those trips are fetched."""
+    out = host_status(kit, conn)
+    if kit.host:
+        out['still'] = kit.host.send_everyone_home()
+        if not kit.host.waiting():
+            kit.host.stop()
+            kit.host = None
+    return dict(host_status(kit, conn), still=out.get('still', []))
+
+
+def host_kick(kit, conn, req):
+    if not kit.host or not kit.host.kick(str(req.get('guest', ''))):
+        raise Refused('That visitor is not in the game here.')
+    return host_status(kit, conn)
 
 
 VISIT = ('visit_home', 'visit_take_back', 'visit_cancel')
@@ -421,7 +500,7 @@ def answer(kit, req):
     what = req.get('do')
     if what == 'hello':
         return {'v': VERSION, 'name': 'XI Forever Offline',
-                'features': ['squad', 'hardcore', 'visit']}
+                'features': ['squad', 'hardcore', 'visit', 'host']}
     conn = kit.connect()
     try:
         accid, login = account(kit, conn, req)
@@ -433,6 +512,15 @@ def answer(kit, req):
             return do_hc_create(kit, conn, accid, login, req)
         if what == 'visits':
             return do_visits(kit, conn, accid)
+        if what.startswith('host_'):
+            owner(kit, login)
+            if what == 'host_on':
+                return host_on(kit, conn)
+            if what == 'host_off':
+                return host_off(kit, conn)
+            if what == 'host_kick':
+                return host_kick(kit, conn, req)
+            return host_status(kit, conn)
         if what in VISIT:
             return do_visit(kit, conn, accid, what, req)
         charid = own_char(kit, conn, accid, req)
@@ -495,6 +583,7 @@ def main():
     a = ap.parse_args()
     with Server((a.address, a.port), Handler) as server:
         server.kit = Kit(a.kit)
+        server.kit.address = a.address
         threading.Thread(target=keep_visits, args=(server.kit,),
                          daemon=True).start()
         print(f'Forever Offline menus on {a.address}:{a.port}', flush=True)

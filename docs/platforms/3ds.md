@@ -2176,6 +2176,24 @@ before the password is sent.
 The friend's world must be one the 3DS can reach: on the same network,
 or at an address the friend opens. The 3DS has no Tailscale.
 
+### Hosting friends
+
+The Forever Offline button's **Co-op** page hosts friends from the 3DS.
+The service runs the kit's own host on port 54100, as the launcher's
+CO-OP page does. Only the account the launcher plays with can host.
+
+- The first time, host once from the launcher's CO-OP page. That backs
+  the world up and lets the server through Windows Firewall, which asks
+  on the PC. Until then the page says so.
+- The server must run with `--lan`, so friends have an address to reach.
+- **Hosting**: A turns it on or off. Turning it off sends each visitor
+  who is out of the game home. Visitors still playing go home when they
+  log out, and the page shows "Closing" until then.
+- **Invite**: A shows the invite code as a QR code. A friend's 3DS reads
+  it with Y in Visit a friend's world.
+- Below are the visitors: playing, away, or going home. A twice kicks
+  one that is playing. Y refreshes the page.
+
 ### A friend's 3DS
 
 The server window's **New account** makes an account with the Name and
@@ -2197,8 +2215,6 @@ profile, and Create character makes the first character.
   Gambits editor, Tetra Master, Crystal Boy and the rest. Their chat
   commands still work when typed. The Forever Offline pages cover the
   squad, camp, gear and help, but not all of the menu add-on.
-- Hosting visitors from the 3DS (the launcher's co-op host). The PC's
-  launcher hosts.
 - With a game older than the server's, the dialogue of most zones (see
   above). At zone-in in Port Bastok the log showed "Lost key item: ?."
   in place of the server's "Obtained:".

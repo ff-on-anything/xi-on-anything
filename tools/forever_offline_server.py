@@ -32,9 +32,10 @@ then holds that sign-in, and the friend's 3DS makes its characters at
 sign-in.
 
 Both start forever_offline_menu.py too, on port 54290 of the address the
-3DS signs in to: the 3DS's Squad, Hardcore and visit pages at sign-in.
-It answers only with an account's own password, about that account's
-own characters. When the port is taken, the world runs without it.
+3DS signs in to: the 3DS's Squad, Hardcore and visit pages at sign-in,
+and its Co-op page in game, which hosts friends. It answers only with
+an account's own password, about that account's own characters. When
+the port is taken, the world runs without it.
 """
 import argparse
 import json

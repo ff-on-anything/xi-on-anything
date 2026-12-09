@@ -219,6 +219,7 @@ def zone(pack=None, chars=None, char=None):
                        [('third_party/quirc/' + s, quirc_flags) for s in
                         ('decode.c', 'identify.c', 'quirc.c',
                          'version_db.c')] +
+                       [('third_party/qrcodegen/qrcodegen.c', quirc_flags)] +
                        [(s, net_flags) for s in NET + NET_3DS],
                        os.path.join(OUT, 'obj-zone'))
     elf = os.path.join(OUT, 'xizone.elf')
