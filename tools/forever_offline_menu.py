@@ -28,6 +28,7 @@ first setup, a backup and the Windows Firewall rule, stays with the
 launcher's CO-OP page.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import importlib
 import json
@@ -41,6 +42,8 @@ PORT = 54290
 VERSION = 1
 MAX_LINE = 4096
 KEEP_SECONDS = 20
+WORLD_SECONDS = 60  # how often the open worlds are asked how they are
+WORLDS_SENT = 8  # the open worlds the 3DS lists
 
 
 class Refused(Exception):
@@ -60,6 +63,7 @@ class Kit:
         self.coop = importlib.import_module('launcher_coop')
         self.pp = importlib.import_module('launcher_passport')
         self.host = None
+        self.worlds = []  # the open worlds, as keep_worlds last saw them
         self.address = '127.0.0.1'
         self.bcrypt = importlib.import_module('bcrypt')
         self.server_dir = self.cfg.get('server_dir', '')
@@ -354,7 +358,10 @@ def do_visits(kit, conn, accid):
     return {'visits': [visit_row(kit, r) for r in away_rows(kit, conn,
                                                              accid)],
             'friends': [{'name': f['name']}
-                        for f in kit.coop.friends(kit.dir)]}
+                        for f in kit.coop.friends(kit.dir)],
+            'worlds': [{k: w[k] for k in ('name', 'state', 'up',
+                                          'password')}
+                       for w in kit.worlds]}
 
 
 def invite_of(kit, req):
@@ -367,6 +374,11 @@ def invite_of(kit, req):
             return known[int(req['friend'])]['code']
         except (TypeError, ValueError, IndexError) as e:
             raise Refused('That friend\'s world is not kept here.') from e
+    if 'world' in req:
+        try:
+            return kit.worlds[int(req['world'])]['link']
+        except (TypeError, ValueError, IndexError) as e:
+            raise Refused('That world is no longer listed.') from e
     code = ''.join(str(req.get('code', '')).split())
     if coop.short_code(code):
         return coop.resolve_short(code)
@@ -423,6 +435,32 @@ def keep_visits(kit):
                     kit.host = None
         except Exception as e:  # pylint: disable=broad-except
             print(f'keep_visit: {type(e).__name__}: {e}', flush=True)
+
+
+def world_cards(kit):
+    """The open worlds, The Hub first, with what the launcher's cards
+    show. The list is the website's, read again when ten minutes old, as
+    the launcher does. The worlds are asked all at once, as each may take
+    seconds to answer."""
+    kit.coop.refresh_worlds(kit.dir)
+    worlds = kit.coop.all_worlds(kit.dir)[:WORLDS_SENT]
+    with concurrent.futures.ThreadPoolExecutor(len(worlds) or 1) as pool:
+        cards = list(pool.map(lambda w: kit.coop.world_card(kit.dir, w),
+                              worlds))
+    return [{'name': c['name'], 'state': c['state'], 'up': c['up'],
+             'password': c['password'], 'link': w['link']}
+            for w, c in zip(worlds, cards)]
+
+
+def keep_worlds(kit):
+    """The open worlds' cards, kept fresh outside the kit's lock: a
+    visits answer never waits on the internet."""
+    while True:
+        try:
+            kit.worlds = world_cards(kit)
+        except Exception as e:  # pylint: disable=broad-except
+            print(f'keep_worlds: {type(e).__name__}: {e}', flush=True)
+        time.sleep(WORLD_SECONDS)
 
 
 def owner(kit, login):
@@ -585,6 +623,8 @@ def main():
         server.kit = Kit(a.kit)
         server.kit.address = a.address
         threading.Thread(target=keep_visits, args=(server.kit,),
+                         daemon=True).start()
+        threading.Thread(target=keep_worlds, args=(server.kit,),
                          daemon=True).start()
         print(f'Forever Offline menus on {a.address}:{a.port}', flush=True)
         server.serve_forever()

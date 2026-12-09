@@ -17578,7 +17578,7 @@ static void page_xqr(void)
 						y0 + s * (y + 5), 0x000000FFu);
 	}
 	ui_print(12, 218,
-		 keys_named("Friends scan it in Visit a friend's world"),
+		 keys_named("Friends scan it in Visit a world"),
 		 UI_GREY);
 	ui_show(1);
 }
@@ -26947,7 +26947,7 @@ static int g_title_doomed = -1; /* the character A asked to delete, again */
 /* the last three only on XI: Forever Offline (g_xifo) */
 static const char *const g_title_menu[] = {
 	"Characters", "Create character",   "Delete a character",
-	"Squad",      "Hardcore character", "Visit a friend's world",
+	"Squad",      "Hardcore character", "Visit a world",
 };
 
 /* the character being made, as the game first offers it */
@@ -27117,8 +27117,9 @@ static int g_nhcs, g_hc_mode = 1, g_hc_perma, g_hc_doomed;
 static char g_hc_name[16];
 
 /*
- * The account's visits to friends' worlds (the launcher's co-op), and
- * the friends' worlds the kit keeps, by name: their codes stay on the PC
+ * The account's visits to friends' worlds (the launcher's co-op), the
+ * friends' worlds the kit keeps, and the open worlds (The Hub first), by
+ * name: their codes stay on the PC
  */
 struct visit {
 	int id, arrived, take_back;
@@ -27126,10 +27127,20 @@ struct visit {
 	char pin[64]; /* the host's key, for xi_tls_pin */
 };
 static struct visit g_visits[8];
-static int g_nvisits, g_nfriends;
+static int g_nvisits, g_nfriends, g_nworlds;
 static char g_friends[8][32];
+static struct {
+	char name[32], state[32];
+	int up;
+} g_worlds[8];
 static char g_vi_code[256]; /* an invite typed or scanned */
-static int g_vi_from; /* a friend's world, or g_nfriends: the code */
+/* the world picked: friends', then open worlds, then vi_code_at(): the code */
+static int g_vi_from;
+
+static int vi_code_at(void)
+{
+	return g_nfriends + g_nworlds;
+}
 static int g_vi_char; /* which of g_xchars travels */
 static int g_visit_doomed = -1; /* the visit Y asked to take back */
 static int g_visit_force = -1; /* the visit to bring home without things */
@@ -27152,10 +27163,15 @@ static void visit_row(int k, struct row *r)
 	switch (k - g_nvisits) {
 	case VI_FROM:
 		snprintf(r->left, sizeof(r->left), "World");
-		snprintf(r->right, sizeof(r->right), "%.31s",
-			 g_vi_from < g_nfriends ? g_friends[g_vi_from] :
-			 g_vi_code[0]		? g_vi_code :
-						  "A: type  Y: scan");
+		if (g_vi_from >= g_nfriends && g_vi_from < vi_code_at())
+			snprintf(r->right, sizeof(r->right), "%.14s, %.15s",
+				 g_worlds[g_vi_from - g_nfriends].name,
+				 g_worlds[g_vi_from - g_nfriends].state);
+		else
+			snprintf(r->right, sizeof(r->right), "%.31s",
+				 g_vi_from < g_nfriends ? g_friends[g_vi_from] :
+				 g_vi_code[0]		? g_vi_code :
+							  "A: type  Y: scan");
 		break;
 	case VI_CHAR:
 		snprintf(r->left, sizeof(r->left), "Character");
@@ -27420,7 +27436,7 @@ static void title_draw(const char *doing)
 		"",
 		"New squad mate",
 		"Hardcore character",
-		"Visit a friend's world",
+		"Visit a world",
 	};
 	const char *head = "FINAL FANTASY XI";
 	const char *title = titles[g_title_page], *hint = keys[g_title_page];
@@ -27493,7 +27509,7 @@ static void title_draw(const char *doing)
 		if (g_title_at < g_nvisits)
 			hint = "A: play  X: come home  Y: take back";
 		else if (g_title_at == g_nvisits + VI_FROM)
-			hint = "Left/Right: friends  A: type  Y: scan";
+			hint = "Left/Right: worlds  A: type  Y: scan";
 		break;
 	default:
 		break;
@@ -28166,8 +28182,18 @@ static int visit_read(void)
 	       json_each(g_xreply, "friends", &at, o, sizeof(o)))
 		json_str(o, "name", g_friends[g_nfriends++],
 			 sizeof(g_friends[0]));
-	if (g_vi_from > g_nfriends)
-		g_vi_from = g_nfriends;
+	at = NULL;
+	g_nworlds = 0;
+	while (g_nworlds < (int)ARRAY_SIZE(g_worlds) &&
+	       json_each(g_xreply, "worlds", &at, o, sizeof(o))) {
+		json_str(o, "name", g_worlds[g_nworlds].name,
+			 sizeof(g_worlds[0].name));
+		json_str(o, "state", g_worlds[g_nworlds].state,
+			 sizeof(g_worlds[0].state));
+		g_worlds[g_nworlds++].up = json_true(o, "up");
+	}
+	if (g_vi_from > vi_code_at())
+		g_vi_from = vi_code_at();
 	if (g_vi_char >= g_nxchars)
 		g_vi_char = 0;
 	memset(o, 0, sizeof(o));
@@ -28260,7 +28286,7 @@ static void visit_type_code(void)
 	if (swkbdInputText(&kb, typed, sizeof(typed)) != SWKBD_BUTTON_CONFIRM)
 		return;
 	snprintf(g_vi_code, sizeof(g_vi_code), "%s", typed);
-	g_vi_from = g_nfriends;
+	g_vi_from = vi_code_at();
 }
 
 /*
@@ -28276,9 +28302,16 @@ static void visit_travel(void)
 
 	if (!g_nxchars)
 		return;
-	if (g_vi_from >= g_nfriends && !g_vi_code[0]) {
+	if (g_vi_from >= vi_code_at() && !g_vi_code[0]) {
 		snprintf(g_title_said, sizeof(g_title_said),
 			 "Type or scan your friend's invite first.");
+		return;
+	}
+	if (g_vi_from >= g_nfriends && g_vi_from < vi_code_at() &&
+	    !g_worlds[g_vi_from - g_nfriends].up) {
+		snprintf(g_title_said, sizeof(g_title_said), "%s: %s.",
+			 g_worlds[g_vi_from - g_nfriends].name,
+			 g_worlds[g_vi_from - g_nfriends].state);
 		return;
 	}
 	for (int tries = 0;; ++tries) {
@@ -28287,6 +28320,9 @@ static void visit_travel(void)
 		if (g_vi_from < g_nfriends) {
 			n += snprintf(f + n, sizeof(f) - (size_t)n,
 				      ",\"friend\":%d", g_vi_from);
+		} else if (g_vi_from < vi_code_at()) {
+			n += snprintf(f + n, sizeof(f) - (size_t)n,
+				      ",\"world\":%d", g_vi_from - g_nfriends);
 		} else {
 			json_string(code, sizeof(code), g_vi_code);
 			n += snprintf(f + n, sizeof(f) - (size_t)n,
@@ -28390,8 +28426,8 @@ static void title_visit(u32 down)
 	}
 	if (down & (KEY_DLEFT | KEY_DRIGHT)) {
 		if (k == VI_FROM)
-			g_vi_from = (g_vi_from + step + g_nfriends + 1) %
-				    (g_nfriends + 1);
+			g_vi_from = (g_vi_from + step + vi_code_at() + 1) %
+				    (vi_code_at() + 1);
 		else if (k == VI_CHAR && g_nxchars)
 			g_vi_char = (g_vi_char + step + g_nxchars) % g_nxchars;
 	} else if (k == VI_FROM && down & KEY_A) {
@@ -28400,7 +28436,7 @@ static void title_visit(u32 down)
 		title_draw("Point the outer camera at the invite.  B: cancel");
 		if (qr_scan(text, sizeof(text))) {
 			snprintf(g_vi_code, sizeof(g_vi_code), "%s", text);
-			g_vi_from = g_nfriends;
+			g_vi_from = vi_code_at();
 		}
 	} else if (k == VI_GO && down & KEY_A) {
 		g_title_said[0] = 0;

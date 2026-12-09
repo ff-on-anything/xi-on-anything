@@ -2168,21 +2168,25 @@ Answers that are sentences, such as the gear a mate wears or what an
 Equip did, show on a page of their own, since the log is behind the
 menu.
 
-### Visiting a friend's world
+### Visiting another world
 
-The launcher's co-op sends a character to a friend's world and brings
-it back. The 3DS has no world of its own: its characters live in the
+The launcher's co-op sends a character to a friend's world, or to an
+open world such as The Hub, and brings it back. The 3DS has no world of its own: its characters live in the
 PC's world, so the service does the launcher's part with the kit's own
 code. It also looks in on each visit every 20 seconds, as the launcher
 does, and keeps a fresh copy of the character.
 
-**Visit a friend's world**, in the profile's menu:
+**Visit a world**, in the profile's menu:
 
 - **World**: Left and Right pick a friend's world the kit keeps (one
-  visited before, from the 3DS or the launcher), or a code. A types an
-  invite code (`XIFO1-...`, a short code, or an open world's `XIFO2-`
-  link), and Y scans it as a QR code. The 3DS sees only the names of
-  the friends' worlds, since their codes hold the worlds' secrets.
+  visited before, from the 3DS or the launcher), an open world, or a
+  code. A types an invite code (`XIFO1-...`, a short code, or an open
+  world's `XIFO2-` link), and Y scans it as a QR code. The 3DS sees
+  only the worlds' names, since their codes hold the worlds' secrets.
+- The open worlds are the launcher's OPEN WORLDS: The Hub first, then
+  the worlds listed on the project's website. Each shows how many are
+  there, or that it is not taking visitors. The service asks them every
+  minute, so the list is ready when the page opens.
 - **Character** and **Travel**. Travel waits up to a minute for the
   friend's world. An open world may ask for a visiting name or its
   password. Then the 3DS makes a profile, "<character> @ <world>", with
@@ -2217,7 +2221,7 @@ CO-OP page does. Only the account the launcher plays with can host.
   who is out of the game home. Visitors still playing go home when they
   log out, and the page shows "Closing" until then.
 - **Invite**: A shows the invite code as a QR code. A friend's 3DS reads
-  it with Y in Visit a friend's world.
+  it with Y in Visit a world.
 - Below are the visitors: playing, away, or going home. A twice kicks
   one that is playing. Y refreshes the page.
 
