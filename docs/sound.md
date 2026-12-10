@@ -106,14 +106,17 @@ It is *inferred* to be the "play sound in the background" option. The game never
   the right. A second table at `0x103867b8` lowers the volume as the pan moves
   off centre.
 
-## What this means for the planned work
+## What host64 builds on it
 
-- **Reverb on effects only:** `dsound.c` can tell them apart by flags. Music
-  buffers lack `CTRLPAN`. No game hook is needed.
-- **Spatial audio:** the driver never sees a position, only volume and pan.
-  A hook on `YmSepRes::Calc3D` or `pc:SePlayLimited` can record each
-  handle's world position. Voice `+0xc0` (handle) and `+0x4` (buffer) then
-  lead to the `dsound.c` buffer to place.
+- **Reverb on effects only** (`host/sndfx.c`): `dsound.c` sends only
+  buffers with `CTRLPAN` to the reverb, so music stays dry. The room comes
+  from the zone's weather record: no sky means an enclosed room.
+- **Positional sound** (`host/sndfx.c`): the driver never sees a position,
+  only volume and pan. Wraps on `YmSepRes::Calc3D` and the three bridges
+  that follow it (`pc:SePlayLimited`, `pc:SeSetPan`, `pc:SeSetVolume`) tie
+  each handle to its world position. Each frame, voice `+0xc0` (handle) and
+  `+0x4` (buffer) lead to the `dsound.c` buffer, and the camera's view
+  matrix gives the direction for its panner.
 - **Music packs:** the driver already plays a WAV in place of a `.bgw`,
   looped by its `cue ` chunk. So a pack of WAVs named `musicNNN.bgw` in a
   `--dats` sound overlay should work with no code. Not yet tested. FLAC or

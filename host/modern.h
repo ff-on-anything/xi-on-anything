@@ -69,6 +69,8 @@ int xi_config_want(int id);
 void modern_window_size(int w, int h, int menu_w, int menu_h);
 /* The UI Scale the player picked, from data_dir's modern.cfg. 0 if none. */
 float modern_saved_ui_scale(const char *data_dir);
+/* modern.cfg's folder, once modern_init has run. */
+const char *modern_data_dir(void);
 
 /*
  * Config > Interface > Addons: back buffer pixels per addon pixel. Addons draw

@@ -67,6 +67,7 @@
 #define DSBCAPS_PRIMARYBUFFER 0x00000001u
 #define DSBCAPS_CTRLPOSITIONNOTIFY 0x00000100u
 #define DSBCAPS_LOCSOFTWARE 0x00000008u
+#define DSBCAPS_CTRLPAN 0x00000040u
 #define DSBSTATUS_PLAYING 1u
 #define DSBSTATUS_LOOPING 4u
 #define DSBLOCK_FROMWRITECURSOR 1u
@@ -117,6 +118,13 @@ typedef struct Buf {
 	uint64_t pos; /* frames, 32.32 fixed point */
 #ifdef DS_SINC
 	struct DspHist hist;
+	/*
+	 * A positional effect the host has placed (dsound_set_spatial): its
+	 * volume alone, and the panner that stands in for the game's pan.
+	 */
+	int spatial;
+	float vgain;
+	struct DspSpatial sp;
 #endif
 	uint32_t nnotify;
 	uint32_t notify_off[MAX_NOTIFY], notify_ev[MAX_NOTIFY];
@@ -134,6 +142,12 @@ static DsStats g_st;
 static uint32_t g_out_rate = OUT_RATE;
 #ifdef DS_SINC
 static struct DspLimit g_limit;
+/*
+ * The effects' reverb and its input. Only buffers with a pan control feed
+ * it: the game makes every effect with one and its music without.
+ */
+static struct DspReverb g_rev;
+static float g_rev_in[MIX_CHUNK];
 #endif
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 /*
@@ -193,6 +207,9 @@ static void update_gain(Buf *b)
 	float v = db_gain(b->volume);
 	b->gain_l = v * (b->pan > 0 ? db_gain(-b->pan) : 1.0f);
 	b->gain_r = v * (b->pan < 0 ? db_gain(b->pan) : 1.0f);
+#ifdef DS_SINC
+	b->vgain = v;
+#endif
 }
 
 /*
@@ -371,9 +388,13 @@ static float sample(const uint8_t *m, const Buf *b, uint32_t frame, int ch)
 }
 #endif
 
+/* frames is at most MIX_CHUNK. */
 static void mix(float *out, int frames)
 {
 	memset(out, 0, sizeof(float) * 2 * (size_t)frames);
+#ifdef DS_SINC
+	memset(g_rev_in, 0, sizeof(float) * (size_t)frames);
+#endif
 	unsigned playing = 0;
 	for (int i = 0; i < MAX_BUFS; ++i) {
 		Buf *b = &g_bufs[i];
@@ -399,14 +420,25 @@ static void mix(float *out, int frames)
 			.looping = b->looping,
 		};
 		const float cut = dsp_cutoff(step);
+		const int send = (b->flags & DSBCAPS_CTRLPAN) != 0;
 #endif
 		for (int f = 0; f < frames; ++f) {
 #ifdef DS_SINC
 			float l, r;
 
 			dsp_frame(&src, &b->hist, b->pos, cut, &l, &r);
-			out[2 * f] += l * b->gain_l;
-			out[2 * f + 1] += r * b->gain_r;
+			if (b->spatial) {
+				dsp_spatial_frame(&b->sp,
+						  0.5f * (l + r) * b->vgain, &l,
+						  &r);
+			} else {
+				l *= b->gain_l;
+				r *= b->gain_r;
+			}
+			out[2 * f] += l;
+			out[2 * f + 1] += r;
+			if (send)
+				g_rev_in[f] += 0.5f * (l + r);
 			dsp_pass(&src, &b->hist, b->pos, step);
 #else
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
@@ -455,6 +487,9 @@ walk:
 	if (g_mix_skip)
 		return;
 #endif
+#ifdef DS_SINC
+	dsp_reverb_run(&g_rev, g_rev_in, out, frames);
+#endif
 	for (int f = 0; f < 2 * frames; ++f)
 		out[f] *= g_master;
 #ifdef DS_SINC
@@ -471,6 +506,7 @@ static void SDLCALL audio_callback(void *user, SDL_AudioStream *stream,
 	(void)total;
 	float chunk[2 * MIX_CHUNK];
 	int frames = additional / (int)(2 * sizeof(float));
+
 	while (frames > 0) {
 		int n = frames < MIX_CHUNK ? frames : MIX_CHUNK;
 		SDL_LockMutex(g_mix);
@@ -723,6 +759,7 @@ static int audio_open(void)
 #ifdef DS_SINC
 	dsp_init();
 	dsp_limit_init(&g_limit, g_out_rate);
+	dsp_reverb_init(&g_rev, g_out_rate);
 #endif
 	g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
 					     &spec, audio_callback, NULL);
@@ -1795,6 +1832,37 @@ unsigned int dsound_missed(void)
 }
 
 #endif
+void dsound_set_reverb(float rt60, float damp, float pre_ms, float wet)
+{
+#ifdef DS_SINC
+	int dropped = mix_lock();
+
+	if (g_rev.rate)
+		dsp_reverb_set(&g_rev, rt60, damp, pre_ms, wet);
+	mix_unlock(dropped);
+#else
+	(void)rt60, (void)damp, (void)pre_ms, (void)wet;
+#endif
+}
+
+void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z)
+{
+#ifdef DS_SINC
+	uint32_t idx = buf_index(buf);
+	int dropped = mix_lock();
+	Buf *b = buf_at(buf, idx);
+
+	if (b && !b->primary && g_rev.rate) {
+		if (on)
+			dsp_spatial_aim(&b->sp, x, y, z, g_out_rate);
+		b->spatial = on;
+	}
+	mix_unlock(dropped);
+#else
+	(void)buf, (void)on, (void)x, (void)y, (void)z;
+#endif
+}
+
 void dsound_stats(DsStats *out)
 {
 	int dropped = mix_lock();

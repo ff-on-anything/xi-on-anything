@@ -153,6 +153,7 @@
 #include "../runtime/portable/geometry/geometry_guest.h"
 #include "watermark.h"
 #include "scene.h"
+#include "sndfx.h"
 #include "calclight.h"
 #include "envfast.h"
 #include "ftol.h"
@@ -1925,6 +1926,7 @@ static void present_hook(void)
 	mathfast_frame();
 	kzdraw_frame();
 	calclight_frame();
+	sndfx_frame();
 	ftol_frame();
 	uifast_frame();
 	uipkt_frame();
@@ -3138,6 +3140,7 @@ int main(int argc, char **argv)
 	mathfast_setup();
 	kzdraw_setup();
 	calclight_setup();
+	sndfx_setup(modern_data_dir());
 	ftol_setup();
 	uifast_setup();
 	uipkt_setup();

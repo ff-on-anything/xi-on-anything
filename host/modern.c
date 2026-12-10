@@ -5981,6 +5981,11 @@ void modern_init(const ModernSetup *setup)
 #endif
 }
 
+const char *modern_data_dir(void)
+{
+	return g_data_dir;
+}
+
 /*
  * /menu set and /menu dump (host/addons/cmd.c): the Config rows as a test
  * drives them, with no screen. A row's own rules run (Overall Quality,

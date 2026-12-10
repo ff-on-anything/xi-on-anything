@@ -323,6 +323,15 @@ Not for players.
 - **Music and sound effects volume**: modern.cfg `music_volume`, `effects_volume` (0–100),
   set by the launcher. When set, they override every character's own Sound sliders. Moving a
   slider in game writes the new value back. Unset keeps each character's own.
+- **Room reverb**: modern.cfg `reverb` (0–100, 50 the default, 0 off), or `FFXI_REVERB`.
+  Effects in a zone with no sky (a dungeon, a cave, a room) get a room's reverb; elsewhere a faint
+  open-air one. Music stays dry. Read at start. `FFXI_REVERB_ROOM=enclosed` or `open` picks the
+  room for every zone, for testing and tuning.
+- **Positional sound**: modern.cfg `spatial_audio` (1 on, the default; 0 the game's own pan), or
+  `FFXI_SPATIAL`. Effects the game places in the world are panned from their direction: a sound
+  to one side is still heard, later and duller, in the far ear, and one behind is duller than one
+  ahead. Build 2025-11-12 only. With `FFXI_AUDIO_STATS=1` the log counts how often the game's own
+  pan leans the same way.
 
 ## Menu tree
 

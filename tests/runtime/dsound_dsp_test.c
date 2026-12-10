@@ -215,6 +215,198 @@ static void limiter(void)
 }
 
 /*
+ * The time the reverb's impulse response takes to fall 60 dB, by
+ * Schroeder's backward integral (from -5 dB to -35 dB, doubled).
+ */
+static double rt60_of(float rt60, float damp)
+{
+	static struct DspReverb rv;
+	enum { N = OUT * 6, BLOCK = 128 };
+	float *in = calloc(N, sizeof(float)),
+	      *out = calloc(2 * N, sizeof(float));
+	double *e = calloc(N + 1, sizeof(double));
+	int t5 = -1, t35 = -1;
+
+	dsp_reverb_init(&rv, OUT);
+	dsp_reverb_set(&rv, rt60, damp, 10.0f, 1.0f);
+	rv.wet = 1.0f;
+	in[0] = 1.0f;
+	for (int f = 0; f < N; f += BLOCK)
+		dsp_reverb_run(&rv, in + f, out + 2 * f, BLOCK);
+	for (int i = N - 1; i >= 0; --i)
+		e[i] = e[i + 1] + (double)out[2 * i] * out[2 * i] +
+		       (double)out[2 * i + 1] * out[2 * i + 1];
+	for (int i = 0; i < N && t35 < 0; ++i) {
+		double db = 10 * log10(e[i] / e[0] + 1e-30);
+
+		if (t5 < 0 && db <= -5)
+			t5 = i;
+		if (db <= -35)
+			t35 = i;
+	}
+	free(in);
+	free(out);
+	free(e);
+	return t5 < 0 || t35 < 0 ? -1 : 2.0 * (t35 - t5) / OUT;
+}
+
+static void test_reverb(void)
+{
+	static struct DspReverb rv;
+	enum { N = OUT * 10, BLOCK = 128 };
+	float *in = malloc(N * sizeof(float)),
+	      *out = calloc(2 * N, sizeof(float));
+	double rt1 = rt60_of(1.0f, 0.0f), rt2 = rt60_of(2.0f, 0.0f), peak = 0;
+	double ll = 0, rr = 0, lr = 0;
+
+	printf("reverb time asked 1.0 s: %.2f s; asked 2.0 s: %.2f s\n", rt1,
+	       rt2);
+	check(rt1 > 0.8 && rt1 < 1.25 && rt2 > 1.6 && rt2 < 2.5,
+	      "the reverb dies away in about the time asked");
+
+	/* Ten seconds of loud noise into the longest, brightest room. */
+	srand(2);
+	for (int i = 0; i < N; ++i)
+		in[i] = (float)(rand() % 20001 - 10000) / 10000.0f;
+	dsp_reverb_init(&rv, OUT);
+	dsp_reverb_set(&rv, 10.0f, 0.0f, 0.0f, 1.0f);
+	rv.wet = 1.0f;
+	for (int f = 0; f < N; f += BLOCK)
+		dsp_reverb_run(&rv, in + f, out + 2 * f, BLOCK);
+	for (int i = N / 2; i < N; ++i) {
+		float l = out[2 * i], r = out[2 * i + 1];
+
+		peak = fmax(peak, fmax(fabs(l), fabs(r)));
+		ll += (double)l * l;
+		rr += (double)r * r;
+		lr += (double)l * r;
+	}
+	double corr = lr / sqrt(ll * rr);
+
+	printf("reverb on noise: peak %.2f, left-right correlation %.2f\n",
+	       peak, corr);
+	check(isfinite(peak) && peak < 20.0, "the reverb stays stable");
+	check(fabs(corr) < 0.5, "the reverb's two sides differ");
+
+	/* Silence with the wet level at 0 stays exactly silent. */
+	memset(in, 0, N * sizeof(float));
+	memset(out, 0, 2 * N * sizeof(float));
+	dsp_reverb_init(&rv, OUT);
+	dsp_reverb_set(&rv, 1.5f, 0.5f, 10.0f, 0.0f);
+	int silent = 1;
+
+	for (int f = 0; f < OUT; f += BLOCK)
+		dsp_reverb_run(&rv, in + f, out + 2 * f, BLOCK);
+	for (int i = 0; i < 2 * OUT; ++i)
+		silent &= out[i] == 0.0f;
+	check(silent && rv.idle, "an unused reverb stays silent and idle");
+	free(in);
+	free(out);
+}
+
+/* The panner's output for an impulse from (x, y, z). */
+static void pan_impulse(float x, float z, float *l, float *r, int n)
+{
+	struct DspSpatial sp;
+
+	memset(&sp, 0, sizeof(sp));
+	dsp_spatial_aim(&sp, x, 0.0f, z, OUT);
+	for (int i = 0; i < n; ++i)
+		dsp_spatial_frame(&sp, i == 0 ? 1.0f : 0.0f, &l[i], &r[i]);
+}
+
+static int peak_at(const float *x, int n)
+{
+	int at = 0;
+
+	for (int i = 1; i < n; ++i)
+		if (fabsf(x[i]) > fabsf(x[at]))
+			at = i;
+	return at;
+}
+
+/* Energy above about 6 kHz: a first difference's, against the input's. */
+static double highs(const float *x, int n)
+{
+	double e = 0;
+
+	for (int i = 1; i < n; ++i)
+		e += (double)(x[i] - x[i - 1]) * (x[i] - x[i - 1]);
+	return e;
+}
+
+static void test_spatial(void)
+{
+	enum { N = 256 };
+	float l[N], r[N];
+	double el = 0, er = 0;
+
+	pan_impulse(1.0f, 0.0f, l, r, N);
+	for (int i = 0; i < N; ++i)
+		el += (double)l[i] * l[i], er += (double)r[i] * r[i];
+	int dl = peak_at(l, N), dr = peak_at(r, N);
+
+	printf("a sound to the right: left %.1f dB, right %.1f dB; left %d samples late\n",
+	       10 * log10(el), 10 * log10(er), dl - dr);
+	check(er > el * 4 && el > er / 100,
+	      "a sound to the side is louder in the near ear, still heard in the far one");
+	check(dl - dr >= 28 && dl - dr <= 33,
+	      "the far ear hears it about 0.65 ms later");
+
+	pan_impulse(0.0f, 1.0f, l, r, N);
+	check(peak_at(l, N) == peak_at(r, N) && fabsf(l[0] - 1.0f) < 1e-6f &&
+		      fabsf(r[0] - 1.0f) < 1e-6f,
+	      "a sound ahead reaches both ears at once, at full gain, as the game's centre");
+
+	float fl[N], fr[N], bl[N], br[N];
+
+	pan_impulse(0.0f, 1.0f, fl, fr, N);
+	pan_impulse(0.0f, -1.0f, bl, br, N);
+	double hf = highs(fl, N), hb = highs(bl, N);
+
+	printf("highs behind against ahead: %.1f dB\n", 10 * log10(hb / hf));
+	check(hb < hf * 0.5, "a sound behind is duller than one ahead");
+}
+
+/* The reverb and 16 panned voices on one 512-frame callback. */
+static void bench_fx(void)
+{
+	enum { VOICES = 16, FRAMES = 512, RUNS = 2000 };
+	static struct DspReverb rv;
+	static struct DspSpatial sp[VOICES];
+	float in[FRAMES], out[2 * FRAMES];
+	struct timespec t0, t1;
+
+	for (int i = 0; i < FRAMES; ++i)
+		in[i] = (float)(rand() % 2001 - 1000) / 1000.0f;
+	dsp_reverb_init(&rv, OUT);
+	dsp_reverb_set(&rv, 1.6f, 0.5f, 15.0f, 0.2f);
+	for (int v = 0; v < VOICES; ++v) {
+		memset(&sp[v], 0, sizeof(sp[v]));
+		dsp_spatial_aim(&sp[v], (float)v - 8.0f, 0.0f, 3.0f, OUT);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (int run = 0; run < RUNS; ++run) {
+		memset(out, 0, sizeof(out));
+		for (int v = 0; v < VOICES; ++v)
+			for (int f = 0; f < FRAMES; ++f) {
+				float l, r;
+
+				dsp_spatial_frame(&sp[v], in[f], &l, &r);
+				out[2 * f] += l;
+				out[2 * f + 1] += r;
+			}
+		dsp_reverb_run(&rv, in, out, FRAMES);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	double us =
+		((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) /
+		1e3 / RUNS;
+	printf("reverb + %d panned voices, %d frames: %.1f us a mix; out %g\n",
+	       VOICES, FRAMES, us, out[0]);
+}
+
+/*
  * Sixteen stereo 22,050 Hz voices, 512 output frames, as one callback:
  * the sinc mix, or the linear one it replaced.
  */
@@ -334,8 +526,11 @@ int main(int argc, char **argv)
 	stream();
 	same_rate();
 	limiter();
+	test_reverb();
+	test_spatial();
 	bench(0);
 	bench(1);
+	bench_fx();
 	if (argc > 2 && !strcmp(argv[1], "--wav"))
 		sweeps(argv[2]);
 	puts(g_fail ? "FAILED" : "all passed");

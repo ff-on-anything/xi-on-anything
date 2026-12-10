@@ -1,8 +1,6 @@
 /* DirectSound 8 on SDL3 audio (dsound.c). */
 #pragma once
-#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 #include <stdint.h>
-#endif
 
 /* Registers the shims (before the images are mapped). */
 void dsound_init(void);
@@ -33,6 +31,17 @@ typedef struct DsStats {
 #endif
 } DsStats;
 void dsound_stats(DsStats *out);
+/*
+ * The effects' reverb: reverb time in seconds, damping 0 to 1, pre-delay
+ * in ms, wet level (0 off). Music never feeds it. Any thread.
+ */
+void dsound_set_reverb(float rt60, float damp, float pre_ms, float wet);
+/*
+ * Places an effect for the spatial panner. buf is its IDirectSoundBuffer8
+ * (guest COM pointer). x, y, z: its direction from the listener, x right,
+ * y up, z ahead. on 0 gives it back the game's own pan. Any thread.
+ */
+void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 /* The direct output: blocks its thread found g_mix busy for. */
 unsigned int dsound_missed(void);

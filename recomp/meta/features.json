@@ -24,6 +24,18 @@
       "code": "host/host64.c frame60_frame; recomp/meta/builds.json patches.frame60",
       "needs": ["patches.frame60"]
     },
+    "reverb": {
+      "title": "Room reverb on sound effects",
+      "what": "Effects in a zone with no sky (a dungeon, a cave, a room) get a room's reverb, and the rest a faint open-air one (modern.cfg reverb). Music stays dry. Reads the zone's weather record, as the scene renderer does.",
+      "code": "host/sndfx.c; runtime/portable/winapi/dsound_dsp.h",
+      "needs": ["addresses.scene_env"]
+    },
+    "spatial_audio": {
+      "title": "Positional sound",
+      "what": "Effects the game places in the world are panned from their direction: both ears at full sides, the far ear later and duller, sounds behind duller (modern.cfg spatial_audio). The positions come from wraps on the engine's Calc3D and its driver bridges (docs/sound.md).",
+      "code": "host/sndfx.c; runtime/portable/winapi/dsound_dsp.h",
+      "needs": ["wraps.snd_calc3d", "wraps.snd_se_play", "wraps.snd_se_pan", "wraps.snd_se_volume", "wraps.snd_se_update", "addresses.snd_voices"]
+    },
     "uncapped": {
       "title": "Uncapped frame rate (120 / 144 / unlimited)",
       "what": "Frame pacing past 60 with the world kept at its speed.",
