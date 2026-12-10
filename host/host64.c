@@ -154,6 +154,7 @@
 #include "watermark.h"
 #include "scene.h"
 #include "sndfx.h"
+#include "sndgeo.h"
 #include "calclight.h"
 #include "envfast.h"
 #include "ftol.h"
@@ -1927,6 +1928,7 @@ static void present_hook(void)
 	kzdraw_frame();
 	calclight_frame();
 	sndfx_frame();
+	sndgeo_frame();
 	ftol_frame();
 	uifast_frame();
 	uipkt_frame();

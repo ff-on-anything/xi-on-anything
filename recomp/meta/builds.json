@@ -884,6 +884,8 @@
         "snd_voices": "0x10634320",
         "snd_se_limit": "0x104548e4",
         "snd_system": "0x1046178c",
+        "snd_ray": "0x10167720",
+        "snd_camera": "0x1045474c",
         "scene_clock": "0x10627d74",
         "scene_light_pool": "0x105fd298",
         "particle_world_pos": "0x10044a50",

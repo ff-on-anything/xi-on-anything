@@ -433,7 +433,8 @@ HOST_BASE = ['runtime\\portable\\winapi\\user32.c', 'runtime\\portable\\winapi\\
              'host\\kzpose.c', 'host\\kzpose_core.c', 'host\\kzpose_fast.c',
              'host\\kzpose_trace.c', 'host\\calclight.c', 'host\\envfast.c',
              'host\\mathfast.c', 'host\\ftol.c', 'host\\uifast.c',
-             'host\\uipkt.c', 'host\\kzdraw.c', 'host\\sndfx.c']
+             'host\\uipkt.c', 'host\\kzdraw.c', 'host\\sndfx.c',
+             'host\\sndgeo.c']
 HOST_SOURCES = HOST_BASE + GFX_SOURCES
 # the sign-in screen's: stb_image
 HOST_INCLUDES = ['/I', 'third_party\\stb']
