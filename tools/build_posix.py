@@ -17,6 +17,9 @@
         (tests/host/pace_test.c)
   python3 tools/build_posix.py giltest                   gil counter input
         (host/gil_input.h), without the game (tests/host/gil_input_test.c)
+  python3 tools/build_posix.py dsptest [--wav <dir>]     the sound mixer's
+        resampler and limiter (runtime/portable/winapi/dsound_dsp.h),
+        without the game (tests/runtime/dsound_dsp_test.c)
   python3 tools/build_posix.py datuitest --game <folder>  the game's UI art read from its DATs (host/ui/datui.c):
         parse checks, and renders in build/datui/ (tests/host/datui_test.c)
   python3 tools/build_posix.py app --game <folder> [--server name] [--resolution WxH]
@@ -640,6 +643,14 @@ def giltest():
     run(['build/gil_input_test'])
 
 
+def dsptest(wav_dir):
+    """runtime/portable/winapi/dsound_dsp.h: tests/runtime/dsound_dsp_test.c."""
+    os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
+    run(CC + CFLAGS + ['-Wall', '-o', 'build/dsound_dsp_test',
+                       'tests/runtime/dsound_dsp_test.c', '-lm'])
+    run(['build/dsound_dsp_test'] + (['--wav', wav_dir] if wav_dir else []))
+
+
 DESKTOP_ID = 'xi-on-anything'  # host64's app id on Linux (host64.c XI_APP_ID)
 DESKTOP_MARK = 'X-XI-Source-Build=true'  # an entry this wrote, not the launcher's (install.sh)
 
@@ -836,8 +847,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('target', choices=[
         'prepare', 'boot64', 'host64', 'gfxtest', 'vfstest', 'keytest',
-        'grasstest', 'pacetest', 'giltest', 'datuitest', 'app', 'kit',
-        'desktop'])
+        'grasstest', 'pacetest', 'giltest', 'dsptest', 'datuitest', 'app',
+        'kit', 'desktop'])
     ap.add_argument('--out', default='build/kit')  # kit: where it goes
     ap.add_argument('--kit')  # host64: build from this kit
     ap.add_argument('--game', default=os.path.expanduser('~/SquareEnix/FINAL FANTASY XI'))
@@ -856,6 +867,7 @@ def main():
     ap.add_argument('--cexi', choices=['off', 'items', 'full'])
     ap.add_argument('--ui-aspect')
     ap.add_argument('--dats')
+    ap.add_argument('--wav')  # dsptest: write its sweeps here
     args = ap.parse_args()
     if args.target == 'gfxtest':
         return gfxtest()
@@ -869,6 +881,8 @@ def main():
         return pacetest()
     if args.target == 'giltest':
         return giltest()
+    if args.target == 'dsptest':
+        return dsptest(args.wav)
     if args.target == 'kit':
         return kit(args.out)
     game = os.path.abspath(args.game)

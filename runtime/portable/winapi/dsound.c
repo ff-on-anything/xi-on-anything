@@ -43,6 +43,10 @@
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 #include "dsound_mix.h"
 #include "../memsites.h"
+#else
+/* The Wii keeps linear resampling, for its CPU and memory. */
+#define DS_SINC 1
+#include "dsound_dsp.h"
 #endif
 #include "k32.h"
 #include "kobj.h"
@@ -74,6 +78,11 @@
 #define WRITE_LEAD_MS \
 	20 /* how far the write cursor runs ahead of the play cursor */
 #define MAX_BUFS 512
+/*
+ * Frames mixed under one hold of g_mix. The sinc mix takes about 40 us for
+ * 16 voices at this size on a desktop CPU, inside mix_lock's spin.
+ */
+#define MIX_CHUNK 128
 #define MAX_NOTIFY 64
 
 typedef struct Data /* the sample memory, shared by DuplicateSoundBuffer */
@@ -106,6 +115,9 @@ typedef struct Buf {
 	float gain_l, gain_r;
 	int playing, looping;
 	uint64_t pos; /* frames, 32.32 fixed point */
+#ifdef DS_SINC
+	struct DspHist hist;
+#endif
 	uint32_t nnotify;
 	uint32_t notify_off[MAX_NOTIFY], notify_ev[MAX_NOTIFY];
 } Buf;
@@ -118,6 +130,11 @@ static int32_t g_ds_refs;
 static uint32_t g_vtbl_ds, g_vtbl_buf, g_vtbl_notify;
 static float g_master = 1.0f;
 static DsStats g_st;
+/* The output's rate: the device's own, where the platform gives it. */
+static uint32_t g_out_rate = OUT_RATE;
+#ifdef DS_SINC
+static struct DspLimit g_limit;
+#endif
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 /*
  * The output is dropped (FFXI_WII_AUDIO=0, or the direct output did not
@@ -139,7 +156,6 @@ int xi_audio_pin(uint32_t ea, uint32_t size) __attribute__((weak));
 void xi_audio_unpin(uint32_t ea, uint32_t size) __attribute__((weak));
 /* The direct output runs: the integer mixer at g_out_rate. */
 static int g_direct;
-static uint32_t g_out_rate = OUT_RATE;
 /* A Play's pin and the unpins: game threads only, taken before g_mix. */
 static SDL_Mutex *g_pin;
 /* Under g_mix: a buffer stopped (an unpin is due); notifications pend. */
@@ -199,7 +215,7 @@ static Buf *buf_at(uint32_t p, uint32_t i)
 
 #if !defined(__SWITCH__) && !defined(__EMSCRIPTEN__) && !defined(FFXI_UWP) && \
 	!defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
-/* Max spin before mix_lock drops gt_lock (a typical 512-frame mix). */
+/* Max spin before mix_lock drops gt_lock (a busy MIX_CHUNK mix). */
 #define MIX_SPIN_NS 100000ull
 #endif
 
@@ -345,6 +361,7 @@ static void notify_stop(Buf *b)
 		}
 }
 
+#ifndef DS_SINC
 static float sample(const uint8_t *m, const Buf *b, uint32_t frame, int ch)
 {
 	const uint8_t *p = m + (size_t)frame * b->block +
@@ -352,6 +369,7 @@ static float sample(const uint8_t *m, const Buf *b, uint32_t frame, int ch)
 	return b->bits == 8 ? ((float)*p - 128.0f) / 128.0f :
 			      (float)(int16_t)(p[0] | (p[1] << 8)) / 32768.0f;
 }
+#endif
 
 static void mix(float *out, int frames)
 {
@@ -367,11 +385,30 @@ static void mix(float *out, int frames)
 		uint32_t nframes = b->data->size / b->block;
 		if (!nframes)
 			continue;
-		uint64_t step = ((uint64_t)b->freq << 32) / OUT_RATE,
+		uint64_t step = ((uint64_t)b->freq << 32) / g_out_rate,
 			 end = (uint64_t)nframes << 32;
 		uint32_t start = cursor_bytes(b);
 		int wrapped = 0;
+#ifdef DS_SINC
+		const struct DspSrc src = {
+			.mem = m,
+			.nframes = nframes,
+			.block = b->block,
+			.chans = b->channels,
+			.bits = b->bits,
+			.looping = b->looping,
+		};
+		const float cut = dsp_cutoff(step);
+#endif
 		for (int f = 0; f < frames; ++f) {
+#ifdef DS_SINC
+			float l, r;
+
+			dsp_frame(&src, &b->hist, b->pos, cut, &l, &r);
+			out[2 * f] += l * b->gain_l;
+			out[2 * f + 1] += r * b->gain_r;
+			dsp_pass(&src, &b->hist, b->pos, step);
+#else
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 			/* Skipped: only the cursor's walk below. */
 			if (g_mix_skip)
@@ -391,6 +428,7 @@ static void mix(float *out, int frames)
 			out[2 * f + 1] += r * b->gain_r;
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 walk:
+#endif
 #endif
 			b->pos += step;
 			if (b->pos >= end) {
@@ -417,10 +455,13 @@ walk:
 	if (g_mix_skip)
 		return;
 #endif
-	for (int f = 0; f < 2 * frames; ++f) {
-		float v = out[f] * g_master;
-		out[f] = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
-	}
+	for (int f = 0; f < 2 * frames; ++f)
+		out[f] *= g_master;
+#ifdef DS_SINC
+	g_st.limited += (unsigned int)dsp_limit(&g_limit, out, frames);
+#endif
+	for (int f = 0; f < 2 * frames; ++f)
+		out[f] = out[f] > 1.0f ? 1.0f : out[f] < -1.0f ? -1.0f : out[f];
 }
 
 static void SDLCALL audio_callback(void *user, SDL_AudioStream *stream,
@@ -428,10 +469,10 @@ static void SDLCALL audio_callback(void *user, SDL_AudioStream *stream,
 {
 	(void)user;
 	(void)total;
-	float chunk[2 * 512];
+	float chunk[2 * MIX_CHUNK];
 	int frames = additional / (int)(2 * sizeof(float));
 	while (frames > 0) {
-		int n = frames < 512 ? frames : 512;
+		int n = frames < MIX_CHUNK ? frames : MIX_CHUNK;
 		SDL_LockMutex(g_mix);
 		mix(chunk, n);
 		SDL_UnlockMutex(g_mix);
@@ -664,9 +705,25 @@ static int audio_open(void)
 		rt_log("[recomp] dsound: SDL audio: %s\n", SDL_GetError());
 		return 0;
 	}
-	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES,
-		    "480"); /* 10 ms: the cursors move in steps this size */
-	SDL_AudioSpec spec = { SDL_AUDIO_F32, 2, OUT_RATE };
+	/*
+	 * Mixing at the device's rate saves SDL a second resample. Rates over
+	 * 48 kHz are left to SDL, to keep the mix's cost down.
+	 */
+	SDL_AudioSpec dev;
+	char frames[16];
+
+	if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev,
+				     NULL) &&
+	    dev.freq >= 22050 && dev.freq <= OUT_RATE)
+		g_out_rate = (uint32_t)dev.freq;
+	/* 10 ms: the cursors move in steps this size */
+	snprintf(frames, sizeof(frames), "%u", g_out_rate / 100);
+	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);
+	SDL_AudioSpec spec = { SDL_AUDIO_F32, 2, (int)g_out_rate };
+#ifdef DS_SINC
+	dsp_init();
+	dsp_limit_init(&g_limit, g_out_rate);
+#endif
 	g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
 					     &spec, audio_callback, NULL);
 	if (!g_stream) {
@@ -674,6 +731,7 @@ static int audio_open(void)
 		       SDL_GetError());
 		return 0;
 	}
+	rt_log("[recomp] dsound: mixing at %u Hz\n", g_out_rate);
 	SDL_ResumeAudioStreamDevice(g_stream);
 	return 1;
 }
@@ -1429,6 +1487,10 @@ static void DSB_Play(Guest *g)
 	int ok = b != NULL;
 
 	if (b) {
+#ifdef DS_SINC
+		if (!b->playing)
+			memset(&b->hist, 0, sizeof(b->hist));
+#endif
 		b->playing = 1;
 		b->looping = (flags & DSBPLAY_LOOPING) != 0;
 		g_st.plays++;
@@ -1444,8 +1506,12 @@ static void DSB_SetCurrentPosition(Guest *g)
 	Buf *b = buf_at(self, idx);
 	int ok = b != NULL;
 
-	if (b && b->data && pos < b->data->size)
+	if (b && b->data && pos < b->data->size) {
 		b->pos = (uint64_t)(pos / b->block) << 32;
+#ifdef DS_SINC
+		memset(&b->hist, 0, sizeof(b->hist));
+#endif
+	}
 	mix_unlock(dropped);
 	RET(ok ? DS_OK : DSERR_INVALIDPARAM, 2);
 }
@@ -1764,14 +1830,14 @@ void dsound_report(void)
 	if (!memcmp(&s, &was, sizeof s) && !s.live)
 		return;
 	was = s;
-	rt_log("[dsound] buffers made %u dup %u failed %u live %u peak %u; plays %u peak playing %u; lock failed %u;"
+	rt_log("[dsound] buffers made %u dup %u failed %u live %u peak %u; plays %u peak playing %u; limited %u frames; lock failed %u;"
 	       " notifies %u refused %u; QI missed %u (last %08x); last refused tag %u ch %u bits %u rate %u flags %x;"
 	       " SetThreadPriority idle/-2/-1/0/1/2/crit/other %u/%u/%u/%u/%u/%u/%u/%u\n",
 	       s.made, s.dups, s.failed, s.live, s.peak_live, s.plays,
-	       s.peak_playing, s.lock_failed, s.notifies, s.notify_refused,
-	       s.qi_missed, s.qi_last, s.fail_tag, s.fail_ch, s.fail_bits,
-	       s.fail_rate, s.fail_flags, prio[0], prio[1], prio[2], prio[3],
-	       prio[4], prio[5], prio[6], prio[7]);
+	       s.peak_playing, s.limited, s.lock_failed, s.notifies,
+	       s.notify_refused, s.qi_missed, s.qi_last, s.fail_tag, s.fail_ch,
+	       s.fail_bits, s.fail_rate, s.fail_flags, prio[0], prio[1],
+	       prio[2], prio[3], prio[4], prio[5], prio[6], prio[7]);
 }
 
 void dsound_init(void)

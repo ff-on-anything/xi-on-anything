@@ -13,6 +13,7 @@ void dsound_setup(void);
 typedef struct DsStats {
 	unsigned made, failed, live, peak_live, dups;
 	unsigned plays, peak_playing, lock_failed, notifies, notify_refused;
+	unsigned int limited; /* output frames the limiter turned down */
 	unsigned qi_missed,
 		qi_last; /* QueryInterface asked for something we lack: the IID's first dword */
 	unsigned fail_tag, fail_ch, fail_bits, fail_rate,
