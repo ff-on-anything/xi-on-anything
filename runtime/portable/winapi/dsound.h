@@ -41,15 +41,23 @@ void dsound_set_reverb(float rt60, float damp, float pre_ms, float wet);
 /*
  * Places an effect for the spatial panner. buf is its IDirectSoundBuffer8
  * (guest COM pointer). x, y, z: its direction from the listener, x right,
- * y up, z ahead. on 0 gives it back the game's own pan. Any thread.
+ * y up, z ahead. occl, 0 to 1, muffles it as behind a wall. on 0 gives it
+ * back the game's own pan. Any thread.
  */
-void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z);
+void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z,
+			float occl);
 /*
- * The output, read when the device opens: speakers 1 uses every channel of
- * a 5.1 or 7.1 device; headphones 1 places positional effects with head
- * responses on a stereo one.
+ * The output: speakers 1 uses every channel of a 5.1 or 7.1 device;
+ * headphones 1 places positional effects with head responses on a stereo
+ * one. A change opens the device again, from the main thread's pump.
  */
 void dsound_set_output(int speakers, int headphones);
+/*
+ * Mix options, each 0 or 1: vary each effect's pitch and gain a little as
+ * it starts; night mode (compress the mix); mono; fade a track out under
+ * the next. Any thread.
+ */
+void dsound_set_mix(int vary, int night, int mono, int crossfade);
 /*
  * As in DirectSound, a buffer made without GLOBALFOCUS is silent while the
  * window is behind another app. on 1 plays every buffer then. Any thread.

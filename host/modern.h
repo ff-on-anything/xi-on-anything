@@ -20,6 +20,7 @@ struct ModernSound {
 	int reverb; /* 0 to 100 */
 	int spatial, headphones, surround; /* 0 or 1 */
 	int background; /* 1: sound plays while the window is behind */
+	int variation, night, mono, crossfade, occlusion; /* 0 or 1 */
 };
 
 typedef struct ModernSetup {

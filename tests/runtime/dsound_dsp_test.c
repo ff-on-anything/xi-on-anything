@@ -310,7 +310,7 @@ static void pan_impulse3(float x, float y, float z, float *l, float *r, int n)
 	struct DspSpatial sp;
 
 	memset(&sp, 0, sizeof(sp));
-	dsp_spatial_aim(&sp, x, y, z, OUT);
+	dsp_spatial_aim(&sp, x, y, z, 0.0f, OUT);
 	for (int i = 0; i < n; ++i) {
 		float o[2] = { 0.0f, 0.0f };
 
@@ -391,6 +391,28 @@ static void test_spatial(void)
 	hb = highs(bl, N);
 	printf("highs at 50 against 5 away: %.1f dB\n", 10 * log10(hb / hf));
 	check(hb < hf * 0.25, "a far sound is duller than a near one");
+
+	struct DspSpatial sp;
+	float o[2];
+	double open_e = 0, wall_e = 0, open_h = 0, wall_h = 0, prev[2] = { 0 };
+
+	for (int w = 0; w < 2; ++w) {
+		memset(&sp, 0, sizeof(sp));
+		dsp_spatial_aim(&sp, 0.0f, 0.0f, 5.0f, (float)w, OUT);
+		for (int i = 0; i < N; ++i) {
+			o[0] = o[1] = 0.0f;
+			dsp_spatial_frame(&sp, i == 0 ? 1.0f : 0.0f, o);
+			double d = o[0] - prev[w];
+
+			prev[w] = o[0];
+			*(w ? &wall_e : &open_e) += (double)o[0] * o[0];
+			*(w ? &wall_h : &open_h) += d * d;
+		}
+	}
+	printf("behind a wall: %.1f dB, highs %.1f dB\n",
+	       10 * log10(wall_e / open_e), 10 * log10(wall_h / open_h));
+	check(wall_e < open_e * 0.25 && wall_h < open_h * 0.01,
+	      "a sound behind a wall is quieter and much duller");
 }
 
 static void test_headphones(void)
@@ -443,7 +465,7 @@ static void speaker_gains(int ch, float az, float *g)
 	float a = az * 3.14159265f / 180.0f;
 
 	memset(&sp, 0, sizeof(sp));
-	dsp_spatial_aim(&sp, sinf(a), 0.0f, cosf(a), OUT);
+	dsp_spatial_aim(&sp, sinf(a), 0.0f, cosf(a), 0.0f, OUT);
 	for (int c = 0; c < ch; ++c)
 		g[c] = 0.0f;
 	for (int i = 0; i < 4000; ++i) {
@@ -490,6 +512,33 @@ static void test_speakers(void)
 	dsp_layout(DSP_STEREO, 2, OUT);
 }
 
+/* Night mode's output level, in dB, for a steady tone at db dBFS. */
+static double night_out(double db)
+{
+	enum { N = OUT * 2 };
+	static float x[2 * N];
+	struct DspComp c;
+	double amp = pow(10.0, db / 20.0) * sqrt(2.0), e = 0;
+
+	dsp_comp_init(&c, OUT);
+	for (int i = 0; i < N; ++i)
+		x[2 * i] = x[2 * i + 1] =
+			(float)(amp * sin(2 * 3.14159265 * 440.0 * i / OUT));
+	dsp_comp(&c, x, N, 2);
+	for (int i = N / 2; i < N; ++i)
+		e += (double)x[2 * i] * x[2 * i];
+	return 10 * log10(e / (N / 2));
+}
+
+static void test_night(void)
+{
+	double q = night_out(-45.0), l = night_out(-10.0);
+
+	printf("night mode: -45 dBFS -> %.1f, -10 dBFS -> %.1f\n", q, l);
+	check(q > -36.0 && l < -10.0 && l - q < 25.0,
+	      "night mode brings quiet sound up and loud sound down");
+}
+
 /* The reverb and 16 panned voices on one 512-frame callback. */
 static void bench_fx(int mode)
 {
@@ -506,7 +555,7 @@ static void bench_fx(int mode)
 	dsp_reverb_set(&rv, 1.6f, 0.5f, 15.0f, 0.2f);
 	for (int v = 0; v < VOICES; ++v) {
 		memset(&sp[v], 0, sizeof(sp[v]));
-		dsp_spatial_aim(&sp[v], (float)v - 8.0f, 0.0f, 3.0f, OUT);
+		dsp_spatial_aim(&sp[v], (float)v - 8.0f, 0.0f, 3.0f, 0.0f, OUT);
 	}
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (int run = 0; run < RUNS; ++run) {
@@ -650,6 +699,7 @@ int main(int argc, char **argv)
 	test_spatial();
 	test_headphones();
 	test_speakers();
+	test_night();
 	bench(0);
 	bench(1);
 	bench_fx(DSP_STEREO);

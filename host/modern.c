@@ -740,6 +740,16 @@ static float get(const Row *r)
 			return (float)m->surround;
 		if (!strcmp(r->key, "@background"))
 			return (float)m->background;
+		if (!strcmp(r->key, "@variation"))
+			return (float)m->variation;
+		if (!strcmp(r->key, "@night"))
+			return (float)m->night;
+		if (!strcmp(r->key, "@mono"))
+			return (float)m->mono;
+		if (!strcmp(r->key, "@crossfade"))
+			return (float)m->crossfade;
+		if (!strcmp(r->key, "@occlusion"))
+			return (float)m->occlusion;
 	}
 	if (!strcmp(r->key, "@addon"))
 		return g_addons && g_addon_top + (r - ADDON_ROWS) < g_addon_n ?
@@ -844,7 +854,10 @@ static void set(const Row *r, float v)
 	} else if (!strcmp(r->key, "@reverb") || !strcmp(r->key, "@spatial") ||
 		   !strcmp(r->key, "@headphones") ||
 		   !strcmp(r->key, "@surround") ||
-		   !strcmp(r->key, "@background")) {
+		   !strcmp(r->key, "@background") ||
+		   !strcmp(r->key, "@variation") || !strcmp(r->key, "@night") ||
+		   !strcmp(r->key, "@mono") || !strcmp(r->key, "@crossfade") ||
+		   !strcmp(r->key, "@occlusion")) {
 		struct ModernSound *m = g_setup.sound;
 
 		if (!m)
@@ -857,6 +870,16 @@ static void set(const Row *r, float v)
 			m->headphones = v != 0.0f;
 		else if (r->key[1] == 'b')
 			m->background = v != 0.0f;
+		else if (r->key[1] == 'v')
+			m->variation = v != 0.0f;
+		else if (r->key[1] == 'n')
+			m->night = v != 0.0f;
+		else if (r->key[1] == 'm')
+			m->mono = v != 0.0f;
+		else if (r->key[1] == 'c')
+			m->crossfade = v != 0.0f;
+		else if (r->key[1] == 'o')
+			m->occlusion = v != 0.0f;
 		else
 			m->surround = v != 0.0f;
 		g_host_touched = 1;
@@ -1656,6 +1679,52 @@ static const Row SOUND_ROWS[] = {
 	  0,
 	  0,
 	  "Effects come from where they are, ahead, behind or to the side. OFF: the game's left-right pan." },
+	{ "Walls",
+	  "@occlusion",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "A wall between you and an effect muffles it, and the walls around you shape the room's echo." },
+	{ "Variation",
+	  "@variation",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Each effect plays a touch higher or lower and louder or softer, so repeats sound less alike." },
+	HEADER_ROW("Mix"),
+	{ "Night Mode",
+	  "@night",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Brings quiet sound up and loud sound down, for late nights or small speakers." },
+	{ "Mono",
+	  "@mono",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "The same sound in both ears, for hearing in one ear." },
+	{ "Music Crossfade",
+	  "@crossfade",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "When the music changes, the old track fades out under the new one instead of stopping." },
 	HEADER_ROW("Window"),
 	{ "Play in Background",
 	  "@background",
@@ -1666,7 +1735,7 @@ static const Row SOUND_ROWS[] = {
 	  0,
 	  0,
 	  "Keeps the sound on while the game is behind another app. OFF: as the game asks." },
-	HEADER_ROW("Output (from the next start)"),
+	HEADER_ROW("Output"),
 	{ "Headphones",
 	  "@headphones",
 	  TOGGLE,
@@ -1979,12 +2048,18 @@ static void save(void)
 				fprintf(f, "music_volume=%d\n", g_volume[1]);
 			if (g_setup.sound)
 				fprintf(f,
-					"reverb=%d\nspatial_audio=%d\nheadphones=%d\nsurround=%d\nbackground_sound=%d\n",
+					"reverb=%d\nspatial_audio=%d\nheadphones=%d\nsurround=%d\nbackground_sound=%d\n"
+					"sound_variation=%d\nnight_mode=%d\nmono=%d\nmusic_crossfade=%d\nocclusion=%d\n",
 					g_setup.sound->reverb,
 					g_setup.sound->spatial,
 					g_setup.sound->headphones,
 					g_setup.sound->surround,
-					g_setup.sound->background);
+					g_setup.sound->background,
+					g_setup.sound->variation,
+					g_setup.sound->night,
+					g_setup.sound->mono,
+					g_setup.sound->crossfade,
+					g_setup.sound->occlusion);
 			if (g_setup.nameplate_fix && g_setup.nameplate_sx &&
 			    g_setup.nameplate_sy)
 				fprintf(f,
@@ -2626,7 +2701,7 @@ static Page PAGES[] = {
 #endif
 #ifndef FFXI_WII
 	{ "menu    soundw  ", "Sound",
-	  "Room reverb, positional sound, sound in the background, headphones and surround speakers.",
+	  "Reverb, positional sound, variation, night mode, mono, music crossfade, background sound and output.",
 	  0x1c0201u, SOUND_ROWS, ARRAY_SIZE(SOUND_ROWS) },
 #endif
 #ifdef __APPLE__

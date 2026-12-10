@@ -129,11 +129,20 @@ It is *inferred* to be the "play sound in the background" option. The game never
   `+0x4` (buffer) lead to the `dsound.c` buffer, and the camera's view
   matrix gives the direction for its panner. The panner has a stereo,
   a headphone (KEMAR head responses) and a 5.1 or 7.1 output.
+- **Walls** (`host/sndfx.c`, `host/sndgeo.c`): each placed effect's
+  segment from the camera is tested every fourth frame; a hit eases its
+  muffling in over a few frames. Every half second 16 rays from the camera
+  measure the walls around it, which stretch or shorten the zone's room.
 - **Effect priority** (`host/sndfx.c`): at the limit, `pc:SePlayLimited`
   drops a new effect. The wrap stops the quietest voice the way
   `pc:SndSeAllocVoice` steals one (playing flag and volume to 0), then
   calls it again with the limit one higher, since the stopped voice
   counts until its thread ends.
+- **Music crossfade** (`dsound.c`): the music handler stops a slot's
+  buffer and starts the next track in it. At that Stop, the seconds of
+  decoded sound ahead of the cursor are still in the streaming buffer, so
+  `dsound.c` copies 1.5 s of them and fades them out under the new track.
+  A track the game faded out itself leaves nothing to copy.
 - **Background**: the game's buffers have no `GLOBALFOCUS` unless it asks,
   so `dsound.c` quiets them while the window is behind another app, as
   DirectSound does.
@@ -143,3 +152,36 @@ It is *inferred* to be the "play sound in the background" option. The game never
   `<data dir>/music` and `--dats` overlay them on the install. A WAV in
   place of a `.bgw` would play too, but as id `0x400`, which always starts
   over.
+
+## Zone geometry for sound
+
+`host/sndgeo.c` answers two questions for the mixer: is a wall between the
+camera and a sound, and how big is the space around the camera. It uses the
+zone's collision, the same data that keeps the camera out of walls.
+
+- **The collision**: the zone object `*0x105fd17c` (`scene_mgr`) holds it
+  at `+0x178`. Meshes sit in a grid of 4-unit cells: the grid at `+0x60`,
+  `+0x48` cells across x, `+0x4c` across z, and the x and z added before
+  the lookup at `+0x40` and `+0x44`. The grid is 0 outside a zone.
+- **The ray** (`snd_ray`, `0x10167720`): a thiscall,
+  `char cast(col, float *from, float *to, float *hit)`, `col` being the
+  zone object `+ 0x178`. It returns 1 and the nearest hit point on a hit.
+  It steps along the segment at most 4 units at a time across the ground
+  plane. Each step calls `KO_LineCollision` (`0x10167ae0`), which tests
+  the cells around the step's start. Only the zone's meshes count, not
+  actors. It writes the hit's normal and surface to `+0x1807c` and
+  `+0x3413c`–`+0x3415f`, which the game's callers read after a call.
+- **The camera** (`snd_camera`, `0x1045474c`): the camera manager is
+  `*(*0x1045474c + 0x50)`, the eye at `+0x44`, the point looked at at
+  `+0x50`.
+
+World y grows downward. The collision has floors and walls but no
+ceilings: a ray straight up hits nothing, even in Gusgen Mines.
+
+Called from host code, the game's ray costs up to 75 µs in a dense zone.
+`sndgeo.c` does the same walk natively on the same data and agrees with it
+on every cast checked, except a few where it finds a nearer hit the game's
+steps miss. It tests each mesh once a cast and skips a mesh whose bounds
+the segment misses: about 1 µs for a 20-unit segment in a town, 4 µs in a
+dense dungeon. A room query (16 rays of 40 units) costs 20 to 110 µs.
+`FFXI_SNDGEO_TEST=1` logs both checks and costs.

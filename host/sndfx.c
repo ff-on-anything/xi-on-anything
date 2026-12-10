@@ -13,6 +13,9 @@
  * the driver's voices give each handle's DirectSound buffer, and the camera's
  * view matrix turns the position into a direction for dsound.c's panner.
  *
+ * Walls: a wall between the camera and an effect muffles it, and the
+ * walls around the camera size the reverb's room (host/sndgeo.c).
+ *
  * Priority: once as many effects play as the game allows, it drops every
  * new one. Instead a new effect louder than the quietest playing one takes
  * its voice, stopped the way the driver steals a voice.
@@ -29,6 +32,7 @@
 #include "../runtime/portable/winapi/dsound.h"
 #include "runtime.h"
 #include "sndfx_zones.h"
+#include "sndgeo.h"
 #include "addons/host.h"
 #include "gthread.h"
 
@@ -65,16 +69,50 @@ enum { ROOM_OPEN, ROOM_TOWN, ROOM_RUINS, ROOM_HALL, ROOM_ENCLOSED, ROOM_CAVE };
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define ROOMS ((int)ARRAY_SIZE(g_rooms))
 
-static struct ModernSound g_set = { 50, 1, 0, 1, 0 };
+static struct ModernSound g_set = { .reverb = 50,
+				    .spatial = 1,
+				    .surround = 1,
+				    .crossfade = 1,
+				    .occlusion = 1 };
 /* g_room: -1 from the zone, else FFXI_REVERB_ROOM's room. */
 static int g_room = -1, g_priority = 1;
 
-static void set_room(int room)
+/*
+ * The zone's room, shaped by the walls around the camera: walls 0 (open
+ * ground) to 1 (closed in), or -1 unknown, and size their mean distance in
+ * units. Close walls ring longer and louder; the first echo comes sooner.
+ */
+static void set_room(int room, float walls, float size)
 {
 	const struct Room *r = &g_rooms[room];
 	float k = (float)g_set.reverb / 50.0f;
+	float rt60 = r->rt60, wet = r->wet * k, pre = r->pre_ms;
 
-	dsound_set_reverb(r->rt60, r->damp, r->pre_ms, r->wet * k);
+	if (walls >= 0.0f) {
+		float s = size / 25.0f;
+
+		rt60 *= (0.75f + 0.5f * walls) * (s < 0.6f ? 0.6f :
+						  s > 1.3f ? 1.3f :
+							     s);
+		wet *= 0.7f + 0.6f * walls;
+		pre = size * 1.2f < 3.0f  ? 3.0f :
+		      size * 1.2f > 30.0f ? 30.0f :
+					    size * 1.2f;
+	}
+	dsound_set_reverb(rt60, r->damp, pre, wet);
+}
+
+/* The camera's position: the view matrix's translation brought back. */
+static int camera_eye(float eye[3])
+{
+	float m[16];
+
+	if (!d3d8_get_transform(D3DTS_VIEW, m))
+		return 0;
+	for (int i = 0; i < 3; ++i)
+		eye[i] = -(m[12] * m[4 * i] + m[13] * m[4 * i + 1] +
+			   m[14] * m[4 * i + 2]);
+	return 1;
 }
 
 static void set_level(const char *v)
@@ -111,6 +149,16 @@ static void read_cfg(const char *data_dir)
 			g_set.surround = atoi(v) != 0;
 		else if (!strcmp(line, "background_sound"))
 			g_set.background = atoi(v) != 0;
+		else if (!strcmp(line, "sound_variation"))
+			g_set.variation = atoi(v) != 0;
+		else if (!strcmp(line, "night_mode"))
+			g_set.night = atoi(v) != 0;
+		else if (!strcmp(line, "mono"))
+			g_set.mono = atoi(v) != 0;
+		else if (!strcmp(line, "music_crossfade"))
+			g_set.crossfade = atoi(v) != 0;
+		else if (!strcmp(line, "occlusion"))
+			g_set.occlusion = atoi(v) != 0;
 	}
 	fclose(f);
 }
@@ -163,6 +211,9 @@ static int zone_room(void)
 static struct {
 	uint32_t handle, seen;
 	float at[3];
+	/* A wall stood between at the last test; occl eases toward it. */
+	int wall;
+	float occl;
 } g_pos[POS_MAX];
 
 /* The last audible Calc3D's position, until a bridge call claims it. */
@@ -171,7 +222,7 @@ static int g_fresh;
 static uint32_t g_frame;
 
 static struct {
-	uint32_t placed, agree, disagree, stolen;
+	uint32_t placed, agree, disagree, stolen, walled;
 } g_st;
 
 static void bind(uint32_t handle)
@@ -187,6 +238,10 @@ static void bind(uint32_t handle)
 		}
 		if (g_pos[i].seen < g_pos[slot].seen)
 			slot = i;
+	}
+	if (g_pos[slot].handle != handle) {
+		g_pos[slot].wall = 0;
+		g_pos[slot].occl = 0.0f;
 	}
 	g_pos[slot].handle = handle;
 	g_pos[slot].seen = g_frame;
@@ -295,14 +350,14 @@ static void se_update_wrap(Guest *g)
 	g_fresh = 0;
 }
 
-static const float *find(uint32_t handle)
+static int find(uint32_t handle)
 {
 	for (int i = 0; i < POS_MAX; ++i)
 		if (g_pos[i].handle == handle) {
 			g_pos[i].seen = g_frame;
-			return g_pos[i].at;
+			return i;
 		}
-	return NULL;
+	return -1;
 }
 
 /* Places every playing effect the game gave a position. */
@@ -310,8 +365,9 @@ static void place(int on)
 {
 	static int logged;
 	uint32_t base = rd32(FFXI_SND_VOICES);
-	float m[16], pr[16];
+	float m[16], pr[16], eye[3];
 	int view = on && d3d8_get_transform(D3DTS_VIEW, m);
+	int walls = view && g_set.occlusion && camera_eye(eye);
 	/* A right-handed projection (_34 -1) looks down -z. */
 	float ahead = view && d3d8_get_transform(D3DTS_PROJECTION, pr) &&
 				      pr[11] < 0.0f ?
@@ -329,12 +385,14 @@ static void place(int on)
 		uint32_t v = base + i * VOICE_SIZE;
 		uint32_t handle = rd32(v + VOICE_HANDLE),
 			 buf = rd32(v + VOICE_BUF);
-		const float *p = handle && buf ? find(handle) : NULL;
+		int k = handle && buf ? find(handle) : -1;
 
-		if (!p)
+		if (k < 0)
 			continue;
+		const float *p = g_pos[k].at;
+
 		if (!view) {
-			dsound_set_spatial(buf, 0, 0.0f, 0.0f, 0.0f);
+			dsound_set_spatial(buf, 0, 0.0f, 0.0f, 0.0f, 0.0f);
 			continue;
 		}
 		/* D3D's row vectors: the position times the view matrix. */
@@ -345,8 +403,22 @@ static void place(int on)
 		float n = sqrtf(x * x + y * y + z * z);
 		int pan = (int)(rd32(v + VOICE_PAN) >> 12);
 
-		dsound_set_spatial(buf, 1, x, y, z);
+		/* Each voice's wall test every fourth frame, five a frame. */
+		if (!walls)
+			g_pos[k].wall = 0;
+		else if ((i + g_frame) % 4 == 0) {
+			/*
+			 * A position is at the sound's feet, where the ground
+			 * would block the ray: aim 2 units up (up is -y).
+			 */
+			float at[3] = { p[0], p[1] - 2.0f, p[2] };
+
+			g_pos[k].wall = sndgeo_blocked(eye, at) == 1;
+		}
+		g_pos[k].occl += ((float)g_pos[k].wall - g_pos[k].occl) * 0.2f;
+		dsound_set_spatial(buf, 1, x, y, z, g_pos[k].occl);
 		g_st.placed++;
+		g_st.walled += g_pos[k].wall;
 		/* The game's pan, 64 centre, should lean the same way. */
 		if (n > 0.0f && fabsf(x / n) > 0.3f && abs(pan - 64) > 8) {
 			if ((x > 0.0f) == (pan > 64))
@@ -383,6 +455,9 @@ void sndfx_setup(const char *data_dir)
 	e = getenv("FFXI_SURROUND");
 	if (e && *e)
 		g_set.surround = atoi(e) != 0;
+	e = getenv("FFXI_OCCLUSION");
+	if (e && *e)
+		g_set.occlusion = atoi(e) != 0;
 	e = getenv("FFXI_SE_PRIORITY");
 	if (e && *e)
 		g_priority = atoi(e) != 0;
@@ -406,20 +481,39 @@ void sndfx_setup(const char *data_dir)
 void sndfx_frame(void)
 {
 	dsound_set_background(g_set.background);
+	dsound_set_mix(g_set.variation, g_set.night, g_set.mono,
+		       g_set.crossfade);
+	dsound_set_output(g_set.surround, g_set.headphones);
 #ifdef FFXI_SCENE_ENV
-	static int room = -1, level = -1;
+	static int room = -1, level = -1, walls = -2, size = -1;
 	static uint32_t frames;
 
 	if (++frames % 30 == 0 || level != g_set.reverb) {
 		int r = g_room >= 0 ? g_room : zone_room();
+		struct sndgeo_room geo;
+		float eye[3];
+		/* In tenths and 2-unit steps: small moves change nothing. */
+		int w = -1, sz = -1;
 
-		if (r != room || level != g_set.reverb) {
+		if (g_set.occlusion && camera_eye(eye) &&
+		    sndgeo_room(eye, &geo) >= 0.0f) {
+			/* The 4 upward rays never hit: no ceilings. */
+			float e = geo.hit / 0.75f;
+
+			w = (int)((e > 1.0f ? 1.0f : e) * 10.0f + 0.5f);
+			sz = (int)(geo.size / 2.0f + 0.5f);
+		}
+		if (r != room || level != g_set.reverb || w != walls ||
+		    sz != size) {
 			if (r != room && g_set.reverb)
 				rt_log("[sndfx] room: %s (zone %d)\n",
 				       g_rooms[r].name, zone_id());
 			room = r;
 			level = g_set.reverb;
-			set_room(r);
+			walls = w;
+			size = sz;
+			set_room(r, w < 0 ? -1.0f : (float)w / 10.0f,
+				 (float)sz * 2.0f);
 		}
 	}
 #endif
@@ -431,8 +525,9 @@ void sndfx_frame(void)
 		place(g_set.spatial);
 	was_on = g_set.spatial;
 	if (g_frame % 600 == 0 && g_st.placed && getenv("FFXI_AUDIO_STATS")) {
-		rt_log("[sndfx] spatial: %u placements; the game's pan agrees %u, disagrees %u; %u effects took a quieter one's voice\n",
-		       g_st.placed, g_st.agree, g_st.disagree, g_st.stolen);
+		rt_log("[sndfx] spatial: %u placements, %u behind a wall; the game's pan agrees %u, disagrees %u; %u effects took a quieter one's voice\n",
+		       g_st.placed, g_st.walled, g_st.agree, g_st.disagree,
+		       g_st.stolen);
 		memset(&g_st, 0, sizeof(g_st));
 	}
 #endif

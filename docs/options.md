@@ -184,9 +184,14 @@ The Sound page is not on the Wii. modern.cfg keeps each setting.
 |---|---|---|---|
 | Room reverb | Sound › [Effects] Room Reverb | `FFXI_REVERB` | 50 (0–100, 0 off); modern.cfg `reverb`. Effects get a room from the zone's kind (town, field or dungeon) and whether it has a sky: open air, a town square, ruins, a hall or a cave. Music stays dry. `FFXI_REVERB_ROOM=open`, `town`, `ruins`, `hall`, `enclosed` or `cave` picks one room for every zone, for testing |
 | Positional sound | Sound › [Effects] Positional Sound | `FFXI_SPATIAL` | On; modern.cfg `spatial_audio`. Effects come from their direction: the far ear hears a sound later and duller, and a sound behind or far away is duller. Off: the game's left-right pan. Build 2025-11-12 only |
+| Walls | Sound › [Effects] Walls | `FFXI_OCCLUSION` | On; modern.cfg `occlusion`. A wall between the camera and an effect muffles it (up to 6 dB, the highs over about 1.5 kHz), and the walls around the camera shape the reverb: closer walls ring longer and louder. Uses the zone's collision, so it sees walls and floors but not ceilings. Build 2025-11-12 only |
+| Variation | Sound › [Effects] Variation | | Off; modern.cfg `sound_variation`. Each effect plays up to 2% higher or lower in pitch and about 1 dB louder or softer, so footsteps and hits repeat less alike |
+| Night mode | Sound › [Mix] Night Mode | | Off; modern.cfg `night_mode`. Compresses the mix: quiet sound up to 12 dB louder, loud sound softer |
+| Mono | Sound › [Mix] Mono | | Off; modern.cfg `mono`. Both ears get the same mix, for hearing in one ear. Stereo and headphones only |
+| Music crossfade | Sound › [Mix] Music Crossfade | | On; modern.cfg `music_crossfade`. When the game stops a track at full volume for another, the old track's next 1.5 s fade out under the new one, which fades in over 0.6 s |
 | Play in background | Sound › [Window] Play in Background | | Off; modern.cfg `background_sound`. As in DirectSound, the game's sound stops while its window is behind another app, unless the game asks to play in the background. On keeps it playing |
-| Headphones | Sound › [Output] Headphones | `FFXI_HEADPHONES` | Off; modern.cfg `headphones`. Positional effects through measured head responses (the MIT Media Lab's KEMAR, `tools/hrtf_kemar.py`), so ahead, behind, above and below sound different. For headphones only. From the next start |
-| Surround speakers | Sound › [Output] Surround Speakers | `FFXI_SURROUND` | On; modern.cfg `surround`. A 5.1 or 7.1 device gets every channel: positional effects play from the two speakers either side of them, and the reverb from the rear pair too. Off: stereo. `FFXI_AUDIO_CHANNELS=6` or `8` forces the layout for a device that says it is stereo. From the next start |
+| Headphones | Sound › [Output] Headphones | `FFXI_HEADPHONES` | Off; modern.cfg `headphones`. Positional effects through measured head responses (the MIT Media Lab's KEMAR, `tools/hrtf_kemar.py`), so ahead, behind, above and below sound different. For headphones only. Takes effect at once: the device is opened again |
+| Surround speakers | Sound › [Output] Surround Speakers | `FFXI_SURROUND` | On; modern.cfg `surround`. A 5.1 or 7.1 device gets every channel: positional effects play from the two speakers either side of them, and the reverb from the rear pair too. Off: stereo. `FFXI_AUDIO_CHANNELS=6` or `8` forces the layout for a device that says it is stereo. Takes effect at once |
 | Louder effects first | | `FFXI_SE_PRIORITY` | On. At the game's limit of effects at once, a new effect louder than the quietest one playing takes its voice instead of being dropped. Build 2025-11-12 only |
 | Music packs | | | `<data dir>/music` or `--dats`: replacement music. See [music.md](music.md) |
 | Audio stats | | `FFXI_AUDIO_STATS` | Off. Every 10 s, `[dsound]` lines (buffers, effects playing at once, frames the limiter turned down, the delay from Play to the device) and a `[sndfx]` line |
@@ -374,7 +379,8 @@ Config
     ├── Water
     │   └── [Water] ......... Modern Water, Reflection, Sun Highlight, Foam, Surface Lift, Layer Order
     ├── Sound (not on the Wii)
-    │   ├── [Effects] ....... Room Reverb, Positional Sound
+    │   ├── [Effects] ....... Room Reverb, Positional Sound, Walls, Variation
+    │   ├── [Mix] ........... Night Mode, Mono, Music Crossfade
     │   ├── [Window] ........ Play in Background
     │   └── [Output] ........ Headphones, Surround Speakers
     ├── Interface

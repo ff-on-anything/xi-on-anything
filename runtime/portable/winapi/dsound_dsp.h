@@ -289,6 +289,59 @@ static int dsp_limit(struct DspLimit *lim, float *out, int frames, int ch)
 }
 
 /*
+ * Night mode: a compressor on the whole mix. Over the threshold the level
+ * rises a quarter as fast as the input's, and a make-up gain brings quiet
+ * sound up. Its level is an RMS one (10 ms attack, 300 ms release), so it
+ * follows loudness, not single peaks; the limiter after it takes those.
+ */
+struct DspComp {
+	float env, attack, release;
+	float thresh_db, ratio, makeup_db;
+};
+
+static void dsp_comp_init(struct DspComp *c, uint32_t rate)
+{
+	c->env = 0.0f;
+	c->attack = 1.0f - expf(-1.0f / (0.01f * (float)rate));
+	c->release = 1.0f - expf(-1.0f / (0.3f * (float)rate));
+	c->thresh_db = -30.0f;
+	c->ratio = 4.0f;
+	c->makeup_db = 12.0f;
+}
+
+/* The gain, as a factor, for a mean square level ms. */
+static float dsp_comp_gain(const struct DspComp *c, float ms)
+{
+	float db = 10.0f * log10f(ms + 1e-12f), over = db - c->thresh_db;
+	float cut = over > 0.0f ? over * (1.0f - 1.0f / c->ratio) : 0.0f;
+
+	return powf(10.0f, (c->makeup_db - cut) / 20.0f);
+}
+
+/*
+ * Compresses interleaved audio of ch channels in place. The gain is worked
+ * out every 16 frames, which is plenty for an RMS level.
+ */
+static void dsp_comp(struct DspComp *c, float *out, int frames, int ch)
+{
+	float g = dsp_comp_gain(c, c->env);
+
+	for (int f = 0; f < frames; ++f) {
+		float *o = out + f * ch, ms = 0.0f;
+
+		for (int k = 0; k < ch; ++k)
+			ms += o[k] * o[k];
+		ms /= (float)ch;
+		c->env +=
+			(ms - c->env) * (ms > c->env ? c->attack : c->release);
+		if (!(f & 15))
+			g = dsp_comp_gain(c, c->env);
+		for (int k = 0; k < ch; ++k)
+			o[k] *= g;
+	}
+}
+
+/*
  * The reverb: an 8-line feedback delay network. The input passes a
  * pre-delay and four allpass diffusers, then feeds every line. The lines
  * mix through a Householder matrix, lose high frequencies in a one-pole
@@ -662,16 +715,25 @@ static void dsp_aim_speakers(struct DspSpatial *sp, float az)
 
 /*
  * Aims the panner. x is to the listener's right, z ahead, y up, in the
- * game's units.
+ * game's units. occl, 0 to 1, is how much a wall stands between: at 1 the
+ * sound loses everything over about 1.5 kHz and 6 dB.
  */
 static void dsp_spatial_aim(struct DspSpatial *sp, float x, float y, float z,
-			    uint32_t rate)
+			    float occl, uint32_t rate)
 {
 	float n = sqrtf(x * x + y * y + z * z);
 	float side = n > 1e-6f ? x / n : 0.0f;
 	float ahead = n > 1e-6f ? z / n : 1.0f;
 	float az = n > 1e-6f ? atan2f(x, z) * 57.29578f : 0.0f;
 	float air_hz = dsp_air_hz(n);
+
+	occl = occl < 0.0f ? 0.0f : occl > 1.0f ? 1.0f : occl;
+	if (occl > 0.0f) {
+		float wall_hz = 20000.0f * powf(0.075f, occl);
+
+		if (wall_hz < air_hz)
+			air_hz = wall_hz;
+	}
 
 	if (az < 0.0f)
 		az += 360.0f;
@@ -690,6 +752,8 @@ static void dsp_spatial_aim(struct DspSpatial *sp, float x, float y, float z,
 		dsp_aim_stereo(sp, side, ahead, air_hz, rate);
 		break;
 	}
+	for (int c = 0; c < DSP_OUT_MAX; ++c)
+		sp->gain[c] *= 1.0f - 0.5f * occl;
 	if (!sp->primed) {
 		memcpy(sp->cgain, sp->gain, sizeof(sp->gain));
 		memcpy(sp->cdelay, sp->delay, sizeof(sp->delay));
@@ -749,7 +813,8 @@ static inline void dsp_spatial_frame(struct DspSpatial *sp, float in,
 				y += sp->cir[e][t] *
 				     sp->ear[e][(k - (uint32_t)t) &
 						(DSP_HRTF_TAPS - 1)];
-			out[e] += y;
+			sp->cgain[e] += (sp->gain[e] - sp->cgain[e]) * ease;
+			out[e] += y * sp->cgain[e];
 		}
 		sp->at++;
 		return;
