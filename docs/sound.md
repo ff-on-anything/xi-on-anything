@@ -5,8 +5,7 @@ Addresses are for that build. The functions are named in
 [FFXiMain.2025-11-12.names.json](../recomp/meta/FFXiMain.2025-11-12.names.json)
 (`pc:Snd*`, `pc:Se*`, `pc:Music*`).
 
-Not checked in a running game: the WAV music override below, and anything
-marked *inferred*.
+Not checked in a running game: anything marked *inferred*.
 
 ## Layers
 
@@ -87,9 +86,19 @@ It is *inferred* to be the "play sound in the background" option. The game never
   - 0: 4-bit ADPCM with the PS2's filters (`pc:AdpcmDecode`, `0x102448f0`).
   - 1: WAV PCM, copied as is.
   - 2: AIFF PCM, byte-swapped.
-  - 3: a block codec with 192, 304 or 384-byte frames at 66, 105 or
-    132 kbps, which matches ATRAC3. The data is XOR'd with a keystream
-    (`pc:SndStream_MakeKey`, `0x10244860`). *Inferred* from the frame sizes.
+  - 3: ATRAC3, in 192, 304 or 384-byte frames at 66, 105 or 132 kbps.
+    Every installed file uses 384-byte frames, plain stereo. Each frame is
+    XOR'd from the start of a 100-word keystream (`pc:SndStream_MakeKey`,
+    `0x10244860`): `k[0] = rotl(seed, 11)`, `k[i+1] = k[i] + rotl(k[i], 3)`,
+    the seed the header's word at `0x24`. `tools/music` decodes them this
+    way.
+- **`BGMStream` header** (`0x30` bytes): codec at `0x0c`, file size `0x10`,
+  id `0x14`, loop end `0x18` and loop start `0x1c` (ADPCM blocks, else
+  frames; -1 for no loop), the rate as the sum of the words at `0x20` and
+  `0x24`, data offset `0x28`, the track's volume (0–127) at `0x2c`, bits
+  `0x2d`, channels `0x2e`, and the ADPCM block or ATRAC3 mode at `0x2f`.
+  ADPCM blocks are a byte (shift, filter) and then the samples, one block
+  a channel in turn.
 - **Loops:** `BGMStream` and `SeWave` store loop points in their headers. A
   WAV's `cue ` chunk gives them: the first cue point is the loop start, the
   second the loop end. An AIFF uses its `MARK` chunk.
@@ -110,15 +119,27 @@ It is *inferred* to be the "play sound in the background" option. The game never
 
 - **Reverb on effects only** (`host/sndfx.c`): `dsound.c` sends only
   buffers with `CTRLPAN` to the reverb, so music stays dry. The room comes
-  from the zone's weather record: no sky means an enclosed room.
+  from the zone's kind by id (`host/sndfx_zones.h`, from LandSandBoat's
+  zone types), read from the zone-in packet, and whether its weather
+  record has a sky.
 - **Positional sound** (`host/sndfx.c`): the driver never sees a position,
   only volume and pan. Wraps on `YmSepRes::Calc3D` and the three bridges
   that follow it (`pc:SePlayLimited`, `pc:SeSetPan`, `pc:SeSetVolume`) tie
   each handle to its world position. Each frame, voice `+0xc0` (handle) and
   `+0x4` (buffer) lead to the `dsound.c` buffer, and the camera's view
-  matrix gives the direction for its panner.
-- **Music packs:** the driver already plays a WAV in place of a `.bgw`,
-  looped by its `cue ` chunk. So a pack of WAVs named `musicNNN.bgw` in a
-  `--dats` sound overlay should work with no code. Not yet tested. FLAC or
-  Opus would need a hook at `pc:SndCmdMusicPlay` (`0x10248e00`) that decodes
-  to PCM.
+  matrix gives the direction for its panner. The panner has a stereo,
+  a headphone (KEMAR head responses) and a 5.1 or 7.1 output.
+- **Effect priority** (`host/sndfx.c`): at the limit, `pc:SePlayLimited`
+  drops a new effect. The wrap stops the quietest voice the way
+  `pc:SndSeAllocVoice` steals one (playing flag and volume to 0), then
+  calls it again with the limit one higher, since the stopped voice
+  counts until its thread ends.
+- **Background**: the game's buffers have no `GLOBALFOCUS` unless it asks,
+  so `dsound.c` quiets them while the window is behind another app, as
+  DirectSound does.
+- **Music packs** ([music.md](music.md)): a `BGMStream` of codec 1 (PCM)
+  plays with no code, keeps the track's id, so the game still resumes it
+  where it stopped, and keeps its volume byte. `tools/music` writes them.
+  `<data dir>/music` and `--dats` overlay them on the install. A WAV in
+  place of a `.bgw` would play too, but as id `0x400`, which always starts
+  over.

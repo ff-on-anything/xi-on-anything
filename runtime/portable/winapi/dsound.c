@@ -68,6 +68,7 @@
 #define DSBCAPS_CTRLPOSITIONNOTIFY 0x00000100u
 #define DSBCAPS_LOCSOFTWARE 0x00000008u
 #define DSBCAPS_CTRLPAN 0x00000040u
+#define DSBCAPS_GLOBALFOCUS 0x00008000u
 #define DSBSTATUS_PLAYING 1u
 #define DSBSTATUS_LOOPING 4u
 #define DSBLOCK_FROMWRITECURSOR 1u
@@ -125,6 +126,13 @@ typedef struct Buf {
 	int spatial;
 	float vgain;
 	struct DspSpatial sp;
+	/*
+	 * Without GLOBALFOCUS a buffer is silent while the window is behind
+	 * another app, as in DirectSound. Eased, so it does not click.
+	 */
+	float focus;
+	/* When Play started it, until the mixer first reads it. */
+	uint64_t play_ns;
 #endif
 	uint32_t nnotify;
 	uint32_t notify_off[MAX_NOTIFY], notify_ev[MAX_NOTIFY];
@@ -148,6 +156,17 @@ static struct DspLimit g_limit;
  */
 static struct DspReverb g_rev;
 static float g_rev_in[MIX_CHUNK];
+/*
+ * The output: g_out_ch channels, from dsound_set_output and the device.
+ * g_rear is the reverb's first rear channel, 0 for none.
+ */
+static int g_out_ch = 2, g_rear;
+static int g_want_speakers = 1, g_want_headphones;
+/* Every buffer plays while the window is behind another app. */
+static int g_play_behind;
+#else
+static const int g_out_ch = 2;
+#define DSP_OUT_MAX 2
 #endif
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 /*
@@ -391,9 +410,14 @@ static float sample(const uint8_t *m, const Buf *b, uint32_t frame, int ch)
 /* frames is at most MIX_CHUNK. */
 static void mix(float *out, int frames)
 {
-	memset(out, 0, sizeof(float) * 2 * (size_t)frames);
+	const int ch = g_out_ch;
+
+	memset(out, 0, sizeof(float) * (size_t)ch * (size_t)frames);
 #ifdef DS_SINC
 	memset(g_rev_in, 0, sizeof(float) * (size_t)frames);
+
+	const int front = g_play_behind || user32_focused();
+	const uint64_t now = rt_monotonic_ns();
 #endif
 	unsigned playing = 0;
 	for (int i = 0; i < MAX_BUFS; ++i) {
@@ -421,24 +445,40 @@ static void mix(float *out, int frames)
 		};
 		const float cut = dsp_cutoff(step);
 		const int send = (b->flags & DSBCAPS_CTRLPAN) != 0;
+		const float focus =
+			front || (b->flags & DSBCAPS_GLOBALFOCUS) ? 1.0f : 0.0f;
+
+		if (b->play_ns) {
+			uint32_t ms = (uint32_t)((now - b->play_ns) / 1000000u);
+
+			g_st.start_ms += ms;
+			g_st.starts++;
+			if (ms > g_st.start_ms_max)
+				g_st.start_ms_max = ms;
+			b->play_ns = 0;
+			b->focus = focus;
+		}
 #endif
 		for (int f = 0; f < frames; ++f) {
 #ifdef DS_SINC
-			float l, r;
+			float l, r, *o = out + f * ch;
 
 			dsp_frame(&src, &b->hist, b->pos, cut, &l, &r);
+			b->focus += (focus - b->focus) * 0.001f;
 			if (b->spatial) {
-				dsp_spatial_frame(&b->sp,
-						  0.5f * (l + r) * b->vgain, &l,
-						  &r);
+				float m = 0.5f * (l + r) * b->vgain * b->focus;
+
+				dsp_spatial_frame(&b->sp, m, o);
+				if (send)
+					g_rev_in[f] += m;
 			} else {
-				l *= b->gain_l;
-				r *= b->gain_r;
+				l *= b->gain_l * b->focus;
+				r *= b->gain_r * b->focus;
+				o[0] += l;
+				o[1] += r;
+				if (send)
+					g_rev_in[f] += 0.5f * (l + r);
 			}
-			out[2 * f] += l;
-			out[2 * f + 1] += r;
-			if (send)
-				g_rev_in[f] += 0.5f * (l + r);
 			dsp_pass(&src, &b->hist, b->pos, step);
 #else
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
@@ -488,14 +528,14 @@ walk:
 		return;
 #endif
 #ifdef DS_SINC
-	dsp_reverb_run(&g_rev, g_rev_in, out, frames);
+	dsp_reverb_run(&g_rev, g_rev_in, out, frames, ch, g_rear);
 #endif
-	for (int f = 0; f < 2 * frames; ++f)
+	for (int f = 0; f < ch * frames; ++f)
 		out[f] *= g_master;
 #ifdef DS_SINC
-	g_st.limited += (unsigned int)dsp_limit(&g_limit, out, frames);
+	g_st.limited += (unsigned int)dsp_limit(&g_limit, out, frames, ch);
 #endif
-	for (int f = 0; f < 2 * frames; ++f)
+	for (int f = 0; f < ch * frames; ++f)
 		out[f] = out[f] > 1.0f ? 1.0f : out[f] < -1.0f ? -1.0f : out[f];
 }
 
@@ -504,16 +544,16 @@ static void SDLCALL audio_callback(void *user, SDL_AudioStream *stream,
 {
 	(void)user;
 	(void)total;
-	float chunk[2 * MIX_CHUNK];
-	int frames = additional / (int)(2 * sizeof(float));
+	float chunk[DSP_OUT_MAX * MIX_CHUNK];
+	int bytes = g_out_ch * (int)sizeof(float);
+	int frames = additional / bytes;
 
 	while (frames > 0) {
 		int n = frames < MIX_CHUNK ? frames : MIX_CHUNK;
 		SDL_LockMutex(g_mix);
 		mix(chunk, n);
 		SDL_UnlockMutex(g_mix);
-		SDL_PutAudioStreamData(stream, chunk,
-				       n * (int)(2 * sizeof(float)));
+		SDL_PutAudioStreamData(stream, chunk, n * bytes);
 		frames -= n;
 	}
 }
@@ -748,19 +788,38 @@ static int audio_open(void)
 	SDL_AudioSpec dev;
 	char frames[16];
 
+	int dev_ch = 2;
+
 	if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev,
-				     NULL) &&
-	    dev.freq >= 22050 && dev.freq <= OUT_RATE)
-		g_out_rate = (uint32_t)dev.freq;
+				     NULL)) {
+		if (dev.freq >= 22050 && dev.freq <= OUT_RATE)
+			g_out_rate = (uint32_t)dev.freq;
+		dev_ch = dev.channels;
+	}
 	/* 10 ms: the cursors move in steps this size */
 	snprintf(frames, sizeof(frames), "%u", g_out_rate / 100);
 	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);
-	SDL_AudioSpec spec = { SDL_AUDIO_F32, 2, (int)g_out_rate };
 #ifdef DS_SINC
+	/* For a 5.1 or 7.1 device that says it is stereo. */
+	const char *force = getenv("FFXI_AUDIO_CHANNELS");
+
+	if (force && (atoi(force) == 6 || atoi(force) == 8))
+		dev_ch = atoi(force);
+	/* 5.1 and 7.1 speakers get every channel; the rest, stereo. */
+	int mode = g_want_speakers && (dev_ch == 6 || dev_ch == 8) ?
+			   DSP_SPEAKERS :
+		   g_want_headphones ? DSP_HEADPHONES :
+				       DSP_STEREO;
+
+	g_rear = dsp_layout(mode, dev_ch, g_out_rate);
+	g_out_ch = g_dsp_out.ch;
 	dsp_init();
 	dsp_limit_init(&g_limit, g_out_rate);
 	dsp_reverb_init(&g_rev, g_out_rate);
+#else
+	(void)dev_ch;
 #endif
+	SDL_AudioSpec spec = { SDL_AUDIO_F32, g_out_ch, (int)g_out_rate };
 	g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
 					     &spec, audio_callback, NULL);
 	if (!g_stream) {
@@ -768,7 +827,12 @@ static int audio_open(void)
 		       SDL_GetError());
 		return 0;
 	}
-	rt_log("[recomp] dsound: mixing at %u Hz\n", g_out_rate);
+	rt_log("[recomp] dsound: mixing at %u Hz, %d channels%s\n", g_out_rate,
+	       g_out_ch,
+#ifdef DS_SINC
+	       g_dsp_out.mode == DSP_HEADPHONES ? ", headphones" :
+#endif
+						  "");
 	SDL_ResumeAudioStreamDevice(g_stream);
 	return 1;
 }
@@ -1525,8 +1589,10 @@ static void DSB_Play(Guest *g)
 
 	if (b) {
 #ifdef DS_SINC
-		if (!b->playing)
+		if (!b->playing) {
 			memset(&b->hist, 0, sizeof(b->hist));
+			b->play_ns = rt_monotonic_ns();
+		}
 #endif
 		b->playing = 1;
 		b->looping = (flags & DSBPLAY_LOOPING) != 0;
@@ -1863,6 +1929,25 @@ void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z)
 #endif
 }
 
+void dsound_set_output(int speakers, int headphones)
+{
+#ifdef DS_SINC
+	g_want_speakers = speakers;
+	g_want_headphones = headphones;
+#else
+	(void)speakers, (void)headphones;
+#endif
+}
+
+void dsound_set_background(int on)
+{
+#ifdef DS_SINC
+	g_play_behind = on;
+#else
+	(void)on;
+#endif
+}
+
 void dsound_stats(DsStats *out)
 {
 	int dropped = mix_lock();
@@ -1906,6 +1991,25 @@ void dsound_report(void)
 	       s.notify_refused, s.qi_missed, s.qi_last, s.fail_tag, s.fail_ch,
 	       s.fail_bits, s.fail_rate, s.fail_flags, prio[0], prio[1],
 	       prio[2], prio[3], prio[4], prio[5], prio[6], prio[7]);
+#ifdef DS_SINC
+	/* What the delay from Play to the speaker is made of, in ms. */
+	int dev_frames = 0;
+	SDL_AudioSpec dev;
+
+	if (g_stream &&
+	    SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(g_stream), &dev,
+				     &dev_frames)) {
+		int queued = SDL_GetAudioStreamQueued(g_stream);
+		int frame_bytes = g_out_ch * (int)sizeof(float);
+
+		rt_log("[dsound] latency: Play to the mixer %u ms on average, %u at most; device buffer %d ms; queued %d ms\n",
+		       s.starts ? s.start_ms / s.starts : 0, s.start_ms_max,
+		       dev_frames * 1000 / (int)g_out_rate,
+		       queued < 0 ?
+			       -1 :
+			       queued / frame_bytes * 1000 / (int)g_out_rate);
+	}
+#endif
 }
 
 void dsound_init(void)

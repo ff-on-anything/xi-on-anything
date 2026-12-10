@@ -12,6 +12,8 @@ typedef struct DsStats {
 	unsigned made, failed, live, peak_live, dups;
 	unsigned plays, peak_playing, lock_failed, notifies, notify_refused;
 	unsigned int limited; /* output frames the limiter turned down */
+	/* Play to the mixer's first read: total ms, plays, the most ms. */
+	unsigned int start_ms, starts, start_ms_max;
 	unsigned qi_missed,
 		qi_last; /* QueryInterface asked for something we lack: the IID's first dword */
 	unsigned fail_tag, fail_ch, fail_bits, fail_rate,
@@ -42,6 +44,17 @@ void dsound_set_reverb(float rt60, float damp, float pre_ms, float wet);
  * y up, z ahead. on 0 gives it back the game's own pan. Any thread.
  */
 void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z);
+/*
+ * The output, read when the device opens: speakers 1 uses every channel of
+ * a 5.1 or 7.1 device; headphones 1 places positional effects with head
+ * responses on a stereo one.
+ */
+void dsound_set_output(int speakers, int headphones);
+/*
+ * As in DirectSound, a buffer made without GLOBALFOCUS is silent while the
+ * window is behind another app. on 1 plays every buffer then. Any thread.
+ */
+void dsound_set_background(int on);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 /* The direct output: blocks its thread found g_mix busy for. */
 unsigned int dsound_missed(void);

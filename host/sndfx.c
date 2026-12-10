@@ -1,9 +1,10 @@
 /*
  * Room and positional sound for the game's effects (host/sndfx.h).
  *
- * Reverb: a zone whose weather record says it has no sky (a dungeon, a cave
- * or a room) gets an enclosed room's reverb. Every other zone gets a faint
- * open-air one. Only effects feed it (dsound.c); music stays dry.
+ * Reverb: the zone's kind (a town, the open field or a dungeon, by zone id)
+ * and whether its weather record has a sky pick a room. A dungeon with no
+ * sky is a cave, a town with none a hall. Only effects feed the reverb
+ * (dsound.c); music stays dry.
  *
  * Spatial: the game reduces a sound's position to a volume and a left-right
  * pan before the sound driver sees it (YmSepRes::Calc3D). Wrapping Calc3D
@@ -11,6 +12,10 @@
  * after it, with the sound's handle, which ties the two together. Each frame
  * the driver's voices give each handle's DirectSound buffer, and the camera's
  * view matrix turns the position into a direction for dsound.c's panner.
+ *
+ * Priority: once as many effects play as the game allows, it drops every
+ * new one. Instead a new effect louder than the quietest playing one takes
+ * its voice, stopped the way the driver steals a voice.
  */
 #include "sndfx.h"
 
@@ -23,35 +28,60 @@
 #include "../runtime/portable/winapi/d3d8.h"
 #include "../runtime/portable/winapi/dsound.h"
 #include "runtime.h"
+#include "sndfx_zones.h"
+#include "addons/host.h"
+#include "gthread.h"
 
 #define D3DTS_VIEW 2u
+#define D3DTS_PROJECTION 3u
 /* The sound driver's effect voices (docs/sound.md). */
 #define VOICES 20u
 #define VOICE_SIZE 0xf4u
 #define VOICE_BUF 0x04u
+#define VOICE_THREAD 0x3cu
+#define VOICE_PLAYING 0x48u
+#define VOICE_VOL_TICKS 0x6cu
+#define VOICE_VOL 0x70u
 #define VOICE_PAN 0x80u
 #define VOICE_HANDLE 0xc0u
+/* How much louder (of the game's 0-127) a new effect must be to steal. */
+#define STEAL_MARGIN 8
 /* Positions kept: well over the 20 voices, for sounds about to start. */
 #define POS_MAX 64
 
-/* g_room: -1 from the zone, else FFXI_REVERB_ROOM's 1 enclosed or 0 open. */
-static int g_level = 50, g_spatial = 1, g_room = -1;
+/* Rooms: reverb time (s), damping, pre-delay (ms), wet level at 50. */
+static const struct Room {
+	const char *name;
+	float rt60, damp, pre_ms, wet;
+} g_rooms[] = {
+	{ "open", 0.7f, 0.65f, 6.0f, 0.06f },
+	{ "town", 1.0f, 0.55f, 10.0f, 0.09f },
+	{ "ruins", 1.3f, 0.55f, 12.0f, 0.13f },
+	{ "hall", 1.2f, 0.5f, 12.0f, 0.16f },
+	{ "enclosed", 1.6f, 0.5f, 15.0f, 0.22f },
+	{ "cave", 2.0f, 0.42f, 20.0f, 0.24f },
+};
+enum { ROOM_OPEN, ROOM_TOWN, ROOM_RUINS, ROOM_HALL, ROOM_ENCLOSED, ROOM_CAVE };
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define ROOMS ((int)ARRAY_SIZE(g_rooms))
 
-static void set_room(int enclosed)
+static struct ModernSound g_set = { 50, 1, 0, 1, 0 };
+/* g_room: -1 from the zone, else FFXI_REVERB_ROOM's room. */
+static int g_room = -1, g_priority = 1;
+
+static void set_room(int room)
 {
-	float k = (float)g_level / 50.0f;
+	const struct Room *r = &g_rooms[room];
+	float k = (float)g_set.reverb / 50.0f;
 
-	if (enclosed)
-		dsound_set_reverb(1.6f, 0.5f, 15.0f, 0.22f * k);
-	else
-		dsound_set_reverb(0.7f, 0.65f, 6.0f, 0.06f * k);
+	dsound_set_reverb(r->rt60, r->damp, r->pre_ms, r->wet * k);
 }
 
 static void set_level(const char *v)
 {
 	int level = atoi(v);
 
-	g_level = level < 0 ? 0 : level > 100 ? 100 : level;
+	g_set.reverb = level < 0 ? 0 : level > 100 ? 100 : level;
 }
 
 /* modern.cfg's lines are key=value. */
@@ -74,7 +104,13 @@ static void read_cfg(const char *data_dir)
 		if (!strcmp(line, "reverb"))
 			set_level(v);
 		else if (!strcmp(line, "spatial_audio"))
-			g_spatial = atoi(v) != 0;
+			g_set.spatial = atoi(v) != 0;
+		else if (!strcmp(line, "headphones"))
+			g_set.headphones = atoi(v) != 0;
+		else if (!strcmp(line, "surround"))
+			g_set.surround = atoi(v) != 0;
+		else if (!strcmp(line, "background_sound"))
+			g_set.background = atoi(v) != 0;
 	}
 	fclose(f);
 }
@@ -87,6 +123,35 @@ static int zone_enclosed(void)
 	uint32_t rec = env ? rd32(env + 0x18) : 0;
 
 	return rec && (rd8(rec) & 1);
+}
+
+/* The zone's id, from the last zone-in packet (0x00A), or -1. */
+static int zone_id(void)
+{
+	uint8_t b[0x40];
+
+	if (xi_packet_last(0, 0x00A, b, sizeof(b), NULL) < 0x32)
+		return -1;
+	return b[0x30] | b[0x31] << 8;
+}
+
+static int zone_room(void)
+{
+	int id = zone_id(), enclosed = zone_enclosed();
+	char kind = id >= 0 && id < (int)sizeof(g_zone_kind) - 1 ?
+			    g_zone_kind[id] :
+			    '.';
+
+	switch (kind) {
+	case 'c':
+		return enclosed ? ROOM_HALL : ROOM_TOWN;
+	case 'd':
+		return enclosed ? ROOM_CAVE : ROOM_RUINS;
+	case 'o':
+		return enclosed ? ROOM_ENCLOSED : ROOM_OPEN;
+	default:
+		return enclosed ? ROOM_ENCLOSED : ROOM_OPEN;
+	}
 }
 #endif
 
@@ -106,7 +171,7 @@ static int g_fresh;
 static uint32_t g_frame;
 
 static struct {
-	uint32_t placed, agree, disagree;
+	uint32_t placed, agree, disagree, stolen;
 } g_st;
 
 static void bind(uint32_t handle)
@@ -140,10 +205,65 @@ static void calc3d_wrap(Guest *g)
 			g_last[i] = rdf32(at + 4u * i);
 }
 
-/* Plays an effect and returns its handle. */
+#if defined(FFXI_SND_SE_LIMIT) && defined(FFXI_SND_SYSTEM)
+static int g_retry;
+
+/*
+ * The game dropped an effect at its limit. When it is louder than the
+ * quietest playing one, stop that one and play it, with the limit raised
+ * by one for the call: the stopped voice counts until its thread ends.
+ */
+static void make_room(Guest *g, uint32_t sound, uint32_t vol_at, uint32_t pan)
+{
+	uint32_t base = rd32(FFXI_SND_VOICES), limit = rd32(FFXI_SND_SE_LIMIT);
+	uint32_t quiet = 0, busy = 0;
+	int vol = vol_at ? (int)rdf32(vol_at) : 0, least = 128;
+
+	if (!base || !rd32(FFXI_SND_SYSTEM))
+		return;
+	for (uint32_t i = 0; i < VOICES; ++i) {
+		uint32_t v = base + i * VOICE_SIZE;
+		int cur = (int)(rd32(v + VOICE_VOL) >> 12);
+
+		busy += rd32(v + VOICE_THREAD) != 0;
+		if (!rd32(v + VOICE_HANDLE) || !rd32(v + VOICE_PLAYING))
+			continue;
+		if (cur < least) {
+			least = cur;
+			quiet = v;
+		}
+	}
+	if (busy < limit || !quiet || vol < least + STEAL_MARGIN)
+		return;
+	wr32(quiet + VOICE_PLAYING, 0);
+	wr32(quiet + VOICE_VOL_TICKS, 0);
+	wr32(quiet + VOICE_VOL, 0);
+	wr32(FFXI_SND_SE_LIMIT, limit + 1);
+	g_retry = 1;
+	g->eax = guest_call(FFXI_WRAP_SND_SE_PLAY, 3,
+			    (uint32_t[]){ sound, vol_at, pan });
+	g_retry = 0;
+	wr32(FFXI_SND_SE_LIMIT, limit);
+	g_st.stolen++;
+}
+#endif
+
+/* (sound, float *volume, pan): plays an effect and returns its handle. */
 static void se_play_wrap(Guest *g)
 {
+	uint32_t sound = rt_arg(g, 0), vol_at = rt_arg(g, 1),
+		 pan = rt_arg(g, 2);
+
 	rt_orig_snd_se_play(g);
+#if defined(FFXI_SND_SE_LIMIT) && defined(FFXI_SND_SYSTEM)
+	/* make_room's own call: make_room's caller binds the handle. */
+	if (g_retry)
+		return;
+	if (g->eax == 0xffffffffu && g_priority)
+		make_room(g, sound, vol_at, pan);
+#else
+	(void)sound, (void)vol_at, (void)pan;
+#endif
 	bind(g->eax);
 	g_fresh = 0;
 }
@@ -188,12 +308,23 @@ static const float *find(uint32_t handle)
 /* Places every playing effect the game gave a position. */
 static void place(int on)
 {
+	static int logged;
 	uint32_t base = rd32(FFXI_SND_VOICES);
-	float m[16];
+	float m[16], pr[16];
 	int view = on && d3d8_get_transform(D3DTS_VIEW, m);
+	/* A right-handed projection (_34 -1) looks down -z. */
+	float ahead = view && d3d8_get_transform(D3DTS_PROJECTION, pr) &&
+				      pr[11] < 0.0f ?
+			      -1.0f :
+			      1.0f;
 
 	if (!base)
 		return;
+	if (view && !logged) {
+		rt_log("[sndfx] the camera looks down %sz\n",
+		       ahead < 0.0f ? "-" : "+");
+		logged = 1;
+	}
 	for (uint32_t i = 0; i < VOICES; ++i) {
 		uint32_t v = base + i * VOICE_SIZE;
 		uint32_t handle = rd32(v + VOICE_HANDLE),
@@ -209,7 +340,8 @@ static void place(int on)
 		/* D3D's row vectors: the position times the view matrix. */
 		float x = p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12];
 		float y = p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13];
-		float z = p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14];
+		float z = (p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14]) *
+			  ahead;
 		float n = sqrtf(x * x + y * y + z * z);
 		int pan = (int)(rd32(v + VOICE_PAN) >> 12);
 
@@ -226,6 +358,11 @@ static void place(int on)
 }
 #endif
 
+struct ModernSound *sndfx_settings(void)
+{
+	return &g_set;
+}
+
 void sndfx_setup(const char *data_dir)
 {
 	const char *e = getenv("FFXI_REVERB");
@@ -235,12 +372,21 @@ void sndfx_setup(const char *data_dir)
 		set_level(e);
 	e = getenv("FFXI_SPATIAL");
 	if (e && *e)
-		g_spatial = atoi(e) != 0;
+		g_set.spatial = atoi(e) != 0;
 	e = getenv("FFXI_REVERB_ROOM");
-	if (e && !strcmp(e, "enclosed"))
-		g_room = 1;
-	else if (e && !strcmp(e, "open"))
-		g_room = 0;
+	for (int i = 0; e && i < ROOMS; ++i)
+		if (!strcmp(e, g_rooms[i].name))
+			g_room = i;
+	e = getenv("FFXI_HEADPHONES");
+	if (e && *e)
+		g_set.headphones = atoi(e) != 0;
+	e = getenv("FFXI_SURROUND");
+	if (e && *e)
+		g_set.surround = atoi(e) != 0;
+	e = getenv("FFXI_SE_PRIORITY");
+	if (e && *e)
+		g_priority = atoi(e) != 0;
+	dsound_set_output(g_set.surround, g_set.headphones);
 #ifdef HAVE_SPATIAL
 	rt_wrap_snd_calc3d = calc3d_wrap;
 	rt_wrap_snd_se_play = se_play_wrap;
@@ -248,30 +394,31 @@ void sndfx_setup(const char *data_dir)
 	rt_wrap_snd_se_volume = se_volume_wrap;
 	rt_wrap_snd_se_update = se_update_wrap;
 #endif
-	rt_log("[sndfx] reverb %d, spatial %s\n", g_level,
+	rt_log("[sndfx] reverb %d, spatial %s%s\n", g_set.reverb,
 #ifdef HAVE_SPATIAL
-	       g_spatial ? "on" : "off"
+	       g_set.spatial ? "on" : "off",
 #else
-	       "not in this build"
+	       "not in this build",
 #endif
-	);
+	       g_set.headphones ? ", headphones" : "");
 }
 
 void sndfx_frame(void)
 {
+	dsound_set_background(g_set.background);
 #ifdef FFXI_SCENE_ENV
 	static int room = -1, level = -1;
 	static uint32_t frames;
 
-	if (++frames % 30 == 0 || level != g_level) {
-		int r = g_room >= 0 ? g_room : zone_enclosed();
+	if (++frames % 30 == 0 || level != g_set.reverb) {
+		int r = g_room >= 0 ? g_room : zone_room();
 
-		if (r != room || level != g_level) {
-			if (r != room && g_level)
-				rt_log("[sndfx] room: %s\n",
-				       r ? "enclosed" : "open");
+		if (r != room || level != g_set.reverb) {
+			if (r != room && g_set.reverb)
+				rt_log("[sndfx] room: %s (zone %d)\n",
+				       g_rooms[r].name, zone_id());
 			room = r;
-			level = g_level;
+			level = g_set.reverb;
 			set_room(r);
 		}
 	}
@@ -280,12 +427,12 @@ void sndfx_frame(void)
 	static int was_on;
 
 	g_frame++;
-	if (g_spatial || was_on)
-		place(g_spatial);
-	was_on = g_spatial;
+	if (g_set.spatial || was_on)
+		place(g_set.spatial);
+	was_on = g_set.spatial;
 	if (g_frame % 600 == 0 && g_st.placed && getenv("FFXI_AUDIO_STATS")) {
-		rt_log("[sndfx] spatial: %u placements; the game's pan agrees %u, disagrees %u\n",
-		       g_st.placed, g_st.agree, g_st.disagree);
+		rt_log("[sndfx] spatial: %u placements; the game's pan agrees %u, disagrees %u; %u effects took a quieter one's voice\n",
+		       g_st.placed, g_st.agree, g_st.disagree, g_st.stolen);
 		memset(&g_st, 0, sizeof(g_st));
 	}
 #endif

@@ -26,15 +26,21 @@
     },
     "reverb": {
       "title": "Room reverb on sound effects",
-      "what": "Effects in a zone with no sky (a dungeon, a cave, a room) get a room's reverb, and the rest a faint open-air one (modern.cfg reverb). Music stays dry. Reads the zone's weather record, as the scene renderer does.",
+      "what": "Effects get a room's reverb from the zone's kind (town, field, dungeon, by zone id) and whether it has a sky: a cave, a hall, ruins, a town square or the open air (modern.cfg reverb). Music stays dry. Reads the zone's weather record, as the scene renderer does, and the zone-in packet.",
       "code": "host/sndfx.c; runtime/portable/winapi/dsound_dsp.h",
       "needs": ["addresses.scene_env"]
     },
     "spatial_audio": {
       "title": "Positional sound",
-      "what": "Effects the game places in the world are panned from their direction: both ears at full sides, the far ear later and duller, sounds behind duller (modern.cfg spatial_audio). The positions come from wraps on the engine's Calc3D and its driver bridges (docs/sound.md).",
+      "what": "Effects the game places in the world are panned from their direction: both ears at full sides, the far ear later and duller, sounds behind and far away duller (modern.cfg spatial_audio). Headphones get measured head responses (headphones), and 5.1 or 7.1 speakers every channel (surround). The positions come from wraps on the engine's Calc3D and its driver bridges (docs/sound.md).",
       "code": "host/sndfx.c; runtime/portable/winapi/dsound_dsp.h",
       "needs": ["wraps.snd_calc3d", "wraps.snd_se_play", "wraps.snd_se_pan", "wraps.snd_se_volume", "wraps.snd_se_update", "addresses.snd_voices"]
+    },
+    "effect_priority": {
+      "title": "Louder effects take a quiet one's voice",
+      "what": "At the game's limit of effects at once, a new effect louder than the quietest one playing stops it and plays, instead of being dropped (FFXI_SE_PRIORITY=0 turns it off).",
+      "code": "host/sndfx.c",
+      "needs": ["wraps.snd_se_play", "addresses.snd_voices", "addresses.snd_se_limit", "addresses.snd_system"]
     },
     "uncapped": {
       "title": "Uncapped frame rate (120 / 144 / unlimited)",

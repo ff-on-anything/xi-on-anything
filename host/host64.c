@@ -3011,6 +3011,18 @@ int main(int argc, char **argv)
 			rt_log("[recomp] dats: no ROM or sound files in %s\n",
 			       dats[i]);
 	}
+	if (data_dir) {
+		/* Music packs (docs/music.md), under the --dats ones. */
+		char music[1100];
+		unsigned int n;
+
+		snprintf(music, sizeof(music), "%s%cmusic", data_dir,
+			 plat_path_sep);
+		n = vfs_add_overlay(music, NULL);
+		if (n)
+			rt_log("[recomp] music packs: %u files in %s\n", n,
+			       music);
+	}
 	{
 		/*
 		 * Texture packs: --textures, else <data dir>/textures if it
@@ -3108,7 +3120,8 @@ int main(int argc, char **argv)
 			   &g_nameplate_sy,
 			   nameplates_given || nameplate_scale_given,
 			   fps_chosen,
-			   &g_fps_limit };
+			   &g_fps_limit,
+			   sndfx_settings() };
 	modern_init(&ms);
 	/*
 	 * Status icons drawn from vectors (host/ui/vicons.c).

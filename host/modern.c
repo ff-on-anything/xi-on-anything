@@ -216,6 +216,8 @@ enum {
 	HEADER, /* no setting: names the group of rows under it */
 };
 
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
 typedef struct Row {
 	const char *label;
 	const char *key; /* a settings file key; "@..." is host64's */
@@ -725,6 +727,20 @@ static float get(const Row *r)
 		return (float)user32_cmd_as_ctrl();
 	if (!strcmp(r->key, "@hires_glyphs"))
 		return (float)d3d8_hires_glyphs();
+	if (r->key[0] == '@' && g_setup.sound) {
+		const struct ModernSound *m = g_setup.sound;
+
+		if (!strcmp(r->key, "@reverb"))
+			return (float)m->reverb;
+		if (!strcmp(r->key, "@spatial"))
+			return (float)m->spatial;
+		if (!strcmp(r->key, "@headphones"))
+			return (float)m->headphones;
+		if (!strcmp(r->key, "@surround"))
+			return (float)m->surround;
+		if (!strcmp(r->key, "@background"))
+			return (float)m->background;
+	}
 	if (!strcmp(r->key, "@addon"))
 		return g_addons && g_addon_top + (r - ADDON_ROWS) < g_addon_n ?
 			       (float)g_addons->get(g_addon_top +
@@ -824,6 +840,25 @@ static void set(const Row *r, float v)
 		g_host_touched = 1;
 	} else if (!strcmp(r->key, "@hires_glyphs")) {
 		d3d8_set_hires_glyphs(v != 0.0f);
+		g_host_touched = 1;
+	} else if (!strcmp(r->key, "@reverb") || !strcmp(r->key, "@spatial") ||
+		   !strcmp(r->key, "@headphones") ||
+		   !strcmp(r->key, "@surround") ||
+		   !strcmp(r->key, "@background")) {
+		struct ModernSound *m = g_setup.sound;
+
+		if (!m)
+			return;
+		if (r->key[1] == 'r')
+			m->reverb = (int)(v + 0.5f);
+		else if (r->key[1] == 's' && r->key[2] == 'p')
+			m->spatial = v != 0.0f;
+		else if (r->key[1] == 'h')
+			m->headphones = v != 0.0f;
+		else if (r->key[1] == 'b')
+			m->background = v != 0.0f;
+		else
+			m->surround = v != 0.0f;
 		g_host_touched = 1;
 	} else if (!strcmp(r->key, "@addon")) {
 		int i = g_addon_top + (int)(r - ADDON_ROWS);
@@ -1600,6 +1635,59 @@ static const Row GAMEPAD_ROWS[] = {
 	PAD_ROW("Right", 24, "Right in menus."),
 };
 
+#ifndef FFXI_WII
+static const Row SOUND_ROWS[] = {
+	HEADER_ROW("Effects"),
+	{ "Room Reverb",
+	  "@reverb",
+	  SLIDER,
+	  0,
+	  { 0 },
+	  { 0 },
+	  0,
+	  100.0f,
+	  "The room's echo on sound effects: a cave rings, the open field hardly. Music stays dry." },
+	{ "Positional Sound",
+	  "@spatial",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Effects come from where they are, ahead, behind or to the side. OFF: the game's left-right pan." },
+	HEADER_ROW("Window"),
+	{ "Play in Background",
+	  "@background",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Keeps the sound on while the game is behind another app. OFF: as the game asks." },
+	HEADER_ROW("Output (from the next start)"),
+	{ "Headphones",
+	  "@headphones",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Places effects around your head through headphones. Leave OFF for speakers." },
+	{ "Surround Speakers",
+	  "@surround",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Uses every speaker of a 5.1 or 7.1 system. OFF: stereo." },
+};
+#endif
+
 static const Row INTERFACE_ROWS[] = {
 	HEADER_ROW("Nameplates"),
 	{ "Shape",
@@ -1889,6 +1977,14 @@ static void save(void)
 				fprintf(f, "effects_volume=%d\n", g_volume[0]);
 			if (g_volume[1] >= 0)
 				fprintf(f, "music_volume=%d\n", g_volume[1]);
+			if (g_setup.sound)
+				fprintf(f,
+					"reverb=%d\nspatial_audio=%d\nheadphones=%d\nsurround=%d\nbackground_sound=%d\n",
+					g_setup.sound->reverb,
+					g_setup.sound->spatial,
+					g_setup.sound->headphones,
+					g_setup.sound->surround,
+					g_setup.sound->background);
 			if (g_setup.nameplate_fix && g_setup.nameplate_sx &&
 			    g_setup.nameplate_sy)
 				fprintf(f,
@@ -2527,6 +2623,11 @@ static Page PAGES[] = {
 	{ "menu    waterw  ", "Nature",
 	  "Modern water, and grass that sways in wind.", 0x1c0201u, WATER_ROWS,
 	  sizeof WATER_ROWS / sizeof WATER_ROWS[0] },
+#endif
+#ifndef FFXI_WII
+	{ "menu    soundw  ", "Sound",
+	  "Room reverb, positional sound, sound in the background, headphones and surround speakers.",
+	  0x1c0201u, SOUND_ROWS, ARRAY_SIZE(SOUND_ROWS) },
 #endif
 #ifdef __APPLE__
 	{ "menu    interfaw", "Interface",

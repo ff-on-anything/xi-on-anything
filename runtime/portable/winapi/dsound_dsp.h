@@ -260,14 +260,20 @@ static void dsp_limit_init(struct DspLimit *lim, uint32_t rate)
 	lim->release = 1.0f - expf(-1.0f / (0.15f * (float)rate));
 }
 
-/* Limits interleaved stereo in place. Returns the frames it turned down. */
-static int dsp_limit(struct DspLimit *lim, float *out, int frames)
+/*
+ * Limits interleaved audio of ch channels in place. Returns the frames it
+ * turned down.
+ */
+static int dsp_limit(struct DspLimit *lim, float *out, int frames, int ch)
 {
 	int limited = 0;
 
 	for (int f = 0; f < frames; ++f) {
-		float a = fabsf(out[2 * f]), b = fabsf(out[2 * f + 1]);
-		float peak = a > b ? a : b;
+		float *o = out + f * ch, peak = 0.0f;
+
+		for (int c = 0; c < ch; ++c)
+			if (fabsf(o[c]) > peak)
+				peak = fabsf(o[c]);
 		float target = peak > lim->thresh ? lim->thresh / peak : 1.0f;
 
 		if (target < lim->gain)
@@ -276,8 +282,8 @@ static int dsp_limit(struct DspLimit *lim, float *out, int frames)
 			lim->gain += (target - lim->gain) * lim->release;
 		if (lim->gain < 0.999f)
 			limited++;
-		out[2 * f] *= lim->gain;
-		out[2 * f + 1] *= lim->gain;
+		for (int c = 0; c < ch; ++c)
+			o[c] *= lim->gain;
 	}
 	return limited;
 }
@@ -287,7 +293,8 @@ static int dsp_limit(struct DspLimit *lim, float *out, int frames)
  * pre-delay and four allpass diffusers, then feeds every line. The lines
  * mix through a Householder matrix, lose high frequencies in a one-pole
  * low-pass, and decay at a rate set by the reverb time. Even lines make the
- * left output and odd lines the right, so the two sides differ.
+ * left output and odd lines the right, so the two sides differ. Surround
+ * speakers get another sign pattern of the same lines.
  */
 #define DSP_REV_LINES 8
 /* Samples a line holds: a power of two over the longest line at 48 kHz. */
@@ -353,12 +360,14 @@ static void dsp_reverb_set(struct DspReverb *rv, float rt60, float damp,
 }
 
 /*
- * Runs the reverb on mono input in[] and adds its stereo output to out[].
- * The network stops, cleared, once the input has been silent for 8 seconds
- * or the wet level has eased to 0 with no input.
+ * Runs the reverb on mono input in[] and adds its output to out[], which
+ * interleaves ch channels: left and right to channels 0 and 1, and the rear
+ * pair to channels rear and rear + 1 when rear is over 0. The network stops,
+ * cleared, once the input has been silent for 8 seconds or the wet level has
+ * eased to 0 with no input.
  */
 static void dsp_reverb_run(struct DspReverb *rv, const float *in, float *out,
-			   int frames)
+			   int frames, int ch, int rear)
 {
 	int loud = 0;
 
@@ -381,7 +390,9 @@ static void dsp_reverb_run(struct DspReverb *rv, const float *in, float *out,
 	}
 	rv->idle = 0;
 
-	const float scale = 0.35f, mix = 2.0f / DSP_REV_LINES;
+	const float mix = 2.0f / DSP_REV_LINES;
+	/* Four speakers share what two would play. */
+	const float scale = rear > 0 ? 0.25f : 0.35f;
 
 	for (int f = 0; f < frames; ++f) {
 		uint32_t at = rv->at;
@@ -408,19 +419,24 @@ static void dsp_reverb_run(struct DspReverb *rv, const float *in, float *out,
 			sum += y[i];
 		}
 		sum *= mix;
-		float l = 0.0f, r = 0.0f;
+		float o[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
 		for (int i = 0; i < DSP_REV_LINES; ++i) {
 			rv->line[i][at & (DSP_REV_MAX - 1)] =
 				y[i] - sum + (i & 2 ? -x : x);
-			if (i & 1)
-				r += i & 4 ? -y[i] : y[i];
-			else
-				l += i & 4 ? -y[i] : y[i];
+			o[i & 1] += i & 4 ? -y[i] : y[i];
+			o[2 + (i & 1)] += (i ^ (i >> 1)) & 2 ? -y[i] : y[i];
 		}
 		rv->wet += (rv->wet_target - rv->wet) * rv->ease;
-		out[2 * f] += l * scale * rv->wet;
-		out[2 * f + 1] += r * scale * rv->wet;
+
+		float g = scale * rv->wet, *dst = out + f * ch;
+
+		dst[0] += o[0] * g;
+		dst[1] += o[1] * g;
+		if (rear > 0) {
+			dst[rear] += o[2] * g;
+			dst[rear + 1] += o[3] * g;
+		}
 		rv->at = at + 1;
 	}
 }
@@ -428,23 +444,103 @@ static void dsp_reverb_run(struct DspReverb *rv, const float *in, float *out,
 /*
  * The spatial panner, one per positional sound. It replaces the game's
  * pan, which only knows left from right and is silent on the far side at
- * full pan. As in the game, the ear facing the sound stays at full gain.
- * The far ear falls to -7 dB at full side, hears it up to 0.65 ms later and
- * duller (head shadow), and both ears hear a sound behind duller. Mono in,
- * stereo out.
+ * full pan. Mono in. It has three outputs:
+ *
+ * - Stereo: as in the game, the ear facing the sound stays at full gain.
+ *   The far ear falls to -7 dB at full side, hears it up to 0.65 ms later
+ *   and duller (head shadow), and both ears hear a sound behind duller.
+ * - Headphones: measured head responses (dsound_hrtf.h) and the delay
+ *   between the ears, which place a sound in front, behind, above or below.
+ * - Speakers: 5.1 or 7.1, each speaker's share from the sound's direction,
+ *   between the two speakers either side of it.
+ *
+ * In all three a far sound is duller, as air takes the highs first.
  */
+#include "dsound_hrtf.h"
+
 #define DSP_ITD_MAX 64
+#define DSP_OUT_MAX 8
+
+enum { DSP_STEREO, DSP_HEADPHONES, DSP_SPEAKERS };
+
+/* The output's layout, set once by dsp_layout. */
+static struct {
+	int mode, ch;
+	/* Speakers: each channel's direction in degrees, right of ahead. */
+	float az[DSP_OUT_MAX];
+	int on[DSP_OUT_MAX];
+	/* Headphones: the head responses at the output's rate. */
+	float ir[DSP_HRTF_ELEVS][DSP_HRTF_AZS][2][DSP_HRTF_TAPS];
+	float delay_scale;
+} g_dsp_out = { DSP_STEREO, 2 };
 
 struct DspSpatial {
 	/* Targets, from dsp_spatial_aim. */
-	float gain[2], pole[2], delay[2];
+	float gain[DSP_OUT_MAX], pole, delay[2];
 	/* Current values, eased toward the targets each frame. */
-	float cgain[2], cpole[2], cdelay[2];
+	float cgain[DSP_OUT_MAX], cpole, cdelay[2];
 	float lp[2];
 	float hist[DSP_ITD_MAX];
+	/* Headphones: the responses, and each ear's delayed input. */
+	float ir[2][DSP_HRTF_TAPS], cir[2][DSP_HRTF_TAPS];
+	float ear[2][DSP_HRTF_TAPS];
+	/* Stereo: each ear's own low-pass (head shadow, behind). */
+	float epole[2], cepole[2];
 	uint32_t at;
 	int primed;
 };
+
+/*
+ * Sets the output: DSP_STEREO or DSP_HEADPHONES with 2 channels, or
+ * DSP_SPEAKERS with SDL's 6 (5.1) or 8 (7.1) channel order. Returns the
+ * first rear channel for the reverb, 0 for none.
+ */
+static int dsp_layout(int mode, int ch, uint32_t rate)
+{
+	/* FL FR FC LFE BL BR (SL SR); the LFE gets nothing. */
+	static const float AZ6[6] = { -30, 30, 0, 0, -110, 110 };
+	static const float AZ8[8] = { -30, 30, 0, 0, -150, 150, -90, 90 };
+
+	memset(&g_dsp_out, 0, sizeof(g_dsp_out));
+	g_dsp_out.mode = mode;
+	g_dsp_out.ch = mode == DSP_SPEAKERS ? ch : 2;
+	if (mode == DSP_SPEAKERS) {
+		for (int c = 0; c < ch; ++c) {
+			g_dsp_out.az[c] = ch == 8 ? AZ8[c] : AZ6[c];
+			g_dsp_out.on[c] = c != 3;
+		}
+		return ch == 8 ? 6 : 4;
+	}
+	if (mode == DSP_HEADPHONES) {
+		/* The 48 kHz responses, read at this rate. */
+		float k = (float)DSP_HRTF_RATE / (float)rate;
+
+		g_dsp_out.delay_scale = (float)rate / (16.0f * DSP_HRTF_RATE);
+		for (int i = 0; i < DSP_HRTF_ELEVS; ++i)
+			for (int j = 0; j < DSP_HRTF_AZS; ++j)
+				for (int e = 0; e < 2; ++e)
+					for (int t = 0; t < DSP_HRTF_TAPS;
+					     ++t) {
+						const int16_t *h =
+							dsp_hrtf_ir[i][j][e];
+						float x = (float)t * k;
+						int n = (int)x;
+						float a = n < DSP_HRTF_TAPS ?
+								  h[n] :
+								  0.0f;
+						float b =
+							n + 1 < DSP_HRTF_TAPS ?
+								h[n + 1] :
+								0.0f;
+
+						g_dsp_out.ir[i][j][e][t] =
+							(a + (x - (float)n) *
+								     (b - a)) *
+							DSP_HRTF_SCALE * k;
+					}
+	}
+	return 0;
+}
 
 /* A one-pole low-pass's pole for hz; 0 passes everything from 18 kHz up. */
 static float dsp_pole(float hz, uint32_t rate)
@@ -457,17 +553,24 @@ static float dsp_pole(float hz, uint32_t rate)
 }
 
 /*
- * Aims the panner. x is to the listener's right, z ahead, y up, in any
- * units: only the direction counts.
+ * How far the highs reach at distance d, in the game's units (about a
+ * yalm): everything up to 10, then an octave less every 20 more.
  */
-static void dsp_spatial_aim(struct DspSpatial *sp, float x, float y, float z,
-			    uint32_t rate)
+static float dsp_air_hz(float d)
 {
-	float n = sqrtf(x * x + y * y + z * z);
-	float side = n > 1e-6f ? x / n : 0.0f;
-	float ahead = n > 1e-6f ? z / n : 1.0f;
+	float hz = d > 10.0f ? 20000.0f * powf(0.5f, (d - 10.0f) / 20.0f) :
+			       20000.0f;
+
+	return hz < 2500.0f ? 2500.0f : hz;
+}
+
+static void dsp_aim_stereo(struct DspSpatial *sp, float side, float ahead,
+			   float air_hz, uint32_t rate)
+{
 	float back_hz = ahead < 0.0f ? 20000.0f * powf(0.3f, -ahead) : 20000.0f;
 
+	if (air_hz < back_hz)
+		back_hz = air_hz;
 	for (int e = 0; e < 2; ++e) {
 		/* e 0 left, 1 right; near is how much this ear faces it. */
 		float near = e ? side : -side;
@@ -475,42 +578,190 @@ static void dsp_spatial_aim(struct DspSpatial *sp, float x, float y, float z,
 						20000.0f;
 
 		sp->gain[e] = near < 0.0f ? sqrtf(1.0f + 0.8f * near) : 1.0f;
-		sp->pole[e] = dsp_pole(
+		sp->epole[e] = dsp_pole(
 			shadow_hz < back_hz ? shadow_hz : back_hz, rate);
 		sp->delay[e] = near < 0.0f ? -near * 0.00065f * (float)rate :
 					     0.0f;
 	}
+	sp->pole = 0.0f;
+}
+
+/* Bilinear between the four measured directions around (az, el). */
+static void dsp_aim_head(struct DspSpatial *sp, float az, float el)
+{
+	float fa = az / (360.0f / DSP_HRTF_AZS);
+	float fe = (el - DSP_HRTF_ELEV0) / DSP_HRTF_ELEV_STEP;
+	int a0 = (int)floorf(fa), e0 = (int)floorf(fe);
+	float ta = fa - (float)a0, te = fe - (float)e0;
+
+	if (e0 < 0) {
+		e0 = 0;
+		te = 0.0f;
+	}
+	if (e0 >= DSP_HRTF_ELEVS - 1) {
+		e0 = DSP_HRTF_ELEVS - 2;
+		te = 1.0f;
+	}
+	a0 = ((a0 % DSP_HRTF_AZS) + DSP_HRTF_AZS) % DSP_HRTF_AZS;
+	int a1 = (a0 + 1) % DSP_HRTF_AZS;
+	const float w[4] = { (1 - ta) * (1 - te), ta * (1 - te), (1 - ta) * te,
+			     ta * te };
+	const int ai[4] = { a0, a1, a0, a1 },
+		  ei[4] = { e0, e0, e0 + 1, e0 + 1 };
+
+	for (int e = 0; e < 2; ++e) {
+		float d = 0.0f;
+
+		for (int t = 0; t < DSP_HRTF_TAPS; ++t)
+			sp->ir[e][t] = 0.0f;
+		for (int k = 0; k < 4; ++k) {
+			const float *h = g_dsp_out.ir[ei[k]][ai[k]][e];
+
+			for (int t = 0; t < DSP_HRTF_TAPS; ++t)
+				sp->ir[e][t] += w[k] * h[t];
+			d += w[k] * (float)dsp_hrtf_delay[ei[k]][ai[k]][e];
+		}
+		sp->delay[e] = d * g_dsp_out.delay_scale;
+		sp->gain[e] = 1.0f;
+	}
+}
+
+/* Constant power between the two speakers either side of az. */
+static void dsp_aim_speakers(struct DspSpatial *sp, float az)
+{
+	int lo = -1, hi = -1;
+	float dlo = 1e9f, dhi = 1e9f;
+
+	for (int c = 0; c < g_dsp_out.ch; ++c) {
+		sp->gain[c] = 0.0f;
+		if (!g_dsp_out.on[c])
+			continue;
+		/* Degrees clockwise from az to the speaker, 0 to 360. */
+		float d = fmodf(g_dsp_out.az[c] - az + 720.0f, 360.0f);
+
+		if (d < dhi) {
+			dhi = d;
+			hi = c;
+		}
+		if (360.0f - d < dlo || d == 0.0f) {
+			dlo = d == 0.0f ? 0.0f : 360.0f - d;
+			lo = c;
+		}
+	}
+	if (lo < 0 || hi < 0)
+		return;
+	if (lo == hi || dlo + dhi <= 0.0f) {
+		sp->gain[lo] = 1.0f;
+		return;
+	}
+	float t = dlo / (dlo + dhi) * 1.5707963f;
+
+	sp->gain[lo] = cosf(t);
+	sp->gain[hi] = sinf(t);
+}
+
+/*
+ * Aims the panner. x is to the listener's right, z ahead, y up, in the
+ * game's units.
+ */
+static void dsp_spatial_aim(struct DspSpatial *sp, float x, float y, float z,
+			    uint32_t rate)
+{
+	float n = sqrtf(x * x + y * y + z * z);
+	float side = n > 1e-6f ? x / n : 0.0f;
+	float ahead = n > 1e-6f ? z / n : 1.0f;
+	float az = n > 1e-6f ? atan2f(x, z) * 57.29578f : 0.0f;
+	float air_hz = dsp_air_hz(n);
+
+	if (az < 0.0f)
+		az += 360.0f;
+	switch (g_dsp_out.mode) {
+	case DSP_HEADPHONES:
+		dsp_aim_head(sp, az,
+			     n > 1e-6f ? asinf(y / n) * 57.29578f : 0.0f);
+		sp->pole = dsp_pole(air_hz, rate);
+		break;
+	case DSP_SPEAKERS:
+		dsp_aim_speakers(sp, az);
+		sp->delay[0] = sp->delay[1] = 0.0f;
+		sp->pole = dsp_pole(air_hz, rate);
+		break;
+	default:
+		dsp_aim_stereo(sp, side, ahead, air_hz, rate);
+		break;
+	}
 	if (!sp->primed) {
 		memcpy(sp->cgain, sp->gain, sizeof(sp->gain));
-		memcpy(sp->cpole, sp->pole, sizeof(sp->pole));
 		memcpy(sp->cdelay, sp->delay, sizeof(sp->delay));
+		memcpy(sp->cir, sp->ir, sizeof(sp->ir));
+		memcpy(sp->cepole, sp->epole, sizeof(sp->epole));
+		sp->cpole = sp->pole;
 		sp->primed = 1;
 	}
 }
 
-/* Pans one mono frame into l and r. */
-static inline void dsp_spatial_frame(struct DspSpatial *sp, float in, float *l,
-				     float *r)
+/* in, read d samples back, between stored samples. */
+static inline float dsp_spatial_tap(const struct DspSpatial *sp, float d)
+{
+	uint32_t i = (uint32_t)d;
+	float t = d - (float)i;
+	float a = sp->hist[(sp->at - i) & (DSP_ITD_MAX - 1)];
+	float b = sp->hist[(sp->at - i - 1) & (DSP_ITD_MAX - 1)];
+
+	return a + t * (b - a);
+}
+
+/* Pans one mono frame and adds it to out, g_dsp_out.ch channels. */
+static inline void dsp_spatial_frame(struct DspSpatial *sp, float in,
+				     float *out)
 {
 	const float ease = 0.002f;
-	float o[2];
 
 	sp->hist[sp->at & (DSP_ITD_MAX - 1)] = in;
+	if (g_dsp_out.mode == DSP_SPEAKERS) {
+		sp->cpole += (sp->pole - sp->cpole) * ease;
+		sp->lp[0] = in + sp->cpole * (sp->lp[0] - in);
+		for (int c = 0; c < g_dsp_out.ch; ++c) {
+			sp->cgain[c] += (sp->gain[c] - sp->cgain[c]) * ease;
+			out[c] += sp->lp[0] * sp->cgain[c];
+		}
+		sp->at++;
+		return;
+	}
+	if (g_dsp_out.mode == DSP_HEADPHONES) {
+		uint32_t k = sp->at & (DSP_HRTF_TAPS - 1);
+
+		/* The responses move a step every 32 frames. */
+		if (!k)
+			for (int e = 0; e < 2; ++e)
+				for (int t = 0; t < DSP_HRTF_TAPS; ++t)
+					sp->cir[e][t] +=
+						(sp->ir[e][t] - sp->cir[e][t]) *
+						0.25f;
+		sp->cpole += (sp->pole - sp->cpole) * ease;
+		for (int e = 0; e < 2; ++e) {
+			sp->cdelay[e] += (sp->delay[e] - sp->cdelay[e]) * ease;
+			float x = dsp_spatial_tap(sp, sp->cdelay[e]), y = 0.0f;
+
+			sp->lp[e] = x + sp->cpole * (sp->lp[e] - x);
+			sp->ear[e][k] = sp->lp[e];
+			for (int t = 0; t < DSP_HRTF_TAPS; ++t)
+				y += sp->cir[e][t] *
+				     sp->ear[e][(k - (uint32_t)t) &
+						(DSP_HRTF_TAPS - 1)];
+			out[e] += y;
+		}
+		sp->at++;
+		return;
+	}
 	for (int e = 0; e < 2; ++e) {
 		sp->cgain[e] += (sp->gain[e] - sp->cgain[e]) * ease;
-		sp->cpole[e] += (sp->pole[e] - sp->cpole[e]) * ease;
+		sp->cepole[e] += (sp->epole[e] - sp->cepole[e]) * ease;
 		sp->cdelay[e] += (sp->delay[e] - sp->cdelay[e]) * ease;
-		float d = sp->cdelay[e];
-		uint32_t i = (uint32_t)d;
-		float t = d - (float)i;
-		float a = sp->hist[(sp->at - i) & (DSP_ITD_MAX - 1)];
-		float b = sp->hist[(sp->at - i - 1) & (DSP_ITD_MAX - 1)];
-		float x = a + t * (b - a);
+		float x = dsp_spatial_tap(sp, sp->cdelay[e]);
 
-		sp->lp[e] = x + sp->cpole[e] * (sp->lp[e] - x);
-		o[e] = sp->lp[e] * sp->cgain[e];
+		sp->lp[e] = x + sp->cepole[e] * (sp->lp[e] - x);
+		out[e] += sp->lp[e] * sp->cgain[e];
 	}
 	sp->at++;
-	*l = o[0];
-	*r = o[1];
 }
