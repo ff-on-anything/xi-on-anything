@@ -2074,7 +2074,10 @@ static ID3D12PipelineState *build_pipeline(const PipeKey *k, const uint32_t *vs,
  */
 static void record_job(const PipeJob *j)
 {
-	if (!g_pipe_cache[0])
+	const char *ro = getenv("FFXI_PIPE_CACHE_READONLY");
+
+	/* several copies of the game at once (zonedump3ds.py): one writes */
+	if (!g_pipe_cache[0] || (ro && ro[0] && ro[0] != '0'))
 		return;
 	uint32_t hdr[2] = { PIPE_MAGIC, (uint32_t)sizeof(PipeKey) };
 	EnterCriticalSection(&g_pipe_file_lock);

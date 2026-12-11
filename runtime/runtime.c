@@ -779,6 +779,11 @@ void rt_set_yield(void (*yield)(void))
 	g_yield = yield;
 }
 
+RtYield rt_get_yield(void)
+{
+	return g_yield;
+}
+
 void rt_safepoint(void)
 {
 	if (g_yield)

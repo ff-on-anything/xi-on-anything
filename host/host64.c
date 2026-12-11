@@ -152,7 +152,9 @@
 #include "vfs.h"
 #include "../runtime/portable/geometry/geometry_guest.h"
 #include "watermark.h"
+#include "capture.h"
 #include "scene.h"
+#include "zone_dump.h"
 #include "calclight.h"
 #include "envfast.h"
 #include "ftol.h"
@@ -1921,6 +1923,9 @@ static void present_hook(void)
 	gfx_cpu_enter(GFX_CPU_HOOK_SCENE);
 	scene_frame();
 	gfx_cpu_leave(GFX_CPU_HOOK_SCENE);
+#if defined(_WIN32)
+	zone_dump_frame();
+#endif
 	kzpose_frame();
 	mathfast_frame();
 	kzdraw_frame();
@@ -2816,6 +2821,7 @@ int main(int argc, char **argv)
 	}
 	gt_init();
 	rt_set_native_handler(thunk_dispatch);
+	capture_init();
 	/*
 	 * The game sees Windows paths. Mount the install (FINAL FANTASY XI and
 	 * the viewer folder, side by side as retail installs them). On Windows
