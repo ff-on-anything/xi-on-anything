@@ -9,8 +9,8 @@
 const wizard = $("#sheet-wizard");
 const WZ_STEPS = [
   ["server", "Server"],
-  ["signin", "Sign-in"],
   ["game", "Game files"],
+  ["signin", "Sign-in"],
   ["mods", "Overlays"],
   ["summary", "Summary"],
 ];
@@ -394,10 +394,10 @@ function renderSummary() {
   const rows = [
     ["server", "Plays on", kindLabel(editTab)],
     ["server", "Connects to", where],
+    ["game", "Game files", draft.game_path ? draft.game_path + (info?.found ? ` · version ${info.version}` : "") : "—"],
     ["signin", provTab() ? prov.loginLabel ?? "Login" : "Username", v.login + (prov.loginExtra ?? "")],
     ["signin", "Password", pw + (v.otp_required ? " · asks for a one-time code" : "")],
     ["signin", "Name on the card", v.name || `${v.login || "—"} (none set)`],
-    ["game", "Game files", draft.game_path ? draft.game_path + (info?.found ? ` · version ${info.version}` : "") : "—"],
     ["mods", "DAT overlays", draft.dats.length ? draft.dats.join(", ") : "None"],
   ];
   const dl = $("#wz-summary");
