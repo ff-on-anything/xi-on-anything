@@ -487,8 +487,8 @@ const samePath = (a, b) => !!a && !!b && [a, b].map((p) => p.replace(/^\/sdcard\
 const PORT_NAMES = { auth_port: ["Sign-in", 54231], data_port: ["Game data", 54230], view_port: ["Character list", 54001], profile_port: ["Profile server", 51220] };
 const WZ = [
   ["server", "Server"],
-  ["signin", "Sign-in"],
   ["game", "Game files"],
+  ["signin", "Sign-in"],
   ["mods", "Overlays"],
   ["summary", "Summary"],
 ];
@@ -625,10 +625,10 @@ function openEditor(id) {
       const rows = [
         ["server", "Plays on", whereList().find(([k]) => k === where)?.[1] ?? "—"],
         ["server", "Connects to", conn],
+        ["game", "Game files", game],
         ["signin", prov() ? ext.loginLabel ?? "Login" : "Username", d.login || "—"],
         ["signin", "Password", pw + (!prov() && d.otp_required ? " · asks for a one-time code" : "")],
         ["signin", "Name on the card", d.name || `${d.login || "—"} (none set)`],
-        ["game", "Game files", game],
         ["mods", "DAT overlays", d.dats.length ? d.dats.map(placeName).join(", ") : "None"],
       ];
       return `<h2 class="wz-q">${isNew ? "Ready to go" : "Your account"}</h2>
