@@ -57,7 +57,8 @@ ticks at ×50/60.
 - **Music slots**, `0x1c0` bytes each, at `*0x10634310`. The handlers use
   the first two. Track id at `+0x94`, buffer at `+0x4`, file path at `+0xbc`.
 - `pc:SndSeAllocVoice` (`0x10248190`) takes a free voice. When none is free,
-  it steals the quietest one it may.
+  the driver checks priority at `+0xcc` and flags at `+0xd0` before
+  stealing a voice.
 
 The 20 voices are why registry key `0029` (effects at once) tops out at 20.
 `pc:SePlayLimited` (`0x10038140`) drops a new effect once the count of
@@ -108,8 +109,8 @@ It is *inferred* to be the "play sound in the background" option. The game never
 
 ## Volume and pan
 
-- Volume 0–127 indexes a table of DirectSound hundredths of a decibel at
-  `0x103868b8`.
+- Volume 0–127 indexes a nonlinear table at `0x103868b8`. The voice
+  stores the table value shifted left 12 bits at `+0x70`.
 - `pc:SndVolPanToDs` (`0x10246740`) turns pan 0–127 into a DirectSound pan.
   It is linear in 63 steps to ±10000, so a sound at the far left is silent on
   the right. A second table at `0x103867b8` lowers the volume as the pan moves
@@ -134,9 +135,9 @@ It is *inferred* to be the "play sound in the background" option. The game never
   muffling in over a few frames. Every half second 16 rays from the camera
   measure the walls around it, which stretch or shorten the zone's room.
 - **Effect priority** (`host/sndfx.c`): at the limit, `pc:SePlayLimited`
-  drops a new effect. The wrap stops the quietest voice the way
-  `pc:SndSeAllocVoice` steals one (playing flag and volume to 0), then
-  calls it again with the limit one higher, since the stopped voice
+  drops a new effect. If it beats the quietest eligible voice by at
+  least 8 volume steps, the wrapper retries with the limit one higher.
+  Only when the game returns a handle does it stop the old voice, which
   counts until its thread ends.
 - **Music crossfade** (`dsound.c`): the music handler stops a slot's
   buffer and starts the next track in it. At that Stop, the seconds of

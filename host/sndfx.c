@@ -48,6 +48,8 @@
 #define VOICE_VOL 0x70u
 #define VOICE_PAN 0x80u
 #define VOICE_HANDLE 0xc0u
+#define VOICE_PRIORITY 0xccu
+#define VOICE_FLAGS 0xd0u
 /* How much louder (of the game's 0-127) a new effect must be to steal. */
 #define STEAL_MARGIN 8
 /* Positions kept: well over the 20 voices, for sounds about to start. */
@@ -260,45 +262,59 @@ static void calc3d_wrap(Guest *g)
 			g_last[i] = rdf32(at + 4u * i);
 }
 
-#if defined(FFXI_SND_SE_LIMIT) && defined(FFXI_SND_SYSTEM)
+#if defined(FFXI_SND_SE_LIMIT) && defined(FFXI_SND_SYSTEM) && \
+	defined(FFXI_SND_VOLUME_TABLE)
+#define HAVE_PRIORITY 1
 static int g_retry;
 
 /*
- * The game dropped an effect at its limit. When it is louder than the
- * quietest playing one, stop that one and play it, with the limit raised
- * by one for the call: the stopped voice counts until its thread ends.
+ * The driver stores table[volume] in 20.12 fixed point. Apply the margin
+ * before the lookup, since the table is nonlinear.
  */
 static void make_room(Guest *g, uint32_t sound, uint32_t vol_at, uint32_t pan)
 {
 	uint32_t base = rd32(FFXI_SND_VOICES), limit = rd32(FFXI_SND_SE_LIMIT);
-	uint32_t quiet = 0, busy = 0;
-	int vol = vol_at ? (int)rdf32(vol_at) : 0, least = 128;
+	uint32_t quiet = 0, busy = 0, least, handle, priority;
+	float vol = vol_at ? rdf32(vol_at) : 0.0f;
 
-	if (!base || !rd32(FFXI_SND_SYSTEM))
+	if (!base || !rd32(FFXI_SND_SYSTEM) || !limit ||
+	    !(vol >= STEAL_MARGIN && vol < 128.0f))
 		return;
+	least = rd32(FFXI_SND_VOLUME_TABLE +
+		     4u * ((uint32_t)vol - STEAL_MARGIN))
+		<< 12;
+	priority = rd32(FFXI_SND_VOLUME_TABLE + 4u * (uint32_t)vol);
 	for (uint32_t i = 0; i < VOICES; ++i) {
 		uint32_t v = base + i * VOICE_SIZE;
-		int cur = (int)(rd32(v + VOICE_VOL) >> 12);
+		uint32_t cur = rd32(v + VOICE_VOL);
 
 		busy += rd32(v + VOICE_THREAD) != 0;
-		if (!rd32(v + VOICE_HANDLE) || !rd32(v + VOICE_PLAYING))
+		if (!rd32(v + VOICE_HANDLE) || !rd32(v + VOICE_PLAYING) ||
+		    rd32(v + VOICE_FLAGS) ||
+		    rd32(v + VOICE_PRIORITY) > priority)
 			continue;
-		if (cur < least) {
+		if (cur <= least) {
 			least = cur;
 			quiet = v;
 		}
 	}
-	if (busy < limit || !quiet || vol < least + STEAL_MARGIN)
+	if (busy != limit || !quiet)
 		return;
-	wr32(quiet + VOICE_PLAYING, 0);
-	wr32(quiet + VOICE_VOL_TICKS, 0);
-	wr32(quiet + VOICE_VOL, 0);
+	/* The bridge queues playback. Keep the old voice if it refuses. */
+	handle = rd32(quiet + VOICE_HANDLE);
 	wr32(FFXI_SND_SE_LIMIT, limit + 1);
 	g_retry = 1;
 	g->eax = guest_call(FFXI_WRAP_SND_SE_PLAY, 3,
 			    (uint32_t[]){ sound, vol_at, pan });
 	g_retry = 0;
 	wr32(FFXI_SND_SE_LIMIT, limit);
+	if (!g->eax || g->eax == 0xffffffffu || rd32(FFXI_SND_VOICES) != base ||
+	    rd32(quiet + VOICE_HANDLE) != handle ||
+	    !rd32(quiet + VOICE_PLAYING))
+		return;
+	wr32(quiet + VOICE_PLAYING, 0);
+	wr32(quiet + VOICE_VOL_TICKS, 0);
+	wr32(quiet + VOICE_VOL, 0);
 	g_st.stolen++;
 }
 #endif
@@ -310,7 +326,7 @@ static void se_play_wrap(Guest *g)
 		 pan = rt_arg(g, 2);
 
 	rt_orig_snd_se_play(g);
-#if defined(FFXI_SND_SE_LIMIT) && defined(FFXI_SND_SYSTEM)
+#ifdef HAVE_PRIORITY
 	/* make_room's own call: make_room's caller binds the handle. */
 	if (g_retry)
 		return;
@@ -435,6 +451,20 @@ struct ModernSound *sndfx_settings(void)
 	return &g_set;
 }
 
+static void apply_mix(void)
+{
+	static struct ModernSound last;
+	static int applied;
+
+	if (applied && !memcmp(&last, &g_set, sizeof(last)))
+		return;
+	last = g_set;
+	applied = 1;
+	dsound_set_output(last.surround, last.headphones);
+	dsound_set_mix(last.variation, last.night, last.mono, last.crossfade,
+		       last.background);
+}
+
 void sndfx_setup(const char *data_dir)
 {
 	const char *e = getenv("FFXI_REVERB");
@@ -461,7 +491,7 @@ void sndfx_setup(const char *data_dir)
 	e = getenv("FFXI_SE_PRIORITY");
 	if (e && *e)
 		g_priority = atoi(e) != 0;
-	dsound_set_output(g_set.surround, g_set.headphones);
+	apply_mix();
 #ifdef HAVE_SPATIAL
 	rt_wrap_snd_calc3d = calc3d_wrap;
 	rt_wrap_snd_se_play = se_play_wrap;
@@ -480,10 +510,7 @@ void sndfx_setup(const char *data_dir)
 
 void sndfx_frame(void)
 {
-	dsound_set_background(g_set.background);
-	dsound_set_mix(g_set.variation, g_set.night, g_set.mono,
-		       g_set.crossfade);
-	dsound_set_output(g_set.surround, g_set.headphones);
+	apply_mix();
 #ifdef FFXI_SCENE_ENV
 	static int room = -1, level = -1, walls = -2, size = -1;
 	static uint32_t frames;

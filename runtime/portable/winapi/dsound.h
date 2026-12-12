@@ -49,20 +49,16 @@ void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z,
 /*
  * The output: speakers 1 uses every channel of a 5.1 or 7.1 device;
  * headphones 1 places positional effects with head responses on a stereo
- * one. A change opens the device again, from the main thread's pump.
+ * one. The main thread's pump applies changes.
  */
 void dsound_set_output(int speakers, int headphones);
 /*
  * Mix options, each 0 or 1: vary each effect's pitch and gain a little as
  * it starts; night mode (compress the mix); mono; fade a track out under
- * the next. Any thread.
+ * the next; play behind other windows even without GLOBALFOCUS.
  */
-void dsound_set_mix(int vary, int night, int mono, int crossfade);
-/*
- * As in DirectSound, a buffer made without GLOBALFOCUS is silent while the
- * window is behind another app. on 1 plays every buffer then. Any thread.
- */
-void dsound_set_background(int on);
+void dsound_set_mix(int vary, int night, int mono, int crossfade,
+		    int background);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 /* The direct output: blocks its thread found g_mix busy for. */
 unsigned int dsound_missed(void);

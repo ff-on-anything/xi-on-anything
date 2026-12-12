@@ -5,9 +5,8 @@
  * FFXiMain plays everything through DirectSound secondary buffers: PCM in a
  * ring it refills from its own sound thread, positioned by the play and write
  * cursors. Those cursors must move in real time, so this is a software mixer,
- * not a stub. SDL pulls 48 kHz stereo float from us, and we mix every playing
- * buffer into it: linear resampling from the buffer's frequency, volume and pan
- * in DirectSound's hundredths of a decibel. Each buffer's play cursor advances,
+ * not a stub. We resample playing buffers at the output rate and apply
+ * DirectSound's volume and pan. Each buffer's play cursor advances,
  * loops or stops at the end, and signals the IDirectSoundNotify events it
  * crosses.
  *
@@ -171,6 +170,7 @@ static int g_want_speakers = 1, g_want_headphones;
 static int g_play_behind;
 /* dsound_set_mix's options, and the device to open again on a change. */
 static int g_vary, g_night, g_mono, g_fade = 1, g_reopen;
+static uint64_t g_retry_ns;
 static struct DspComp g_comp;
 static uint32_t g_rng = 0x9e3779b9u;
 /* The reverb's room, set again on a new device. */
@@ -674,16 +674,25 @@ static void SDLCALL audio_callback(void *user, SDL_AudioStream *stream,
 	(void)user;
 	(void)total;
 	float chunk[DSP_OUT_MAX * MIX_CHUNK];
-	int bytes = g_out_ch * (int)sizeof(float);
-	int frames = additional / bytes;
 
-	while (frames > 0) {
-		int n = frames < MIX_CHUNK ? frames : MIX_CHUNK;
+	while (additional > 0) {
 		SDL_LockMutex(g_mix);
-		mix(chunk, n);
+		/* Only the active stream may advance the play cursors. */
+		if (stream != g_stream) {
+			SDL_UnlockMutex(g_mix);
+			return;
+		}
+		int bytes = g_out_ch * (int)sizeof(float);
+		int frames = additional / bytes;
+		int n = frames < MIX_CHUNK ? frames : MIX_CHUNK;
+
+		if (n)
+			mix(chunk, n);
 		SDL_UnlockMutex(g_mix);
+		if (!n)
+			break;
 		SDL_PutAudioStreamData(stream, chunk, n * bytes);
-		frames -= n;
+		additional -= n * bytes;
 	}
 }
 
@@ -897,22 +906,34 @@ static int audio_open_direct(void)
 
 #endif
 #ifdef DS_SINC
-/* Under g_mix: the output's layout for a device of dev_ch channels. */
-static void layout_set(int dev_ch)
+static int output_channels(int dev_ch)
 {
+#if defined(__SWITCH__) || defined(__EMSCRIPTEN__) || defined(FFXI_UWP)
+	/* These ports pull stereo from a single permanent stream. */
+	(void)dev_ch;
+	return 2;
+#else
 	/* For a 5.1 or 7.1 device that says it is stereo. */
 	const char *force = getenv("FFXI_AUDIO_CHANNELS");
 
 	if (force && (atoi(force) == 6 || atoi(force) == 8))
 		dev_ch = atoi(force);
-	/* 5.1 and 7.1 speakers get every channel; the rest, stereo. */
-	int mode = g_want_speakers && (dev_ch == 6 || dev_ch == 8) ?
-			   DSP_SPEAKERS :
+	return g_want_speakers && (dev_ch == 6 || dev_ch == 8) ? dev_ch : 2;
+#endif
+}
+
+/* Under g_mix. */
+static void layout_set(int channels, uint32_t rate)
+{
+	int mode = channels > 2	     ? DSP_SPEAKERS :
 		   g_want_headphones ? DSP_HEADPHONES :
 				       DSP_STEREO;
 
-	g_rear = dsp_layout(mode, dev_ch, g_out_rate);
-	g_out_ch = g_dsp_out.ch;
+	if (g_out_rate != rate)
+		g_tail.len = 0;
+	g_out_rate = rate;
+	g_out_ch = channels;
+	g_rear = dsp_layout(mode, channels, rate);
 	dsp_init();
 	dsp_limit_init(&g_limit, g_out_rate);
 	dsp_comp_init(&g_comp, g_out_rate);
@@ -937,26 +958,33 @@ static int stream_open(void)
 	 */
 	SDL_AudioSpec dev;
 	char frames[16];
-	int dev_ch = 2;
+	int channels = 2;
+	uint32_t rate = OUT_RATE;
 
 	if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev,
 				     NULL)) {
 		if (dev.freq >= 22050 && dev.freq <= OUT_RATE)
-			g_out_rate = (uint32_t)dev.freq;
-		dev_ch = dev.channels;
+			rate = (uint32_t)dev.freq;
+		channels = dev.channels;
 	}
-	/* 10 ms: the cursors move in steps this size */
-	snprintf(frames, sizeof(frames), "%u", g_out_rate / 100);
-	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);
 #ifdef DS_SINC
-	int dropped = mix_lock();
+	channels = output_channels(channels);
+	if (g_stream && channels == g_out_ch && rate == g_out_rate) {
+		if (channels == 2) {
+			int dropped = mix_lock();
 
-	layout_set(dev_ch);
-	mix_unlock(dropped);
+			layout_set(channels, rate);
+			mix_unlock(dropped);
+		}
+		return 1;
+	}
 #else
-	(void)dev_ch;
+	channels = 2;
 #endif
-	SDL_AudioSpec spec = { SDL_AUDIO_F32, g_out_ch, (int)g_out_rate };
+	/* 10 ms: the cursors move in steps this size */
+	snprintf(frames, sizeof(frames), "%u", rate / 100);
+	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);
+	SDL_AudioSpec spec = { SDL_AUDIO_F32, channels, (int)rate };
 	SDL_AudioStream *st = SDL_OpenAudioDeviceStream(
 		SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, audio_callback, NULL);
 
@@ -965,14 +993,31 @@ static int stream_open(void)
 		       SDL_GetError());
 		return 0;
 	}
+	if (!SDL_ResumeAudioStreamDevice(st)) {
+		rt_log("[recomp] dsound: cannot start audio: %s\n",
+		       SDL_GetError());
+		SDL_DestroyAudioStream(st);
+		return 0;
+	}
+	/* Switch streams and layouts together once the new output runs. */
+	SDL_AudioStream *old = g_stream;
+	int dropped = mix_lock();
+
+#ifdef DS_SINC
+	layout_set(channels, rate);
+#else
+	g_out_rate = rate;
+#endif
+	g_stream = st;
+	mix_unlock(dropped);
+	if (old && old != st)
+		SDL_DestroyAudioStream(old);
 	rt_log("[recomp] dsound: mixing at %u Hz, %d channels%s\n", g_out_rate,
 	       g_out_ch,
 #ifdef DS_SINC
 	       g_dsp_out.mode == DSP_HEADPHONES ? ", headphones" :
 #endif
 						  "");
-	g_stream = st;
-	SDL_ResumeAudioStreamDevice(st);
 	return 1;
 }
 
@@ -2103,9 +2148,10 @@ void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z,
 void dsound_set_output(int speakers, int headphones)
 {
 #ifdef DS_SINC
-	if (g_stream &&
-	    (speakers != g_want_speakers || headphones != g_want_headphones))
-		g_reopen = 1;
+	if (speakers == g_want_speakers && headphones == g_want_headphones)
+		return;
+	g_reopen = g_stream != NULL;
+	g_retry_ns = 0;
 	g_want_speakers = speakers;
 	g_want_headphones = headphones;
 #else
@@ -2113,24 +2159,21 @@ void dsound_set_output(int speakers, int headphones)
 #endif
 }
 
-void dsound_set_mix(int vary, int night, int mono, int crossfade)
+void dsound_set_mix(int vary, int night, int mono, int crossfade,
+		    int background)
 {
 #ifdef DS_SINC
+	int dropped = mix_lock();
+
 	g_vary = vary;
 	g_night = night;
 	g_mono = mono;
 	g_fade = crossfade;
+	g_play_behind = background;
+	mix_unlock(dropped);
 #else
 	(void)vary, (void)night, (void)mono, (void)crossfade;
-#endif
-}
-
-void dsound_set_background(int on)
-{
-#ifdef DS_SINC
-	g_play_behind = on;
-#else
-	(void)on;
+	(void)background;
 #endif
 }
 
@@ -2145,18 +2188,11 @@ void dsound_stats(DsStats *out)
 void dsound_report(void)
 {
 #ifdef DS_SINC
-	/*
-	 * A new output layout: on this thread, which alone keeps the stream
-	 * past the first open. The old stream stops calling back before the
-	 * layout changes under it.
-	 */
-	if (g_reopen && g_stream) {
-		SDL_AudioStream *old = g_stream;
-
-		g_reopen = 0;
-		SDL_DestroyAudioStream(old);
-		if (!stream_open())
-			g_stream = NULL;
+	if (g_reopen && rt_monotonic_ns() >= g_retry_ns) {
+		if (stream_open())
+			g_reopen = 0;
+		else
+			g_retry_ns = rt_monotonic_ns() + 1000000000ull;
 	}
 #endif
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
@@ -2198,14 +2234,14 @@ void dsound_report(void)
 	SDL_AudioSpec dev;
 
 	if (g_stream &&
-	    SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(g_stream), &dev,
+	    SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev,
 				     &dev_frames)) {
 		int queued = SDL_GetAudioStreamQueued(g_stream);
 		int frame_bytes = g_out_ch * (int)sizeof(float);
 
 		rt_log("[dsound] latency: Play to the mixer %u ms on average, %u at most; device buffer %d ms; queued %d ms\n",
 		       s.starts ? s.start_ms / s.starts : 0, s.start_ms_max,
-		       dev_frames * 1000 / (int)g_out_rate,
+		       dev_frames * 1000 / dev.freq,
 		       queued < 0 ?
 			       -1 :
 			       queued / frame_bytes * 1000 / (int)g_out_rate);

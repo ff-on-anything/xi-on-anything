@@ -40,7 +40,7 @@
       "title": "Louder effects take a quiet one's voice",
       "what": "At the game's limit of effects at once, a new effect louder than the quietest one playing stops it and plays, instead of being dropped (FFXI_SE_PRIORITY=0 turns it off).",
       "code": "host/sndfx.c",
-      "needs": ["wraps.snd_se_play", "addresses.snd_voices", "addresses.snd_se_limit", "addresses.snd_system"]
+      "needs": ["wraps.snd_se_play", "addresses.snd_voices", "addresses.snd_se_limit", "addresses.snd_system", "addresses.snd_volume_table"]
     },
     "uncapped": {
       "title": "Uncapped frame rate (120 / 144 / unlimited)",

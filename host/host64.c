@@ -153,8 +153,11 @@
 #include "../runtime/portable/geometry/geometry_guest.h"
 #include "watermark.h"
 #include "scene.h"
+#if !defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
+#define HOST_SOUND 1
 #include "sndfx.h"
 #include "sndgeo.h"
+#endif
 #include "calclight.h"
 #include "envfast.h"
 #include "ftol.h"
@@ -1927,8 +1930,10 @@ static void present_hook(void)
 	mathfast_frame();
 	kzdraw_frame();
 	calclight_frame();
+#ifdef HOST_SOUND
 	sndfx_frame();
 	sndgeo_frame();
+#endif
 	ftol_frame();
 	uifast_frame();
 	uipkt_frame();
@@ -3013,6 +3018,7 @@ int main(int argc, char **argv)
 			rt_log("[recomp] dats: no ROM or sound files in %s\n",
 			       dats[i]);
 	}
+#ifdef HOST_SOUND
 	if (data_dir) {
 		/* Music packs (docs/music.md), under the --dats ones. */
 		char music[1100];
@@ -3025,6 +3031,7 @@ int main(int argc, char **argv)
 			rt_log("[recomp] music packs: %u files in %s\n", n,
 			       music);
 	}
+#endif
 	{
 		/*
 		 * Texture packs: --textures, else <data dir>/textures if it
@@ -3123,7 +3130,10 @@ int main(int argc, char **argv)
 			   nameplates_given || nameplate_scale_given,
 			   fps_chosen,
 			   &g_fps_limit,
-			   sndfx_settings() };
+			   NULL };
+#ifdef HOST_SOUND
+	ms.sound = sndfx_settings();
+#endif
 	modern_init(&ms);
 	/*
 	 * Status icons drawn from vectors (host/ui/vicons.c).
@@ -3155,7 +3165,9 @@ int main(int argc, char **argv)
 	mathfast_setup();
 	kzdraw_setup();
 	calclight_setup();
+#ifdef HOST_SOUND
 	sndfx_setup(modern_data_dir());
+#endif
 	ftol_setup();
 	uifast_setup();
 	uipkt_setup();

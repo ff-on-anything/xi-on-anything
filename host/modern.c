@@ -1658,7 +1658,7 @@ static const Row GAMEPAD_ROWS[] = {
 	PAD_ROW("Right", 24, "Right in menus."),
 };
 
-#ifndef FFXI_WII
+#if !defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
 static const Row SOUND_ROWS[] = {
 	HEADER_ROW("Effects"),
 	{ "Room Reverb",
@@ -2699,7 +2699,7 @@ static Page PAGES[] = {
 	  "Modern water, and grass that sways in wind.", 0x1c0201u, WATER_ROWS,
 	  sizeof WATER_ROWS / sizeof WATER_ROWS[0] },
 #endif
-#ifndef FFXI_WII
+#if !defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
 	{ "menu    soundw  ", "Sound",
 	  "Reverb, positional sound, variation, night mode, mono, music crossfade, background sound and output.",
 	  0x1c0201u, SOUND_ROWS, ARRAY_SIZE(SOUND_ROWS) },

@@ -1,21 +1,18 @@
 /*
- * The addon host's interface (host/addons/addons.h) for builds without it:
- * the browser build (tools/build_web.py), where LuaJIT cannot run. Nothing
- * loads and Config > Addons has no page. The packet taps see nothing, so
- * the Mog House and CatsEyeXI detection that use them stay off. The browser
- * gets its own addons (HTML and JS over the canvas).
+ * Builds without the addon host still need the last zone-in for sound.
+ * The Wii also keeps other packets and runs the host's packet taps.
  */
 #include "addons/addons.h"
 
-#ifdef FFXI_WII
 #include <stdlib.h>
 #include <string.h>
 
 #include "build.h"
 #include "gwin.h"
+#include "runtime.h"
+#ifdef FFXI_WII
 #include "host_wii.h"
 #include "input.h"
-#include "runtime.h"
 #include "zone_time.h"
 
 /*
@@ -30,13 +27,27 @@
 static void (*g_taps[NTAPS])(const uint8_t *p, size_t n);
 static unsigned int g_ntaps;
 static int g_zoned; /* a zone-in (0x00A) seen */
+#endif
 
 struct last_packet {
 	uint16_t size;
 	uint64_t when;
 	uint8_t data[512];
 };
-static struct last_packet g_last[0x200]; /* incoming, by id */
+#ifdef FFXI_WII
+static struct last_packet g_last[0x200];
+#else
+static struct last_packet g_zone;
+#endif
+
+static struct last_packet *incoming(uint16_t id)
+{
+#ifdef FFXI_WII
+	return id < 0x200 ? &g_last[id] : NULL;
+#else
+	return id == 0x00a ? &g_zone : NULL;
+#endif
+}
 
 #if defined(FFXI_WRAP_PACKET_DECRYPT)
 #include "packet_wrap.h"
@@ -45,23 +56,31 @@ static struct last_packet g_last[0x200]; /* incoming, by id */
 static void packet_seen(const uint8_t *p, size_t len, uint64_t now, int log)
 {
 	uint16_t id = (uint16_t)((p[0] | p[1] << 8) & 0x1FF);
-	struct last_packet *l = &g_last[id];
+	struct last_packet *l = incoming(id);
 
+	if (!l)
+		return;
+#ifdef FFXI_WII
 	if (xi_zone_time_on && (id == 0x00a || id == 0x00b))
 		xi_zone_time_packet(id, p, len, now);
+#endif
 	if (log)
 		rt_log("[packets] in 0x%03X %u bytes\n", id, (unsigned int)len);
+#ifdef FFXI_WII
 	if (id == 0x00A && !__atomic_load_n(&g_zoned, __ATOMIC_RELAXED)) {
 		__atomic_store_n(&g_zoned, 1, __ATOMIC_RELAXED);
 		rt_log("[recomp] zone-in: zone %u\n",
 		       len > 0x32 ? (unsigned int)(p[0x30] | p[0x31] << 8) :
 				    0u);
 	}
+#endif
 	l->size = (uint16_t)(len < sizeof(l->data) ? len : sizeof(l->data));
 	l->when = now;
 	memcpy(l->data, p, l->size);
+#ifdef FFXI_WII
 	for (unsigned int i = 0; i < g_ntaps; ++i)
 		g_taps[i](p, len);
+#endif
 }
 
 /*
@@ -104,13 +123,16 @@ void addons_init(const AddonsSetup *s)
 {
 	(void)s;
 #if defined(FFXI_WRAP_PACKET_DECRYPT)
+#ifdef FFXI_WII
 	const char *e = getenv("FFXI_WII_ZONE_TIME");
 
 	xi_zone_time_on = e && !strcmp(e, "1");
+#endif
 	rt_wrap_packet_decrypt = wrap_packet_decrypt;
 #endif
 }
 
+#ifdef FFXI_WII
 /* Frames presented, for the Wii's watchdog (platforms/wii/main_wii.c). */
 unsigned long xi_addons_frames;
 
@@ -173,10 +195,6 @@ void addons_frame(void)
 	auto_lobby();
 }
 #else
-void addons_init(const AddonsSetup *s)
-{
-	(void)s;
-}
 void addons_frame(void)
 {
 }
@@ -203,6 +221,10 @@ void addons_packet_tap(void (*tap)(const uint8_t *p, size_t n))
 void addons_packet_tap(void (*tap)(const uint8_t *p, size_t n))
 {
 	(void)tap;
+#ifdef FFXI_WRAP_PACKET_DECRYPT
+	/* The host registers its taps even with FFXI_ADDONS=0. */
+	rt_wrap_packet_decrypt = wrap_packet_decrypt;
+#endif
 }
 #endif
 void addons_packet_send(const uint8_t *p, size_t n)
@@ -212,22 +234,17 @@ void addons_packet_send(const uint8_t *p, size_t n)
 size_t xi_packet_last(int outgoing, uint16_t id, uint8_t *out, size_t cap,
 		      uint64_t *when_ms)
 {
-#ifdef FFXI_WII
+	struct last_packet *last = incoming(id);
 	size_t n;
 
-	if (outgoing || id >= 0x200 || !g_last[id].size)
+	if (outgoing || !last || !last->size)
 		return 0;
-	n = g_last[id].size < cap ? g_last[id].size : cap;
-	memcpy(out, g_last[id].data, n);
+	n = last->size < cap ? last->size : cap;
+	memcpy(out, last->data, n);
 	if (when_ms)
-		*when_ms = g_last[id].when;
+		*when_ms = last->when;
 	return n;
 }
-#else
-	(void)outgoing, (void)id, (void)out, (void)cap, (void)when_ms;
-	return 0;
-}
-#endif
 
 /*
  * Stubs for the addon host's game-struct reader (game.c), its DAT reader
@@ -238,6 +255,10 @@ size_t xi_packet_last(int outgoing, uint16_t id, uint8_t *out, size_t cap,
 int32_t xi_game_player_index(void)
 {
 	return -1;
+}
+uint32_t xi_game_entity_count(void)
+{
+	return 0;
 }
 uint32_t xi_game_entity(uint32_t index)
 {
@@ -278,11 +299,6 @@ void discord_signin_frame(void)
  * manager as hooks.c does, by a pointer in the code that loads it. Its
  * state field is 4 or 5 while the line is open.
  */
-#include <string.h>
-
-#include "gwin.h"
-#include "runtime.h"
-
 static int committed(uint32_t a, uint32_t n)
 {
 	if (a < 0x10000u || (uint64_t)a + n > 0xFFF00000ull)

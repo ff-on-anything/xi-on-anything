@@ -17,9 +17,8 @@
         (tests/host/pace_test.c)
   python3 tools/build_posix.py giltest                   gil counter input
         (host/gil_input.h), without the game (tests/host/gil_input_test.c)
-  python3 tools/build_posix.py dsptest [--wav <dir>]     the sound mixer's
-        resampler and limiter (runtime/portable/winapi/dsound_dsp.h),
-        without the game (tests/runtime/dsound_dsp_test.c)
+  python3 tools/build_posix.py dsptest [--wav <dir>]     the sound mixer,
+        effect priority and zone detection without the game
   python3 tools/build_posix.py datuitest --game <folder>  the game's UI art read from its DATs (host/ui/datui.c):
         parse checks, and renders in build/datui/ (tests/host/datui_test.c)
   python3 tools/build_posix.py app --game <folder> [--server name] [--resolution WxH]
@@ -645,11 +644,17 @@ def giltest():
 
 
 def dsptest(wav_dir):
-    """runtime/portable/winapi/dsound_dsp.h: tests/runtime/dsound_dsp_test.c."""
+    """Mixer and effect driver tests without game files."""
     os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
     run(CC + CFLAGS + ['-Wall', '-o', 'build/dsound_dsp_test',
                        'tests/runtime/dsound_dsp_test.c', '-lm'])
     run(['build/dsound_dsp_test'] + (['--wav', wav_dir] if wav_dir else []))
+    strip = '-dead_strip' if sys.platform == 'darwin' else '--gc-sections'
+    run(CC + ['-Itests/host/sound'] + CFLAGS + [
+        '-Ihost', '-ffunction-sections', '-fdata-sections', '-Wl,' + strip,
+        '-o', 'build/sndfx_test', 'tests/host/sound/sndfx_test.c',
+        'host/addons_none.c', '-lm'])
+    run(['build/sndfx_test'])
 
 
 DESKTOP_ID = 'xi-on-anything'  # host64's app id on Linux (host64.c XI_APP_ID)

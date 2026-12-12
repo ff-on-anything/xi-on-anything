@@ -883,6 +883,7 @@
         "scene_env": "0x10627d5c",
         "snd_voices": "0x10634320",
         "snd_se_limit": "0x104548e4",
+        "snd_volume_table": "0x103868b8",
         "snd_system": "0x1046178c",
         "snd_ray": "0x10167720",
         "snd_camera": "0x1045474c",
