@@ -252,69 +252,81 @@ static AVAudioPlayer *g_silence;
 
 static NSData *silence_wav(void)
 {
-    // one second of 8 kHz, 16-bit, mono silence
-    const uint32_t rate = 8000, bytes = rate * 2;
-    NSMutableData *d = [NSMutableData dataWithCapacity:44 + bytes];
-    uint32_t chunk = 36 + bytes, fmt = 16, byte_rate = rate * 2, data = bytes;
-    uint16_t pcm = 1, mono = 1, align = 2, bits = 16;
-    [d appendBytes:"RIFF" length:4];
-    [d appendBytes:&chunk length:4];
-    [d appendBytes:"WAVEfmt " length:8];
-    [d appendBytes:&fmt length:4];
-    [d appendBytes:&pcm length:2];
-    [d appendBytes:&mono length:2];
-    [d appendBytes:&rate length:4];
-    [d appendBytes:&byte_rate length:4];
-    [d appendBytes:&align length:2];
-    [d appendBytes:&bits length:2];
-    [d appendBytes:"data" length:4];
-    [d appendBytes:&data length:4];
-    [d increaseLengthBy:bytes];
-    return d;
+	// one second of 8 kHz, 16-bit, mono silence
+	const uint32_t rate = 8000, bytes = rate * 2;
+	NSMutableData *d = [NSMutableData dataWithCapacity:44 + bytes];
+	uint32_t chunk = 36 + bytes, fmt = 16, byte_rate = rate * 2,
+		 data = bytes;
+	uint16_t pcm = 1, mono = 1, align = 2, bits = 16;
+	[d appendBytes:"RIFF" length:4];
+	[d appendBytes:&chunk length:4];
+	[d appendBytes:"WAVEfmt " length:8];
+	[d appendBytes:&fmt length:4];
+	[d appendBytes:&pcm length:2];
+	[d appendBytes:&mono length:2];
+	[d appendBytes:&rate length:4];
+	[d appendBytes:&byte_rate length:4];
+	[d appendBytes:&align length:2];
+	[d appendBytes:&bits length:2];
+	[d appendBytes:"data" length:4];
+	[d appendBytes:&data length:4];
+	[d increaseLengthBy:bytes];
+	return d;
 }
 
 static void silence_start(void)
 {
-    AVAudioSession *session = AVAudioSession.sharedInstance;
-    // mixes with the player's own music and podcasts instead of stopping them
-    [session setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
-    [session setActive:YES error:nil];
-    if (!g_silence) {
-        g_silence = [[AVAudioPlayer alloc] initWithData:silence_wav() error:nil];
-        g_silence.numberOfLoops = -1;
-        g_silence.volume = 0;
-        // a call or an alarm stops it: carry on once that is over
-        [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionInterruptionNotification
-                                                        object:nil
-                                                         queue:NSOperationQueue.mainQueue
-                                                    usingBlock:^(NSNotification *n) {
-            if ([n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded) {
-                [AVAudioSession.sharedInstance setActive:YES error:nil];
-                [g_silence play];
-            }
-        }];
-    }
-    [g_silence play];
+	AVAudioSession *session = AVAudioSession.sharedInstance;
+	// mixes with the player's own music and podcasts instead of stopping them
+	[session setCategory:AVAudioSessionCategoryPlayback
+		 withOptions:AVAudioSessionCategoryOptionMixWithOthers
+		       error:nil];
+	[session setActive:YES error:nil];
+	if (!g_silence) {
+		g_silence = [[AVAudioPlayer alloc] initWithData:silence_wav()
+							  error:nil];
+		g_silence.numberOfLoops = -1;
+		g_silence.volume = 0;
+		// a call or an alarm stops it: carry on once that is over
+		[NSNotificationCenter.defaultCenter
+			addObserverForName:AVAudioSessionInterruptionNotification
+				    object:nil
+				     queue:NSOperationQueue.mainQueue
+				usingBlock:^(NSNotification *n) {
+					if ([n.userInfo[AVAudioSessionInterruptionTypeKey]
+						    unsignedIntegerValue] ==
+					    AVAudioSessionInterruptionTypeEnded) {
+						[AVAudioSession.sharedInstance
+							setActive:YES
+							    error:nil];
+						[g_silence play];
+					}
+				}];
+	}
+	[g_silence play];
 }
 
 static void silence_stop(void)
 {
-    [g_silence stop];
-    [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+	[g_silence stop];
+	[AVAudioSession.sharedInstance
+		  setActive:NO
+		withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+		      error:nil];
 }
 
 void xi_keep_awake(int on)
 {
     static int jobs;
     dispatch_async(dispatch_get_main_queue(), ^{
-        int before = jobs;
-        jobs += on ? 1 : -1;
-        if (jobs < 0)
-            jobs = 0;
-        UIApplication.sharedApplication.idleTimerDisabled = jobs > 0;
-        if (before == 0 && jobs > 0)
-            silence_start();
-        else if (before > 0 && jobs == 0)
-            silence_stop();
+	    int before = jobs;
+	    jobs += on ? 1 : -1;
+	    if (jobs < 0)
+		    jobs = 0;
+	    UIApplication.sharedApplication.idleTimerDisabled = jobs > 0;
+	    if (before == 0 && jobs > 0)
+		    silence_start();
+	    else if (before > 0 && jobs == 0)
+		    silence_stop();
     });
 }
