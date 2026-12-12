@@ -216,6 +216,8 @@ enum {
 	HEADER, /* no setting: names the group of rows under it */
 };
 
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
 typedef struct Row {
 	const char *label;
 	const char *key; /* a settings file key; "@..." is host64's */
@@ -725,6 +727,30 @@ static float get(const Row *r)
 		return (float)user32_cmd_as_ctrl();
 	if (!strcmp(r->key, "@hires_glyphs"))
 		return (float)d3d8_hires_glyphs();
+	if (r->key[0] == '@' && g_setup.sound) {
+		const struct ModernSound *m = g_setup.sound;
+
+		if (!strcmp(r->key, "@reverb"))
+			return (float)m->reverb;
+		if (!strcmp(r->key, "@spatial"))
+			return (float)m->spatial;
+		if (!strcmp(r->key, "@headphones"))
+			return (float)m->headphones;
+		if (!strcmp(r->key, "@surround"))
+			return (float)m->surround;
+		if (!strcmp(r->key, "@background"))
+			return (float)m->background;
+		if (!strcmp(r->key, "@variation"))
+			return (float)m->variation;
+		if (!strcmp(r->key, "@night"))
+			return (float)m->night;
+		if (!strcmp(r->key, "@mono"))
+			return (float)m->mono;
+		if (!strcmp(r->key, "@crossfade"))
+			return (float)m->crossfade;
+		if (!strcmp(r->key, "@occlusion"))
+			return (float)m->occlusion;
+	}
 	if (!strcmp(r->key, "@addon"))
 		return g_addons && g_addon_top + (r - ADDON_ROWS) < g_addon_n ?
 			       (float)g_addons->get(g_addon_top +
@@ -824,6 +850,38 @@ static void set(const Row *r, float v)
 		g_host_touched = 1;
 	} else if (!strcmp(r->key, "@hires_glyphs")) {
 		d3d8_set_hires_glyphs(v != 0.0f);
+		g_host_touched = 1;
+	} else if (!strcmp(r->key, "@reverb") || !strcmp(r->key, "@spatial") ||
+		   !strcmp(r->key, "@headphones") ||
+		   !strcmp(r->key, "@surround") ||
+		   !strcmp(r->key, "@background") ||
+		   !strcmp(r->key, "@variation") || !strcmp(r->key, "@night") ||
+		   !strcmp(r->key, "@mono") || !strcmp(r->key, "@crossfade") ||
+		   !strcmp(r->key, "@occlusion")) {
+		struct ModernSound *m = g_setup.sound;
+
+		if (!m)
+			return;
+		if (r->key[1] == 'r')
+			m->reverb = (int)(v + 0.5f);
+		else if (r->key[1] == 's' && r->key[2] == 'p')
+			m->spatial = v != 0.0f;
+		else if (r->key[1] == 'h')
+			m->headphones = v != 0.0f;
+		else if (r->key[1] == 'b')
+			m->background = v != 0.0f;
+		else if (r->key[1] == 'v')
+			m->variation = v != 0.0f;
+		else if (r->key[1] == 'n')
+			m->night = v != 0.0f;
+		else if (r->key[1] == 'm')
+			m->mono = v != 0.0f;
+		else if (r->key[1] == 'c')
+			m->crossfade = v != 0.0f;
+		else if (r->key[1] == 'o')
+			m->occlusion = v != 0.0f;
+		else
+			m->surround = v != 0.0f;
 		g_host_touched = 1;
 	} else if (!strcmp(r->key, "@addon")) {
 		int i = g_addon_top + (int)(r - ADDON_ROWS);
@@ -1600,6 +1658,105 @@ static const Row GAMEPAD_ROWS[] = {
 	PAD_ROW("Right", 24, "Right in menus."),
 };
 
+#if !defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
+static const Row SOUND_ROWS[] = {
+	HEADER_ROW("Effects"),
+	{ "Room Reverb",
+	  "@reverb",
+	  SLIDER,
+	  0,
+	  { 0 },
+	  { 0 },
+	  0,
+	  100.0f,
+	  "The room's echo on sound effects: a cave rings, the open field hardly. Music stays dry." },
+	{ "Positional Sound",
+	  "@spatial",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Effects come from where they are, ahead, behind or to the side. OFF: the game's left-right pan." },
+	{ "Walls",
+	  "@occlusion",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "A wall between you and an effect muffles it, and the walls around you shape the room's echo." },
+	{ "Variation",
+	  "@variation",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Each effect plays a touch higher or lower and louder or softer, so repeats sound less alike." },
+	HEADER_ROW("Mix"),
+	{ "Night Mode",
+	  "@night",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Brings quiet sound up and loud sound down, for late nights or small speakers." },
+	{ "Mono",
+	  "@mono",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "The same sound in both ears, for hearing in one ear." },
+	{ "Music Crossfade",
+	  "@crossfade",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "When the music changes, the old track fades out under the new one instead of stopping." },
+	HEADER_ROW("Window"),
+	{ "Play in Background",
+	  "@background",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Keeps the sound on while the game is behind another app. OFF: as the game asks." },
+	HEADER_ROW("Output"),
+	{ "Headphones",
+	  "@headphones",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Places effects around your head through headphones. Leave OFF for speakers." },
+	{ "Surround Speakers",
+	  "@surround",
+	  TOGGLE,
+	  2,
+	  { "ON", "OFF" },
+	  { 1, 0 },
+	  0,
+	  0,
+	  "Uses every speaker of a 5.1 or 7.1 system. OFF: stereo." },
+};
+#endif
+
 static const Row INTERFACE_ROWS[] = {
 	HEADER_ROW("Nameplates"),
 	{ "Shape",
@@ -1889,6 +2046,20 @@ static void save(void)
 				fprintf(f, "effects_volume=%d\n", g_volume[0]);
 			if (g_volume[1] >= 0)
 				fprintf(f, "music_volume=%d\n", g_volume[1]);
+			if (g_setup.sound)
+				fprintf(f,
+					"reverb=%d\nspatial_audio=%d\nheadphones=%d\nsurround=%d\nbackground_sound=%d\n"
+					"sound_variation=%d\nnight_mode=%d\nmono=%d\nmusic_crossfade=%d\nocclusion=%d\n",
+					g_setup.sound->reverb,
+					g_setup.sound->spatial,
+					g_setup.sound->headphones,
+					g_setup.sound->surround,
+					g_setup.sound->background,
+					g_setup.sound->variation,
+					g_setup.sound->night,
+					g_setup.sound->mono,
+					g_setup.sound->crossfade,
+					g_setup.sound->occlusion);
 			if (g_setup.nameplate_fix && g_setup.nameplate_sx &&
 			    g_setup.nameplate_sy)
 				fprintf(f,
@@ -2527,6 +2698,11 @@ static Page PAGES[] = {
 	{ "menu    waterw  ", "Nature",
 	  "Modern water, and grass that sways in wind.", 0x1c0201u, WATER_ROWS,
 	  sizeof WATER_ROWS / sizeof WATER_ROWS[0] },
+#endif
+#if !defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
+	{ "menu    soundw  ", "Sound",
+	  "Reverb, positional sound, variation, night mode, mono, music crossfade, background sound and output.",
+	  0x1c0201u, SOUND_ROWS, ARRAY_SIZE(SOUND_ROWS) },
 #endif
 #ifdef __APPLE__
 	{ "menu    interfaw", "Interface",
@@ -5979,6 +6155,11 @@ void modern_init(const ModernSetup *setup)
 	if (FFXI_MODERN)
 		rt_wrap_config_set = volume_wrap;
 #endif
+}
+
+const char *modern_data_dir(void)
+{
+	return g_data_dir;
 }
 
 /*

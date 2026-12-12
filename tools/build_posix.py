@@ -17,6 +17,8 @@
         (tests/host/pace_test.c)
   python3 tools/build_posix.py giltest                   gil counter input
         (host/gil_input.h), without the game (tests/host/gil_input_test.c)
+  python3 tools/build_posix.py dsptest [--wav <dir>]     the sound mixer,
+        effect priority and zone detection without the game
   python3 tools/build_posix.py datuitest --game <folder>  the game's UI art read from its DATs (host/ui/datui.c):
         parse checks, and renders in build/datui/ (tests/host/datui_test.c)
   python3 tools/build_posix.py app --game <folder> [--server name] [--resolution WxH]
@@ -226,7 +228,8 @@ HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d
                 'host/kzpose.c', 'host/kzpose_core.c', 'host/kzpose_fast.c',
                 'host/kzpose_trace.c', 'host/calclight.c', 'host/envfast.c',
                 'host/mathfast.c', 'host/ftol.c', 'host/uifast.c',
-                'host/uipkt.c', 'host/kzdraw.c'] + GFX_SOURCES
+                'host/uipkt.c', 'host/kzdraw.c', 'host/sndfx.c',
+                'host/sndgeo.c'] + GFX_SOURCES
 # the addon host (host/addons/, docs/addons.md): C, C++ (ImGui) and its embedded Lua
 ADDON_SOURCES = sorted('host/addons/' + f for f in os.listdir(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'host', 'addons'))
                        if f.endswith('.c') or f.endswith('.cpp')) + ['generated/addons_lua.c']
@@ -646,6 +649,20 @@ def giltest():
     run(['build/gil_input_test'])
 
 
+def dsptest(wav_dir):
+    """Mixer and effect driver tests without game files."""
+    os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
+    run(CC + CFLAGS + ['-Wall', '-o', 'build/dsound_dsp_test',
+                       'tests/runtime/dsound_dsp_test.c', '-lm'])
+    run(['build/dsound_dsp_test'] + (['--wav', wav_dir] if wav_dir else []))
+    strip = '-dead_strip' if sys.platform == 'darwin' else '--gc-sections'
+    run(CC + ['-Itests/host/sound'] + CFLAGS + [
+        '-Ihost', '-ffunction-sections', '-fdata-sections', '-Wl,' + strip,
+        '-o', 'build/sndfx_test', 'tests/host/sound/sndfx_test.c',
+        'host/addons_none.c', '-lm'])
+    run(['build/sndfx_test'])
+
+
 DESKTOP_ID = 'xi-on-anything'  # host64's app id on Linux (host64.c XI_APP_ID)
 DESKTOP_MARK = 'X-XI-Source-Build=true'  # an entry this wrote, not the launcher's (install.sh)
 
@@ -842,8 +859,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('target', choices=[
         'prepare', 'boot64', 'host64', 'gfxtest', 'vfstest', 'keytest',
-        'grasstest', 'pacetest', 'giltest', 'datuitest', 'app', 'kit',
-        'desktop'])
+        'grasstest', 'pacetest', 'giltest', 'dsptest', 'datuitest', 'app',
+        'kit', 'desktop'])
     ap.add_argument('--out', default='build/kit')  # kit: where it goes
     ap.add_argument('--kit')  # host64: build from this kit
     ap.add_argument('--game', default=os.path.expanduser('~/SquareEnix/FINAL FANTASY XI'))
@@ -862,6 +879,7 @@ def main():
     ap.add_argument('--cexi', choices=['off', 'items', 'full'])
     ap.add_argument('--ui-aspect')
     ap.add_argument('--dats')
+    ap.add_argument('--wav')  # dsptest: write its sweeps here
     args = ap.parse_args()
     if args.target == 'gfxtest':
         return gfxtest()
@@ -875,6 +893,8 @@ def main():
         return pacetest()
     if args.target == 'giltest':
         return giltest()
+    if args.target == 'dsptest':
+        return dsptest(args.wav)
     if args.target == 'kit':
         return kit(args.out)
     game = os.path.abspath(args.game)

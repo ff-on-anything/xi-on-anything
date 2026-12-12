@@ -5,9 +5,8 @@
  * FFXiMain plays everything through DirectSound secondary buffers: PCM in a
  * ring it refills from its own sound thread, positioned by the play and write
  * cursors. Those cursors must move in real time, so this is a software mixer,
- * not a stub. SDL pulls 48 kHz stereo float from us, and we mix every playing
- * buffer into it: linear resampling from the buffer's frequency, volume and pan
- * in DirectSound's hundredths of a decibel. Each buffer's play cursor advances,
+ * not a stub. We resample playing buffers at the output rate and apply
+ * DirectSound's volume and pan. Each buffer's play cursor advances,
  * loops or stops at the end, and signals the IDirectSoundNotify events it
  * crosses.
  *
@@ -43,6 +42,10 @@
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 #include "dsound_mix.h"
 #include "../memsites.h"
+#else
+/* The Wii keeps linear resampling, for its CPU and memory. */
+#define DS_SINC 1
+#include "dsound_dsp.h"
 #endif
 #include "k32.h"
 #include "kobj.h"
@@ -63,6 +66,8 @@
 #define DSBCAPS_PRIMARYBUFFER 0x00000001u
 #define DSBCAPS_CTRLPOSITIONNOTIFY 0x00000100u
 #define DSBCAPS_LOCSOFTWARE 0x00000008u
+#define DSBCAPS_CTRLPAN 0x00000040u
+#define DSBCAPS_GLOBALFOCUS 0x00008000u
 #define DSBSTATUS_PLAYING 1u
 #define DSBSTATUS_LOOPING 4u
 #define DSBLOCK_FROMWRITECURSOR 1u
@@ -74,6 +79,11 @@
 #define WRITE_LEAD_MS \
 	20 /* how far the write cursor runs ahead of the play cursor */
 #define MAX_BUFS 512
+/*
+ * Frames mixed under one hold of g_mix. The sinc mix takes about 40 us for
+ * 16 voices at this size on a desktop CPU, inside mix_lock's spin.
+ */
+#define MIX_CHUNK 128
 #define MAX_NOTIFY 64
 
 typedef struct Data /* the sample memory, shared by DuplicateSoundBuffer */
@@ -106,6 +116,28 @@ typedef struct Buf {
 	float gain_l, gain_r;
 	int playing, looping;
 	uint64_t pos; /* frames, 32.32 fixed point */
+#ifdef DS_SINC
+	struct DspHist hist;
+	/*
+	 * A positional effect the host has placed (dsound_set_spatial): its
+	 * volume alone, and the panner that stands in for the game's pan.
+	 */
+	int spatial;
+	float vgain;
+	struct DspSpatial sp;
+	/*
+	 * Without GLOBALFOCUS a buffer is silent while the window is behind
+	 * another app, as in DirectSound. Eased, so it does not click.
+	 */
+	float focus;
+	/* When Play started it, until the mixer first reads it. */
+	uint64_t play_ns;
+	/*
+	 * Variation: this play's pitch (a step factor) and gain. fade_in
+	 * rises from 0 to 1 as a new track comes in under the old one's tail.
+	 */
+	float pitch, vary, fade_in;
+#endif
 	uint32_t nnotify;
 	uint32_t notify_off[MAX_NOTIFY], notify_ev[MAX_NOTIFY];
 } Buf;
@@ -118,6 +150,51 @@ static int32_t g_ds_refs;
 static uint32_t g_vtbl_ds, g_vtbl_buf, g_vtbl_notify;
 static float g_master = 1.0f;
 static DsStats g_st;
+/* The output's rate: the device's own, where the platform gives it. */
+static uint32_t g_out_rate = OUT_RATE;
+#ifdef DS_SINC
+static struct DspLimit g_limit;
+/*
+ * The effects' reverb and its input. Only buffers with a pan control feed
+ * it: the game makes every effect with one and its music without.
+ */
+static struct DspReverb g_rev;
+static float g_rev_in[MIX_CHUNK];
+/*
+ * The output: g_out_ch channels, from dsound_set_output and the device.
+ * g_rear is the reverb's first rear channel, 0 for none.
+ */
+static int g_out_ch = 2, g_rear;
+static int g_want_speakers = 1, g_want_headphones;
+/* Every buffer plays while the window is behind another app. */
+static int g_play_behind;
+/* dsound_set_mix's options, and the device to open again on a change. */
+static int g_vary, g_night, g_mono, g_fade = 1, g_reopen;
+static uint64_t g_retry_ns;
+static struct DspComp g_comp;
+static uint32_t g_rng = 0x9e3779b9u;
+/* The reverb's room, set again on a new device. */
+static float g_room[4];
+static int g_room_set;
+/*
+ * Music crossfade: a stopped track's next moments, copied from its buffer
+ * at Stop and faded out under the new track. A streaming music buffer
+ * holds seconds of decoded sound ahead of its cursor.
+ */
+#define TAIL_MS 1500
+#define FADE_IN_MS 600
+static struct {
+	uint8_t *mem;
+	struct DspSrc src;
+	struct DspHist hist;
+	uint64_t pos;
+	uint32_t freq, done, len;
+	float gain_l, gain_r;
+} g_tail;
+#else
+static const int g_out_ch = 2;
+#define DSP_OUT_MAX 2
+#endif
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 /*
  * The output is dropped (FFXI_WII_AUDIO=0, or the direct output did not
@@ -139,7 +216,6 @@ int xi_audio_pin(uint32_t ea, uint32_t size) __attribute__((weak));
 void xi_audio_unpin(uint32_t ea, uint32_t size) __attribute__((weak));
 /* The direct output runs: the integer mixer at g_out_rate. */
 static int g_direct;
-static uint32_t g_out_rate = OUT_RATE;
 /* A Play's pin and the unpins: game threads only, taken before g_mix. */
 static SDL_Mutex *g_pin;
 /* Under g_mix: a buffer stopped (an unpin is due); notifications pend. */
@@ -177,6 +253,9 @@ static void update_gain(Buf *b)
 	float v = db_gain(b->volume);
 	b->gain_l = v * (b->pan > 0 ? db_gain(-b->pan) : 1.0f);
 	b->gain_r = v * (b->pan < 0 ? db_gain(b->pan) : 1.0f);
+#ifdef DS_SINC
+	b->vgain = v;
+#endif
 }
 
 /*
@@ -199,7 +278,7 @@ static Buf *buf_at(uint32_t p, uint32_t i)
 
 #if !defined(__SWITCH__) && !defined(__EMSCRIPTEN__) && !defined(FFXI_UWP) && \
 	!defined(FFXI_WII) && !defined(XI_WII_HOST_TEST)
-/* Max spin before mix_lock drops gt_lock (a typical 512-frame mix). */
+/* Max spin before mix_lock drops gt_lock (a busy MIX_CHUNK mix). */
 #define MIX_SPIN_NS 100000ull
 #endif
 
@@ -345,6 +424,7 @@ static void notify_stop(Buf *b)
 		}
 }
 
+#ifndef DS_SINC
 static float sample(const uint8_t *m, const Buf *b, uint32_t frame, int ch)
 {
 	const uint8_t *p = m + (size_t)frame * b->block +
@@ -352,10 +432,104 @@ static float sample(const uint8_t *m, const Buf *b, uint32_t frame, int ch)
 	return b->bits == 8 ? ((float)*p - 128.0f) / 128.0f :
 			      (float)(int16_t)(p[0] | (p[1] << 8)) / 32768.0f;
 }
+#endif
 
+#ifdef DS_SINC
+/*
+ * Under g_mix, as a playing music buffer stops: copies up to TAIL_MS of
+ * what it would have played next, with its history, to fade out.
+ */
+static void tail_take(Buf *b)
+{
+	uint32_t nframes = b->data ? b->data->size / b->block : 0;
+	uint32_t want = (uint32_t)((uint64_t)b->freq * TAIL_MS / 1000);
+	uint32_t at = (uint32_t)(b->pos >> 32);
+
+	/* A track the game faded out itself (as it does on zoning) is left. */
+	if (!g_fade || !b->looping || (b->flags & DSBCAPS_CTRLPAN) ||
+	    !nframes || !b->data->mem || b->gain_l + b->gain_r < 0.5f)
+		return;
+	/* The writer refills behind the cursor; leave it a quarter. */
+	if (want > nframes / 4 * 3)
+		want = nframes / 4 * 3;
+	uint8_t *mem = (uint8_t *)realloc(g_tail.mem, (size_t)want * b->block);
+
+	if (!mem)
+		return;
+	g_tail.mem = mem;
+	for (uint32_t i = 0; i < want;) {
+		uint32_t from = (at + i) % nframes, n = nframes - from;
+
+		if (n > want - i)
+			n = want - i;
+		memcpy(mem + (size_t)i * b->block,
+		       GUEST_PTR(b->data->mem) + (size_t)from * b->block,
+		       (size_t)n * b->block);
+		i += n;
+	}
+	g_tail.src = (struct DspSrc){ .mem = mem,
+				      .nframes = want,
+				      .block = b->block,
+				      .chans = b->channels,
+				      .bits = b->bits };
+	g_tail.hist = b->hist;
+	g_tail.pos = b->pos & 0xffffffffu;
+	g_tail.freq = b->freq;
+	g_tail.done = 0;
+	g_tail.len = (uint32_t)((uint64_t)want * g_out_rate / b->freq);
+	g_tail.gain_l = b->gain_l * b->focus;
+	g_tail.gain_r = b->gain_r * b->focus;
+}
+
+static int tail_active(void)
+{
+	return g_tail.mem && g_tail.done < g_tail.len;
+}
+
+/* Adds the fading tail to the front pair. */
+static void tail_mix(float *out, int frames, int front)
+{
+	const uint64_t step = ((uint64_t)g_tail.freq << 32) / g_out_rate;
+	const float cut = dsp_cutoff(step);
+
+	if (!tail_active())
+		return;
+	for (int f = 0; f < frames && g_tail.done < g_tail.len; ++f) {
+		float t = (float)g_tail.done / (float)g_tail.len, l, r;
+		float k = cosf(t * 1.5707963f) * (front ? 1.0f : 0.0f);
+
+		dsp_frame(&g_tail.src, &g_tail.hist, g_tail.pos, cut, &l, &r);
+		out[f * g_out_ch] += l * g_tail.gain_l * k;
+		out[f * g_out_ch + 1] += r * g_tail.gain_r * k;
+		dsp_pass(&g_tail.src, &g_tail.hist, g_tail.pos, step);
+		g_tail.pos += step;
+		g_tail.done++;
+	}
+}
+
+/* A random factor within 1 +- spread. */
+static float vary(float spread)
+{
+	g_rng ^= g_rng << 13;
+	g_rng ^= g_rng >> 17;
+	g_rng ^= g_rng << 5;
+	return 1.0f + spread * ((float)(g_rng >> 8) / 8388608.0f - 1.0f);
+}
+#endif
+
+/* frames is at most MIX_CHUNK. */
 static void mix(float *out, int frames)
 {
-	memset(out, 0, sizeof(float) * 2 * (size_t)frames);
+	const int ch = g_out_ch;
+
+	memset(out, 0, sizeof(float) * (size_t)ch * (size_t)frames);
+#ifdef DS_SINC
+	memset(g_rev_in, 0, sizeof(float) * (size_t)frames);
+
+	const int front = g_play_behind || user32_focused();
+	const uint64_t now = rt_monotonic_ns();
+	const float fade_step = 1000.0f / (FADE_IN_MS * (float)g_out_rate);
+#endif
 	unsigned playing = 0;
 	for (int i = 0; i < MAX_BUFS; ++i) {
 		Buf *b = &g_bufs[i];
@@ -367,11 +541,68 @@ static void mix(float *out, int frames)
 		uint32_t nframes = b->data->size / b->block;
 		if (!nframes)
 			continue;
-		uint64_t step = ((uint64_t)b->freq << 32) / OUT_RATE,
+		uint64_t step = ((uint64_t)b->freq << 32) / g_out_rate,
 			 end = (uint64_t)nframes << 32;
+#ifdef DS_SINC
+		if (b->pitch != 0.0f && b->pitch != 1.0f)
+			step = (uint64_t)((double)step * b->pitch);
+#endif
 		uint32_t start = cursor_bytes(b);
 		int wrapped = 0;
+#ifdef DS_SINC
+		const struct DspSrc src = {
+			.mem = m,
+			.nframes = nframes,
+			.block = b->block,
+			.chans = b->channels,
+			.bits = b->bits,
+			.looping = b->looping,
+		};
+		const float cut = dsp_cutoff(step);
+		const int send = (b->flags & DSBCAPS_CTRLPAN) != 0;
+		const float focus =
+			front || (b->flags & DSBCAPS_GLOBALFOCUS) ? 1.0f : 0.0f;
+
+		if (b->play_ns) {
+			uint32_t ms = (uint32_t)((now - b->play_ns) / 1000000u);
+
+			g_st.start_ms += ms;
+			g_st.starts++;
+			if (ms > g_st.start_ms_max)
+				g_st.start_ms_max = ms;
+			b->play_ns = 0;
+			b->focus = focus;
+		}
+#endif
 		for (int f = 0; f < frames; ++f) {
+#ifdef DS_SINC
+			float l, r, *o = out + f * ch;
+
+			dsp_frame(&src, &b->hist, b->pos, cut, &l, &r);
+			b->focus += (focus - b->focus) * 0.001f;
+			if (b->fade_in < 1.0f)
+				b->fade_in += fade_step;
+
+			float k = b->focus *
+				  (b->vary != 0.0f ? b->vary : 1.0f) *
+				  (b->fade_in < 1.0f ? b->fade_in : 1.0f);
+
+			if (b->spatial && !g_mono) {
+				float m = 0.5f * (l + r) * b->vgain * k;
+
+				dsp_spatial_frame(&b->sp, m, o);
+				if (send)
+					g_rev_in[f] += m;
+			} else {
+				l *= (b->spatial ? b->vgain : b->gain_l) * k;
+				r *= (b->spatial ? b->vgain : b->gain_r) * k;
+				o[0] += l;
+				o[1] += r;
+				if (send)
+					g_rev_in[f] += 0.5f * (l + r);
+			}
+			dsp_pass(&src, &b->hist, b->pos, step);
+#else
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 			/* Skipped: only the cursor's walk below. */
 			if (g_mix_skip)
@@ -391,6 +622,7 @@ static void mix(float *out, int frames)
 			out[2 * f + 1] += r * b->gain_r;
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 walk:
+#endif
 #endif
 			b->pos += step;
 			if (b->pos >= end) {
@@ -417,10 +649,23 @@ walk:
 	if (g_mix_skip)
 		return;
 #endif
-	for (int f = 0; f < 2 * frames; ++f) {
-		float v = out[f] * g_master;
-		out[f] = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
-	}
+#ifdef DS_SINC
+	tail_mix(out, frames, front);
+	dsp_reverb_run(&g_rev, g_rev_in, out, frames, ch, g_rear);
+	if (g_mono && ch == 2)
+		for (int f = 0; f < frames; ++f)
+			out[2 * f] = out[2 * f + 1] =
+				0.5f * (out[2 * f] + out[2 * f + 1]);
+#endif
+	for (int f = 0; f < ch * frames; ++f)
+		out[f] *= g_master;
+#ifdef DS_SINC
+	if (g_night)
+		dsp_comp(&g_comp, out, frames, ch);
+	g_st.limited += (unsigned int)dsp_limit(&g_limit, out, frames, ch);
+#endif
+	for (int f = 0; f < ch * frames; ++f)
+		out[f] = out[f] > 1.0f ? 1.0f : out[f] < -1.0f ? -1.0f : out[f];
 }
 
 static void SDLCALL audio_callback(void *user, SDL_AudioStream *stream,
@@ -428,16 +673,26 @@ static void SDLCALL audio_callback(void *user, SDL_AudioStream *stream,
 {
 	(void)user;
 	(void)total;
-	float chunk[2 * 512];
-	int frames = additional / (int)(2 * sizeof(float));
-	while (frames > 0) {
-		int n = frames < 512 ? frames : 512;
+	float chunk[DSP_OUT_MAX * MIX_CHUNK];
+
+	while (additional > 0) {
 		SDL_LockMutex(g_mix);
-		mix(chunk, n);
+		/* Only the active stream may advance the play cursors. */
+		if (stream != g_stream) {
+			SDL_UnlockMutex(g_mix);
+			return;
+		}
+		int bytes = g_out_ch * (int)sizeof(float);
+		int frames = additional / bytes;
+		int n = frames < MIX_CHUNK ? frames : MIX_CHUNK;
+
+		if (n)
+			mix(chunk, n);
 		SDL_UnlockMutex(g_mix);
-		SDL_PutAudioStreamData(stream, chunk,
-				       n * (int)(2 * sizeof(float)));
-		frames -= n;
+		if (!n)
+			break;
+		SDL_PutAudioStreamData(stream, chunk, n * bytes);
+		additional -= n * bytes;
 	}
 }
 
@@ -650,6 +905,122 @@ static int audio_open_direct(void)
 }
 
 #endif
+#ifdef DS_SINC
+static int output_channels(int dev_ch)
+{
+#if defined(__SWITCH__) || defined(__EMSCRIPTEN__) || defined(FFXI_UWP)
+	/* These ports pull stereo from a single permanent stream. */
+	(void)dev_ch;
+	return 2;
+#else
+	/* For a 5.1 or 7.1 device that says it is stereo. */
+	const char *force = getenv("FFXI_AUDIO_CHANNELS");
+
+	if (force && (atoi(force) == 6 || atoi(force) == 8))
+		dev_ch = atoi(force);
+	return g_want_speakers && (dev_ch == 6 || dev_ch == 8) ? dev_ch : 2;
+#endif
+}
+
+/* Under g_mix. */
+static void layout_set(int channels, uint32_t rate)
+{
+	int mode = channels > 2	     ? DSP_SPEAKERS :
+		   g_want_headphones ? DSP_HEADPHONES :
+				       DSP_STEREO;
+
+	if (g_out_rate != rate)
+		g_tail.len = 0;
+	g_out_rate = rate;
+	g_out_ch = channels;
+	g_rear = dsp_layout(mode, channels, rate);
+	dsp_init();
+	dsp_limit_init(&g_limit, g_out_rate);
+	dsp_comp_init(&g_comp, g_out_rate);
+	dsp_reverb_init(&g_rev, g_out_rate);
+	if (g_room_set)
+		dsp_reverb_set(&g_rev, g_room[0], g_room[1], g_room[2],
+			       g_room[3]);
+	/* The host aims each placed effect again for the new layout. */
+	for (int i = 0; i < MAX_BUFS; ++i) {
+		g_bufs[i].spatial = 0;
+		memset(&g_bufs[i].sp, 0, sizeof(g_bufs[i].sp));
+	}
+}
+#endif
+
+/* Opens the default device at its rate and in the wanted layout. */
+static int stream_open(void)
+{
+	/*
+	 * Mixing at the device's rate saves SDL a second resample. Rates over
+	 * 48 kHz are left to SDL, to keep the mix's cost down.
+	 */
+	SDL_AudioSpec dev;
+	char frames[16];
+	int channels = 2;
+	uint32_t rate = OUT_RATE;
+
+	if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev,
+				     NULL)) {
+		if (dev.freq >= 22050 && dev.freq <= OUT_RATE)
+			rate = (uint32_t)dev.freq;
+		channels = dev.channels;
+	}
+#ifdef DS_SINC
+	channels = output_channels(channels);
+	if (g_stream && channels == g_out_ch && rate == g_out_rate) {
+		if (channels == 2) {
+			int dropped = mix_lock();
+
+			layout_set(channels, rate);
+			mix_unlock(dropped);
+		}
+		return 1;
+	}
+#else
+	channels = 2;
+#endif
+	/* 10 ms: the cursors move in steps this size */
+	snprintf(frames, sizeof(frames), "%u", rate / 100);
+	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames);
+	SDL_AudioSpec spec = { SDL_AUDIO_F32, channels, (int)rate };
+	SDL_AudioStream *st = SDL_OpenAudioDeviceStream(
+		SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, audio_callback, NULL);
+
+	if (!st) {
+		rt_log("[recomp] dsound: no audio device: %s\n",
+		       SDL_GetError());
+		return 0;
+	}
+	if (!SDL_ResumeAudioStreamDevice(st)) {
+		rt_log("[recomp] dsound: cannot start audio: %s\n",
+		       SDL_GetError());
+		SDL_DestroyAudioStream(st);
+		return 0;
+	}
+	/* Switch streams and layouts together once the new output runs. */
+	SDL_AudioStream *old = g_stream;
+	int dropped = mix_lock();
+
+#ifdef DS_SINC
+	layout_set(channels, rate);
+#else
+	g_out_rate = rate;
+#endif
+	g_stream = st;
+	mix_unlock(dropped);
+	if (old && old != st)
+		SDL_DestroyAudioStream(old);
+	rt_log("[recomp] dsound: mixing at %u Hz, %d channels%s\n", g_out_rate,
+	       g_out_ch,
+#ifdef DS_SINC
+	       g_dsp_out.mode == DSP_HEADPHONES ? ", headphones" :
+#endif
+						  "");
+	return 1;
+}
+
 static int audio_open(void)
 {
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
@@ -664,18 +1035,7 @@ static int audio_open(void)
 		rt_log("[recomp] dsound: SDL audio: %s\n", SDL_GetError());
 		return 0;
 	}
-	SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES,
-		    "480"); /* 10 ms: the cursors move in steps this size */
-	SDL_AudioSpec spec = { SDL_AUDIO_F32, 2, OUT_RATE };
-	g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
-					     &spec, audio_callback, NULL);
-	if (!g_stream) {
-		rt_log("[recomp] dsound: no audio device: %s\n",
-		       SDL_GetError());
-		return 0;
-	}
-	SDL_ResumeAudioStreamDevice(g_stream);
-	return 1;
+	return stream_open();
 }
 
 /* --- objects ---------------------------------------------------------------------------------------------- */
@@ -1429,6 +1789,18 @@ static void DSB_Play(Guest *g)
 	int ok = b != NULL;
 
 	if (b) {
+#ifdef DS_SINC
+		if (!b->playing) {
+			int effect = (b->flags & DSBCAPS_CTRLPAN) != 0;
+
+			memset(&b->hist, 0, sizeof(b->hist));
+			b->play_ns = rt_monotonic_ns();
+			/* About a third of a semitone and 1 dB either way. */
+			b->pitch = g_vary && effect ? vary(0.02f) : 1.0f;
+			b->vary = g_vary && effect ? vary(0.11f) : 1.0f;
+			b->fade_in = !effect && tail_active() ? 0.0f : 1.0f;
+		}
+#endif
 		b->playing = 1;
 		b->looping = (flags & DSBPLAY_LOOPING) != 0;
 		g_st.plays++;
@@ -1444,8 +1816,12 @@ static void DSB_SetCurrentPosition(Guest *g)
 	Buf *b = buf_at(self, idx);
 	int ok = b != NULL;
 
-	if (b && b->data && pos < b->data->size)
+	if (b && b->data && pos < b->data->size) {
 		b->pos = (uint64_t)(pos / b->block) << 32;
+#ifdef DS_SINC
+		memset(&b->hist, 0, sizeof(b->hist));
+#endif
+	}
 	mix_unlock(dropped);
 	RET(ok ? DS_OK : DSERR_INVALIDPARAM, 2);
 }
@@ -1539,6 +1915,9 @@ static void DSB_Stop(Guest *g)
 	int ok = b != NULL;
 
 	if (b && b->playing) {
+#ifdef DS_SINC
+		tail_take(b);
+#endif
 		b->playing = 0;
 		notify_stop(b);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
@@ -1729,6 +2108,75 @@ unsigned int dsound_missed(void)
 }
 
 #endif
+void dsound_set_reverb(float rt60, float damp, float pre_ms, float wet)
+{
+#ifdef DS_SINC
+	int dropped = mix_lock();
+
+	if (g_rev.rate)
+		dsp_reverb_set(&g_rev, rt60, damp, pre_ms, wet);
+	g_room[0] = rt60;
+	g_room[1] = damp;
+	g_room[2] = pre_ms;
+	g_room[3] = wet;
+	g_room_set = 1;
+	mix_unlock(dropped);
+#else
+	(void)rt60, (void)damp, (void)pre_ms, (void)wet;
+#endif
+}
+
+void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z,
+			float occl)
+{
+#ifdef DS_SINC
+	uint32_t idx = buf_index(buf);
+	int dropped = mix_lock();
+	Buf *b = buf_at(buf, idx);
+
+	if (b && !b->primary && g_rev.rate) {
+		if (on)
+			dsp_spatial_aim(&b->sp, x, y, z, occl, g_out_rate);
+		b->spatial = on;
+	}
+	mix_unlock(dropped);
+#else
+	(void)buf, (void)on, (void)x, (void)y, (void)z, (void)occl;
+#endif
+}
+
+void dsound_set_output(int speakers, int headphones)
+{
+#ifdef DS_SINC
+	if (speakers == g_want_speakers && headphones == g_want_headphones)
+		return;
+	g_reopen = g_stream != NULL;
+	g_retry_ns = 0;
+	g_want_speakers = speakers;
+	g_want_headphones = headphones;
+#else
+	(void)speakers, (void)headphones;
+#endif
+}
+
+void dsound_set_mix(int vary, int night, int mono, int crossfade,
+		    int background)
+{
+#ifdef DS_SINC
+	int dropped = mix_lock();
+
+	g_vary = vary;
+	g_night = night;
+	g_mono = mono;
+	g_fade = crossfade;
+	g_play_behind = background;
+	mix_unlock(dropped);
+#else
+	(void)vary, (void)night, (void)mono, (void)crossfade;
+	(void)background;
+#endif
+}
+
 void dsound_stats(DsStats *out)
 {
 	int dropped = mix_lock();
@@ -1739,6 +2187,14 @@ void dsound_stats(DsStats *out)
 
 void dsound_report(void)
 {
+#ifdef DS_SINC
+	if (g_reopen && rt_monotonic_ns() >= g_retry_ns) {
+		if (stream_open())
+			g_reopen = 0;
+		else
+			g_retry_ns = rt_monotonic_ns() + 1000000000ull;
+	}
+#endif
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 	direct_sweep();
 #endif
@@ -1764,14 +2220,33 @@ void dsound_report(void)
 	if (!memcmp(&s, &was, sizeof s) && !s.live)
 		return;
 	was = s;
-	rt_log("[dsound] buffers made %u dup %u failed %u live %u peak %u; plays %u peak playing %u; lock failed %u;"
+	rt_log("[dsound] buffers made %u dup %u failed %u live %u peak %u; plays %u peak playing %u; limited %u frames; lock failed %u;"
 	       " notifies %u refused %u; QI missed %u (last %08x); last refused tag %u ch %u bits %u rate %u flags %x;"
 	       " SetThreadPriority idle/-2/-1/0/1/2/crit/other %u/%u/%u/%u/%u/%u/%u/%u\n",
 	       s.made, s.dups, s.failed, s.live, s.peak_live, s.plays,
-	       s.peak_playing, s.lock_failed, s.notifies, s.notify_refused,
-	       s.qi_missed, s.qi_last, s.fail_tag, s.fail_ch, s.fail_bits,
-	       s.fail_rate, s.fail_flags, prio[0], prio[1], prio[2], prio[3],
-	       prio[4], prio[5], prio[6], prio[7]);
+	       s.peak_playing, s.limited, s.lock_failed, s.notifies,
+	       s.notify_refused, s.qi_missed, s.qi_last, s.fail_tag, s.fail_ch,
+	       s.fail_bits, s.fail_rate, s.fail_flags, prio[0], prio[1],
+	       prio[2], prio[3], prio[4], prio[5], prio[6], prio[7]);
+#ifdef DS_SINC
+	/* What the delay from Play to the speaker is made of, in ms. */
+	int dev_frames = 0;
+	SDL_AudioSpec dev;
+
+	if (g_stream &&
+	    SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev,
+				     &dev_frames)) {
+		int queued = SDL_GetAudioStreamQueued(g_stream);
+		int frame_bytes = g_out_ch * (int)sizeof(float);
+
+		rt_log("[dsound] latency: Play to the mixer %u ms on average, %u at most; device buffer %d ms; queued %d ms\n",
+		       s.starts ? s.start_ms / s.starts : 0, s.start_ms_max,
+		       dev_frames * 1000 / dev.freq,
+		       queued < 0 ?
+			       -1 :
+			       queued / frame_bytes * 1000 / (int)g_out_rate);
+	}
+#endif
 }
 
 void dsound_init(void)

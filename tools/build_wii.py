@@ -846,7 +846,8 @@ def host(a):
     tls = thirdparty.flags('mbedtls') + MBEDTLS_CONFIG
     incs = inc('runtime/portable/winapi', 'runtime/portable/gfx', 'host',
                'third_party/sdl3/include')
-    skip = set(bp.GFX_SOURCES) | {'host/discord.c'}
+    skip = set(bp.GFX_SOURCES) | {'host/discord.c', 'host/sndfx.c',
+                                  'host/sndgeo.c'}
     gfx = sorted(
         set(GAME_GFX) | {
             p.relative_to(ROOT).as_posix()
@@ -1000,7 +1001,8 @@ def be_host(a):
                          'tools/build_wii.py host first')
     thirdparty.build('mbedtls')
     jobs, base = jobs_of(a), be_flags()
-    skip = set(bp.GFX_SOURCES) | {'host/discord.c'}
+    skip = set(bp.GFX_SOURCES) | {'host/discord.c', 'host/sndfx.c',
+                                  'host/sndgeo.c'}
     hosts = [s for s in bp.HOST_SOURCES if s not in skip] + [
         'runtime/portable/gfx/gfx_null.c', f'{PLAT}/sdl_wii.c',
         'host/addons_none.c', 'runtime/portable/memsites.c'

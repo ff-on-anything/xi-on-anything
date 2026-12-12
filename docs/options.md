@@ -1,8 +1,9 @@
 # Options catalog
 
 Every setting the client has, grouped by what it changes rather than where it lives. In game, the
-player-facing ones are under **Config › Advanced** (`host/modern.c`), in nine pages: Display,
-Graphics, Shadows, Lighting, Atmosphere, Water, Interface, Gamepad and Addons. The tree is at the end.
+player-facing ones are under **Config › Advanced** (`host/modern.c`), in ten pages: Display,
+Graphics, Shadows, Lighting, Atmosphere, Water, Sound, Interface, Gamepad and Addons. The tree is at
+the end.
 
 Sources, as the tables abbreviate them:
 
@@ -175,7 +176,27 @@ when its texture is mostly green. `FFXI_GRASS_LOG=1` logs each ground texture an
 | Level of detail | | `lod` | `--lod near\|game` | `FFXILod` | the command line's (fx.txt's line ignored) |
 | Occlusion check | | | | | off (`FFXI_PROBE=gpu`: exact) |
 
-## 8. Interface
+## 8. Sound
+
+The Sound page is not on the Wii. modern.cfg keeps each setting.
+
+| Setting | Menu | Env | Default / range |
+|---|---|---|---|
+| Room reverb | Sound › [Effects] Room Reverb | `FFXI_REVERB` | 50 (0–100, 0 off); modern.cfg `reverb`. Effects get a room from the zone's kind (town, field or dungeon) and whether it has a sky: open air, a town square, ruins, a hall or a cave. Music stays dry. `FFXI_REVERB_ROOM=open`, `town`, `ruins`, `hall`, `enclosed` or `cave` picks one room for every zone, for testing |
+| Positional sound | Sound › [Effects] Positional Sound | `FFXI_SPATIAL` | On; modern.cfg `spatial_audio`. Effects come from their direction: the far ear hears a sound later and duller, and a sound behind or far away is duller. Off: the game's left-right pan. Build 2025-11-12 only |
+| Walls | Sound › [Effects] Walls | `FFXI_OCCLUSION` | On; modern.cfg `occlusion`. A wall between the camera and an effect muffles it (up to 6 dB, the highs over about 1.5 kHz), and the walls around the camera shape the reverb: closer walls ring longer and louder. Uses the zone's collision, so it sees walls and floors but not ceilings. Build 2025-11-12 only |
+| Variation | Sound › [Effects] Variation | | Off; modern.cfg `sound_variation`. Each effect plays up to 2% higher or lower in pitch and about 1 dB louder or softer, so footsteps and hits repeat less alike |
+| Night mode | Sound › [Mix] Night Mode | | Off; modern.cfg `night_mode`. Compresses the mix: quiet sound up to 12 dB louder, loud sound softer |
+| Mono | Sound › [Mix] Mono | | Off; modern.cfg `mono`. Both ears get the same mix, for hearing in one ear. Stereo and headphones only |
+| Music crossfade | Sound › [Mix] Music Crossfade | | On; modern.cfg `music_crossfade`. When the game stops a track at full volume for another, the old track's next 1.5 s fade out under the new one, which fades in over 0.6 s |
+| Play in background | Sound › [Window] Play in Background | | Off; modern.cfg `background_sound`. As in DirectSound, the game's sound stops while its window is behind another app, unless the game asks to play in the background. On keeps it playing |
+| Headphones | Sound › [Output] Headphones | `FFXI_HEADPHONES` | Off; modern.cfg `headphones`. Positional effects through measured head responses (the MIT Media Lab's KEMAR, `tools/hrtf_kemar.py`), so ahead, behind, above and below sound different. For headphones only. Takes effect at once on stereo output |
+| Surround speakers | Sound › [Output] Surround Speakers | `FFXI_SURROUND` | On; modern.cfg `surround`. A 5.1 or 7.1 device gets every channel: positional effects play from the two speakers either side of them, and the reverb from the rear pair too. Off: stereo. `FFXI_AUDIO_CHANNELS=6` or `8` forces the layout for a device that says it is stereo. Takes effect at once |
+| Louder effects first | | `FFXI_SE_PRIORITY` | On. At the game's limit of effects at once, an effect at least 8 volume steps louder than the quietest eligible voice takes its place. Build 2025-11-12 only |
+| Music packs | | | `<data dir>/music` or `--dats`: replacement music. See [music.md](music.md) |
+| Audio stats | | `FFXI_AUDIO_STATS` | Off. Every 10 s, `[dsound]` lines (buffers, effects playing at once, frames the limiter turned down, the delay from Play to the device) and a `[sndfx]` line |
+
+## 9. Interface
 
 | Setting | Menu | CLI | App | Default / range |
 |---|---|---|---|---|
@@ -243,7 +264,7 @@ same rows in an overlay window instead (`host/addons/gui.cpp` `xi_gui_gamepad`, 
   `runtime/portable/winapi/dinput.c`), so ffxi.reg's map and this window's mean the same buttons as
   on today's clients.
 
-## 9. Textures & game data
+## 10. Textures & game data
 
 | Setting | CLI | App / Env | Notes |
 |---|---|---|---|
@@ -252,7 +273,7 @@ same rows in an overlay window instead (`host/addons/gui.cpp` `xi_gui_gamepad`, 
 | DAT overlays (XIPivot-style) | `--dats <dir>` (×8) | `FFXIDats` | first folder wins |
 | Custom server items | `--cexi off\|items\|full` | `FFXICexi` | CatsEyeXI-style ids |
 
-## 10. Addons
+## 11. Addons
 
 | Setting | Where | Notes |
 |---|---|---|
@@ -261,7 +282,7 @@ same rows in an overlay window instead (`host/addons/gui.cpp` `xi_gui_gamepad`, 
 | Slow-call log threshold | `FFXI_ADDON_SLOW` env (ms), `/addon prof slow <ms>` | default 100; 0 off |
 | Addon test harness | `--addon-harness` | dev |
 
-## 11. Server & sign-in
+## 12. Server & sign-in
 
 | Setting | CLI | App / Env |
 |---|---|---|
@@ -272,7 +293,7 @@ same rows in an overlay window instead (`host/addons/gui.cpp` `xi_gui_gamepad`, 
 | Trust server cert | `--trust on\|off` | |
 | Loader version | `--loader-version a.b.c` | |
 
-## 12. Integrations
+## 13. Integrations
 
 | Setting | Where |
 |---|---|
@@ -280,7 +301,7 @@ same rows in an overlay window instead (`host/addons/gui.cpp` `xi_gui_gamepad`, 
 | In-process control (MCP) | `FFXI_CONTROL=1` |
 | Config rows from a test | `/menu set <key> <value>` sets the first row with that key as the menu does (`@quality`, `@renderer` too) and saves. `/menu dump` logs every row: `menu: <header> > <label> = <shown choice> (<key>=<value>)` |
 
-## 13. Install & paths
+## 14. Install & paths
 
 | Setting | CLI | App / Env |
 |---|---|---|
@@ -291,7 +312,7 @@ same rows in an overlay window instead (`host/addons/gui.cpp` `xi_gui_gamepad`, 
 | fx settings file | | `FFXI_FX_FILE` (default `fx.txt` in cache) |
 | Registry files | `--reg`, `--reg-overlay`, `--reg-final` | |
 
-## 14. Developer & diagnostics
+## 15. Developer & diagnostics
 
 Not for players.
 
@@ -357,6 +378,11 @@ Config
     │   └── [Depth of Field]  Strength, Sharp Distance
     ├── Water
     │   └── [Water] ......... Modern Water, Reflection, Sun Highlight, Foam, Surface Lift, Layer Order
+    ├── Sound (not on the Wii)
+    │   ├── [Effects] ....... Room Reverb, Positional Sound, Walls, Variation
+    │   ├── [Mix] ........... Night Mode, Mono, Music Crossfade
+    │   ├── [Window] ........ Play in Background
+    │   └── [Output] ........ Headphones, Surround Speakers
     ├── Interface
     │   ├── [Nameplates] .... Shape, Size
     │   ├── [Menus: Content]  Trust, Mounts, Geomancy
@@ -374,8 +400,8 @@ Config
 ```
 
 Set before the game starts, so not in the game's menus: server and sign-in, game data (texture
-packs, DAT overlays, `--cexi`), integrations (Discord) and paths (sections 9, 11, 12 and 13), and
-the developer switches (section 14).
+packs, DAT overlays, `--cexi`), integrations (Discord) and paths (sections 10, 12, 13 and 14), and
+the developer switches (section 15).
 
 ## Features by client build
 

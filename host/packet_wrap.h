@@ -1,4 +1,4 @@
-/* The game's packet decryption, wrapped on the Wii by addons_none.c. */
+/* The game's packet decryption, wrapped by addons_none.c. */
 #pragma once
 #include "guest.h"
 

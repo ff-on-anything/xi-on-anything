@@ -1,8 +1,6 @@
 /* DirectSound 8 on SDL3 audio (dsound.c). */
 #pragma once
-#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 #include <stdint.h>
-#endif
 
 /* Registers the shims (before the images are mapped). */
 void dsound_init(void);
@@ -13,6 +11,9 @@ void dsound_setup(void);
 typedef struct DsStats {
 	unsigned made, failed, live, peak_live, dups;
 	unsigned plays, peak_playing, lock_failed, notifies, notify_refused;
+	unsigned int limited; /* output frames the limiter turned down */
+	/* Play to the mixer's first read: total ms, plays, the most ms. */
+	unsigned int start_ms, starts, start_ms_max;
 	unsigned qi_missed,
 		qi_last; /* QueryInterface asked for something we lack: the IID's first dword */
 	unsigned fail_tag, fail_ch, fail_bits, fail_rate,
@@ -32,6 +33,32 @@ typedef struct DsStats {
 #endif
 } DsStats;
 void dsound_stats(DsStats *out);
+/*
+ * The effects' reverb: reverb time in seconds, damping 0 to 1, pre-delay
+ * in ms, wet level (0 off). Music never feeds it. Any thread.
+ */
+void dsound_set_reverb(float rt60, float damp, float pre_ms, float wet);
+/*
+ * Places an effect for the spatial panner. buf is its IDirectSoundBuffer8
+ * (guest COM pointer). x, y, z: its direction from the listener, x right,
+ * y up, z ahead. occl, 0 to 1, muffles it as behind a wall. on 0 gives it
+ * back the game's own pan. Any thread.
+ */
+void dsound_set_spatial(uint32_t buf, int on, float x, float y, float z,
+			float occl);
+/*
+ * The output: speakers 1 uses every channel of a 5.1 or 7.1 device;
+ * headphones 1 places positional effects with head responses on a stereo
+ * one. The main thread's pump applies changes.
+ */
+void dsound_set_output(int speakers, int headphones);
+/*
+ * Mix options, each 0 or 1: vary each effect's pitch and gain a little as
+ * it starts; night mode (compress the mix); mono; fade a track out under
+ * the next; play behind other windows even without GLOBALFOCUS.
+ */
+void dsound_set_mix(int vary, int night, int mono, int crossfade,
+		    int background);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 /* The direct output: blocks its thread found g_mix busy for. */
 unsigned int dsound_missed(void);

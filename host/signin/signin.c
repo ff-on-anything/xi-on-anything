@@ -512,6 +512,7 @@ static void default_settings(const char *path, const SigninSetup *su)
 	f = fopen(path, "w");
 	if (!f)
 		return;
+	/* "0029" is how many sound effects play at once: 12 to 20. */
 	static const struct {
 		const char *name;
 		uint32_t v;
@@ -520,7 +521,7 @@ static void default_settings(const char *path, const SigninSetup *su)
 		{ "0003", 4096 }, { "0004", 4096 }, { "0007", 1 },
 		{ "0011", 1 },	  { "0017", 1 },    { "0018", 1 },
 		{ "0019", 1 },	  { "0021", 0 },    { "0022", 1 },
-		{ "0023", 0 },	  { "0029", 12 },   { "0034", 1 },
+		{ "0023", 0 },	  { "0029", 20 },   { "0034", 1 },
 		{ "0035", 1 },	  { "0036", 0 },    { "0037", 960 },
 		{ "0038", 540 },  { "0040", 0 },
 	};

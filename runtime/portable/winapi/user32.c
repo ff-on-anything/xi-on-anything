@@ -89,8 +89,8 @@ typedef struct Wnd {
 } Wnd;
 static Wnd g_wnds[MAX_WINDOWS];
 static uint32_t g_focus;
-/* SDL's focus, read by the game's thread */
-static int g_app_focused = 1;
+/* The game and the audio callback both read the window's focus. */
+static SDL_AtomicInt g_app_focused = { 1 };
 static int g_sdl_up;
 static float
 	g_ui_aspect; /* --ui-aspect: width / height of the interface's box, 0 off */
@@ -1175,10 +1175,9 @@ static void pump(int force)
 				break;
 			int on = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
 
-			if (on != g_app_focused)
+			if (SDL_SetAtomicInt(&g_app_focused, on) != on)
 				rt_log("[recomp] window: %s\n",
 				       on ? "in front" : "behind another app");
-			g_app_focused = on;
 			post(w->tid, w->hwnd, WM_ACTIVATEAPP, (uint32_t)on, 0);
 			post(w->tid, w->hwnd, WM_ACTIVATE, on ? 1u : 0u, 0);
 			post(w->tid, w->hwnd, on ? WM_SETFOCUS : WM_KILLFOCUS,
@@ -1509,8 +1508,9 @@ static int show_window(Wnd *w, int show)
 			SDL_ShowWindow(w->sdl);
 			SDL_RaiseWindow(w->sdl);
 			/* behind another app: no focus event until clicked */
-			g_app_focused = (SDL_GetWindowFlags(w->sdl) &
-					 SDL_WINDOW_INPUT_FOCUS) != 0;
+			SDL_SetAtomicInt(&g_app_focused,
+					 (SDL_GetWindowFlags(w->sdl) &
+					  SDL_WINDOW_INPUT_FOCUS) != 0);
 #ifdef FFXI_MOBILE
 			/* a phone's keyboard shows whenever text input is on (iOS's whatever the hint; Android's
              * kept, for the chat line): off (the sign-in's, on this same window, with it), and on only
@@ -2775,7 +2775,7 @@ int user32_view_point(float *x, float *y)
 
 int user32_focused(void)
 {
-	return g_app_focused;
+	return SDL_GetAtomicInt(&g_app_focused);
 }
 
 void *user32_sdl_window(uint32_t hwnd)

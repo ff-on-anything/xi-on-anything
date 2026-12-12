@@ -12,6 +12,17 @@
 
 #include "guest.h"
 
+/*
+ * host64's sound settings (host/sndfx.c), read live. Config > Advanced >
+ * Sound sets them, and modern.cfg keeps them.
+ */
+struct ModernSound {
+	int reverb; /* 0 to 100 */
+	int spatial, headphones, surround; /* 0 or 1 */
+	int background; /* 1: sound plays while the window is behind */
+	int variation, night, mono, crossfade, occlusion; /* 0 or 1 */
+};
+
 typedef struct ModernSetup {
 	const char *
 		game; /* the game folder as the game sees it: menu DAT source */
@@ -29,6 +40,7 @@ typedef struct ModernSetup {
 	void (*fps_chosen)(
 		void); /* host64's: player picked a rate, even the shown one */
 	uint32_t *fps_limit; /* host64's: fps cap at divisor 0; 0 is no cap */
+	struct ModernSound *sound; /* NULL: no Sound page (the sign-in) */
 } ModernSetup;
 
 /* Reads modern.cfg. The command line wins over it. */
@@ -69,6 +81,8 @@ int xi_config_want(int id);
 void modern_window_size(int w, int h, int menu_w, int menu_h);
 /* The UI Scale the player picked, from data_dir's modern.cfg. 0 if none. */
 float modern_saved_ui_scale(const char *data_dir);
+/* modern.cfg's folder, once modern_init has run. */
+const char *modern_data_dir(void);
 
 /*
  * Config > Interface > Addons: back buffer pixels per addon pixel. Addons draw

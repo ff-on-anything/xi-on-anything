@@ -981,6 +981,14 @@
    "group": 6,
    "evidence": "vtable 10328930 (YmSoundElem) slot 0"
   },
+  "10035400": {
+   "name": "pc:SndInit",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "creates the sound system (pc:SndSystem_ctor), starts it, sets the sound roots (pc:SndSetRoot)",
+   "group": "sound",
+   "evidence": "calls 10243aa0, 10243c20, 102441c0 x2"
+  },
   "10035750": {
    "name": "OnMove__Q211YmSoundElem18YmVolumeChangeTaskFv",
    "ps2_addr": "002ad910",
@@ -1496,6 +1504,38 @@
    "note": "",
    "group": 6,
    "evidence": "vtable 103289bc (ChimeTask) dtor slot"
+  },
+  "100380b0": {
+   "name": "pc:MusicPlayId",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "plays music track id",
+   "group": "sound",
+   "evidence": "sole callee 10244420; callers 10037210 (YmMusicLoadTask::OnMove), 100376c0"
+  },
+  "10038140": {
+   "name": "pc:SePlayLimited",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "plays an effect unless the playing voices reach the effects-at-once setting (registry 0029)",
+   "group": "sound",
+   "evidence": "reads 104548e4 (default 12 at 100177a2), counts voices with 10243fa0(5), calls 10243e70"
+  },
+  "10038250": {
+   "name": "pc:SeSetPan",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "effect pan",
+   "group": "sound",
+   "evidence": "calls 10244130 (command 3)"
+  },
+  "10038280": {
+   "name": "pc:SeSetVolume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "effect volume",
+   "group": "sound",
+   "evidence": "calls 10244160 (command 4)"
   },
   "10039250": {
    "name": "sa_task_start",
@@ -12245,6 +12285,670 @@
    "note": "propagated, unverified",
    "group": "propagated",
    "evidence": "call-graph propagation round 2 (callee/seq, votes 2)"
+  },
+  "10243a60": {
+   "name": "pc:SndTickThread",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "driver tick thread: pc:SndTick every 16 ms",
+   "group": "sound",
+   "evidence": "CreateThread target in 10243c20; Sleep(0x10) loop"
+  },
+  "10243aa0": {
+   "name": "pc:SndSystem_ctor",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "makes the driver (pc:SndDriver_ctor)",
+   "group": "sound",
+   "evidence": "calls 102497d0; caller 10035400"
+  },
+  "10243b70": {
+   "name": "pc:SndSystem_dtor",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "stops the tick thread, frees the driver, releases IDirectSound8",
+   "group": "sound",
+   "evidence": "releases 1063434c"
+  },
+  "10243c20": {
+   "name": "pc:SndSystem_Start",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "DirectSoundCreate8, SetCooperativeLevel(hwnd, DSSCL_PRIORITY), starts pc:SndTickThread",
+   "group": "sound",
+   "evidence": "dsound Ordinal_11; vtable +0x18 with 2"
+  },
+  "10243cf0": {
+   "name": "pc:SndSystem_Stop",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "stops all sound and waits for it to end",
+   "group": "sound",
+   "evidence": "commands 6 and 0 with -1, polls 10243fa0 and 10244530"
+  },
+  "10243d70": {
+   "name": "pc:SndNextHandle",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "next effect handle, never 0",
+   "group": "sound",
+   "evidence": "increments this+8 masked to 31 bits"
+  },
+  "10243e00": {
+   "name": "pc:SndSetSeBank",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "sets bank slot (0..3) for pc:SndSePlayBank",
+   "group": "sound",
+   "evidence": "writes 1063435c[slot]"
+  },
+  "10243e40": {
+   "name": "pc:SndSeStop",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 0",
+   "group": "sound",
+   "evidence": "posts 0"
+  },
+  "10243e70": {
+   "name": "pc:SndSePlay",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 1 (data) or 2 (SeSep id); returns the handle",
+   "group": "sound",
+   "evidence": "compares \"SeSep\"; posts 1 or 2"
+  },
+  "10243ee0": {
+   "name": "pc:SndSePlayId",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 2",
+   "group": "sound",
+   "evidence": "posts 2"
+  },
+  "10243f20": {
+   "name": "pc:SndSePlayBank",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 2 with id bank*1000 + id%1000",
+   "group": "sound",
+   "evidence": "reads 1063435c"
+  },
+  "10243fa0": {
+   "name": "pc:SndSeQuery",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "effect state: 0 playing, 1 volume, 2 pan, 3 volume ramp, 4 pan ramp, 5 voices in use",
+   "group": "sound",
+   "evidence": "walks the 20 voices at 10634320"
+  },
+  "10244130": {
+   "name": "pc:SndSeSetPan",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 3",
+   "group": "sound",
+   "evidence": "posts 3"
+  },
+  "10244160": {
+   "name": "pc:SndSeSetVolume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 4",
+   "group": "sound",
+   "evidence": "posts 4"
+  },
+  "10244190": {
+   "name": "pc:SndSeFadeOut",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 5",
+   "group": "sound",
+   "evidence": "posts 5"
+  },
+  "102441c0": {
+   "name": "pc:SndSetRoot",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "sound folder root i (0..15)",
+   "group": "sound",
+   "evidence": "writes 10634360 + i*0x108"
+  },
+  "10244200": {
+   "name": "pc:SndMusicStop",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 6",
+   "group": "sound",
+   "evidence": "posts 6"
+  },
+  "10244230": {
+   "name": "pc:SndMusicPlayFile",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 7 with a path; returns the BGMStream id or 0x400",
+   "group": "sound",
+   "evidence": "compares \"BGMStream\""
+  },
+  "102442e0": {
+   "name": "pc:SndMusicPlayNamed",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 7 for a \"BGM\" resource",
+   "group": "sound",
+   "evidence": "formats \"%s\\music%3.3u.bgw\""
+  },
+  "10244420": {
+   "name": "pc:SndMusicPlayId",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 7 for track id, first root that has the file",
+   "group": "sound",
+   "evidence": "formats \"%s\\music%3.3u.bgw\"; caller 100380b0"
+  },
+  "10244530": {
+   "name": "pc:SndMusicQuery",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "music state: 0 playing, 1 volume, 3 volume ramp",
+   "group": "sound",
+   "evidence": "reads 10634310 +0x94"
+  },
+  "102445b0": {
+   "name": "pc:SndMusicSetVolume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 8",
+   "group": "sound",
+   "evidence": "posts 8"
+  },
+  "102445e0": {
+   "name": "pc:SndMusicFadeOut",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 9",
+   "group": "sound",
+   "evidence": "posts 9"
+  },
+  "10244610": {
+   "name": "pc:SndMusicSaveResume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 10",
+   "group": "sound",
+   "evidence": "posts 10"
+  },
+  "10244630": {
+   "name": "pc:SndMusicClearResume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 11",
+   "group": "sound",
+   "evidence": "posts 11"
+  },
+  "10244660": {
+   "name": "pc:SndMusicSetStart",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 12",
+   "group": "sound",
+   "evidence": "posts 12"
+  },
+  "102446d0": {
+   "name": "pc:SndSetGlobalFocus",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "GLOBALFOCUS on new buffers when a config value is set (likely play in background; inferred)",
+   "group": "sound",
+   "evidence": "calls 1024a030; caller 10035400 passes [10454a4c]"
+  },
+  "102446f0": {
+   "name": "pc:SndDebugSnapshot",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 13",
+   "group": "sound",
+   "evidence": "posts 13"
+  },
+  "10244720": {
+   "name": "pc:DsbSetVolumeClamped",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "IDirectSoundBuffer::SetVolume clamped to -10000..0",
+   "group": "sound",
+   "evidence": "vtable +0x3c"
+  },
+  "10244750": {
+   "name": "pc:DsbSetPanClamped",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "IDirectSoundBuffer::SetPan clamped to +-10000",
+   "group": "sound",
+   "evidence": "vtable +0x40"
+  },
+  "10244790": {
+   "name": "pc:SndStream_ctor",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "stream state (vtable 1033aaf8)",
+   "group": "sound",
+   "evidence": "sets vtable 1033aaf8"
+  },
+  "102447e0": {
+   "name": "pc:SndStream_Free",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "frees the stream buffers and key",
+   "group": "sound",
+   "evidence": "frees +4, +8, +0xc"
+  },
+  "10244830": {
+   "name": "pc:SndStream_InitCipher",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "two 4 KB buffers and the XOR key",
+   "group": "sound",
+   "evidence": "calls 10244860"
+  },
+  "10244860": {
+   "name": "pc:SndStream_MakeKey",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "100-word XOR keystream from a seed",
+   "group": "sound",
+   "evidence": "rotate and add loop"
+  },
+  "102448b0": {
+   "name": "pc:SndStream_Xor",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "XORs data with the keystream",
+   "group": "sound",
+   "evidence": "callers 10244b70, 10245070"
+  },
+  "102448f0": {
+   "name": "pc:AdpcmDecode",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "4-bit ADPCM with the PS2 filters, mono or interleaved stereo",
+   "group": "sound",
+   "evidence": "filter table 10386ab8"
+  },
+  "10244b70": {
+   "name": "pc:SndMusicFill",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "reads and decodes the next chunk: codec 0 ADPCM, 1 WAV, 2 AIFF (byte-swapped), 3 block codec",
+   "group": "sound",
+   "evidence": "branches on slot +0x14"
+  },
+  "10245070": {
+   "name": "pc:SndSeFill",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "reads and decodes an effect chunk",
+   "group": "sound",
+   "evidence": "callers 10245f00; calls 102448f0 and 102448b0"
+  },
+  "10245780": {
+   "name": "pc:SndMusicThread",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "music streaming thread into a 0xc0000-byte buffer",
+   "group": "sound",
+   "evidence": "CreateThread target in 10248e00"
+  },
+  "10245f00": {
+   "name": "pc:SndSeThread",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "effect streaming thread into a 0x30000-byte buffer",
+   "group": "sound",
+   "evidence": "CreateThread target in 102485e0, 10248280"
+  },
+  "10246740": {
+   "name": "pc:SndVolPanToDs",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "volume and pan 0..127 to DirectSound hundredths",
+   "group": "sound",
+   "evidence": "pan linear in 63 steps to +-10000; table 103867b8"
+  },
+  "102467e0": {
+   "name": "pc:SndSeTick",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "steps effect ramps, sets volume and pan, reaps finished threads",
+   "group": "sound",
+   "evidence": "caller 10249e60"
+  },
+  "10246920": {
+   "name": "pc:SndMusicTick",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "steps the music ramp, reaps the finished thread",
+   "group": "sound",
+   "evidence": "caller 10249e60"
+  },
+  "10246a20": {
+   "name": "pc:WavParseMem",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "RIFF WAVE in memory",
+   "group": "sound",
+   "evidence": "caller 10247910 (RIFF branch); inferred"
+  },
+  "10246c70": {
+   "name": "pc:WavParseFile",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "RIFF WAVE file: fmt, data, cue (loop start and end)",
+   "group": "sound",
+   "evidence": "chunk ids RIFF, fmt , data, cue "
+  },
+  "10246f70": {
+   "name": "pc:AiffParseMem",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "AIFF in memory",
+   "group": "sound",
+   "evidence": "caller 10247910 (non-RIFF branch); inferred"
+  },
+  "10247410": {
+   "name": "pc:AiffParseFile",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "AIFF file: COMM, SSND, MARK",
+   "group": "sound",
+   "evidence": "chunk ids COMM, SSND, MARK"
+  },
+  "10247910": {
+   "name": "pc:PcmParse",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "RIFF WAVE, else AIFF",
+   "group": "sound",
+   "evidence": "checks RIFF....WAVE"
+  },
+  "10247aa0": {
+   "name": "pc:SeCacheAge",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "ages the effect cache",
+   "group": "sound",
+   "evidence": "walks 10634354"
+  },
+  "10247ad0": {
+   "name": "pc:SeCacheUnage",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "undoes pc:SeCacheAge above a mark",
+   "group": "sound",
+   "evidence": "walks 10634354"
+  },
+  "10247b50": {
+   "name": "pc:SeCacheFind",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "cached effect by id",
+   "group": "sound",
+   "evidence": "22 entries at 10634354"
+  },
+  "10247bb0": {
+   "name": "pc:SeCacheEvictOldest",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "frees the oldest unused effect",
+   "group": "sound",
+   "evidence": "calls 10247b80"
+  },
+  "10247c40": {
+   "name": "pc:SeCacheLoad",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "loads se<id>.spw into the cache",
+   "group": "sound",
+   "evidence": "formats \"%s\\se%3.3u\\se%6.6u.spw\", checks \"SeWave\""
+  },
+  "10247f20": {
+   "name": "pc:SeCacheRef",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "marks a cached effect used or unused",
+   "group": "sound",
+   "evidence": "calls 10247aa0, 10247ad0"
+  },
+  "10247fd0": {
+   "name": "pc:SndSeCrossfadeGroup",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "crossfades the group effects (flag 0x40) over 150 ticks",
+   "group": "sound",
+   "evidence": "sets ramps on voices with +0xd0 & 0x40"
+  },
+  "10248080": {
+   "name": "pc:SndSeStealByFlags",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "stops quieter voices with matching flags",
+   "group": "sound",
+   "evidence": "sets +0x48 = 0"
+  },
+  "102480e0": {
+   "name": "pc:SndSeStealQuietest",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "stops the quietest stealable voice",
+   "group": "sound",
+   "evidence": "compares +0xcc, +0xd4"
+  },
+  "10248190": {
+   "name": "pc:SndSeAllocVoice",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "a free effect voice, stealing one if needed",
+   "group": "sound",
+   "evidence": "calls 10248080, 102480e0"
+  },
+  "10248220": {
+   "name": "pc:SndSeFindById",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "voice by effect id",
+   "group": "sound",
+   "evidence": "compares +0xc4"
+  },
+  "10248250": {
+   "name": "pc:SndSeFindByHandle",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "voice by handle",
+   "group": "sound",
+   "evidence": "compares +0xc0"
+  },
+  "10248280": {
+   "name": "pc:SndSeStartPcm",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "starts a WAV or AIFF effect from memory",
+   "group": "sound",
+   "evidence": "calls 10247910, creates a 0x30000-byte buffer, starts 10245f00"
+  },
+  "10248560": {
+   "name": "pc:SndCmdSeStop",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 0 handler",
+   "group": "sound",
+   "evidence": "clears +0x48"
+  },
+  "102485e0": {
+   "name": "pc:SndSeStart",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "starts a SeWave effect on a voice",
+   "group": "sound",
+   "evidence": "creates a 0x30000-byte buffer (flags 0x500c0), starts 10245f00"
+  },
+  "10248990": {
+   "name": "pc:SndCmdSePlayData",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 1 handler",
+   "group": "sound",
+   "evidence": "\"SeWave\" to 102485e0, else 10248280"
+  },
+  "102489c0": {
+   "name": "pc:SndCmdSePlayId",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 2 handler",
+   "group": "sound",
+   "evidence": "cache lookup or load, then 102485e0"
+  },
+  "10248a10": {
+   "name": "pc:SndCmdSeVolume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 4 handler",
+   "group": "sound",
+   "evidence": "sets the +0x6c ramp from table 103868b8"
+  },
+  "10248b40": {
+   "name": "pc:SndCmdSeFadeOut",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 5 handler",
+   "group": "sound",
+   "evidence": "ramp to silence, +0x78 = stop"
+  },
+  "10248c90": {
+   "name": "pc:SndCmdSePan",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 3 handler",
+   "group": "sound",
+   "evidence": "sets the +0x7c ramp"
+  },
+  "10248dc0": {
+   "name": "pc:SndCmdMusicStop",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 6 handler",
+   "group": "sound",
+   "evidence": "sets slot +0x94 = -1"
+  },
+  "10248e00": {
+   "name": "pc:SndCmdMusicPlay",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 7 handler: opens the file, makes a 0xc0000-byte buffer, starts pc:SndMusicThread",
+   "group": "sound",
+   "evidence": "compares \"BGMStream\", else 10247910"
+  },
+  "10249280": {
+   "name": "pc:SndCmdMusicVolume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 8 handler",
+   "group": "sound",
+   "evidence": "sets the slot +0x48 ramp"
+  },
+  "10249320": {
+   "name": "pc:SndCmdMusicFadeOut",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 9 handler",
+   "group": "sound",
+   "evidence": "ramp to silence, +0x54 = stop"
+  },
+  "10249670": {
+   "name": "pc:SndCmdMusicPlay_thunk",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 7 entry: copies the path out of the ring",
+   "group": "sound",
+   "evidence": "calls 10248e00"
+  },
+  "10249730": {
+   "name": "pc:SndCmdMusicSaveResume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 10 handler",
+   "group": "sound",
+   "evidence": "writes 10634314[id]"
+  },
+  "10249760": {
+   "name": "pc:SndCmdMusicClearResume",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 11 handler",
+   "group": "sound",
+   "evidence": "clears 10634314"
+  },
+  "102497a0": {
+   "name": "pc:SndCmdMusicSetStart",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 12 handler",
+   "group": "sound",
+   "evidence": "writes 10634344"
+  },
+  "102497c0": {
+   "name": "pc:SndCmdDebugSnapshot",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "command 13 handler",
+   "group": "sound",
+   "evidence": "reads each buffer status"
+  },
+  "102497d0": {
+   "name": "pc:SndDriver_ctor",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "allocates 20 voices, the music slots, the command ring and tables",
+   "group": "sound",
+   "evidence": "operator_new 0x1314, 0x544, 0x2000"
+  },
+  "10249c20": {
+   "name": "pc:SndDriver_dtor",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "frees the driver",
+   "group": "sound",
+   "evidence": "callers 10243aa0, 10243b70; inferred"
+  },
+  "10249e60": {
+   "name": "pc:SndTick",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "one tick: pc:SndSeTick, pc:SndMusicTick, pc:SndRunCommands",
+   "group": "sound",
+   "evidence": "caller 10243a60"
+  },
+  "10249ea0": {
+   "name": "pc:SndPostCommand",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "posts a command into the ring; command 7 takes 9 slots for its path",
+   "group": "sound",
+   "evidence": "writes 1063431c"
+  },
+  "10249fb0": {
+   "name": "pc:SndRunCommands",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "runs the queued commands through the table at 10386ae0",
+   "group": "sound",
+   "evidence": "reads 10634348"
+  },
+  "1024a030": {
+   "name": "pc:SndSetGlobalFocusFlag",
+   "ps2_addr": null,
+   "confidence": "descriptive",
+   "note": "10634350 = DSBCAPS_GLOBALFOCUS or 0",
+   "group": "sound",
+   "evidence": "writes 10634350"
   },
   "1024a050": {
    "name": "__ct__15JkJobChangeRootFv",

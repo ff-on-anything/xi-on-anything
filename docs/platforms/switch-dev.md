@@ -126,6 +126,7 @@ Two lines in host64.log, both written on the main thread (stdio from other threa
   `user32_pump_hook`). It is skipped when nothing changed and no buffer is live. It counts:
   - buffers made, duplicated and refused (and the last refused format), live and peak
   - Play calls, the most playing at once, failed Locks
+  - output frames the limiter turned down
   - notifications set and refused
   - interfaces dsound.c lacks (the IID's first dword)
   - the guest's `SetThreadPriority` requests by level (not applied)
