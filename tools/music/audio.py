@@ -135,13 +135,15 @@ def probe(path):
 
 def tag_loop(tags):
     """Loop (start, end) from LOOPSTART/LOOPEND/LOOPLENGTH tags, or None."""
+    if not any(k in tags for k in ('LOOPSTART', 'LOOPEND', 'LOOPLENGTH')):
+        return None
     try:
         start = int(tags['LOOPSTART'])
         if 'LOOPEND' in tags:
             return start, int(tags['LOOPEND'])
         return start, start + int(tags['LOOPLENGTH'])
-    except (KeyError, ValueError):
-        return None
+    except (KeyError, ValueError) as exc:
+        raise ValueError('invalid loop tags') from exc
 
 
 def read(path, rate=None, channels=None):

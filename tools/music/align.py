@@ -26,6 +26,7 @@ import numpy as np
 
 ENVELOPE_HZ = 200
 WINDOW_SECONDS = 1.0
+MAX_PAD_SECONDS = 1.0
 STRIDE_SECONDS = 3.0
 TRACK_SECONDS = 0.010
 NUDGE_SECONDS = 0.005
@@ -320,7 +321,10 @@ def align(game, ost, rate, loop_start, loop_end, pad=None):
     nudged, match, frac = ost_end, None, 0.0
     if loops:
         nudged, match, frac = nudge_end(ost, ost_start, ost_end, rate)
-    ost_end_cut = min(nudged, len(ost))
+    # A short excerpt can match every window that fits in it.
+    if nudged > len(ost) or head < -round(MAX_PAD_SECONDS * rate):
+        raise ValueError('recording does not cover the full track')
+    ost_end_cut = nudged
     take = np.array(ost[max(head, 0):ost_end_cut])
     tail = fractional_tail(ost, ost_end_cut, frac, rate) if frac else None
     if tail is not None and len(tail) <= len(take):
@@ -331,6 +335,8 @@ def align(game, ost, rate, loop_start, loop_end, pad=None):
             lead = _match_pad(pad[:-head], game, ost, head)
         take = np.concatenate([lead, take])
     start = ost_start - head if loops else -1
+    if loops and not 0 <= start < len(take):
+        raise ValueError('loop start outside the recording')
     return Alignment(
         offset=head, ost_start=ost_start, ost_end=ost_end_cut,
         score=float(np.median(scores)),

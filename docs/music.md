@@ -34,8 +34,11 @@ supply. Never share one.
 
 Soundtrack tracks usually play the loop twice and then fade out. The tool
 finds the game's track inside your file, cuts one pass, and keeps the
-game's loop points. It refuses a file that does not match the game's
-track well; `--force` keeps it anyway. To check one file first:
+game's loop points. It can fill up to one missing second at the start
+from the game. The recording must reach the end of the first pass.
+`--force` accepts a weak match but still requires a complete loop.
+
+Check one file before building the pack.
 
 ```bash
 python3 tools/music/musicpack.py align --game G --id 101 --src file.flac
@@ -55,7 +58,9 @@ points are used. `extract` writes the game's own tracks in this form:
 python3 tools/music/musicpack.py extract --game G --out tracks --ids 101
 ```
 
-`--map` wins over `--from` when both have a track.
+`--map` wins over `--from` when both have a track. The builder checks
+all destinations before writing and refuses to replace installed music.
+It skips files with loop points outside the recording.
 
 ## Use a pack
 

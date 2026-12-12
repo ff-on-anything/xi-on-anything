@@ -6,12 +6,15 @@ and are skipped without it.
   python3 tests/tools/musicpack_test.py [-v]
 """
 
+import contextlib
+import io
 import math
 import os
 import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -115,6 +118,26 @@ class Atrac3Key(unittest.TestCase):
 class Header(unittest.TestCase):
     """BGMStream headers and PCM16 files."""
 
+    def test_bad_loop(self):
+        pcm = np.zeros(100, np.int16)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'music123.bgw')
+            for start in (-2, 100, 101):
+                with self.assertRaises(ValueError):
+                    bgw.write_pcm(path, pcm, 44100, start, 123, 90)
+            self.assertFalse(os.path.exists(path))
+
+    def test_failed_replace_keeps_previous_pack(self):
+        pcm = np.zeros(100, np.int16)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'music123.bgw')
+            bgw.write_pcm(path, pcm, 44100, 20, 123, 90)
+            with mock.patch('os.replace', side_effect=OSError):
+                with self.assertRaises(OSError):
+                    bgw.write_pcm(path, pcm, 44100, 30, 123, 90)
+            self.assertEqual(os.listdir(d), ['music123.bgw'])
+            self.assertEqual(bgw.decode(path)[0].loop_frame, 20)
+
     def test_round_trip(self):
         h = bgw.Header(codec=0, size=1234, track_id=101, length=500,
                        loop_start=-1, rate_a=0x12345678,
@@ -145,6 +168,14 @@ class Header(unittest.TestCase):
 
 class WavLoops(unittest.TestCase):
     """Loop points in WAV cue and smpl chunks."""
+
+    def test_loop_tags(self):
+        self.assertIsNone(audio.tag_loop({}))
+        self.assertEqual(audio.tag_loop({'LOOPSTART': '10',
+                                         'LOOPLENGTH': '20'}), (10, 30))
+        for tags in ({'LOOPEND': '100'}, {'LOOPSTART': '10', 'LOOPEND': 'x'}):
+            with self.assertRaisesRegex(ValueError, 'invalid loop tags'):
+                audio.tag_loop(tags)
 
     def test_cue_and_smpl(self):
         pcm = np.zeros((1000, 2), np.int16)
@@ -308,6 +339,11 @@ class Alignment(unittest.TestCase):
         a = align.align(self.game, other, self.rate, self.start, self.end)
         self.assertLess(a.score, align.MIN_SCORE)
 
+    def test_matching_excerpt(self):
+        for clip in (self.game[:8 * self.rate], self.game[4 * self.rate:]):
+            with self.assertRaisesRegex(ValueError, 'full track'):
+                align.align(self.game, clip, self.rate, self.start, self.end)
+
 
 class Clean(unittest.TestCase):
     """The ADPCM hiss reduction."""
@@ -335,6 +371,46 @@ class Cli(unittest.TestCase):
     def test_ids(self):
         self.assertEqual(musicpack.parse_ids(['101', '105-107,110']),
                          [101, 105, 106, 107, 110])
+
+    def test_protect_install_before_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            game = os.path.join(d, 'game')
+            data = os.path.join('sound', 'win', 'music', 'data')
+            for tid in (1, 2):
+                path = os.path.join(game, data, f'music{tid:03d}.bgw')
+                bgw.write_pcm(path, np.zeros(100), 44100, 10, tid, 90)
+            for link in (None, os.link, os.symlink):
+                out = game
+                if link:
+                    out = os.path.join(d, link.__name__)
+                    os.makedirs(os.path.join(out, data))
+                    link(path, os.path.join(out, data, 'music002.bgw'))
+                with mock.patch.object(musicpack, 'build_one') as build:
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        code = musicpack.main(['build', '--game', game,
+                                               '--out', out, '--loudness',
+                                               '-16'])
+                    self.assertEqual(code, 2)
+                    self.assertIn('installed music', err.getvalue())
+                    build.assert_not_called()
+
+    @needs_ffmpeg
+    def test_incomplete_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            game = os.path.join(d, 'game')
+            pack = os.path.join(d, 'pack')
+            path = os.path.join(game, 'sound', 'win', 'music', 'data',
+                                'music001.bgw')
+            bgw.write_pcm(path, np.zeros(44100), 44100, 32000, 1, 90)
+            for loop in (None, (100, 30000)):
+                audio.write_wav(os.path.join(d, 'music001.wav'),
+                                np.zeros(22050, np.int16), 44100, loop)
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = musicpack.main(['build', '--game', game, '--out',
+                                           pack, '--from', d, '--force'])
+                self.assertEqual(code, 1)
+                self.assertIn('early', err.getvalue())
+                self.assertFalse(os.path.exists(pack))
 
     def test_map(self):
         with tempfile.TemporaryDirectory() as d:

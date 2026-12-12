@@ -252,12 +252,9 @@ def decode_atrac3(raw, header):
     frame_size, coding = ATRAC3_MODES[header.block]
     frames = atrac3_frames(raw, header.rate_b, frame_size)
     wav = atrac3_wav(frames, header.rate, header.channels, coding)
-    with tempfile.NamedTemporaryFile(suffix='.wav') as tmp:
-        tmp.write(wav)
-        tmp.flush()
-        proc = subprocess.run(
-            ['ffmpeg', '-v', 'error', '-i', tmp.name, '-f', 's16le', '-'],
-            capture_output=True, check=True)
+    proc = subprocess.run(
+        ['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-f', 's16le', '-'],
+        input=wav, capture_output=True, check=True)
     pcm = np.frombuffer(proc.stdout, np.int16).reshape(-1, header.channels)
     # Tracks that play once end in a few frames that are not valid ATRAC3.
     # The music has faded out by then, so they decode as silence.
@@ -299,6 +296,8 @@ def write_pcm(path, pcm, rate, loop_start, track_id, volume):
 
     pcm ends at the loop end. loop_start is a frame index or -1.
     """
+    if len(pcm) == 0 or not -1 <= loop_start < len(pcm):
+        raise ValueError('invalid track length or loop start')
     pcm = np.ascontiguousarray(pcm, '<i2')
     if pcm.ndim == 1:
         pcm = pcm[:, None]
@@ -307,8 +306,15 @@ def write_pcm(path, pcm, rate, loop_start, track_id, volume):
                length=len(pcm), loop_start=loop_start, rate_a=rate,
                rate_b=0, data_offset=HEADER_SIZE, volume=volume, bits=16,
                channels=pcm.shape[1], block=1)
-    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    with open(path, 'wb') as f:
-        f.write(pack_header(h))
-        f.write(body)
+    folder = os.path.dirname(path) or '.'
+    os.makedirs(folder, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=folder, delete=False)
+    try:
+        with tmp:
+            tmp.write(pack_header(h))
+            tmp.write(body)
+        os.replace(tmp.name, path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
     return h

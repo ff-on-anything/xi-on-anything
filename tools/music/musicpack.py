@@ -16,6 +16,7 @@ import argparse
 import concurrent.futures
 import math
 import os
+import subprocess
 import sys
 
 import numpy as np
@@ -230,8 +231,9 @@ def load_source(args, track, kind, path, notes):
         else:
             start, end = h.loop_frame, h.end_frame
         if end > len(x):
-            notes.append(f'file ends {(end - len(x)) / rate:.2f} s early')
-            end = len(x)
+            raise ValueError(f'file ends {(end - len(x)) / rate:.2f} s early')
+        if end <= 0 or start >= end or start < (0 if loop else -1):
+            raise ValueError('invalid loop points')
         return x[:end], start, rate, None
     h, pcm = bgw.decode(path)
     x = audio.to_float(pcm)
@@ -248,6 +250,11 @@ def load_source(args, track, kind, path, notes):
         if args.preview:
             preview(args.preview, track.track_id, game, x, h.rate)
     return x, h.loop_frame, h.rate, game
+
+
+def pack_path(folder, track):
+    return os.path.join(folder, track.folder, 'win', 'music', 'data',
+                        f'music{track.track_id:03d}.bgw')
 
 
 def build_one(args, track, kind, path):
@@ -268,8 +275,7 @@ def build_one(args, track, kind, path):
     if limited:
         notes.append('gain limited by -1 dBTP')
     x = np.asarray(x, np.float64) * 10 ** (gain / 20)
-    folder = os.path.join(args.out, track.folder, 'win', 'music', 'data')
-    out = os.path.join(folder, f'music{track.track_id:03d}.bgw')
+    out = pack_path(args.out, track)
     bgw.write_pcm(out, audio.to_int16(x), rate, start, track.track_id,
                   track.header.volume)
     return f'music{track.track_id:03d}  ' + ', '.join(notes)
@@ -285,18 +291,35 @@ def cmd_build(args):
             return 2
     mapping = read_map(args.map) if args.map else {}
     ids = parse_ids(args.ids)
-    failed = 0
-    for track in selected(args.game, ids):
+    tracks = bgw.scan(args.game)
+    installed = set()
+    for track in tracks:
+        stat = os.stat(track.path)
+        installed.add((stat.st_dev, stat.st_ino))
+    jobs = []
+    for track in tracks:
+        if not track.active or (ids and track.track_id not in ids):
+            continue
         picked = source_for(args, track, mapping)
         if picked is None:
             continue
+        out = pack_path(args.out, track)
+        if os.path.exists(out):
+            stat = os.stat(out)
+            if (stat.st_dev, stat.st_ino) in installed:
+                print(f'refusing to replace installed music: {out}',
+                      file=sys.stderr)
+                return 2
+        jobs.append((track, picked))
+    failed = 0
+    for track, picked in jobs:
         try:
             print(build_one(args, track, *picked), flush=True)
-        except (ValueError, OSError) as e:
+        except (ValueError, OSError, subprocess.CalledProcessError) as e:
             print(f'music{track.track_id:03d}  skipped: {e}',
                   file=sys.stderr)
             failed += 1
-    known = {t.track_id for t in bgw.scan(args.game)}
+    known = {t.track_id for t in tracks}
     for tid in sorted(set(mapping) - known):
         print(f'music{tid:03d}  skipped: not in the install',
               file=sys.stderr)
