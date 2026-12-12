@@ -565,8 +565,9 @@ fn signing_status(app: AppHandle) -> serde_json::Value {
     }
 }
 
-/// iOS: the screen kept on while it lives (folder_copy.m's xi_keep_awake): a long job (an install,
-/// making the game) stops when iOS suspends the app, which it does once the screen locks.
+/// iOS: a long job (an install, making the game) kept running while it lives (folder_copy.m's
+/// xi_keep_awake): the screen stays on, and silent audio keeps iOS from suspending the app once it
+/// is in the background.
 pub struct Awake;
 impl Awake {
     pub fn new() -> Awake {

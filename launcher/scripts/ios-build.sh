@@ -51,7 +51,7 @@ esac
 cd gen/apple
 XI_BUNDLE="$BUNDLE" XI_PYTHON_SLICE="$SLICE" xcodebuild -project ffxi-launcher.xcodeproj -scheme ffxi-launcher_iOS -sdk "$SDK" \
   -configuration "$CONF" -destination "$DEST" -derivedDataPath "$OUT/dd-$MODE" ARCHS=arm64 XI_PREBUILT_RUST=1 \
-  "OTHER_LDFLAGS=\$(inherited) $LDF" ${SIGN[@]+"${SIGN[@]}"} build > "$OUT/xcodebuild-$MODE.log" 2>&1 ||
+  "OTHER_LDFLAGS=\$(inherited) -framework AVFoundation $LDF" ${SIGN[@]+"${SIGN[@]}"} build > "$OUT/xcodebuild-$MODE.log" 2>&1 ||
   { grep -E 'error' -A3 "$OUT/xcodebuild-$MODE.log" | head -40; echo "failed: $OUT/xcodebuild-$MODE.log" >&2; exit 1; }
 APP=$(find "$OUT/dd-$MODE/Build/Products" -maxdepth 2 -name "*.app" | head -1)
 if [ "$MODE" = ipa ]; then
