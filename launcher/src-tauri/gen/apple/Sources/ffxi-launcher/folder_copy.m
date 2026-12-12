@@ -6,6 +6,7 @@
 // (the same JSON as FolderCopy.kt's); `cancel` appearing stops it. A file already whole in the install
 // is not copied again, so picking the same folder again carries on.
 
+#import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <sys/mount.h>
@@ -241,16 +242,79 @@ void xi_pick_file(const char *extension, xi_picked done, void *ctx)
     });
 }
 
-// ---- the screen kept on while a long job runs (an install, making the game): iOS suspends an app whose
-// screen locks, and with it the job. Counted: on while any is running ----
+// ---- a long job kept running (an install, making the game) ----
+// iOS suspends an app seconds after it leaves the screen, and with it the job. While a job runs the
+// screen is kept on, and the app plays silence: with the audio background mode (Info.plist) iOS
+// leaves an app that is playing audio running, so the job goes on with the app in the background.
+// Counted: on while any is running.
+
+static AVAudioPlayer *g_silence;
+
+static NSData *silence_wav(void)
+{
+    // one second of 8 kHz, 16-bit, mono silence
+    const uint32_t rate = 8000, bytes = rate * 2;
+    NSMutableData *d = [NSMutableData dataWithCapacity:44 + bytes];
+    uint32_t chunk = 36 + bytes, fmt = 16, byte_rate = rate * 2, data = bytes;
+    uint16_t pcm = 1, mono = 1, align = 2, bits = 16;
+    [d appendBytes:"RIFF" length:4];
+    [d appendBytes:&chunk length:4];
+    [d appendBytes:"WAVEfmt " length:8];
+    [d appendBytes:&fmt length:4];
+    [d appendBytes:&pcm length:2];
+    [d appendBytes:&mono length:2];
+    [d appendBytes:&rate length:4];
+    [d appendBytes:&byte_rate length:4];
+    [d appendBytes:&align length:2];
+    [d appendBytes:&bits length:2];
+    [d appendBytes:"data" length:4];
+    [d appendBytes:&data length:4];
+    [d increaseLengthBy:bytes];
+    return d;
+}
+
+static void silence_start(void)
+{
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    // mixes with the player's own music and podcasts instead of stopping them
+    [session setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+    [session setActive:YES error:nil];
+    if (!g_silence) {
+        g_silence = [[AVAudioPlayer alloc] initWithData:silence_wav() error:nil];
+        g_silence.numberOfLoops = -1;
+        g_silence.volume = 0;
+        // a call or an alarm stops it: carry on once that is over
+        [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionInterruptionNotification
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *n) {
+            if ([n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded) {
+                [AVAudioSession.sharedInstance setActive:YES error:nil];
+                [g_silence play];
+            }
+        }];
+    }
+    [g_silence play];
+}
+
+static void silence_stop(void)
+{
+    [g_silence stop];
+    [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+}
 
 void xi_keep_awake(int on)
 {
     static int jobs;
     dispatch_async(dispatch_get_main_queue(), ^{
+        int before = jobs;
         jobs += on ? 1 : -1;
         if (jobs < 0)
             jobs = 0;
         UIApplication.sharedApplication.idleTimerDisabled = jobs > 0;
+        if (before == 0 && jobs > 0)
+            silence_start();
+        else if (before > 0 && jobs == 0)
+            silence_stop();
     });
 }

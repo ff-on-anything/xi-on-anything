@@ -884,7 +884,7 @@ function renderGame() {
         <div class="bar"><span style="width:${p.fraction == null ? 2 : Math.round(p.fraction * 100)}%"></span></div>
         <div class="sub mono">${esc(p.detail)}</div>
         <p class="note">${IOS
-          ? "Keep the app open (iOS pauses it in the background; the screen stays on meanwhile). If it stops, Continue picks up where it was."
+          ? "You can leave the app: it goes on in the background, and iOS shows it as playing audio meanwhile. If it stops, Continue picks up where it was."
           : "You can leave the app: it goes on in the background, and the notification shows how far it has come. If it stops, Continue picks up where it was."}</p></div>`;
   } else if (seStopped) {
     seCard = `<div class="card"><div class="title">Finish installing from Square Enix</div>
@@ -1186,7 +1186,7 @@ async function askDownload() {
   const free = gameDefs?.free_bytes;
   if (free != null && gameDefs && free < gameDefs.needed_bytes - (gameDefs.partial?.downloaded || 0))
     return oops(`Not enough room: the install needs ${gb(gameDefs.needed_bytes)} free and this phone has ${gb(free)}.`), false;
-  if (left > 0 && !(await ask(`Download ${gb(left)} from Square Enix? It's large: use Wi-Fi. ${IOS ? "Keep the app open while it does: iOS pauses it in the background." : "It goes on with the app in the background."}`, "Download", false))) return false;
+  if (left > 0 && !(await ask(`Download ${gb(left)} from Square Enix? It's large: use Wi-Fi. It goes on with the app in the background.`, "Download", false))) return false;
   installGame(null);
   return true;
 }
