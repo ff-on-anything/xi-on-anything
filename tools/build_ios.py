@@ -431,7 +431,10 @@ def game_kit(t, objs, game, device, device_objs, base, ours, archives, link_flag
         shutil.copyfile(a, dest)
         names.append(os.path.basename(a))
     rt = os.path.join(resource, 'lib', 'darwin', 'libclang_rt.%s.a' % ('iossim' if t.sdk == 'iphonesimulator' else 'ios'))
-    shutil.copyfile(rt, os.path.join(kit, 'lib', os.path.basename(rt)))
+    # Apple ships it fat. A fat file looks like a program to Sideloadly,
+    # which tries to sign it and fails. The phone needs only arm64.
+    rt_kit = os.path.join(kit, 'lib', os.path.basename(rt))
+    run(['lipo', '-thin', 'arm64', '-output', rt_kit, rt])
     names.append(os.path.basename(rt))
     for a in [xi] + [os.path.join(kit, 'lib', n) for n in names if n != os.path.basename(rt)]:  # no debug information on the phone
         subprocess.run(['xcrun', 'strip', '-S', a], check=True, capture_output=True)
