@@ -45,14 +45,19 @@ pub const PARTS: [Part; 5] = [
     Part { name: "FFXIFullSetup_US.part5.rar", size: 1_291_746_416, md5: "7105cd7b7886a0d7e3e1f82f65e0dc0d" },
 ];
 
-/// Where the launcher installs the game unless told otherwise: ~/Games/PlayOnline; on Android,
-/// PlayOnline in the app's own folder on shared storage (no permission needed).
+/// Where the launcher installs the game unless told otherwise: ~/Games/PlayOnline; on iOS, under the
+/// app's Library; on Android, PlayOnline in the app's own folder on shared storage (no permission
+/// needed).
 pub fn default_root() -> PathBuf {
     #[cfg(target_os = "android")]
     if let Some(dir) = crate::android_game::external_files_dir() {
         return dir.join("PlayOnline");
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    // The app's container root is read-only on iOS: new folders go under Library.
+    #[cfg(target_os = "ios")]
+    return home.join("Library").join("Application Support").join("PlayOnline");
+    #[cfg(not(target_os = "ios"))]
     home.join("Games").join("PlayOnline")
 }
 
