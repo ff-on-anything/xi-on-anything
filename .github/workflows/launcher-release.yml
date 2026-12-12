@@ -122,6 +122,10 @@ jobs:
           token: ${{ secrets.PROVIDER_TOKEN }}
           ref: ${{ vars.PROVIDER_REF }}
           path: provider-src
+      - name: The provider's art
+        if: ${{ vars.PROVIDER_REPO != '' }}
+        working-directory: ${{ github.workspace }}
+        run: cp -R provider-src/assets/. launcher/
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -232,6 +236,10 @@ jobs:
           token: ${{ secrets.PROVIDER_TOKEN }}
           ref: ${{ vars.PROVIDER_REF }}
           path: provider-src
+      - name: The provider's art
+        if: ${{ vars.PROVIDER_REPO != '' }}
+        working-directory: ${{ github.workspace }}
+        run: cp -R provider-src/assets/. launcher/
       - name: Build the account provider
         if: ${{ vars.PROVIDER_REPO != '' }}
         run: |
@@ -308,6 +316,10 @@ jobs:
           token: ${{ secrets.PROVIDER_TOKEN }}
           ref: ${{ vars.PROVIDER_REF }}
           path: provider-src
+      - name: The provider's art
+        if: ${{ vars.PROVIDER_REPO != '' }}
+        working-directory: ${{ github.workspace }}
+        run: cp -R provider-src/assets/. launcher/
       - name: Build the account provider
         if: ${{ vars.PROVIDER_REPO != '' }}
         run: |
