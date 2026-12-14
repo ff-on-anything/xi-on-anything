@@ -759,6 +759,21 @@ static void frame_gate_back(Guest *g)
 }
 #endif
 
+#if HAVE_FRAME && defined(FFXI_HOOK_FRAME_FALL)
+extern GuestFn rt_hook_frame_fall;
+
+/*
+ * The actor gains fall speed with the frame delta, but the fadd adds a
+ * whole sixtieth of travel to the height each frame. Take the excess
+ * off the height first, leaving the speed for the next frame alone.
+ */
+static void frame_fall(Guest *g)
+{
+	if (g_on && g_mode == MODE_SPLIT && g_dt < 1.0)
+		ST(0) -= rdf32(g->esi + 0xf4) * (1.0 - g_dt);
+}
+#endif
+
 #if HAVE_FRAME && defined(FFXI_FRAME_ONCE_SITE_COUNT) && \
 	defined(FFXI_HOOK_FRAME_KMUL1) && defined(FFXI_HOOK_FRAME_VSTEP2)
 #define HAVE_LOOPS 1
@@ -1205,6 +1220,9 @@ void frame_setup(void)
 		frame_gate;
 	rt_hook_frame_gate7 = frame_gate;
 	rt_hook_frame_gate_back = frame_gate_back;
+#endif
+#ifdef FFXI_HOOK_FRAME_FALL
+	rt_hook_frame_fall = frame_fall;
 #endif
 #if HAVE_REMOTE
 	rt_hook_frame_remote1 = rt_hook_frame_remote2 = frame_remote;

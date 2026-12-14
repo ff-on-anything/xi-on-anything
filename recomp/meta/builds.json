@@ -917,6 +917,7 @@
         "frame_cam_wait": "0x1001f9ac",
         "frame_look1": "0x1001f3e9",
         "frame_look2": "0x1001ff8c",
+        "frame_fall": "0x100a506b",
         "skin_part": "0x1002dc04",
         "particle_op": "0x1004a7f1"
       },
