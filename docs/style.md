@@ -162,10 +162,11 @@ the kernel's `checkpatch.pl` (checksum verified). Then:
 python3 tools/lint.py
 ```
 
-checks your changes against `origin/main`, committed and uncommitted. It
-reports only problems on lines you added or changed.
+checks committed and uncommitted changes against `upstream/main` if you
+have fetched it, otherwise `origin/main`. It reports only problems on
+lines you added or changed.
 
-- `--base REF` compares against another branch.
+- Use `--base REF` if your pull request targets another branch.
 - `--all` checks whole files instead of changed lines.
 - `--fix` lets clang-format rewrite the changed lines in place.
 - Paths limit the check to those files or folders.

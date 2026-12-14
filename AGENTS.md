@@ -38,8 +38,9 @@ Applies to all text: comments, docs, commits, PRs, log and UI messages.
 python3 tools/lint.py
 ```
 
-It must pass. Run `python3 tools/lint.py --setup` once first. It checks
-the lines you changed:
+It must pass. Run `python3 tools/lint.py --setup` once first.
+Lint checks changed lines against `upstream/main` when available,
+otherwise `origin/main`. For another PR target, pass `--base REF`.
 
 - C, C++, Objective-C: clang-format with the kernel layout (`--fix`
   rewrites the lines for you).
