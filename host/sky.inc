@@ -18,11 +18,9 @@
  * chases the game's light instead: after each step it turns toward it at a
  * steady rate, one step behind.
  *
- * Only the main light's direction is set. sky_turn turns any other direction
- * from the game (the second light, the sun's place) by the same rotation, so
- * sun and moon stay together. Near the horizon the main light dims to nothing
- * (sky_swap), so the swap between sun and moon is never seen. Other colours
- * are left as the game has them.
+ * Near the horizon the main light dims to nothing (sky_swap) as it turns
+ * between sun and moon. The two lights on the terrain keep following their
+ * own paths through the swap.
  */
 #define SKY_MAIN_DIR 0x14c /* float3: main light direction (where it goes) */
 #define SKY_SUN 0xa4 /* float3: the sun's place in the sky, y down */
@@ -77,6 +75,7 @@ static struct {
 	/* our clock (sky_clock_*) */
 	double clock; /* ticks */
 	int clock_have, clocked, off_told;
+	int swapping;
 	float sun_up; /* our sun's height, sine; NAN not known */
 	uint32_t time_env, time_was; /* the env whose time it set, its own */
 	/* sky_ease */
@@ -453,11 +452,20 @@ static void sky_from_clock(uint32_t env, const float *g, float t, float dt)
 	sky_clock_light(o, env, g, t, test);
 	float apart = sky_angle(o, g);
 
+	/*
+	 * When both clocks put the sun near the horizon, the main light
+	 * turns between sun and moon. Ignore that turn when checking for
+	 * clock drift.
+	 */
+	g_sky.swapping = !test && fabsf(g_sky.sun_up) < SKY_SWAP &&
+			 fabsf(rdf32(env + SKY_SUN + 4)) < SKY_SWAP;
 	if (ease) {
 		/* A short difference is the game's light stepping. */
 		int r = 0;
 
-		g_sky.off_for = apart > SKY_OFF ? g_sky.off_for + dt : 0.0f;
+		g_sky.off_for = !g_sky.swapping && apart > SKY_OFF ?
+					g_sky.off_for + dt :
+					0.0f;
 		if (g_sky.off_for > SKY_RESYNC)
 			r = sky_resync(env, g, t, apart);
 		if (r > 0) {
@@ -516,6 +524,7 @@ static void sky_frame(void)
 		return;
 	g_sky.frame = g_frame_no, g_sky.ran = 1;
 	g_sky.c = 1.0f, g_sky.s = 0.0f;
+	g_sky.swapping = 0;
 #ifdef FFXI_SCENE_ENV
 	uint32_t env = rd32(FFXI_SCENE_ENV);
 	uint32_t rec = env ? rd32(env + 0x18) : 0;
@@ -558,7 +567,7 @@ static void sky_frame(void)
 #endif
 }
 
-/* Turns v, a direction or place from the game's sky, as the light is shown. */
+/* Turn a direction with the main light. */
 static void sky_turn(float *v)
 {
 	sky_frame();
@@ -572,6 +581,14 @@ static void sky_turn(float *v)
 
 	for (int i = 0; i < 3; ++i)
 		v[i] = v[i] * c + x[i] * s + k[i] * kv * (1.0f - c);
+}
+
+/* The sun and moon stay near the horizon while the main light turns. */
+static void sky_turn_sun(float *v)
+{
+	sky_frame();
+	if (!g_sky.swapping)
+		sky_turn(v);
 }
 
 /*
@@ -599,6 +616,6 @@ static float sky_sun_y(uint32_t env)
 	float p[3] = { rdf32(env + SKY_SUN), rdf32(env + SKY_SUN + 4),
 		       rdf32(env + SKY_SUN + 8) };
 
-	sky_turn(p);
+	sky_turn_sun(p);
 	return p[1];
 }
