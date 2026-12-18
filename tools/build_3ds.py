@@ -76,6 +76,7 @@ def compile_all(cc, jobs, objdir):
     os.makedirs(objdir, exist_ok=True)
     headers = max(os.path.getmtime(h) for h in
                   glob.glob(os.path.join(ROOT, 'platforms', '3ds', '*.h')) +
+                  glob.glob(os.path.join(ROOT, 'platforms', '3ds', '*.inc')) +
                   glob.glob(os.path.join(ROOT, 'platforms', '3ds', 'net',
                                          '*.h')) +
                   glob.glob(os.path.join(ROOT, 'host', 'ui', '*.h')) +
