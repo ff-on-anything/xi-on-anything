@@ -400,7 +400,9 @@ static void log_open(const char *path)
 	}
 }
 #else
-#define log_open(path) ((void)0)
+static inline void log_open(const char *path)
+{
+}
 #endif
 
 static void sh_CreateFileA(Guest *g)
