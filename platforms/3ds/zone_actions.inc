@@ -1192,7 +1192,7 @@ static void gear_crowd(void)
 
 /*
  * A server on a private network: ours, the static server
- * (tools/replay/staticserver.py), which takes !zone. To a public one the
+ * (tools/replay/staticserver3ds.py), which takes !zone. To a public one the
  * line would be said aloud.
  */
 static int local_server(void)

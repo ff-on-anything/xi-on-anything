@@ -11,7 +11,7 @@ the zone, so this runs the PC client (host64, built with
 host/zone_dump.c) against the static server and walks it through the
 zones:
 
-  1. tools/replay/staticserver.py starts, with the first zone.
+  1. tools/replay/staticserver3ds.py starts, with the first zone.
   2. host64 starts with FFXI_ZONE_DUMP and the control port, and goes
      through the lobby.
   3. For each zone it says "!zone <n>" in chat, waits for the zone, then
@@ -159,7 +159,7 @@ class Session:
         with open(log, 'w', encoding='utf-8') as f:
             self.server = subprocess.Popen(
                 [sys.executable, '-u',
-                 os.path.join(HERE, 'replay', 'staticserver.py'),
+                 os.path.join(HERE, 'replay', 'staticserver3ds.py'),
                  '--huffman', a.huffman, '--zone', str(first_zone),
                  '--bind', ip, '--public-ip', ip],
                 stdout=f, stderr=subprocess.STDOUT, cwd=ROOT)

@@ -952,7 +952,7 @@ for the GPU to finish with the old pack.
 
 Teleporting on a public server is not something to test there, so
 zone changes are tried on the static server on the PC
-(`staticserver.py --bind 0.0.0.0 --public-ip <PC>`), with `net.txt`
+(`staticserver3ds.py --bind 0.0.0.0 --public-ip <PC>`), with `net.txt`
 naming it. A touch of the bottom screen's top strip opens a number
 keyboard and says `!zone <number>`, only to a server on a private
 address: on a public one, the line would be said aloud. On Windows the
@@ -1750,7 +1750,7 @@ Text an event asks for (a password, a partner's name) is opcode 0x71,
 as XiEvents notes it: mode 0 opens the system keyboard (15 letters),
 mode 1 waits for it and sends what was typed (0x060, even nothing), and
 mode 2 waits for the server's answer (0x052). Lower Jeuno's event 199
-asks this way. `tools/replay/staticserver.py`'s `!cs <event>` starts
+asks this way. `tools/replay/staticserver3ds.py`'s `!cs <event>` starts
 one and answers the text with a 0x05D.
 
 ## Fishing
