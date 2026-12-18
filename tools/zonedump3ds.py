@@ -21,8 +21,8 @@ zones:
      A room is the model the zone-in names (MOG_ROOMS), not a zone.
 
 --windows runs N copies of the game at once, each with a static server
-of its own on its own loopback address (127.0.0.10 on, or --loopback) and control port,
-and its own dump and data folders (w<k> under --dumps, the first's
+of its own on its own loopback address (127.0.0.10 on, or --loopback) and
+control port, and its own dump and data folders (w<k> under --dumps, the first's
 --dumps itself). They take the zones and rooms from one list. Only the
 first writes the graphics pipeline cache the copies share
 (FFXI_PIPE_CACHE_READONLY). --hidden shows no game window
