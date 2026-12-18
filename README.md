@@ -179,6 +179,7 @@ In short: this repo holds our tools, never the game. The game stays yours, on yo
 In short: our code is MIT; the game and anything built from it is not ours to license.
 
 MIT (`LICENSE`), for this repo's own code. `third_party/` keeps its own licenses (stb: MIT or
-public domain; SDL3 and nanosvg: zlib; Mbed TLS: Apache-2.0). The license does not cover FINAL FANTASY XI:
+public domain; SDL3 and nanosvg: zlib; Mbed TLS: Apache-2.0). The 3DS client's quest tracker uses code from Chronicle (BSD 3-Clause), with
+its license in `platforms/3ds/LICENSE-chronicle`. The license does not cover FINAL FANTASY XI:
 no game files or code derived from them are in this repo, and what the tools produce from your
 install (`generated/`, `build/`) is derived from Square Enix's work, for your own use only.

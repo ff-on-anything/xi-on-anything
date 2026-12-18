@@ -57,7 +57,7 @@ void net_profiles_save(const struct net_profile *p, int n);
 /* A new profile's name and server, typed in; 0 when cancelled */
 int net_profile_new(struct net_profile *p);
 /*
- * A profile from a sign-in code's text (tools/forever_offline_server.py's
+ * A profile from a sign-in code's text (the server script
  * sign_in_line): "XI3DS2|label|server|version|a.b.c|set|name|password",
  * or "XI3DS1|label|server|version|a.b.c|name|password" with no set. The
  * password is last so it may hold a "|". 1, with the name and password,

@@ -1,5 +1,5 @@
 /*
- * XI: Forever Offline's service for the 3DS (tools/forever_offline_menu.py
+ * XI: Forever Offline's service for the 3DS (a service on the PC
  * on the PC): the launcher's Squad and Hardcore pages. One JSON object a
  * line each way over TCP, each request carrying the account's name and
  * password.

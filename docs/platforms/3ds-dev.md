@@ -2059,32 +2059,8 @@ player's own Windows PC. The 3DS signs in to it over the home network.
 3. Press PLAY. The map server takes a minute or two to load before
    anyone can enter.
 
-The launcher starts the server only with the game. To run the server
-alone, press PLAY once so the launcher writes its settings, close the
-game, then run:
-
-```
-py -3.12 tools/forever_offline_server.py
-py -3.12 tools/forever_offline_server.py --cli --lan
-```
-
-With no arguments it opens a window instead. Start gives the zones the
-PC's LAN address and starts the server. Once the world is ready, the
-window shows a QR code for the 3DS's Scan QR code: the address, the
-client and loader versions, and the launcher's account name and
-password. The code holds the password as plain text, so show it only to
-your own 3DS; Hide code covers it. The window needs `pip install qrcode`.
-Stop, or closing the window, stops the server and puts the zones'
-address back.
-
-Both also start the Forever Offline service (below).
-
-`--cli` keeps it in the console. It starts MariaDB, the five servers and
-the auction house simulator as PLAY does, and stops them when Enter is
-pressed. `--lan` gives the zones
-the PC's LAN address while it runs, in place of co-op hosting, and puts
-the old address back when it stops. `--kit` names the XI: Forever Offline
-folder if it isn't `D:\Games\XI Forever Offline`.
+The launcher starts the server only with the game, and PLAY must be
+pressed once so it writes its settings.
 
 Without co-op, the world gives out `127.0.0.1`. The 3DS then signs in
 and lists the characters, but can't enter the zone.
@@ -2159,56 +2135,10 @@ and the card.
 
 ### The Forever Offline pages
 
-`tools/forever_offline_menu.py` gives the 3DS what the kit's launcher
-and its in-game menu add-on give the PC. The server script starts it on
-port 54290 of the address the 3DS signs in to, under the kit's own
-Python, and imports the kit's own modules at run time. If the port is
-taken, the world runs without it.
-
-- It answers only with an account's own name and password, and only
-  about that account's characters.
-- It changes nothing about a character that is signed in, as the
-  launcher warns.
-
-After a sign-in, the 3DS asks the service for one second. When it
-answers, the profile's menu gains two entries, and the Main Menu gains
-a second page, Forever Offline. Other servers never see these.
-
-**At sign-in:**
-
-- **Squad**: pick a character, then its mates. A on a mate opens its
-  main and support jobs, role and mode (saved together), its look (race
-  and face, set once, as the launcher allows), Rename, and Delete (A
-  twice). New squad mate takes a name, a job and a level.
-- **Hardcore character**: the mode (Iron, Steel, Silver or Randomized),
-  the name, and for Randomized whether a fall is for good. Begin asks
-  twice for Steel and Silver. Randomized makes the character with a
-  rolled look, and the 3DS signs in again so it is listed. The other
-  modes mark a character made with Create character. Below are the
-  account's Hardcore characters, their levels, and how long they
-  lasted.
-
-**In game**, L and R turn the Main Menu to its Forever Offline page, as
-does its "Forever Offline" button. The page's buttons are Squad, Camp,
-Help and Co-op, and each can go on a tab like any other. B on their
-pages goes back to it. Squad and Camp send the server's own chat
-commands, as the kit's menu add-on does, one
-a second. The server's `squadpanel:` answers fill the pages and stay out
-of the log.
-
-- **Squad**: each mate with its jobs and levels, and whether it is out.
-  Call all, Dismiss all, Give an item (from our bags to the squad),
-  Auto-equip on or off, and Refresh. A on a mate: Call or Dismiss, role,
-  mode, main and support job, the gear it wears, Equip an item by name,
-  Take all gear off, and Gear lock for every slot.
-- **Camp**: what the camp is doing, Set camp here, Start, Pause or
-  Resume, Off, who pulls (us or a mate), the pull range, rest between
-  pulls, and what to pull.
-- **Help**: the server's `!help` topics, each on a page of its own.
-
-Answers that are sentences, such as the gear a mate wears or what an
-Equip did, show on a page of their own, since the log is behind the
-menu.
+The kit's squad, camp and hardcore pages are not part of this repo. A
+fork can add them as a separate service on port 54290 of the address the
+3DS signs in to. The 3DS asks that port for one second after a sign-in
+and shows the pages only when it answers.
 
 ### Visiting another world
 
@@ -2305,8 +2235,7 @@ profile, and Create character makes the first character.
 
 - The project's other Ashita add-ons don't exist on the 3DS: the
   Gambits editor, Tetra Master, Crystal Boy and the rest. Their chat
-  commands still work when typed. The Forever Offline pages cover the
-  squad, camp, gear and help, but not all of the menu add-on.
+  commands still work when typed. The squad, camp and help pages are not in this repo.
 - With a game older than the server's, the dialogue of most zones (see
   above). At zone-in in Port Bastok the log showed "Lost key item: ?."
   in place of the server's "Obtained:".

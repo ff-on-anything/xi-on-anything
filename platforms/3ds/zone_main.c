@@ -28388,7 +28388,7 @@ static void forget_profile(int k)
 
 /*
  * Scan QR code: a profile and its sign-in from the code the PC's server
- * window shows (tools/forever_offline_server.py), kept as a new profile
+ * window shows, kept as a new profile
  * and signed in to at once
  */
 static int g_title_auto;
