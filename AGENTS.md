@@ -38,13 +38,22 @@ Applies to all text: comments, docs, commits, PRs, log and UI messages.
 python3 tools/lint.py
 ```
 
-It must pass. Run `python3 tools/lint.py --setup` once first. It checks
-the lines you changed:
+It must pass. Run `python3 tools/lint.py --setup` once first.
+Lint checks changed lines against `upstream/main` when available,
+otherwise `origin/main`. For another PR target, pass `--base REF`.
 
 - C, C++, Objective-C: clang-format with the kernel layout (`--fix`
   rewrites the lines for you).
 - C: the kernel's `checkpatch.pl`, plus `/* */` comments and 80 columns.
 - Python: pylint with Google's rules.
+
+## No Claude references
+
+- Never mention Claude, Anthropic or AI anywhere in the project: branch
+  names, commits, PRs, comments, docs or code.
+- Branch names say what the change is, in plain words, with no tool
+  prefix: `android-r8-keep`, not `claude/android-r8-keep`.
+- No `Co-Authored-By` trailers or "Generated with" lines.
 
 ## Commit messages
 

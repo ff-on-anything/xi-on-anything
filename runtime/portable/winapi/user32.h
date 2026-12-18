@@ -12,7 +12,11 @@ void user32_adopt_window(void *sdl_window);
  * the game is told its own is shown and has the focus. The sign-in
  * screen's window is made hidden too.
  */
+#ifdef XI_DUMP_TOOLS
 int user32_hidden(void);
+#else
+#define user32_hidden() 0
+#endif
 /* A full-screen device (D3D8 Windowed = FALSE) on hwnd: its window covers the display, in the
  * desktop's own mode. */
 void user32_set_fullscreen(uint32_t hwnd, int on);

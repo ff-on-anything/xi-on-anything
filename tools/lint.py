@@ -4,8 +4,8 @@ C, C++ and Objective-C go through clang-format (layout, from .clang-format).
 C also goes through the kernel's checkpatch.pl. Python goes through pylint
 with Google's .pylintrc.
 
-By default only lines changed since the merge base with origin/main are
-reported, so older code that predates the style does not fail a change.
+By default only lines changed since the merge base with upstream/main
+are checked. If that ref is missing, use origin/main.
 
     python3 tools/lint.py --setup      # once: install the pinned tools
     python3 tools/lint.py              # check your changes
@@ -190,6 +190,13 @@ def scope_prefixes(paths):
     with '/' on Windows too."""
     return [os.path.relpath(os.path.abspath(p), ROOT).replace(os.sep, '/')
             for p in paths]
+
+
+def default_base():
+    """A fork's origin/main can lag behind the pull request target."""
+    if git('branch', '--remotes', '--list', 'upstream/main'):
+        return 'upstream/main'
+    return 'origin/main'
 
 
 def changed_lines(base, prefixes):
@@ -378,8 +385,9 @@ def main():
         description='Check changes against docs/style.md.')
     parser.add_argument('paths', nargs='*',
                         help='limit the check to these files or folders')
-    parser.add_argument('--base', default='origin/main',
-                        help='compare against this ref (default origin/main)')
+    parser.add_argument('--base',
+                        help='compare against this ref (default upstream/main '
+                             'if available, otherwise origin/main)')
     parser.add_argument('--all', action='store_true',
                         help='check whole files, not just changed lines')
     parser.add_argument('--fix', action='store_true',
@@ -396,7 +404,7 @@ def main():
     if args.all:
         files = all_files(prefixes)
     else:
-        files = changed_lines(args.base, prefixes)
+        files = changed_lines(args.base or default_base(), prefixes)
 
     def pick(exts):
         return {p: l for p, l in files.items() if p.endswith(exts)}

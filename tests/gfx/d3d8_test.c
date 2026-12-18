@@ -15,6 +15,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __linux__
+#include <SDL3/SDL.h>
+#endif
+#ifdef XI_HEADLESS_VK
+#include <stdlib.h>
+#include <unistd.h>
+#endif
 
 #include "../../runtime/portable/winapi/d3d8.h"
 #include "gfx.h"
@@ -54,6 +61,8 @@ enum {
 	D_CreateTexture = 20,
 	D_CreateVertexBuffer = 23,
 	D_CreateIndexBuffer = 24,
+	D_CreateRenderTarget = 25,
+	D_CreateImageSurface = 27,
 	D_CopyRects = 28,
 	D_SetRenderTarget = 31,
 	D_GetRenderTarget = 32,
@@ -140,6 +149,46 @@ typedef struct {
 	uint32_t c;
 	float u, v;
 } UiVert;
+
+/* The zone-in veil on Vulkan and Metal marks the chosen world target. */
+static void test_world_target(void)
+{
+#if !defined(_WIN32) && !defined(FFXI_ANDROID_VULKAN)
+	const float view[16] = {
+		1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
+	};
+	const float proj[16] = { 1, 0, 0, 0, 0, 1, 0,	  0,
+				 0, 0, 1, 1, 0, 0, -0.5f, 0 };
+	const uint32_t vp[6] = { 0, 0, W, H, 0, 0x3f800000 };
+	float veil = gfx_fx_get("scene_veil");
+	uint32_t tex, surf;
+
+	if (!gfx_world_supported())
+		return;
+	call(g_dev, D_CreateTexture, 7, W, H, 1, 1, 21, 0, g_out);
+	tex = rd32(g_out);
+	call(tex, T_GetSurfaceLevel, 2, 0, g_out);
+	surf = rd32(g_out);
+	/* One zone batch, then more character batches on a scratch target. */
+	clear(0xffffffff);
+	d3d8_world_scene(view, proj, vp, 1);
+	call(g_dev, D_SetRenderTarget, 2, surf, g_ds);
+	clear(0);
+	d3d8_world_scene(view, proj, vp, 0);
+	d3d8_world_scene(view, proj, vp, 0);
+	call(g_dev, D_SetRenderTarget, 2, g_bb, g_ds);
+	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+
+	gfx_fx_set("scene_veil", 0);
+	clear(0xffffffff);
+	d3d8_world_scene(view, proj, vp, 1);
+	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+	CHECK(pixel(16, 16) == 0, "veil missed the zone: %06x", pixel(16, 16));
+	gfx_fx_set("scene_veil", veil);
+	call(surf, S_Release, 0);
+	call(tex, D_Release, 0);
+#endif
+}
 
 static void test_clear_and_lock(void)
 {
@@ -1080,8 +1129,92 @@ static void test_shadow_retire(void)
 	gfx_buf_destroy(uv);
 }
 
+#ifdef XI_GFX_NULL
+static void test_visibility_probe(void)
+{
+	uint32_t lr = galloc(8), probe, image, bits, pitch;
+	int visible = 0;
+
+	call(g_dev, D_CreateImageSurface, 4, 16, 16, 21, g_out);
+	image = rd32(g_out);
+	call(image, S_LockRect, 3, lr, 0, 0);
+	memset(GUEST_PTR(rd32(lr + 4)), 0, rd32(lr) * 16);
+	call(image, S_UnlockRect, 0);
+
+	call(g_dev, D_CreateRenderTarget, 6, 16, 16, 21, 0, 1, g_out);
+	probe = rd32(g_out);
+	call(g_dev, D_CopyRects, 5, image, 0, 0, probe, 0);
+	call(probe, S_LockRect, 3, lr, 0, 0x10 /* READONLY */);
+	bits = rd32(lr + 4);
+	pitch = rd32(lr);
+	for (int y = 0; y < 16; y++)
+		for (int x = 0; x < 16; x++)
+			visible += !!(rd8(bits + y * pitch + x * 4) & 0x80);
+	CHECK(visible == 256, "probe returned %d visible pixels", visible);
+	call(probe, S_UnlockRect, 0);
+	call(image, S_LockRect, 3, lr, 0, 0x10);
+	CHECK(!rd32(rd32(lr + 4)), "probe changed an ordinary image");
+	call(image, S_UnlockRect, 0);
+	call(probe, S_Release, 0);
+	call(image, S_Release, 0);
+}
+#elif defined(XI_HEADLESS_VK)
+static void test_capture(void)
+{
+	char path[] = "build/capture-XXXXXX";
+	int fd = mkstemp(path);
+	uint32_t w, h, fmt, serial;
+	int ok;
+
+	CHECK(fd >= 0, "create capture file");
+	if (fd < 0)
+		return;
+	close(fd);
+	serial = d3d8_capture_result(&w, &h, &fmt, &ok);
+	d3d8_capture(path);
+	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+	CHECK(d3d8_capture_result(&w, &h, &fmt, &ok) == serial,
+	      "captured a skipped frame");
+
+	test_up_texture();
+	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+	CHECK(d3d8_capture_result(&w, &h, &fmt, &ok) == serial + 1 && ok &&
+		      w == W && h == H && fmt == 22,
+	      "missing capture");
+	FILE *f = fopen(path, "rb");
+	uint32_t data[4 + W * H];
+
+	CHECK(f && fread(data, sizeof(data), 1, f) == 1 &&
+		      !memcmp(data, "XIF1", 4) &&
+		      (data[4 + 2 * W + 2] & 0xffffff) == 0xffff00,
+	      "wrong captured frame");
+	if (f)
+		fclose(f);
+	unlink(path);
+
+	clear(0xff123456);
+	CHECK(pixel(2, 2) == 0xffff00, "drawing continued after capture");
+	d3d8_capture(".");
+	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+	clear(0xff336699);
+	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+	CHECK(d3d8_capture_result(&w, &h, &fmt, &ok) == serial + 2 && !ok,
+	      "missing capture error");
+	clear(0xff123456);
+	CHECK(pixel(2, 2) == 0x336699, "drawing continued after failure");
+}
+#endif
+
 int main(void)
 {
+#ifdef __linux__
+	/* SDL loads Vulkan through its video driver even without a window. */
+	SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+	if (!SDL_Init(SDL_INIT_VIDEO)) {
+		printf("no video driver: %s\n", SDL_GetError());
+		return 1;
+	}
+#endif
 	if (!gwin_init()) {
 		printf("cannot reserve the guest window\n");
 		return 1;
@@ -1113,6 +1246,16 @@ int main(void)
 	g_ds = rd32(g_out);
 	CHECK(g_ds != 0, "the device's depth surface");
 
+#ifdef XI_GFX_NULL
+	test_visibility_probe();
+	printf("d3d8 headless visibility: %d failed\n", g_fails);
+	return g_fails != 0;
+#elif defined(XI_HEADLESS_VK)
+	test_capture();
+	printf("d3d8 headless capture: %d failed\n", g_fails);
+	return g_fails != 0;
+#endif
+
 	test_clear_and_lock();
 	test_up_texture();
 	test_buffers();
@@ -1135,6 +1278,7 @@ int main(void)
 	test_water_layers(0);
 	gfx_fx_set("fix_ps2", ps2);
 	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+	test_world_target();
 	printf(g_fails ? "d3d8_test: %d failed\n" : "d3d8_test: ok\n", g_fails);
 	return g_fails != 0;
 }

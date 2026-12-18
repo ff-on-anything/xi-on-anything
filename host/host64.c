@@ -24,10 +24,14 @@
  *                          digits
  *   --auth <hex>           the authCode block, 104 hex digits
  *   --pol-status stdio     send the game's PlayOnline status requests
- *                          through the launcher. FFXI_POL_CONTENTS,
- *                          FFXI_POL_HANDLES and FFXI_POL_STATUS hold the
- *                          member's content and handle tables, status
- *                          and id.
+ *                          through the launcher. "app" instead: through
+ *                          the launcher this game runs inside (a phone's,
+ *                          host_pol_line). "link": over the local socket
+ *                          FFXI_POL_LINK names ("<port> <token>"), to a
+ *                          launcher in another process (Android's).
+ *                          FFXI_POL_CONTENTS, FFXI_POL_HANDLES and
+ *                          FFXI_POL_STATUS hold the member's content and
+ *                          handle tables, status and id.
  *   --user <name>          LandSandBoat sign-in, with [--pass <password>]
  *                          [--otp <code>] [--login-token <t>]
  *                          [--authport 54231] [--dataport 54230]
@@ -113,6 +117,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) || defined(__APPLE__)
+#define POL_LINK 1 /* --pol-status link */
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "gthread.h"
 #include "gwin.h"
@@ -126,6 +137,7 @@
 #include "signin/signin_pol.h"
 #endif
 #include "appdefaults.h"
+#include "pol_req.h"
 #include "prefpath.h"
 #include "modern.h"
 #include "ui/vicons.h"
@@ -143,6 +155,9 @@
 #include "../runtime/portable/winapi/user32.h"
 #include "../runtime/portable/winapi/d3d8.h"
 #include "gfx.h"
+#if defined(XI_GFX_VULKAN) || defined(XI_GFX_METAL) || defined(XI_GFX_PBR_PACK)
+#include "../runtime/portable/gfx/gfx_pbr_pack.h"
+#endif
 #include "../runtime/portable/gfx/gfx_select.h"
 #include "../runtime/portable/gfx/gfx_queue.h" /* -DGFX_QUEUE: the calls go through the render queue */
 #include "../runtime/portable/winapi/dsound.h"
@@ -717,6 +732,11 @@ static int parse_hex(const char *s, uint8_t *out, size_t n)
  * result > 0 is done, < 0 is the error the slot returns. The payload is the
  * reply's data. GamecoreRequestHost in gamecore_config.h lists the verbs. A
  * request with no answer in 100 s fails with -260, retail's timeout.
+ *
+ * With --pol-status app the game runs inside the launcher's own process
+ * (a phone app): the lines go to host_pol_line and come back through
+ * host_pol_answer instead. With --pol-status link the lines go both ways
+ * over a TCP connection to 127.0.0.1, which opens with the launcher's token.
  */
 #define POL_REQ_SLOTS 8
 #define POL_REQ_TIMEOUT_MS 100000
@@ -730,8 +750,10 @@ typedef struct PolReqSlot {
 	int32_t result;
 	uint32_t got;
 	uint8_t payload[POL_REQ_MAX];
+	char line[2 * POL_REQ_MAX + 64]; /* the request, as sent */
 } PolReqSlot;
 static PolReqSlot g_pol_req[POL_REQ_SLOTS];
+void (*host_pol_line)(const char *line); /* pol_req.h */
 
 static int32_t pol_req_stdio_begin(void *ctx, const char *verb,
 				   const uint8_t *data, uint32_t n)
@@ -745,11 +767,18 @@ static int32_t pol_req_stdio_begin(void *ctx, const char *verb,
 		s->started = plat_wall_ms();
 		s->got = 0;
 		int32_t id = (int32_t)(s->gen << 4 | (uint32_t)i);
-		printf("[pol-req] begin %d %s ", id, verb);
-		for (uint32_t k = 0; k < n; ++k)
-			printf("%02x", data[k]);
-		printf("\n");
-		fflush(stdout);
+		char *line = s->line;
+		int at = snprintf(line, 64, "[pol-req] begin %d %s ", id, verb);
+
+		for (uint32_t k = 0; k < n && k < POL_REQ_MAX; ++k)
+			at += snprintf(line + at, 3, "%02x", data[k]);
+		line[at] = 0;
+		if (host_pol_line) {
+			host_pol_line(line);
+		} else {
+			printf("%s\n", line);
+			fflush(stdout);
+		}
 		return id;
 	}
 	return -256; /* no free request slot, as retail's 0x1001eba0 */
@@ -778,30 +807,99 @@ static int32_t pol_req_stdio_poll(void *ctx, int32_t id, uint8_t *out,
 	return r;
 }
 
+/* one answer: "pol-req <id> <result> [<payload: hex>]" */
+void host_pol_answer(const char *line)
+{
+	int id, result, at = 0;
+
+	if (sscanf(line, "pol-req %d %d%n", &id, &result, &at) < 2 || id < 0)
+		return;
+	PolReqSlot *s = &g_pol_req[id & (POL_REQ_SLOTS - 1)];
+
+	if ((uint32_t)id >> 4 != s->gen || s->state != 1)
+		return;
+	const char *hex = line + at;
+
+	while (*hex == ' ')
+		++hex;
+	uint32_t n = 0;
+	unsigned int b;
+
+	while (n < POL_REQ_MAX && sscanf(hex + 2 * n, "%2x", &b) == 1)
+		s->payload[n++] = (uint8_t)b;
+	s->got = n;
+	s->result = result;
+	plat_atomic_cas32(&s->state, 1, 2);
+}
+
+#ifdef POL_LINK
+static int g_pol_link = -1;
+static uint32_t g_pol_link_busy;
+
+static void pol_link_line(const char *line)
+{
+	size_t n = strlen(line);
+
+	while (plat_atomic_cas32(&g_pol_link_busy, 0, 1) != 0)
+		plat_yield();
+	if (write(g_pol_link, line, n) == (ssize_t)n)
+		(void)!write(g_pol_link, "\n", 1);
+	plat_atomic_cas32(&g_pol_link_busy, 1, 0);
+}
+
+static void pol_link_reader(void *arg)
+{
+	FILE *f = fdopen(g_pol_link, "r");
+	static char line[2 * POL_REQ_MAX + 128];
+
+	(void)arg;
+	while (f && fgets(line, sizeof(line), f))
+		host_pol_answer(line);
+	for (int i = 0; i < POL_REQ_SLOTS; ++i) {
+		g_pol_req[i].result = -260;
+		plat_atomic_cas32(&g_pol_req[i].state, 1, 2);
+	}
+}
+
+/* FFXI_POL_LINK, "<port> <token>": 0 when connected and the token sent */
+static int pol_link_open(void)
+{
+	const char *v = getenv("FFXI_POL_LINK");
+	unsigned int port;
+	char token[80];
+
+	if (!v || sscanf(v, "%u %70s", &port, token) != 2 || !port ||
+	    port > 65535)
+		return -1;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in a = { 0 };
+
+	a.sin_family = AF_INET;
+	a.sin_port = htons((uint16_t)port);
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (fd < 0 || connect(fd, (struct sockaddr *)&a, sizeof(a))) {
+		if (fd >= 0)
+			close(fd);
+		return -1;
+	}
+	strcat(token, "\n");
+	if (write(fd, token, strlen(token)) != (ssize_t)strlen(token)) {
+		close(fd);
+		return -1;
+	}
+	g_pol_link = fd;
+	return 0;
+}
+#endif
+
 /* the launcher's answers, read on a thread of their own (stdin blocks) */
 static void pol_req_stdio_reader(void *arg)
 {
 	(void)arg;
 	static char line[2 * POL_REQ_MAX + 128];
-	while (fgets(line, sizeof line, stdin)) {
-		int id, result, at = 0;
-		if (sscanf(line, "pol-req %d %d%n", &id, &result, &at) < 2 ||
-		    id < 0)
-			continue;
-		PolReqSlot *s = &g_pol_req[id & (POL_REQ_SLOTS - 1)];
-		if ((uint32_t)id >> 4 != s->gen || s->state != 1)
-			continue;
-		const char *hex = line + at;
-		while (*hex == ' ')
-			++hex;
-		uint32_t n = 0;
-		unsigned b;
-		while (n < POL_REQ_MAX && sscanf(hex + 2 * n, "%2x", &b) == 1)
-			s->payload[n++] = (uint8_t)b;
-		s->got = n;
-		s->result = result;
-		plat_atomic_cas32(&s->state, 1, 2);
-	}
+
+	while (fgets(line, sizeof(line), stdin))
+		host_pol_answer(line);
 	/* The launcher is gone. Fail what waits now, not at the timeout. */
 	for (int i = 0; i < POL_REQ_SLOTS; ++i) {
 		g_pol_req[i].result = -260;
@@ -1349,6 +1447,9 @@ static void moghouse_tap(const uint8_t *p, size_t n)
 	static int in = -1;
 	if (((p[0] | p[1] << 8) & 0x1FF) != 0x00A || n <= 0x80)
 		return;
+#if defined(XI_GFX_VULKAN) || defined(XI_GFX_METAL) || defined(XI_GFX_PBR_PACK)
+	gfx_pbr_pack_set_zone((uint32_t)(p[0x30] | (p[0x31] << 8)));
+#endif
 	int now = p[0x80] == 1; /* 1 in it, 2 elsewhere: not merely nonzero */
 	if (now != in) {
 		in = now;
@@ -1920,11 +2021,13 @@ static void present_hook(void)
 	fix_draw_distance();
 	lod_frame();
 	cull_prime_frame();
+#ifndef XI_HEADLESS_VK
 	gfx_cpu_enter(GFX_CPU_HOOK_SCENE);
 	scene_frame();
 	gfx_cpu_leave(GFX_CPU_HOOK_SCENE);
-#if defined(_WIN32)
+#ifdef XI_ZONE_DUMP
 	zone_dump_frame();
+#endif
 #endif
 	kzpose_frame();
 	mathfast_frame();
@@ -1991,7 +2094,7 @@ static void present_hook(void)
 	if (!g_fps_global)
 		find_fps_global();
 	if (g_fps_global == 0xFFFFFFFFu) {
-		frame_present(0, 0, 0, 0);
+		frame_present(0, 0, 0, 0, 0);
 		frametrace_hook_end(0, 0, 0);
 		return;
 	}
@@ -2013,6 +2116,11 @@ static void present_hook(void)
 	/* uncapped behind another app: held lower, so it costs less */
 	if (bg_fps() && !user32_focused() && (!limit || limit > bg_fps()))
 		limit = bg_fps();
+	int world = xi_game_login_status() == 2;
+	int sim = world && frame_sim.fps;
+
+	if (sim)
+		want = 0;
 	uint32_t object = rd32(g_fps_global);
 	if (object && rd32(object + 0x30) != want)
 		wr32(object + 0x30, want);
@@ -2022,11 +2130,10 @@ static void present_hook(void)
 	 * and runs fast on purpose. Either way the wait for the server keeps
 	 * wall-clock pace (frame_net_wait).
 	 */
-	int uncapped = object && g_fps_addon < 0 && want == 0;
-	int world = xi_game_login_status() == 2;
+	int uncapped = object && (sim || g_fps_addon < 0) && want == 0;
 	int menus30 = object && g_fps_addon < 0 && want < 2 && !world;
 
-	frame_present(uncapped, menus30, limit, want == 0);
+	frame_present(uncapped, menus30, limit, want == 0, world);
 	frametrace_hook_end(want, limit,
 			    (uncapped ? FT_UNCAPPED : 0) |
 				    (menus30 ? FT_MENUS30 : 0) |
@@ -2346,6 +2453,16 @@ int main(int argc, char **argv)
 	 * the executable's name, and guess.
 	 */
 	SDL_SetAppMetadata("FINAL FANTASY XI", NULL, XI_APP_ID);
+#ifdef XI_GFX_NULL
+	/* Keep window events and sizes without a display server. */
+	SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy",
+				SDL_HINT_OVERRIDE);
+#elif defined(XI_HEADLESS_VK)
+	SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen",
+				SDL_HINT_OVERRIDE);
+	/* Keep the capture request and its frame on the same thread. */
+	setenv("FFXI_D3D_WORKER", "0", 1);
+#endif
 #endif
 #if !defined(FFXI_UWP) && !defined(__SWITCH__) && !defined(__EMSCRIPTEN__)
 	pref_migrate();
@@ -2452,14 +2569,41 @@ int main(int argc, char **argv)
 			}
 			gamecore_set_auth_block(block);
 		} else if (!strcmp(argv[i], "--pol-status")) {
-			if (strcmp(argv[i + 1], "stdio")) {
-				fprintf(stderr, "--pol-status: stdio\n");
+			int app = !strcmp(argv[i + 1], "app");
+			int link = !strcmp(argv[i + 1], "link");
+
+			if (strcmp(argv[i + 1], "stdio") && !app && !link) {
+				fprintf(stderr,
+					"--pol-status: stdio, app or link\n");
+				return 2;
+			}
+#ifdef POL_LINK
+			if (link && pol_link_open()) {
+				fprintf(stderr,
+					"--pol-status link: cannot reach the launcher (FFXI_POL_LINK)\n");
+				return 2;
+			}
+			if (link) {
+				host_pol_line = pol_link_line;
+				plat_thread_start(pol_link_reader, NULL);
+			}
+#else
+			if (link) {
+				fprintf(stderr,
+					"--pol-status link: not on this system\n");
+				return 2;
+			}
+#endif
+			if (app && !host_pol_line) {
+				fprintf(stderr,
+					"--pol-status app: no launcher in this process\n");
 				return 2;
 			}
 			GamecoreRequestHost h = { pol_req_stdio_begin,
 						  pol_req_stdio_poll, NULL };
 			gamecore_set_request_host(&h);
-			plat_thread_start(pol_req_stdio_reader, NULL);
+			if (!app && !link)
+				plat_thread_start(pol_req_stdio_reader, NULL);
 			/*
 			 * The member as the launcher's session keeps it:
 			 * content table (slot 177), handle table (slot 173),
@@ -2683,8 +2827,22 @@ int main(int argc, char **argv)
 	 * retail's, whatever --server says.
 	 */
 	const int private_pol = have_session && server_name;
+	const char *character = getenv("FFXI_HEADLESS_CHARACTER");
+
+	if (character && *character &&
+	    (have_session || !lsb.user || game_server != DEFAULT_GAME_SERVER ||
+	     !frame_login_start(character))) {
+		fputs("Direct login needs a local headless test account.\n",
+		      stderr);
+		return 2;
+	}
 	if (!addon_harness && !have_session &&
 	    !(lsb.user && (lsb.password || lsb.login_token))) {
+#if defined(XI_GFX_NULL) || defined(XI_HEADLESS_VK)
+		fputs("Headless sign-in needs --user and FFXI_PASSWORD.\n",
+		      stderr);
+		return 2;
+#endif
 		/*
 		 * Nothing on the command line signs in, so show the sign-in
 		 * screen. Its window becomes the game's.
@@ -3139,7 +3297,10 @@ int main(int argc, char **argv)
 	ps2fix_setup();
 	texload_setup();
 	texcache_setup(data_dir);
+#ifndef XI_HEADLESS_VK
+	/* The scene renderer bypasses the D3D8 draw calls we skip. */
 	scene_setup();
+#endif
 	kzpose_setup();
 	mathfast_setup();
 	kzdraw_setup();

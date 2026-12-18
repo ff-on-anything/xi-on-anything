@@ -291,7 +291,7 @@ static const char SCENE_HLSL[] =
 	"#if W_PROG == 1\n"
 	"struct WL { float4 pos, diffuse, ambient, att; };\n"
 	"struct WI {\n"
-	"  float4x4 wvp, world, world_inv;\n"
+	"  float4x4 world, world_inv;\n"
 	"  float4 sun_dir, sun_col, sun2_dir, sun2_col, ambient, fog, fog_col;\n"
 	"  int4 light;\n"
 	"};\n"
@@ -357,7 +357,11 @@ static const char SCENE_HLSL[] =
 	"  float3 n = mul(float4(nrm, 0.0), I[D_inst].world_inv).xyz;\n"
 	"  if (D_flags & 32u) n = normalize(n);\n"
 	"  VO o;\n"
-	"  o.pos = mul(I[D_inst].wvp, float4(pos, 1.0));\n"
+	/* Join rotated terrain tiles on the world grid, as in WORLD_GLSL. */
+	"  float3 grid = round(wp.xyz);\n"
+	"  float3 edge = step(abs(wp.xyz - grid), 0.0005);\n"
+	"  wp.xyz = lerp(wp.xyz, grid, edge);\n"
+	"  o.pos = mul(F_m, wp);\n"
 	"  o.z = o.pos.w;\n"
 	"  o.pos.x += o.pos.w * F_params.y;\n" /* D3D8's pixel centres */
 	"  o.pos.y -= o.pos.w * F_params.z;\n"
@@ -389,7 +393,10 @@ static const char SCENE_HLSL[] =
 	"  c = saturate(c + sun);\n"
 	"#endif\n"
 	"  float4 tx = TEX.Sample(SMP, i.uv);\n"
-	"  float4 o = float4(saturate(2.0 * tx.rgb * c),\n" /* MODULATE2X */
+	"  float3 rgb = 2.0 * tx.rgb * c;\n"
+	"  float3 hi = max(rgb - 0.75, 0.0);\n"
+	"  rgb = min(rgb, 0.75) + hi / (1.0 + 4.0 * hi);\n"
+	"  float4 o = float4(rgb,\n"
 	"                    saturate(4.0 * tx.a * i.col.a));\n" /* 4X */
 	"#if W_ATEST\n"
 	"  if (!(o.a * 255.0 > F_params.x)) discard;\n"

@@ -86,6 +86,8 @@
 #include "gfx_fx.h"
 #include "gfx_key.h"
 #include "gfx_msl.h"
+#include "gfx_pbr_glsl.h"
+#include "gfx_pbr_pack.h"
 #include "gfx_scene.h"
 
 #define FRAMES 3
@@ -136,7 +138,9 @@ enum {
 	B_WATER_COL = 17,
 	B_WATER_DEPTH = 18,
 	B_RT_IDX = 19,
-	B_COUNT = 20,
+	B_WATER_AS = 20,
+	B_WATER_ATTR = 21,
+	B_COUNT = 22,
 };
 
 #define VK_CHECK(x)                                                          \
@@ -195,6 +199,14 @@ struct GfxTex {
 	VkPipelineStageFlags2 last_stage;
 	VkAccessFlags2 last_access;
 	uint32_t bindless; /* 1-based Set 1 bindless slot, 0 unassigned */
+	uint64_t pbr_hash;
+	uint32_t pbr_flags;
+	uint32_t pbr_cache_idx, pbr_cache_gen, pbr_cache_epoch;
+	float pbr_nrm, pbr_rough, pbr_metal, pbr_spec, pbr_pom, pbr_wet;
+	float pbr_sss, pbr_sheen;
+	struct GfxTex *pbr_albedo, *pbr_normal, *pbr_orm;
+	struct GfxTex *zone_next;
+	uint8_t pbr_checked, pbr_dumped;
 };
 
 struct GfxBuf {
@@ -215,6 +227,10 @@ struct GfxBuf {
 	 */
 	const uint8_t *cpu;
 	uint32_t cpu_size;
+	uint8_t *pbr_cpu;
+	uint32_t pbr_cpu_size;
+	float first_pos[3];
+	uint8_t has_first_pos;
 };
 
 typedef struct Chunk {
@@ -411,6 +427,7 @@ static VkSemaphore
 	*g_swap_done; /* per image: its rendering finished, for the present */
 static int g_vsync, g_swap_stale, g_surface_lost, g_surface_err_logged;
 static VkResult g_swap_err_logged = VK_SUCCESS;
+static VkResult g_caps_err_logged = VK_SUCCESS;
 static uint64_t g_surface_retry_ns;
 static VkPipeline g_present_pipe, g_present_cas_pipe, g_overlay_pipe;
 static VkFormat g_present_pipe_format;
@@ -1995,12 +2012,15 @@ GfxBuf *gfx_buf_create(uint32_t size)
 	return b;
 }
 
+static int pbr_need_cpu_copy(void);
+
 void gfx_buf_destroy(GfxBuf *b)
 {
 	if (!b)
 		return;
 	sun_cache_forget(b->b);
 	trash(2, (uint64_t)(uintptr_t)b->b, b->mem);
+	free(b->pbr_cpu);
 	free(b);
 }
 
@@ -2018,6 +2038,23 @@ void gfx_buf_upload(GfxBuf *b, const void *data, uint32_t size)
 #else
 	b->cpu = (const uint8_t *)data, b->cpu_size = size;
 #endif
+	if (data && size >= 12u) {
+		memcpy(b->first_pos, data, 12u);
+		b->has_first_pos = 1;
+	}
+	if (pbr_need_cpu_copy() && data && size > 0 &&
+	    size <= 4u * 1024u * 1024u) {
+		if (b->pbr_cpu_size < size) {
+			uint8_t *nc = (uint8_t *)realloc(b->pbr_cpu, size);
+
+			if (nc) {
+				b->pbr_cpu = nc;
+				b->pbr_cpu_size = size;
+			}
+		}
+		if (b->pbr_cpu && b->pbr_cpu_size >= size)
+			memcpy(b->pbr_cpu, data, size);
+	}
 	if (b->up_last != g_serial)
 		b->up_prev = b->up_last, b->up_last = g_serial;
 	if (b->used > completed()) {
@@ -2288,10 +2325,139 @@ static void tex_forget(const GfxTex *t)
 	fsr_forget(t);
 }
 
+static void pbr_hash_upload(GfxTex *t, const uint8_t *data, uint32_t row_bytes,
+			    uint32_t rows);
+static void pbr_note_draw(const GfxTex *t, int kind, uint32_t tris);
+static void pbr_resolve(GfxTex *t);
+static void pbr_stream_pump(void);
+static void pbr_flush_manifest(void);
+static void pbr_init(void);
+
+enum {
+	PBR_MAT_EMPTY = 0,
+	PBR_MAT_PENDING = 1,
+	PBR_MAT_READY = 2,
+	PBR_MAT_FAILED = 3,
+};
+
+struct pbr_gpu_mat {
+	uint64_t hash;
+	uint32_t state;
+	uint32_t gen;
+	GfxTex *albedo, *normal, *orm;
+	struct GfxPbrMatParams params;
+	size_t vram_bytes;
+	uint64_t last_used;
+};
+
+struct pbr_entry {
+	uint64_t hash;
+	uint32_t fmt, w, h, block, texel;
+	uint64_t w_draws, w_tris, c_draws, c_tris, water_draws;
+};
+
+struct pbr_hide {
+	uint64_t hash;
+	uint64_t mesh_hash;
+	int has_box;
+	float mn[3], mx[3];
+};
+
+struct pbr_light {
+	float pos[3], range, col[3];
+};
+
+struct pbr_prop {
+	char mesh_path[640];
+	char mat_key[128];
+	uint32_t flags;
+	float em[3];
+	GfxBuf *vb;
+	uint32_t nverts, ntris;
+	GfxTex *albedo, *normal, *orm;
+	float nrm, rough, metal, spec, pom, wet;
+	uint32_t pbr_flags;
+};
+
+static struct {
+	int on, dumping, global, sync;
+	char dir[512];
+	char dump[512];
+	struct pbr_entry *entries;
+	uint32_t nentries, capentries;
+	struct pbr_gpu_mat *mats;
+	uint32_t mat_cap, mat_used, cache_epoch;
+	size_t vram_used, vram_budget;
+	uint64_t pump_serial;
+	uint32_t loaded, evicted;
+	uint32_t dds_loaded, png_loaded;
+	uint64_t last_flush;
+	float water_y;
+	int has_water_y;
+	float zone_water_y;
+	int zone_water_has;
+	uint32_t zone_cfg_id;
+	float auto_water_y;
+	int auto_water_has;
+	float sun_col[3];
+	float amb_col[3];
+	int has_scene_light;
+	float cam_pos[3];
+	int has_cam_pos;
+	int geom_done;
+	uint64_t geom_frame;
+	int water_dumped;
+	int char_dumped;
+} g_pbr;
+
+struct pbr_glb_spec {
+	char glb_path[640];
+	float pos[3];
+	float height_y;
+	float rot_deg;
+	uint32_t flags;
+	float sx_mul, sz_mul;
+	float em[3];
+};
+
+static struct {
+	int on, loaded, from_pack, hide_all;
+	char dir[512];
+	struct pbr_hide hides[GFX_PBR_MAX_HIDES];
+	uint32_t nhides;
+	uint64_t *hide_meshes;
+	uint32_t nhide_meshes;
+	struct pbr_light lights[GFX_PBR_MAX_ZONE_LIGHTS];
+	uint32_t nlights;
+	struct pbr_prop *props;
+	GfxTex *zone_textures;
+	uint32_t nprops, capprops;
+	struct pbr_glb_spec glbs[GFX_PBR_MAX_ZONE_MESHES];
+	uint32_t nglbs;
+	struct GfxPbrZoneMesh zmeshes[GFX_PBR_MAX_ZONE_MESHES];
+	uint32_t nzmeshes;
+	uint32_t total_tris;
+	uint64_t draw_serial;
+} g_mesh;
+
+static int pbr_has_hides(void)
+{
+	return g_mesh.hide_all || g_mesh.nhide_meshes > 0 || g_mesh.nhides > 0;
+}
+
+static int pbr_need_cpu_copy(void)
+{
+	return g_pbr.dumping;
+}
+
 void gfx_tex_destroy(GfxTex *t)
 {
 	if (!t)
 		return;
+	/* PBR maps are owned by g_pbr.mats and freed on LRU eviction. */
+	t->pbr_albedo = NULL;
+	t->pbr_normal = NULL;
+	t->pbr_orm = NULL;
 	if (g_rt == t) {
 		end_pass();
 		g_rt = NULL;
@@ -2379,6 +2545,10 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 			memcpy(dst + (size_t)r * row_bytes,
 			       s + (size_t)r * pitch, row_bytes);
 	}
+	if ((g_pbr.on || g_pbr.dumping) && face == 0 && level == 0 && x == 0 &&
+	    y == 0 && w == t->w && h == t->h && t->use == GFX_USE_SAMPLE &&
+	    t->type == GFX_TEX_2D)
+		pbr_hash_upload(t, dst, row_bytes, rows);
 	VkBufferImageCopy c = { 0 };
 	c.bufferOffset = off;
 	c.imageSubresource =
@@ -2407,12 +2577,15 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 void gfx_tex_upload(GfxTex *t, uint32_t face, uint32_t level, const void *src,
 		    uint32_t pitch)
 {
+	uint32_t w, h;
+
 	if (!t || level >= t->levels)
 		return;
-	uint32_t w, h;
 	level_size(t, level, &w, &h);
 	gfx_tex_upload_rect(t, face, level, 0, 0, w, h, src, pitch);
 }
+
+#include "gfx_pbr_vk.inc"
 
 /* Converts rows of a read-back level from Vulkan's layout to D3D's. */
 static void copy_out(const GfxTex *t, const uint8_t *s, uint32_t w, uint32_t h,
@@ -3632,7 +3805,7 @@ static VkPipeline pipeline(const GfxDraw *d, GfxTex *depth, int *water)
 		pixel = g_fxs.light >= 2.0f ? 2 : 1;
 	flags = (uint32_t)has_st | ((uint32_t)x8 << 1) | ((uint32_t)topo << 2) |
 		((uint32_t)fill << 4) | ((uint32_t)wmode << 5) |
-		((uint32_t)pixel << 7);
+		((uint32_t)pixel << 8);
 	if (d->pipe_gen) {
 		uint64_t h = d->pipe_gen ^ ((uint64_t)color << 11) ^
 			     ((uint64_t)dfmt << 22) ^ ((uint64_t)flags << 33);
@@ -3655,7 +3828,7 @@ static VkPipeline pipeline(const GfxDraw *d, GfxTex *depth, int *water)
 	k.lib.vs = d->vs;
 	k.lib.fs = d->fs;
 	k.pipe = d->pipe;
-	k.lib.vs.water = wmode == 1;
+	k.lib.vs.water = wmode == 1 || wmode == 4;
 	k.lib.fs.water = wmode;
 	k.lib.vs.pixel = pixel;
 	k.color = color;
@@ -4306,8 +4479,10 @@ static Caster *caster_new(const GfxDraw *d)
 
 static int water_mode(const GfxDraw *d);
 static int water_capture(void);
-static uint32_t water_bind(VkWriteDescriptorSet *w, VkDescriptorBufferInfo *bi,
-			   VkDescriptorImageInfo *ii);
+static uint32_t water_bind(int water, VkWriteDescriptorSet *w,
+			   VkDescriptorBufferInfo *bi,
+			   VkDescriptorImageInfo *ii,
+			   VkWriteDescriptorSetAccelerationStructureKHR *wa);
 
 static VkImageView fsr_view(GfxTex *t, const uint32_t vp[6]);
 
@@ -4327,6 +4502,11 @@ static void draw_encode(const GfxDraw *d)
 				fsr[i] = fsr_view(d->tex[i], d->vp);
 		}
 	int water = g_rt ? water_mode(d) : 0;
+
+	if (d->water && g_pbr.on)
+		pbr_track_water_y(d);
+	if (water && g_pbr.dumping)
+		pbr_dump_water_geom(d);
 	if (water && !water_capture())
 		water = 0;
 	for (int i = 0; i < 8; ++i) {
@@ -4428,8 +4608,9 @@ static void draw_encode(const GfxDraw *d)
 	uint32_t smask = 0;
 	int dvalid;
 	VkWriteDescriptorSet w[B_COUNT];
-	VkDescriptorBufferInfo bi[GFX_NSTREAMS + 2];
+	VkDescriptorBufferInfo bi[GFX_NSTREAMS + 3];
 	VkDescriptorImageInfo ii[10];
+	VkWriteDescriptorSetAccelerationStructureKHR water_as;
 	uint32_t nw = 0;
 	size_t need;
 	Caster *rec;
@@ -4642,8 +4823,12 @@ static void draw_encode(const GfxDraw *d)
 		if (rec)
 			rec->tex[i] = view, rec->samp[i] = sk;
 	}
-	if (water)
-		nw += water_bind(&w[nw], &bi[GFX_NSTREAMS + 1], &ii[8]);
+	if (water) {
+		if (g_pbr.dumping && d->tex[0])
+			pbr_note_draw(d->tex[0], 2, d->count);
+		nw += water_bind(water, &w[nw], &bi[GFX_NSTREAMS + 1], &ii[8],
+				 &water_as);
+	}
 	if (nw)
 		p_push(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, nw, w);
 	g_draw_desc.valid = 1;
@@ -5660,7 +5845,7 @@ static struct {
 	 */
 	struct WaterU {
 		float iv[16], view[16], zp[4], hand[4], size[4], sun[4],
-			suncol[4], sky[4], p[4], p2[4];
+			suncol[4], sky[4], p[4], p2[4], proj_xy[4];
 	} wu;
 	uint64_t wu_serial;
 	GfxTex *wcol, *wdep;
@@ -5674,6 +5859,16 @@ static struct {
 	uint64_t grade_serial;
 	float grade_k[3];
 } g_fx;
+
+static const float *pbr_water_iv(void)
+{
+	return g_fx.wu.iv;
+}
+
+static int pbr_water_iv_valid(void)
+{
+	return g_fx.wu_serial == g_serial;
+}
 
 static VkDescriptorSetLayout g_fx_dsl;
 static VkPipelineLayout g_fx_layout;
@@ -8277,11 +8472,15 @@ int gfx_rt_supported(void)
 	"layout(set = 1, binding = 2) uniform sampler b_samp[];\n"     \
 	"#define SAMPLE_2D(id, sid, uv) "                              \
 	"texture(sampler2D(b_tex[id], b_samp[sid]), uv)\n"             \
+	"#define SAMPLE_2D_GRAD(id, sid, uv, dx, dy) "                 \
+	"textureGrad(sampler2D(b_tex[id], b_samp[sid]), uv, dx, dy)\n" \
 	"#define SAMPLE_CUBE(id, sid, uvw) "                           \
 	"texture(samplerCube(b_cube[id], b_samp[sid]), uvw)\n"         \
 	"#else\n"                                                      \
 	"layout(set = 0, binding = 4) uniform sampler2D t;\n"          \
 	"#define SAMPLE_2D(id, sid, uv) texture(t, uv)\n"              \
+	"#define SAMPLE_2D_GRAD(id, sid, uv, dx, dy) "                 \
+	"textureGrad(t, uv, dx, dy)\n"                                 \
 	"#endif\n"
 
 #define WFX_GLSL                                                            \
@@ -8315,12 +8514,12 @@ int gfx_rt_supported(void)
  */
 static const char WORLD_GLSL[] =
 	"#define sat(x) clamp(x, 0.0, 1.0)\n"
-	"layout(std140, set = 0, binding = 0) uniform WF { mat4 vp; vec4 params; } F;\n" /* params: alpha reference 0..255, the pixel-centre fixup */
+	"layout(std140, set = 0, binding = 0) uniform WF { mat4 vp; vec4 params; vec4 pbr_env; vec4 pbr_cam; } F;\n" /* params: alpha ref 0..255, pixel-centre fixup, tone map; pbr_env: water_y, has_water_y, time, PBR; pbr_cam: cam xyz, global */
 	"struct WL { vec4 pos, diffuse, ambient, att; };\n"
-	"struct WI { mat4 wvp, world, world_inv; vec4 sun_dir, sun_col, sun2_dir, sun2_col, ambient, fog, fog_col; ivec4 light; };\n"
+	"struct WI { mat4 world, world_inv; vec4 sun_dir, sun_col, sun2_dir, sun2_col, ambient, fog, fog_col; ivec4 light; };\n"
 	"layout(std430, set = 0, binding = 1) readonly buffer WIB { WI I[]; };\n"
 	"layout(std430, set = 0, binding = 2) readonly buffer WLB { WL L[]; };\n"
-	"layout(push_constant) uniform WD { uint inst, flags, tex_id, samp_id; } D;\n" WFX_GLSL
+	"layout(push_constant) uniform WD { uint inst, flags, tex_id, samp_id, pbr_ids, pbr_flags, pbr_pack, pbr_orig; vec4 pbr_ext; vec4 pbr_em; } D;\n" WFX_GLSL
 	/*
 	 * D3D's saturate(vc * (ambient + each light's ambient) + vc * sum of
 	 * N.L x diffuse), but unsaturated and without the directional light
@@ -8397,7 +8596,14 @@ static const char WORLD_GLSL[] =
 	"  vec4 wp = I[D.inst].world * vec4(pos, 1.0);\n"
 	"  vec3 n = (vec4(nrm, 0.0) * I[D.inst].world_inv).xyz;\n"
 	"  if ((D.flags & 32u) != 0u) n = normalize(n);\n"
-	"  gl_Position = I[D.inst].wvp * vec4(pos, 1.0);\n"
+	/*
+	 * Rotated terrain tiles miss their shared grid lines by up to
+	 * 0.00023 units in Qufim. Join them before the common projection.
+	 */
+	"  vec3 grid = round(wp.xyz);\n"
+	"  bvec3 edge = lessThan(abs(wp.xyz - grid), vec3(0.0005));\n"
+	"  wp.xyz = mix(wp.xyz, grid, edge);\n"
+	"  gl_Position = F.vp * wp;\n"
 	"  o_z = gl_Position.w;\n"
 	"  gl_Position.x += gl_Position.w * F.params.y;\n" /* D3D's pixel centres, as the generated functions' fixup */
 	"  gl_Position.y -= gl_Position.w * F.params.z;\n"
@@ -8451,10 +8657,66 @@ static const char WORLD_GLSL[] =
 	"#endif\n"
 	"#if W_GI\n"
 	"layout(location = 9) in vec4 i_gi;\n"
-	"#endif\n"
-	"layout(location = 0) out vec4 oc;\n"
+	"#endif\n" PBR_WORLD_HELPERS_GLSL "layout(location = 0) out vec4 oc;\n"
 	"void main() {\n"
-	"  vec4 tx = SAMPLE_2D(D.tex_id, D.samp_id, i_uv);\n"
+	"#if W_PIXEL || W_SHADOW\n"
+	"  vec3 N = (D.flags & 32u) != 0u ? normalize(i_nrm) : i_nrm;\n"
+	"  vec3 Ng = normalize(N);\n"
+	"#endif\n"
+	"  vec2 sample_uv = i_uv;\n"
+	"#if W_PBR && W_PIXEL && W_BINDLESS\n"
+	"  bool pbr_on = (D.pbr_flags & 1u) != 0u;\n"
+	"  vec4 pbr_p = unpackUnorm4x8(D.pbr_pack);\n"
+	"  vec3 pbr_orm = vec3(1.0, 0.72, 0.0);\n"
+	"  vec3 vc_lit = i_col.rgb;\n"
+	"  float pbr_h = 0.5, pom_sh = 1.0;\n"
+	"  uint nrm_id = D.pbr_ids & 0xffffu, orm_id = D.pbr_ids >> 16;\n"
+	"  vec2 uv_dx = dFdx(i_uv), uv_dy = dFdy(i_uv);\n"
+	"  mat3 tbn = mat3(1.0);\n"
+	"  bool has_tbn = false;\n"
+	"  bool use_hex = pbr_on && (D.pbr_flags & 256u) != 0u;\n"
+	"  bool hex_floor = use_hex && abs(Ng.y) > 0.65;\n"
+	"  if (hex_floor) {\n"
+	"    sample_uv = i_wpos.xz * 0.34;\n"
+	"    uv_dx = dFdx(sample_uv);\n"
+	"    uv_dy = dFdy(sample_uv);\n"
+	"  }\n"
+	"  if (pbr_on && nrm_id != 0u) {\n"
+	"    if (hex_floor) {\n"
+	"      vec3 wt = normalize(vec3(1.0, 0.0, 0.0) - Ng * Ng.x);\n"
+	"      vec3 wb = normalize(cross(Ng, wt));\n"
+	"      tbn = mat3(wt, wb, Ng);\n"
+	"      has_tbn = true;\n"
+	"    } else {\n"
+	"      has_tbn = pbr_tbn(Ng, i_wpos, i_uv, tbn);\n"
+	"    }\n"
+	"#if W_SHADOW\n"
+	"    if (has_tbn && !use_hex && (D.pbr_flags & 32u) != 0u && D.pbr_ext.x > 0.001) {\n"
+	"      vec3 Vp = S.cam.xyz - i_wpos;\n"
+	"      float cd = length(Vp);\n"
+	"      sample_uv = pbr_pom(nrm_id, D.samp_id, i_uv, uv_dx, uv_dy, tbn, Vp / max(cd, 1e-4), D.pbr_ext.x, cd, pbr_h);\n"
+	"      pom_sh = pbr_pom_shadow(nrm_id, D.samp_id, sample_uv, uv_dx, uv_dy, tbn, S.dir.xyz, pbr_h, D.pbr_ext.x, cd);\n"
+	"    }\n"
+	"#endif\n"
+	"    vec4 nsam = use_hex ? pbr_sample_hex(nrm_id, D.samp_id, sample_uv, uv_dx, uv_dy) : SAMPLE_2D_GRAD(nrm_id, D.samp_id, sample_uv, uv_dx, uv_dy);\n"
+	"    if ((D.pbr_flags & 32u) == 0u || use_hex) pbr_h = nsam.a;\n"
+	"    if (has_tbn) N = pbr_apply_nrm(tbn, nsam.rgb, pbr_p.x * 2.5);\n"
+	"  }\n"
+	"  bool pbr_is_water = false;\n"
+	"  if (pbr_on) {\n"
+	"    pbr_is_water = (D.pbr_flags & 4u) != 0u && (F.pbr_env.y < 0.5 || abs(i_wpos.y - F.pbr_env.x) < 0.18) && abs(Ng.y) > 0.92;\n"
+	"    if ((D.pbr_flags & 512u) != 0u && !pbr_is_water) pbr_on = false;\n"
+	"  }\n"
+	"  if (pbr_on) {\n"
+	"    if (pbr_is_water) N = pbr_water_nrm(N, i_wpos, F.pbr_env.z);\n"
+	"    if (orm_id != 0u) pbr_orm = (use_hex ? pbr_sample_hex(orm_id, D.samp_id, sample_uv, uv_dx, uv_dy) : SAMPLE_2D_GRAD(orm_id, D.samp_id, sample_uv, uv_dx, uv_dy)).rgb;\n"
+	"    if ((D.pbr_flags & 2u) != 0u) vc_lit = mix(vc_lit, max(vc_lit, vec3(0.28)), 0.16);\n"
+	"  }\n"
+	"  vec4 tx = use_hex ? pbr_sample_hex(D.tex_id, D.samp_id, sample_uv, uv_dx, uv_dy) : SAMPLE_2D_GRAD(D.tex_id, D.samp_id, sample_uv, uv_dx, uv_dy);\n"
+	"  if ((D.pbr_flags & 24u) == 24u) tx.a = SAMPLE_2D_GRAD(D.pbr_orig & 0xffffu, D.samp_id, sample_uv, uv_dx, uv_dy).a;\n"
+	"#else\n"
+	"  vec4 tx = SAMPLE_2D(D.tex_id, D.samp_id, sample_uv);\n"
+	"#endif\n"
 	"  float oa = sat(4.0 * tx.a * i_col.a);\n"
 	"#if W_ATEST\n"
 	"  if (!(oa * 255.0 > F.params.x)) discard;\n"
@@ -8472,38 +8734,52 @@ static const char WORLD_GLSL[] =
 	"  amb = i_amb;\n"
 	"#endif\n"
 	"#endif\n"
-	"#if W_PIXEL || W_SHADOW\n"
-	"  vec3 N = (D.flags & 32u) != 0u ? normalize(i_nrm) : i_nrm;\n"
-	"#endif\n"
 	"#if W_SHADOW\n"
 	"  float shv = 1.0;\n"
 	"#endif\n"
+	"  float pbr_sao = 1.0;\n"
+	"  vec3 pbr_lmp_raw = vec3(0.0);\n"
 	"#if W_GI\n"
 	"  vec4 g = i_gi;\n"
 	"#if W_PIXEL\n"
-	"  if (G.org.x > 0.5) { g = gi_at(i_wpos, normalize(N)); g.rgb *= G.k.x; }\n"
+	"  if (G.org.x > 0.5) { g = gi_at(i_wpos, Ng); g.rgb *= G.k.x; }\n"
 	"#endif\n"
 	"#else\n"
 	"  vec4 g = vec4(0.0, 0.0, 0.0, 1.0);\n"
 	"#endif\n"
 	"#if W_PIXEL\n"
+	"#if W_PBR && W_BINDLESS\n"
+	"  c = lit(i_wpos, N, vc_lit, SD, g, sun, amb, lmp);\n"
+	"#else\n"
 	"  c = lit(i_wpos, N, i_col.rgb, SD, g, sun, amb, lmp);\n"
+	"#endif\n"
 	"#endif\n"
 	"#if W_LAMPS && W_PIXEL\n"
 	"  {\n"
 	"    vec3 ld = vec3(0.0), la = vec3(0.0);\n"
 	"    lamp_light(gl_FragCoord.xy, i_wpos, normalize(N), ld, la, i_wpos, true);\n"
+	"    pbr_lmp_raw = ld + la;\n"
+	"#if W_PBR && W_BINDLESS\n"
+	"    c += vc_lit * (ld + la);\n"
+	"    lmp += vc_lit * (ld + la);\n"
+	"    amb += vc_lit * la;\n"
+	"#else\n"
 	"    c += i_col.rgb * (ld + la);\n" /* (on the vertex colour, as lit() lights) */
 	"    lmp += i_col.rgb * (ld + la);\n"
 	"    amb += i_col.rgb * la;\n"
+	"#endif\n"
 	"  }\n"
 	"#endif\n"
 	"#if W_AO\n" /* the occlusion takes from the ambient alone; scene_ao_debug 1 shows it */
 	"  {\n"
 	"    float ao = pow(ao_at(i_aop), A.k.x);\n"
+	"    pbr_sao = ao;\n"
 	"    if (A.k.z > 0.5) { oc = vec4(vec3(ao), 1.0); return; }\n"
 	"    c -= amb * (1.0 - ao);\n"
 	"  }\n"
+	"#endif\n"
+	"#if W_PBR && W_PIXEL && W_BINDLESS\n"
+	"  if (pbr_on) c -= amb * (1.0 - mix(0.45, 1.0, pbr_orm.r));\n"
 	"#endif\n"
 	"#if W_GI\n" /* scene_gi_debug: 1 the bounce light on the vertex colour, 2 the ambient's factor, 3 the bounce x 8 */
 	"  if (G.k.z > 0.5) { oc = vec4(sat(G.k.z > 2.5 ? 8.0 * g.rgb : G.k.z > 1.5 ? vec3(g.a) : 2.0 * i_col.rgb * g.rgb), 1.0); return; }\n"
@@ -8515,13 +8791,13 @@ static const char WORLD_GLSL[] =
 	"    uint k = 0u;\n"
 	"    while (k < 3u && d > S.cas[k].x) ++k;\n"
 	"    vec3 tint = k == 0u ? vec3(1.0, 0.55, 0.55) : k == 1u ? vec3(0.55, 1.0, 0.55) : k == 2u ? vec3(0.55, 0.55, 1.0) : vec3(1.0, 1.0, 0.55);\n"
-	"    float nl = dot(normalize(N), S.dir.xyz);\n"
-	"    oc = vec4(nl > 0.0 ? tint * (0.2 + 0.8 * shadow(i_wpos, normalize(N), true)) : vec3(0.05), 1.0);\n"
+	"    float nl = dot(Ng, S.dir.xyz);\n"
+	"    oc = vec4(nl > 0.0 ? tint * (0.2 + 0.8 * shadow(i_wpos, Ng, true)) : vec3(0.05), 1.0);\n"
 	"    return;\n"
 	"  }\n"
 	"#endif\n"
 	"  if (any(greaterThan(sun, vec3(0.0)))) {\n"
-	"    shv = shadow(i_wpos, normalize(N), true);\n"
+	"    shv = shadow(i_wpos, Ng, true);\n"
 	"    vec3 Y = vec3(0.2126, 0.7152, 0.0722);\n" /* where the lamps outshine the sun or moon, its shadow fades out */
 	"    shv = mix(shv, 1.0, sat(S.ctx.w * dot(lmp, Y) / max(dot(sun, Y), 1e-4)));\n"
 	"    sun *= shv;\n"
@@ -8530,7 +8806,126 @@ static const char WORLD_GLSL[] =
 	"#elif W_PIXEL || W_AO\n"
 	"  c = sat(c + sun);\n"
 	"#endif\n"
-	"  vec4 o = vec4(sat(2.0 * tx.rgb * c), oa);\n" /* MODULATE2X, MODULATE4X */
+	/* Keep texture detail above white. HDR has its own tone map. */
+	"  vec3 rgb = 2.0 * tx.rgb * c;\n"
+	"  if (F.params.w == 0.0) {\n"
+	"    vec3 hi = max(rgb - 0.75, 0.0);\n"
+	"    rgb = min(rgb, 0.75) + hi / (1.0 + 4.0 * hi);\n"
+	"  }\n"
+	"  vec4 o = vec4(rgb, oa);\n"
+	"#if W_PBR && W_PIXEL && W_BINDLESS\n"
+	"  if (pbr_on) {\n"
+	"    vec3 Nn = normalize(N), V = normalize(F.pbr_cam.xyz - i_wpos);\n"
+	"    bool is_water = pbr_is_water;\n"
+	"    bool is_prop = (D.pbr_flags & 128u) != 0u;\n"
+	"    float rough = is_water ? 0.06 : clamp(pbr_orm.g * (pbr_p.y * 2.0), 0.06, 0.98);\n"
+	"    float metal = is_water ? 0.0 : clamp(pbr_orm.b * (pbr_p.z * 2.0), 0.0, 1.0);\n"
+	"    float sboost = max(pbr_p.w * 4.0, 0.1);\n"
+	"    vec3 alb_lin = pow(max(tx.rgb, vec3(0.0)), vec3(2.2));\n"
+	"    if (use_hex) {\n"
+	"      float macro = pbr_wvn(i_wpos.xz * 0.16 + i_wpos.y * 0.11) * 0.65 + pbr_wvn(i_wpos.xz * 0.42 - vec2(4.1, 2.7)) * 0.35;\n"
+	"      alb_lin *= mix(vec3(0.86, 0.85, 0.82), vec3(1.14, 1.11, 1.06), macro);\n"
+	"    }\n"
+	"    if ((D.pbr_flags & 64u) != 0u && F.pbr_env.y > 0.5 && D.pbr_ext.y > 0.01) {\n"
+	"      float h_abv = F.pbr_env.x - i_wpos.y;\n"
+	"      float wn = sin(i_wpos.x * 0.72 + i_wpos.z * 0.58) * 0.24 + sin(i_wpos.x * 2.1 - i_wpos.z * 1.7) * 0.11;\n"
+	"      float ws = D.pbr_ext.y;\n"
+	"      float wet_b = smoothstep(2.4 + wn, -0.15, h_abv) * ws;\n"
+	"      float wet_m = sat(wet_b + (1.0 - pbr_h) * 0.52 * smoothstep(3.1 + wn, 0.1, h_abv) * ws);\n"
+	"      float mn1 = sin(i_wpos.x * 1.4 + i_wpos.y * 1.9) * cos(i_wpos.z * 1.3 - i_wpos.y * 1.1) * 0.5 + 0.5;\n"
+	"      float mn2 = sin(i_wpos.x * 4.3 - i_wpos.z * 3.7 + i_wpos.y * 2.8) * 0.5 + 0.5;\n"
+	"      float moss_m = smoothstep(2.05 + wn, 0.15, h_abv) * smoothstep(-0.25, 0.18, h_abv) * smoothstep(0.32, 0.74, (1.0 - pbr_h) * 0.62 + (mn1 * 0.6 + mn2 * 0.4) * 0.58) * ws;\n"
+	"      alb_lin = mix(alb_lin, vec3(0.035, 0.068, 0.020), moss_m * 0.76);\n"
+	"      alb_lin *= mix(1.0, 0.34, wet_m * (1.0 - moss_m * 0.45));\n"
+	"      rough = mix(rough, 0.56, moss_m * 0.70);\n"
+	"      rough = mix(rough, 0.11, wet_m * (1.0 - moss_m * 0.65) * 0.90);\n"
+	"      Nn = normalize(mix(Nn, Ng, wet_m * 0.24));\n"
+	"    }\n"
+	"#if W_SPEC && W_SHADOW\n"
+	"    float sp_aa = SPc.k.w, sp_dir = SPc.k.x, sp_lmp = SPc.k.y;\n"
+	"    vec3 ldir = S.dir.xyz;\n"
+	"    float sh_vis = shv;\n"
+	"#else\n"
+	"    float sp_aa = 0.15, sp_dir = 1.0, sp_lmp = 1.0;\n"
+	"    vec3 ldir = I[D.inst].sun_dir.w > 0.0 ? I[D.inst].sun_dir.xyz : I[D.inst].sun2_dir.xyz;\n"
+	"    float sh_vis = 1.0;\n"
+	"#endif\n"
+	"    float a2 = pbr_a2(rough, Nn, sp_aa);\n"
+	"    vec3 F0 = is_water ? vec3(0.02) : mix(vec3(0.04), alb_lin, metal);\n"
+	"    float nv = max(dot(Nn, V), 1e-3);\n"
+	"    vec4 s1 = I[D.inst].sun_dir, s2 = I[D.inst].sun2_dir;\n"
+	"    vec3 scol = s2.w > 0.0 && dot(s2.xyz, ldir) > dot(s1.xyz, ldir) ? I[D.inst].sun2_col.rgb : I[D.inst].sun_col.rgb;\n"
+	"    float has_sun = (s1.w > 0.0 || s2.w > 0.0) ? 1.0 : 0.0;\n"
+	"    vec3 amb_raw = max(I[D.inst].ambient.rgb, vec3(0.0));\n"
+	"    vec3 amb_lin = pow(amb_raw, vec3(2.2));\n"
+	"    vec3 fog_lin = pow(max(I[D.inst].fog_col.rgb, vec3(0.0)), vec3(2.2));\n"
+	"    float day_k = clamp(dot(amb_raw, vec3(0.299, 0.587, 0.114)) * 2.15, 0.04, 1.0);\n"
+	"    vec3 sun_bal = mix(vec3(1.0), vec3(1.12, 1.00, 0.84), day_k * day_k);\n"
+	"    vec3 sun_lin = pow(max(scol, vec3(0.0)), vec3(2.2)) * sun_bal * 2.15;\n"
+	"    float ndl = max(dot(Nn, ldir), 0.0);\n"
+	"    float dvis = sh_vis * pom_sh * has_sun;\n"
+	"    vec3 diff_dir = alb_lin * (1.0 - metal) * sun_lin * (ndl * dvis);\n"
+	"    vec3 sp = vec3(0.0);\n"
+	"    if (dvis > 0.001) {\n"
+	"      vec3 H = normalize(V + ldir);\n"
+	"      vec3 Fr = F0 + (1.0 - F0) * pow(1.0 - sat(dot(V, H)), 5.0);\n"
+	"      sp += sun_lin * Fr * pbr_ggx(Nn, V, ldir, a2) * dvis;\n"
+	"    }\n"
+	"    for (int k = 0; k < 4 && sp_lmp > 0.0; ++k) {\n"
+	"      int li = I[D.inst].light[k];\n"
+	"      if (li < 0) continue;\n"
+	"      vec3 v = L[li].pos.xyz - i_wpos;\n"
+	"      float dist = length(v);\n"
+	"      if (dist > L[li].pos.w) continue;\n"
+	"      vec3 Ld = v / max(dist, 1e-6), H = normalize(V + Ld);\n"
+	"      vec3 Fr = F0 + (1.0 - F0) * pow(1.0 - sat(dot(V, H)), 5.0);\n"
+	"      float at = 1.0 / max(L[li].att.x + L[li].att.y * dist + L[li].att.z * dist * dist, 1e-6);\n"
+	"      vec3 lc = pow(max(L[li].diffuse.rgb, vec3(0.0)), vec3(2.2)) * (at * 2.5);\n"
+	"      sp += lc * sp_lmp * Fr * pbr_ggx(Nn, V, Ld, a2);\n"
+	"    }\n"
+	"    float vc_l = clamp(dot(vc_lit, vec3(0.299, 0.587, 0.114)) * 1.85, 0.52, 1.10);\n"
+	"    vec3 v_ao = is_prop ? pow(max(i_col.rgb, vec3(0.06)), vec3(1.8)) : vec3(mix(1.0, vc_l, 0.40));\n"
+	"    float hemi = sat(-Nn.y * 0.5 + 0.5);\n"
+	"    vec3 sky_tint = mix(vec3(0.55, 0.72, 1.05), vec3(0.68, 0.94, 1.38), day_k);\n"
+	"    vec3 gnd_tint = mix(vec3(0.50, 0.48, 0.52), vec3(0.88, 0.74, 0.56), day_k);\n"
+	"    vec3 sky_fill = mix(amb_lin, max(amb_lin, fog_lin * 0.55), 0.35 * day_k) * sky_tint * 1.45;\n"
+	"    vec3 gnd_fill = amb_lin * gnd_tint * 1.15;\n"
+	"    vec3 gi_lin = pow(max(g.rgb, vec3(0.0)), vec3(1.8)) * 1.85;\n"
+	"    float occ = mix(0.20, 1.0, pbr_orm.r) * pbr_sao;\n"
+	"    vec3 diff_amb = alb_lin * (1.0 - metal) * (mix(gnd_fill, sky_fill, hemi) * g.a + gi_lin) * (v_ao * occ);\n"
+	"    vec3 R = reflect(-V, Nn);\n"
+	"    if (is_water && R.y > -0.02) R = normalize(vec3(R.x, -0.02, R.z));\n"
+	"    float rup = sat(-R.y);\n"
+	"    vec3 env_sky = is_water ? pbr_water_sky_lin(R, ldir, F.pbr_env.z, sun_lin, amb_lin, fog_lin, day_k) : mix(fog_lin * 0.9 + vec3(0.008), mix(vec3(0.008, 0.014, 0.036), vec3(0.07, 0.22, 0.62), day_k * day_k), pow(rup, 0.55));\n"
+	"    vec3 env_lin = mix(gnd_fill + gi_lin, env_sky, sat(-R.y * 0.5 + 0.5));\n"
+	"#if W_PBR_RT\n"
+	"    float rt_w = is_water ? 1.0 : sat((0.54 - rough) * 2.5 + metal * 0.85);\n"
+	"    if (rt_w > 0.04) {\n"
+	"      vec3 rorg = is_water ? i_wpos + vec3(0.0, -0.14, 0.0) : i_wpos + Ng * 0.06;\n"
+	"      vec3 rhit = pbr_rt_reflect_lin(rorg, R, sun_lin, ldir, has_sun, env_sky, gnd_fill, sky_fill);\n"
+	"      env_lin = mix(env_lin, rhit, rt_w);\n"
+	"    }\n"
+	"#endif\n"
+	"    vec3 Fenv = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - nv, 5.0);\n"
+	"    vec3 lmp_lin = pow(max(pbr_lmp_raw, vec3(0.0)), vec3(1.6)) * 2.4;\n"
+	"    vec3 lin_out;\n"
+	"    if (is_water) {\n"
+	"      float sun_lum = clamp(dot(sun_lin, vec3(0.2126, 0.7152, 0.0722)) * 0.45, 0.0, 1.0);\n"
+	"      float caust = pbr_water_caustics(i_wpos.xz, F.pbr_env.z) * (0.30 + 0.70 * sh_vis) * sun_lum;\n"
+	"      vec3 body_l = vec3(0.018, 0.095, 0.118) * (mix(0.08, 1.0, day_k * day_k) * (0.55 + 0.45 * sh_vis)) + vec3(0.32, 0.62, 0.58) * (caust * 1.15);\n"
+	"      float w_fres = clamp(0.54 + pow(1.0 - nv, 2.6) * 0.44, 0.54, 0.98);\n"
+	"      vec3 Hw = normalize(V + ldir);\n"
+	"      float w_glint = pow(max(dot(Nn, Hw), 0.0), 220.0) * 6.0 * sh_vis * has_sun;\n"
+	"      lin_out = mix(body_l, env_lin * 1.12, w_fres) + sun_lin * w_glint + sp * (0.85 * sboost) + lmp_lin * 0.35;\n"
+	"    } else {\n"
+	"      lin_out = (diff_dir + sp * (sp_dir * sboost)) * mix(vec3(1.0), v_ao, 0.35)\n"
+	"              + diff_amb + env_lin * Fenv * (0.68 * sboost * occ) * mix(vec3(1.0), v_ao, 0.45)\n"
+	"              + alb_lin * (1.0 - metal) * lmp_lin\n"
+	"              + D.pbr_em.rgb * D.pbr_ext.w;\n"
+	"    }\n"
+	"    o.rgb = pow(max(lin_out, vec3(0.0)), vec3(1.0 / 2.2));\n"
+	"  } else {\n"
+	"#endif\n"
 	"#if W_SPEC && W_SHADOW\n" /* the sun's (or moon's) highlight, where it reaches, and the lamps' */
 	"  {\n"
 	"    vec3 Nn = normalize(N), V = normalize(S.cam.xyz - i_wpos);\n"
@@ -8553,6 +8948,9 @@ static const char WORLD_GLSL[] =
 	"    }\n"
 	"    if (SPc.pad.x > 0.0) o.rgb += sp * (SPc.k.x * occ);\n" /* an HDR scene: past white, the tonemap's to roll off */
 	"    else o.rgb = 1.0 - (1.0 - o.rgb) * exp(-sp * (SPc.k.x * occ));\n" /* (a soft shoulder: toward white, never flat white) */
+	"  }\n"
+	"#endif\n"
+	"#if W_PBR && W_PIXEL && W_BINDLESS\n"
 	"  }\n"
 	"#endif\n"
 	"  vec4 fog = I[D.inst].fog;\n"
@@ -8584,7 +8982,7 @@ static const char CHARS_GLSL[] =
 	"struct CS { mat4 wvp, world; CL light[4]; vec4 ambient, md, ma, me, tf, fog, fog_col; };\n"
 	"layout(std430, set = 0, binding = 1) readonly buffer PB { mat4 P[]; };\n"
 	"layout(std430, set = 0, binding = 2) readonly buffer SB { CS St[]; };\n"
-	"layout(push_constant) uniform CD { vec4 params; uint palette, state, mirror, tex; vec4 lag; uint env, env_tex, pad0, pad1; } D;\n" /* params as WF's */
+	"layout(push_constant) uniform CD { vec4 params; uint palette, state, mirror, tex; vec4 lag; uint env, env_tex, pbr_ids, pbr_meta; vec4 cam; uint pbr_orig, pbr_extra, pad2, pad3; } D;\n" /* params as WF's */
 	WFX_GLSL "#ifdef GFX_VS\n" SKIN_GLSL "#if W_ENV\n"
 	"struct CE { mat4 wv, tm; vec4 kind; };\n"
 	"layout(std430, set = 0, binding = 26) readonly buffer EB { CE Env[]; };\n"
@@ -8595,7 +8993,7 @@ static const char CHARS_GLSL[] =
 	"#if W_SHADOW\n"
 	"layout(location = 3) out vec3 o_sun;\n"
 	"#endif\n"
-	"#if W_SHADOW || W_LAMPS\n"
+	"#if W_SHADOW || W_LAMPS || (W_PBR && W_BINDLESS)\n"
 	"layout(location = 4) out vec3 o_wp;\n"
 	"layout(location = 5) out vec3 o_wn;\n"
 	"#endif\n"
@@ -8609,6 +9007,9 @@ static const char CHARS_GLSL[] =
 	"#endif\n"
 	"#if W_ENV\n"
 	"layout(location = 10) out vec3 o_env;\n"
+	"#endif\n"
+	"#if W_PBR && W_BINDLESS && W_GI\n"
+	"layout(location = 11) out vec4 o_gi;\n"
 	"#endif\n"
 	"void main() {\n"
 	"  vec3 n, p = skin(n);\n"
@@ -8629,7 +9030,11 @@ static const char CHARS_GLSL[] =
 	"#endif\n"
 	"  vec3 amb = St[D.state].ambient.rgb, dif = vec3(0.0), sun = vec3(0.0);\n"
 	"#if W_GI\n" /* the bounce light */
-	"  { vec4 g = gi_at(wp, wn); amb = amb * g.a + g.rgb * G.k.x; }\n"
+	"  { vec4 g = gi_at(wp, wn); amb = amb * g.a + g.rgb * G.k.x;\n"
+	"#if W_PBR && W_BINDLESS\n"
+	"    o_gi = vec4(g.rgb * G.k.x, g.a);\n"
+	"#endif\n"
+	"  }\n"
 	"#endif\n"
 	"  for (int k = 0; k < 4; ++k) {\n"
 	"    CL l = St[D.state].light[k];\n"
@@ -8662,7 +9067,7 @@ static const char CHARS_GLSL[] =
 	"#if W_SHADOW\n"
 	"  o_sun = St[D.state].md.rgb * sun;\n"
 	"#endif\n"
-	"#if W_SHADOW || W_LAMPS\n"
+	"#if W_SHADOW || W_LAMPS || (W_PBR && W_BINDLESS)\n"
 	"  o_wp = wp, o_wn = wn;\n"
 	"#endif\n"
 	"#if W_LAMPS\n"
@@ -8680,7 +9085,7 @@ static const char CHARS_GLSL[] =
 	"#if W_SHADOW\n"
 	"layout(location = 3) in vec3 i_sun;\n"
 	"#endif\n"
-	"#if W_SHADOW || W_LAMPS\n"
+	"#if W_SHADOW || W_LAMPS || (W_PBR && W_BINDLESS)\n"
 	"layout(location = 4) in vec3 i_wp;\n"
 	"layout(location = 5) in vec3 i_wn;\n"
 	"#endif\n"
@@ -8695,9 +9100,16 @@ static const char CHARS_GLSL[] =
 	"#if W_ENV\n"
 	"layout(location = 10) in vec3 i_env;\n"
 	"#endif\n"
-	"layout(location = 0) out vec4 oc;\n"
+	"#if W_PBR && W_BINDLESS && W_GI\n"
+	"layout(location = 11) in vec4 i_gi;\n"
+	"#endif\n" PBR_CHAR_HELPERS_GLSL "layout(location = 0) out vec4 oc;\n"
 	"void main() {\n"
 	"  vec4 tx = SAMPLE_2D(D.tex & 0xffffu, D.tex >> 16, i_uv), tf = St[D.state].tf;\n"
+	"#if W_PBR && W_BINDLESS\n"
+	"  bool pbr_on = (D.pbr_meta & 1u) != 0u;\n"
+	"  if (pbr_on && (D.pbr_meta & 24u) == 24u)\n"
+	"    tx.a = SAMPLE_2D(D.pbr_orig & 0xffffu, D.tex >> 16, i_uv).a;\n"
+	"#endif\n"
 	"#if W_ENV\n"
 	"  float a0 = sat(2.0 * tx.a * tf.a);\n"
 	"#if W_BINDLESS\n"
@@ -8712,16 +9124,24 @@ static const char CHARS_GLSL[] =
 	"#endif\n"
 	"  if (!(a * 255.0 > D.params.x)) discard;\n"
 	"  vec3 col = i_col.rgb;\n"
+	"#if W_SHADOW || W_LAMPS || (W_PBR && W_BINDLESS)\n"
+	"  vec3 Ng = normalize(i_wn), Nn = Ng;\n"
+	"#endif\n"
+	"#if W_PBR && W_BINDLESS\n"
+	"  vec4 pm = unpackUnorm4x8(D.pbr_meta);\n"
+	"  vec4 pe = unpackUnorm4x8(D.pbr_extra);\n"
+	"  uint csid = D.tex >> 16, cnid = D.pbr_ids & 0xffffu, coid = D.pbr_ids >> 16;\n"
+	"  if (pbr_on && cnid != 0u)\n"
+	"    Nn = c_pbr_perturb(Ng, i_wp, i_uv, SAMPLE_2D(cnid, csid, i_uv).rgb, pm.y * 2.5);\n"
+	"#endif\n"
 	"#if W_LAMPS || W_SHADOW\n"
 	"  vec3 lmp = vec3(0.0);\n"
 	"#endif\n"
-	"#if W_SHADOW\n"
-	"  float shv = 1.0;\n"
-	"#endif\n"
+	"  float shv = 1.0, char_ao = 1.0;\n"
 	"#if W_LAMPS\n"
 	"  {\n"
 	"    vec3 ld = vec3(0.0), la = vec3(0.0);\n"
-	"    lamp_light(gl_FragCoord.xy, i_wp, normalize(i_wn), ld, la, i_wp + D.lag.xyz, false);\n"
+	"    lamp_light(gl_FragCoord.xy, i_wp, Nn, ld, la, i_wp + D.lag.xyz, false);\n"
 	"    lmp = i_lmd * ld + i_lma * la;\n"
 	"    col += lmp;\n"
 	"  }\n"
@@ -8729,6 +9149,7 @@ static const char CHARS_GLSL[] =
 	"#if W_AO\n"
 	"  {\n"
 	"    float ao = pow(ao_at(i_aop), A.k.y);\n"
+	"    char_ao = ao;\n"
 	"    if (A.k.z > 0.5) { oc = vec4(vec3(ao), 1.0); return; }\n"
 	"    col -= i_camb * (1.0 - ao);\n"
 	"    if (W_SHADOW == 0) col = sat(col);\n"
@@ -8737,7 +9158,7 @@ static const char CHARS_GLSL[] =
 	"#if W_SHADOW\n"
 	"  vec3 sun = i_sun;\n"
 	"  if (any(greaterThan(sun, vec3(0.0)))) {\n"
-	"    shv = shadow(i_wp + D.lag.xyz, normalize(i_wn), false);\n" /* (PCSS speckles curved, close self-shadow) */
+	"    shv = shadow(i_wp + D.lag.xyz, Ng, false);\n" /* (PCSS speckles curved, close self-shadow) */
 	"    vec3 Y = vec3(0.2126, 0.7152, 0.0722);\n" /* the lamps fill it, as the zone's (shadow_fill) */
 	"    shv = mix(shv, 1.0, sat(S.ctx.w * dot(lmp, Y) / max(dot(sun, Y), 1e-4)));\n"
 	"    sun *= shv;\n"
@@ -8749,22 +9170,143 @@ static const char CHARS_GLSL[] =
 	"#else\n"
 	"  vec3 c = sat(2.0 * sat(2.0 * tx.rgb * col) * tf.rgb);\n" /* MODULATE2X, then MODULATE2X by the factor */
 	"#endif\n"
+	"#if W_PBR && W_BINDLESS\n"
+	"  if (pbr_on) {\n"
+	"    vec3 V = normalize(D.cam.xyz - i_wp);\n"
+	"    float nv = max(dot(Nn, V), 1e-3);\n"
+	"#if W_ENV\n"
+	"    vec3 tc = tx.rgb;\n"
+	"#else\n"
+	"    vec3 tc = sat(2.0 * tx.rgb * tf.rgb);\n"
+	"#endif\n"
+	"    vec3 alb_l = pow(max(tc, vec3(0.0)), vec3(2.2));\n"
+	"    vec3 orm = coid != 0u ? SAMPLE_2D(coid, csid, i_uv).rgb : vec3(1.0, 0.72, 0.0);\n"
+	"    float rough, m;\n"
+	"    float skin_w = pe.y, sheen_w = pe.z;\n"
+	"    float sboost = max(pe.x * 4.0, 0.1);\n"
+	"    if (coid != 0u) {\n"
+	"      rough = clamp(orm.g * (pm.z * 2.0), 0.08, 0.98);\n"
+	"      m = clamp(orm.b * (pm.w * 2.0), 0.0, 1.0);\n"
+	"      if (skin_w < 0.01) sheen_w = max(sheen_w, (1.0 - m) * smoothstep(0.55, 0.85, rough) * 0.28);\n"
+	"    } else {\n"
+	"      float lum = dot(tc, vec3(0.299, 0.587, 0.114));\n"
+	"      float cmax = max(tc.r, max(tc.g, tc.b)), cmin = min(tc.r, min(tc.g, tc.b));\n"
+	"      float sat_c = (cmax - cmin) / max(cmax, 1e-4);\n"
+	"#if W_ENV\n"
+	"      float auto_skin = 0.0;\n"
+	"      float auto_m = 0.72;\n"
+	"#else\n"
+	"      float auto_skin = smoothstep(0.02, 0.08, tc.r - tc.g) * smoothstep(0.015, 0.06, tc.g - tc.b)\n"
+	"                      * smoothstep(0.14, 0.24, sat_c) * (1.0 - smoothstep(0.50, 0.68, sat_c))\n"
+	"                      * smoothstep(0.12, 0.26, lum);\n"
+	"      float auto_m = smoothstep(0.32, 0.68, lum) * (1.0 - smoothstep(0.06, 0.22, sat_c)) * 0.42;\n"
+	"#endif\n"
+	"      rough = clamp(mix(0.76, 0.30, auto_m) - auto_skin * 0.16, 0.14, 0.96);\n"
+	"      m = auto_m;\n"
+	"      skin_w = max(skin_w, auto_skin * 0.65);\n"
+	"      sheen_w = max(sheen_w, (1.0 - auto_m) * (1.0 - auto_skin) * 0.34);\n"
+	"    }\n"
+	"#if W_SPEC && W_SHADOW\n"
+	"    float sp_aa = SPc.k.w, sp_dir = SPc.k.x;\n"
+	"#else\n"
+	"    float sp_aa = 0.15, sp_dir = 1.0;\n"
+	"#endif\n"
+	"    float a2 = c_pbr_a2(rough, Nn, sp_aa);\n"
+	"    vec3 F0 = mix(vec3(0.04), alb_l, m);\n"
+	"    vec3 l_amb = vec3(0.0), diff_dir = vec3(0.0), spec_dir = vec3(0.0);\n"
+	"    vec3 base_amb = max(2.0 * St[D.state].ambient.rgb * St[D.state].ma.rgb, vec3(0.0));\n"
+	"    float day_k = clamp(dot(base_amb, vec3(0.299, 0.587, 0.114)) * 2.15, 0.04, 1.0);\n"
+	"    vec3 sun_bal = mix(vec3(1.0), vec3(1.12, 1.00, 0.84), day_k * day_k);\n"
+	"    for (int k = 0; k < 4; ++k) {\n"
+	"      CL l = St[D.state].light[k];\n"
+	"      if (l.dir.w == 0.0) continue;\n"
+	"#if W_LAMPS\n"
+	"      if (l.dir.w > 1.5) continue;\n"
+	"#endif\n"
+	"      float at = 1.0;\n"
+	"      vec3 Ld = l.dir.xyz;\n"
+	"      if (l.dir.w > 1.5) {\n"
+	"        vec3 dv = l.pos.xyz - i_wp;\n"
+	"        float dist = length(dv);\n"
+	"        if (dist > l.pos.w) continue;\n"
+	"        Ld = dv / max(dist, 1e-6);\n"
+	"        at = 1.0 / max(l.att.x + l.att.y * dist + l.att.z * dist * dist, 1e-6);\n"
+	"      }\n"
+	"      l_amb += l.ambient.rgb * at;\n"
+	"      float vis = 1.0;\n"
+	"#if W_SHADOW\n"
+	"      if (l.dir.w < 1.5 && dot(Ld, S.dir.xyz) > 0.98) vis = shv;\n"
+	"#endif\n"
+	"      vec3 lc_raw = max(2.0 * l.diffuse.rgb * St[D.state].md.rgb, vec3(0.0)) * at;\n"
+	"      vec3 lc_lin = pow(lc_raw, vec3(2.2)) * (l.dir.w < 1.5 ? sun_bal * 1.45 : vec3(1.65));\n"
+	"      float raw_ndl = dot(Nn, Ld);\n"
+	"      float ndl = max(raw_ndl, 0.0);\n"
+	"      vec3 diff_k = vec3(ndl);\n"
+	"      if (skin_w > 0.01) {\n"
+	"        float wrap = sat((raw_ndl + 0.35 * skin_w) / (1.0 + 0.35 * skin_w));\n"
+	"        diff_k += vec3(1.0, 0.42, 0.24) * (sat(wrap - ndl) * skin_w * 1.15);\n"
+	"      }\n"
+	"      diff_dir += alb_l * (1.0 - m) * lc_lin * (diff_k * vis);\n"
+	"      if (ndl > 0.0 && vis > 0.001) {\n"
+	"        vec3 Hh = normalize(V + Ld);\n"
+	"        vec3 Fr = F0 + (1.0 - F0) * pow(1.0 - sat(dot(V, Hh)), 5.0);\n"
+	"        spec_dir += lc_lin * Fr * c_pbr_ggx(Nn, V, Ld, a2) * vis;\n"
+	"      }\n"
+	"    }\n"
+	"    vec3 amb_raw = max(2.0 * (St[D.state].ambient.rgb + l_amb) * St[D.state].ma.rgb, vec3(0.0));\n"
+	"    vec3 amb_lin = pow(amb_raw, vec3(2.2));\n"
+	"    vec3 fog_lin = pow(max(St[D.state].fog_col.rgb, vec3(0.0)), vec3(2.2));\n"
+	"    day_k = clamp(dot(amb_raw, vec3(0.299, 0.587, 0.114)) * 2.15, 0.04, 1.0);\n"
+	"    vec3 sky_tint = mix(vec3(0.55, 0.72, 1.05), vec3(0.68, 0.94, 1.38), day_k);\n"
+	"    vec3 gnd_tint = mix(vec3(0.50, 0.48, 0.52), vec3(0.88, 0.74, 0.56), day_k);\n"
+	"    vec3 sky_fill = mix(amb_lin, max(amb_lin, fog_lin * 0.55), 0.35 * day_k) * sky_tint * 1.35;\n"
+	"    vec3 gnd_fill = amb_lin * gnd_tint * 1.05;\n"
+	"#if W_GI\n"
+	"    vec3 gi_lin = pow(max(i_gi.rgb, vec3(0.0)), vec3(1.8)) * 1.85;\n"
+	"    float gi_a = i_gi.a;\n"
+	"#else\n"
+	"    vec3 gi_lin = vec3(0.0);\n"
+	"    float gi_a = 1.0;\n"
+	"#endif\n"
+	"    float occ = mix(0.32, 1.0, orm.r) * char_ao;\n"
+	"    vec3 diff_amb = alb_l * (1.0 - m) * (mix(gnd_fill, sky_fill, sat(-Nn.y * 0.5 + 0.5)) * gi_a + gi_lin) * occ;\n"
+	"    vec3 R = reflect(-V, Nn);\n"
+	"    vec3 env_sky = mix(fog_lin * 0.9 + vec3(0.008), mix(vec3(0.008, 0.014, 0.036), vec3(0.07, 0.22, 0.62), day_k * day_k), pow(sat(-R.y), 0.55));\n"
+	"    vec3 env_lin = mix(gnd_fill + gi_lin, env_sky, sat(-R.y * 0.5 + 0.5));\n"
+	"#if W_ENV\n"
+	"    env_lin = mix(env_lin, pow(max(evc.rgb, vec3(0.0)), vec3(2.2)) * 1.6, a0 * 0.75);\n"
+	"#endif\n"
+	"    vec3 Fenv = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - nv, 5.0);\n"
+	"#if W_LAMPS\n"
+	"    vec3 lmp_lin = pow(max(2.0 * lmp, vec3(0.0)), vec3(1.8)) * 1.6;\n"
+	"#else\n"
+	"    vec3 lmp_lin = vec3(0.0);\n"
+	"#endif\n"
+	"    vec3 sheen_l = (sky_fill + lmp_lin * 0.45) * (pow(1.0 - nv, 4.0) * sheen_w * (1.0 - m) * 0.32 * occ);\n"
+	"    vec3 em_lin = pow(max(2.0 * St[D.state].me.rgb, vec3(0.0)), vec3(2.2)) * alb_l;\n"
+	"    vec3 lin_c = diff_dir + spec_dir * (sp_dir * sboost) + diff_amb + env_lin * Fenv * (0.68 * sboost * occ) + alb_l * (1.0 - m) * lmp_lin + sheen_l + em_lin;\n"
+	"    c = pow(max(lin_c, vec3(0.0)), vec3(1.0 / 2.2));\n"
+	"  } else {\n"
+	"#endif\n"
 	"#if W_SPEC && W_SHADOW\n" /* the sun's highlight: its colour from what it lit here (its diffuse over N.L) */
 	"  {\n"
-	"    vec3 Nn = normalize(i_wn), V = normalize(S.cam.xyz - i_wp), Ls = S.dir.xyz;\n"
+	"    vec3 V = normalize(S.cam.xyz - i_wp), Ls = S.dir.xyz;\n"
 	"    vec3 tc = sat(2.0 * tx.rgb * tf.rgb);\n"
 	"    float lum = dot(tc, vec3(0.299, 0.587, 0.114));\n"
 	"    float sa = max(tc.r, max(tc.g, tc.b)) - min(tc.r, min(tc.g, tc.b));\n"
 	"    float m = smoothstep(0.25, 0.6, lum) * (1.0 - smoothstep(0.08, 0.3, sa));\n" /* bright and grey: metal */
-	"    float a2 = spec_a2(mix(0.7, 0.3, m), Nn, SPc.k.w);\n"
-	"    vec3 sc = i_sun / max(sat(dot(Nn, Ls)), 0.2);\n"
+	"    float a2 = spec_a2(mix(0.7, 0.3, m), Ng, SPc.k.w);\n"
+	"    vec3 sc = i_sun / max(sat(dot(Ng, Ls)), 0.2);\n"
 	"    vec3 f = mix(vec3(0.03), tc * 0.6, m);\n"
-	"    float g = spec_ggx(Nn, V, Ls, a2, 1.0);\n" /* (Fresnel's own, tinted below) */
+	"    float g = spec_ggx(Ng, V, Ls, a2, 1.0);\n" /* (Fresnel's own, tinted below) */
 	"    vec3 Hh = normalize(V + Ls);\n"
 	"    float fr = pow(1.0 - sat(dot(V, Hh)), 5.0);\n"
 	"    vec3 Fr = f + (1.0 - f) * fr;\n"
 	"    if (SPc.pad.x > 0.0) c += sc * g * Fr * (SPc.k.x * shv);\n"
 	"    else c = 1.0 - (1.0 - c) * exp(-sc * g * Fr * (SPc.k.x * shv));\n"
+	"  }\n"
+	"#endif\n"
+	"#if W_PBR && W_BINDLESS\n"
 	"  }\n"
 	"#endif\n"
 	"  vec4 fog = St[D.state].fog;\n"
@@ -8872,7 +9414,9 @@ enum {
 	W_ENV = 26, /* character env-map structs (GfxCharEnv) */
 	W_ENV_TEX = 27, /* fallback 2D env map when bindless is off */
 	W_ENV_CUBE = 28, /* fallback cube env map when bindless is off */
-	W_COUNT = 29,
+	W_RT_AS = 29, /* ray-traced reflection TLAS (when g_has_rt) */
+	W_RT_ATTR = 30, /* ray-traced reflection triangle attributes */
+	W_COUNT = 31,
 };
 
 static struct {
@@ -9007,15 +9551,25 @@ static int world_init(void)
 		W_ENV_CUBE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
 		VK_SHADER_STAGE_FRAGMENT_BIT, NULL
 	};
+	if (g_has_rt) {
+		b[W_RT_AS] = (VkDescriptorSetLayoutBinding){
+			W_RT_AS, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+			1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL
+		};
+		b[W_RT_ATTR] = (VkDescriptorSetLayoutBinding){
+			W_RT_ATTR, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+			VK_SHADER_STAGE_FRAGMENT_BIT, NULL
+		};
+	}
 	VkDescriptorSetLayoutCreateInfo dl = {
 		VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
 	};
 	dl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-	dl.bindingCount = W_COUNT;
+	dl.bindingCount = g_has_rt ? W_COUNT : W_RT_AS;
 	dl.pBindings = b;
 	VK_CHECK(vkCreateDescriptorSetLayout(g_dev, &dl, NULL, &g_world.dsl));
 	VkDescriptorSetLayout sets[2] = { g_world.dsl, g_bindless.dsl };
-	VkPushConstantRange pcr = { both, 0, 64 };
+	VkPushConstantRange pcr = { both, 0, 96 };
 	VkPipelineLayoutCreateInfo pl = {
 		VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
 	};
@@ -9039,6 +9593,7 @@ enum {
 	WK_LAMPS = 32,
 	WK_GI = 64,
 	WK_ENV = 128,
+	WK_PBR_RT = 256,
 };
 
 /*
@@ -9056,18 +9611,20 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 				   int fragment)
 {
 	uint32_t mk;
-	int bl;
-	char d[448];
+	int bl, pbr_rt;
+	char d[576];
 	VkShaderModule m;
 
 	if (chars)
-		k &= ~(uint32_t)(WK_PIXEL | WK_ATEST);
+		k &= ~(uint32_t)(WK_PIXEL | WK_ATEST | WK_PBR_RT);
 	else
 		k &= ~(uint32_t)WK_ENV;
 	if (!fragment || !(k & WK_SHADOW))
 		sv = 0;
+	pbr_rt = fragment && !chars && g_pbr.on && (k & WK_PBR_RT) != 0;
 	mk = (uint32_t)fragment | ((uint32_t)chars << 1) | ((k & 255u) << 2) |
-	     ((sv & 127u) << 10);
+	     ((sv & 127u) << 10) | ((uint32_t)pbr_rt << 17) |
+	     ((uint32_t)(g_pbr.on != 0) << 18);
 	m = VK_NULL_HANDLE;
 	pthread_mutex_lock(&g_world_mod_lock);
 	for (uint32_t i = 0; i < g_world.nmod; ++i)
@@ -9081,18 +9638,21 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 	bl = g_has_bindless && g_bindless.dsl != VK_NULL_HANDLE;
 	snprintf(
 		d, sizeof(d),
-		"%s#define W_BINDLESS %d\n#define W_PIXEL %d\n#define W_ATEST %d\n"
+		"%s%s#define W_BINDLESS %d\n#define W_PIXEL %d\n#define W_ATEST %d\n"
 		"#define W_SHADOW %d\n#define W_SOFT %u\n#define W_PROBE %u\n"
 		"#define W_CHARSH %d\n#define W_BAND %d\n#define W_SHDEBUG %d\n"
 		"#define W_AO %d\n#define W_SPEC %d\n#define W_LAMPS %d\n"
-		"#define W_GI %d\n#define W_ENV %d\n",
+		"#define W_GI %d\n#define W_ENV %d\n"
+		"#define W_PBR %d\n#define W_PBR_RT %d\n",
+		pbr_rt ? "#extension GL_EXT_ray_query : require\n" : "",
 		bl && fragment ?
 			"#extension GL_EXT_nonuniform_qualifier : require\n" :
 			"",
 		bl, !!(k & WK_PIXEL), !!(k & WK_ATEST), !!(k & WK_SHADOW),
 		sv & 3u, (sv >> 2) & 3u, !!(sv & SV_CHARSH), !!(sv & SV_BAND),
 		!!(sv & SV_DEBUG), !!(k & WK_AO), !!(k & WK_SPEC),
-		!!(k & WK_LAMPS), !!(k & WK_GI), !!(k & WK_ENV));
+		!!(k & WK_LAMPS), !!(k & WK_GI), !!(k & WK_ENV), g_pbr.on != 0,
+		pbr_rt);
 	m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, fragment);
 	if (!m) {
 		fprintf(stderr,
@@ -9132,7 +9692,8 @@ static VkPipeline world_build_key(const uint32_t key[3])
 	int chars = (int)(key[0] & 1u);
 	int blend = (int)((key[0] >> 1) & 1u);
 	int has_stencil = (int)((key[0] >> 2) & 1u);
-	uint32_t k = (key[0] >> 3) & 0xffu;
+	uint32_t k = ((key[0] >> 3) & 0xffu) |
+		     ((key[0] & (1u << 18)) ? WK_PBR_RT : 0u);
 	uint32_t sv = (k & WK_SHADOW) ? ((key[0] >> 11) & 0x7fu) : 0u;
 	VkFormat color = (VkFormat)key[1];
 	VkFormat df = (VkFormat)key[2];
@@ -9164,7 +9725,7 @@ static int scene_pipe_key_valid(const uint32_t key[3])
 	VkFormat df = (VkFormat)key[2];
 	int has_stencil = (int)((key[0] >> 2) & 1u);
 
-	if (key[0] >> 18)
+	if (key[0] >> 19)
 		return 0;
 	if (color != VK_FORMAT_B8G8R8A8_UNORM &&
 	    color != VK_FORMAT_R16G16B16A16_SFLOAT)
@@ -9180,7 +9741,8 @@ static int scene_pipe_key_valid(const uint32_t key[3])
 static void scene_pipe_norm(uint32_t key[3])
 {
 	if (key[0] & 1u)
-		key[0] &= ~((uint32_t)(WK_PIXEL | WK_ATEST) << 3);
+		key[0] &=
+			~(((uint32_t)(WK_PIXEL | WK_ATEST) << 3) | (1u << 18));
 	else
 		key[0] &= ~((uint32_t)WK_ENV << 3);
 	if (!(key[0] & ((uint32_t)WK_SHADOW << 3)))
@@ -9223,9 +9785,10 @@ static struct scene_pipe *scene_pipe_find(const uint32_t key[3])
  */
 static VkPipeline scene_pipe_near(const uint32_t key[3])
 {
-	const uint32_t fx_mask = (uint32_t)(WK_SHADOW | WK_AO | WK_SPEC |
-					    WK_LAMPS | WK_GI | WK_ENV)
-				 << 3;
+	const uint32_t fx_mask = (((uint32_t)(WK_SHADOW | WK_AO | WK_SPEC |
+					      WK_LAMPS | WK_GI | WK_ENV)
+				   << 3) |
+				  (1u << 18));
 	const uint32_t sv_mask = 0x7fu << 11;
 	const uint32_t fixed_mask = ~(fx_mask | sv_mask);
 	uint32_t want_fx = key[0] & fx_mask;
@@ -9358,7 +9921,7 @@ static VkPipeline world_pipeline(int chars, uint32_t k, uint32_t sv, int blend,
 	uint32_t df, sf, key[3];
 
 	if (chars)
-		k &= ~(uint32_t)(WK_PIXEL | WK_ATEST);
+		k &= ~(uint32_t)(WK_PIXEL | WK_ATEST | WK_PBR_RT);
 	else
 		k &= ~(uint32_t)WK_ENV;
 	if (!(k & WK_SHADOW))
@@ -9367,10 +9930,10 @@ static VkPipeline world_pipeline(int chars, uint32_t k, uint32_t sv, int blend,
 	sf = depth && depth->has_stencil ? df : 0;
 	key[0] = (uint32_t)(chars != 0) | (uint32_t)(blend != 0) << 1 |
 		 (uint32_t)(sf != 0) << 2 | (k & 0xffu) << 3 |
-		 (sv & 0x7fu) << 11;
+		 (sv & 0x7fu) << 11 | ((k & WK_PBR_RT) ? (1u << 18) : 0u);
 	key[1] = (uint32_t)g_rt->vf;
 	key[2] = df;
-	return world_pipe(key, !scene_pipe_sync(), 0);
+	return world_pipe(key, !scene_pipe_sync() && !g_pbr.on, 0);
 }
 
 static void scene_pipes_rewrite(void)
@@ -9591,6 +10154,28 @@ void gfx_lamps(const GfxWorldLight *l, uint32_t n)
 	g_lamps.n = n > 256 ? 256 : n;
 	if (g_lamps.n)
 		memcpy(g_lamps.l, l, g_lamps.n * sizeof *l);
+	for (uint32_t i = 0; i < g_mesh.nlights && g_lamps.n < 256; ++i) {
+		const struct pbr_light *ml = &g_mesh.lights[i];
+		GfxWorldLight *o = &g_lamps.l[g_lamps.n++];
+
+		memset(o, 0, sizeof(*o));
+		o->pos[0] = ml->pos[0];
+		o->pos[1] = ml->pos[1];
+		o->pos[2] = ml->pos[2];
+		o->pos[3] = ml->range;
+		o->diffuse[0] = ml->col[0];
+		o->diffuse[1] = ml->col[1];
+		o->diffuse[2] = ml->col[2];
+		o->diffuse[3] = 1.0f;
+		o->ambient[0] = ml->col[0] * 0.14f;
+		o->ambient[1] = ml->col[1] * 0.14f;
+		o->ambient[2] = ml->col[2] * 0.14f;
+		o->ambient[3] = 1.0f;
+		o->att[0] = 1.0f;
+		o->att[1] = 0.14f;
+		o->att[2] = 0.045f;
+		o->att[3] = 0.0f;
+	}
 	g_lamps.set = g_serial;
 }
 
@@ -9829,6 +10414,9 @@ static void shadow_items_add(const GfxCharFrame *cf, uint32_t from)
 	uint64_t last_pk = 0;
 	VkSampler last_sp = VK_NULL_HANDLE;
 	uint32_t last_sid = 0;
+	static struct pbr_char_ov_draw *ov_seen;
+	static uint32_t ov_cap;
+	uint32_t ov_cnt = 0;
 
 	if (g_shd.nitems + (cf->nitem - from) > g_shd.capitems)
 		g_shd.capitems = (g_shd.nitems + (cf->nitem - from)) * 2,
@@ -9836,6 +10424,7 @@ static void shadow_items_add(const GfxCharFrame *cf, uint32_t from)
 			g_shd.items, g_shd.capitems * sizeof *g_shd.items);
 	for (uint32_t i = from; i < cf->nitem; ++i) {
 		const GfxCharItem *it = &cf->item[i];
+		struct pbr_char_gpu *cg;
 		uint32_t ic = 1;
 		uint64_t pk;
 		ShItem *o;
@@ -9843,6 +10432,66 @@ static void shadow_items_add(const GfxCharFrame *cf, uint32_t from)
 		if (!it->vb || !it->uv || !it->ib || !it->tex || !it->count ||
 		    it->tex->type != GFX_TEX_2D)
 			continue;
+		cg = pbr_char_gpu_get(it, 1);
+		if (cg && it->palette + cg->max_bone < cf->nbones &&
+		    (!it->nbones || cg->max_bone < it->nbones)) {
+			if (pbr_char_ov_seen(ov_seen, ov_cnt, it->palette,
+					     it->state, cg->model_id))
+				continue;
+			if (ov_cnt == ov_cap) {
+				uint32_t nc = ov_cap ? ov_cap * 2u : 64u;
+
+				ov_seen = (struct pbr_char_ov_draw *)realloc(
+					ov_seen, (size_t)nc * sizeof(*ov_seen));
+				ov_cap = nc;
+			}
+			ov_seen[ov_cnt].cg = cg;
+			ov_seen[ov_cnt].orig = it;
+			ov_seen[ov_cnt].palette = it->palette;
+			ov_seen[ov_cnt].state = it->state;
+			ov_cnt++;
+			if (g_shd.nitems + cg->nprims > g_shd.capitems) {
+				g_shd.capitems =
+					(g_shd.nitems + cg->nprims) * 2u;
+				g_shd.items = (ShItem *)realloc(
+					g_shd.items,
+					g_shd.capitems * sizeof(*g_shd.items));
+			}
+			for (uint32_t p = 0; p < cg->nprims; ++p) {
+				struct pbr_char_gpu_prim *pr = &cg->prims[p];
+				GfxTex *atx = pr->albedo ? pr->albedo :
+							   g_white2d;
+
+				pr->vb->used = pr->uv->used = pr->ib->used =
+					atx->used = g_serial;
+				atx->rec = g_cb_index;
+				o = &g_shd.items[g_shd.nitems++];
+				o->vb = pr->vb->b;
+				o->uv = pr->uv->b;
+				o->ib = pr->ib->b;
+				o->tex = atx->view;
+				o->tex_id = bindless_tex_fast(atx);
+				pk = sampler_pack_key(&it->samp);
+				if (pk != last_pk) {
+					last_sp = sampler_by_key(&it->samp, pk,
+								 &last_sid);
+					last_pk = pk;
+				}
+				o->samp = last_sp;
+				o->samp_id = last_sid;
+				o->inst_count = 1u;
+				o->index_size = 4u;
+				o->first = 0u;
+				o->count = pr->ntris;
+				o->prim = GFX_TRIANGLELIST;
+				o->palette = it->palette;
+				o->state = it->state;
+				o->mirror = 0u;
+				char_at(cf, it, o->at);
+				o->key = char_key(it);
+			}
+			continue;
+		}
 		if (i + 1 < cf->nitem && chars_can_pair(it, &cf->item[i + 1])) {
 			ic = 2;
 			++i;
@@ -10288,6 +10937,13 @@ static uint32_t shadow_zone(const GfxShadowFrame *f, uint32_t c, uint32_t first,
 
 			if (!it->vb || !it->count || it->inst >= f->nworld)
 				continue;
+			if (g_sov.count && i < g_sov.rep_cap &&
+			    g_sov.replaced[i])
+				continue;
+			if (pbr_has_hides() &&
+			    pbr_item_hidden(it,
+					    f->world + 16 * (size_t)it->inst))
+				continue;
 			at = (it->flags & GFX_WORLD_ATEST) && tex &&
 			     tex->type == GFX_TEX_2D;
 			vb_h = ((uintptr_t)it->vb->b >> 4) & 0xffffffffull;
@@ -10326,6 +10982,48 @@ static uint32_t shadow_zone(const GfxShadowFrame *f, uint32_t c, uint32_t first,
 			cast_zone(&ct, it->vb->b,
 				  at ? tex->view : VK_NULL_HANDLE, sp, tid, sid,
 				  it->inst, it->first, it->count, it->prim);
+		}
+		if (g_mesh.on && g_mesh.loaded && g_mesh.nprops) {
+			for (uint32_t pi = 0; pi < g_mesh.nprops; ++pi) {
+				struct pbr_prop *p = &g_mesh.props[pi];
+
+				if (!p->vb || !p->ntris || (p->flags & 4u))
+					continue;
+				int pat = (p->flags & 2u) && p->albedo;
+				uint32_t ptid =
+					pat ? bindless_tex_fast(p->albedo) : 0u;
+
+				p->vb->used = g_serial;
+				cast_zone(&ct, p->vb->b,
+					  pat ? p->albedo->view :
+						VK_NULL_HANDLE,
+					  pat ? g_lin_samp : VK_NULL_HANDLE,
+					  ptid, 0u, f->nworld, 0, p->ntris,
+					  GFX_TRIANGLELIST);
+			}
+		}
+		for (uint32_t oi = 0; oi < g_sov.count; ++oi) {
+			struct pbr_prop_inst_draw *ov = &g_sov.items[oi];
+
+			for (uint32_t pi = 0; pi < ov->pg->nprims; ++pi) {
+				struct pbr_prop_gpu_prim *p =
+					&ov->pg->prims[pi];
+				int pat = p->alpha_test && p->albedo;
+				uint32_t ptid =
+					pat ? bindless_tex_fast(p->albedo) : 0u;
+
+				p->vb->used = g_serial;
+				if (pat) {
+					p->albedo->used = g_serial;
+					p->albedo->rec = g_cb_index;
+				}
+				cast_zone(&ct, p->vb->b,
+					  pat ? p->albedo->view :
+						VK_NULL_HANDLE,
+					  pat ? g_lin_samp : VK_NULL_HANDLE,
+					  ptid, 0u, ov->dst_inst, 0, p->ntris,
+					  GFX_TRIANGLELIST);
+			}
 		}
 	}
 	pass_close(ts);
@@ -10785,8 +11483,56 @@ static void shadow_begin(const GfxShadowFrame *f)
 		VkDescriptorBufferInfo wb = { 0 };
 		int next = 0;
 
-		if (f->nitem && f->nworld)
-			wb = ring_put(f->world, (size_t)f->nworld * 64);
+		if (g_mesh.on && !g_mesh.loaded)
+			mesh_ensure_loaded();
+		g_sov.count = 0;
+		if (f->nitem && f->nworld) {
+			int has_mp = g_mesh.on && g_mesh.loaded &&
+				     g_mesh.nprops;
+			uint32_t extra;
+
+			pbr_prop_ov_collect(&g_sov, f->item, f->nitem,
+					    f->nworld, 1);
+			extra = (has_mp ? 1u : 0u) + g_sov.count;
+			if (extra) {
+				VkBuffer buf;
+				VkDeviceSize off;
+				size_t wbytes = (size_t)f->nworld * 64u;
+				size_t tot = wbytes + (size_t)extra * 64u;
+				uint8_t *dst =
+					(uint8_t *)ring(tot, 16, &buf, &off);
+				uint32_t slot = f->nworld;
+
+				memcpy(dst, f->world, wbytes);
+				if (has_mp) {
+					static const float id[16] = {
+						1, 0, 0, 0, 0, 1, 0, 0,
+						0, 0, 1, 0, 0, 0, 0, 1,
+					};
+
+					memcpy(dst + (size_t)slot * 64u, id,
+					       64u);
+					slot++;
+				}
+				for (uint32_t oi = 0; oi < g_sov.count; ++oi) {
+					struct pbr_prop_inst_draw *ov =
+						&g_sov.items[oi];
+					const float *sw =
+						f->world +
+						16u * (size_t)ov->src_inst;
+					float mw[16];
+
+					gfx_mat_mul(mw, ov->local, sw);
+					memcpy(dst + (size_t)slot * 64u, mw,
+					       64u);
+					ov->dst_inst = slot++;
+				}
+				wb = (VkDescriptorBufferInfo){ buf, off, tot };
+			} else {
+				wb = ring_put(f->world,
+					      (size_t)f->nworld * 64u);
+			}
+		}
 		for (uint32_t c = 0; c < nc; ++c) {
 			if (!(mask >> c & 1))
 				continue;
@@ -12320,9 +13066,10 @@ static void post_lamp_glows(GfxTex *color, const GfxScene *s, GfxTex *depth,
  * draw pushes them after its own.
  */
 typedef struct WorldFx {
-	uint32_t wk; /* WK_SHADOW, WK_AO, WK_SPEC, WK_LAMPS, WK_GI */
-	VkDescriptorBufferInfo sbi, abi, pbi, gbi[2];
+	uint32_t wk; /* WK_SHADOW, WK_AO, WK_SPEC, WK_LAMPS, WK_GI, WK_PBR_RT */
+	VkDescriptorBufferInfo sbi, abi, pbi, gbi[2], rt_abi;
 	VkDescriptorImageInfo si[5], aii, gii[2];
+	VkWriteDescriptorSetAccelerationStructureKHR rt_wa;
 	LampBind lb;
 } WorldFx;
 
@@ -12353,9 +13100,11 @@ static uint32_t world_fx(WorldFx *x, const GfxWorldFrame *f, GfxTex *depth,
 	if (lamps && f)
 		lamp_zone_collect(f);
 	int gi = gi_uniforms(&x->gbi[0]);
+	int pbr_rt = f && pixel && g_pbr.on && !g_pbr_no_rt && g_has_rt &&
+		     g_gi.tlas && g_gi.attr.b;
 	x->wk = (shadow ? WK_SHADOW : 0) | (ao ? WK_AO : 0) |
 		(spec ? WK_SPEC : 0) | (lamps ? WK_LAMPS : 0) |
-		(gi ? WK_GI : 0);
+		(gi ? WK_GI : 0) | (pbr_rt ? WK_PBR_RT : 0);
 	uint32_t nw = shadow ? shadow_writes(w, &x->sbi, x->si) : 0;
 	if (ao)
 		nw += ao_writes(&w[nw], &x->abi, &x->aii);
@@ -12366,7 +13115,27 @@ static uint32_t world_fx(WorldFx *x, const GfxWorldFrame *f, GfxTex *depth,
 		nw += lamps_writes(&w[nw], &x->lb);
 	if (gi)
 		nw += gi_writes(&w[nw], x->gbi, x->gii);
+	if (pbr_rt) {
+		x->rt_abi = (VkDescriptorBufferInfo){ g_gi.attr.b, 0,
+						      VK_WHOLE_SIZE };
+		as_write(&w[nw++], W_RT_AS, &x->rt_wa, &g_gi.tlas);
+		desc_write(&w[nw++], W_RT_ATTR,
+			   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &x->rt_abi, NULL);
+	}
 	return nw;
+}
+
+static void pbr_prepare_tex(GfxTex *t)
+{
+	if (!g_pbr.on)
+		return;
+	pbr_resolve(t);
+	if (t->pbr_albedo)
+		tex_sample_fast(t->pbr_albedo);
+	if (t->pbr_normal)
+		tex_sample_fast(t->pbr_normal);
+	if (t->pbr_orm)
+		tex_sample_fast(t->pbr_orm);
 }
 
 static int world_draw(const GfxWorldFrame *f);
@@ -12378,6 +13147,135 @@ int gfx_world_draw(const GfxWorldFrame *f)
 
 	gfx_cpu_leave(GFX_CPU_WORLD);
 	return r;
+}
+
+static int world_draw_prop_ov(VkCommandBuffer cb, const GfxWorldFrame *f,
+			      uint32_t wk, uint32_t sv, GfxTex *depth,
+			      VkPipeline pipes[4], uint32_t *found,
+			      VkPipeline *cur, int *write, int *cull, int *bias,
+			      int *topo, VkBuffer *last_vb)
+{
+	const VkPipelineBindPoint bp = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	const VkShaderStageFlags st = VK_SHADER_STAGE_VERTEX_BIT |
+				      VK_SHADER_STAGE_FRAGMENT_BIT;
+	const VkDescriptorType ssbo = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	const VkPrimitiveTopology tri = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	GfxSampler psk = { 0 };
+	uint32_t psid = 0;
+	int drew = 0;
+
+	psk.addr_u = psk.addr_v = psk.addr_w = 1;
+	psk.mag = 2;
+	psk.min = 3;
+	psk.mip = 2;
+	psk.max_aniso = 16;
+	(void)sampler_by_key(&psk, sampler_pack_key(&psk), &psid);
+	for (uint32_t oi = 0; oi < g_wov.count; ++oi) {
+		struct pbr_prop_inst_draw *ov = &g_wov.items[oi];
+
+		for (uint32_t pi = 0; pi < ov->pg->nprims; ++pi) {
+			struct pbr_prop_gpu_prim *prp = &ov->pg->prims[pi];
+			int pat = prp->alpha_test != 0;
+			int ppk = pat ? 1 : 0;
+			VkPipeline pp;
+			int pc;
+			GfxTex *atx;
+			uint32_t ptid, pnid, poid, pn, pr, pm, ps, pdc[16];
+			float em_s, pext[8];
+
+			if (!prp->vb || !prp->ntris)
+				continue;
+			if (!(*found >> ppk & 1)) {
+				pipes[ppk] = world_pipeline(
+					0, wk | (pat ? WK_ATEST : 0), sv, 0,
+					depth);
+				*found |= 1u << ppk;
+			}
+			pp = pipes[ppk];
+			if (!pp)
+				continue;
+			if (pp != *cur) {
+				vkCmdBindPipeline(cb, bp, pp);
+				*cur = pp;
+			}
+			if (*write != 1) {
+				vkCmdSetDepthWriteEnable(cb, depth ? VK_TRUE :
+								     VK_FALSE);
+				*write = 1;
+			}
+			pc = prp->double_sided ? 0 : 2;
+			if (pc != *cull) {
+				vkCmdSetCullMode(
+					cb, pc == 2 ? VK_CULL_MODE_BACK_BIT :
+						      VK_CULL_MODE_NONE);
+				*cull = pc;
+			}
+			if (*bias != f->zbias_opaque) {
+				vkCmdSetDepthBias(
+					cb, -(float)f->zbias_opaque, 0.0f,
+					-(float)f->zbias_opaque * 0.5f);
+				*bias = f->zbias_opaque;
+			}
+			if (*topo != 0) {
+				vkCmdSetPrimitiveTopology(cb, tri);
+				*topo = 0;
+			}
+			if (prp->vb->b != *last_vb) {
+				VkDescriptorBufferInfo vbi = { prp->vb->b, 0,
+							       VK_WHOLE_SIZE };
+				VkWriteDescriptorSet pw;
+
+				desc_write(&pw, W_VB, ssbo, &vbi, NULL);
+				p_push(cb, bp, g_world.layout, 0, 1, &pw);
+				*last_vb = prp->vb->b;
+			}
+			atx = prp->albedo ? prp->albedo : g_white2d;
+			ptid = bindless_tex_fast(atx);
+			pnid = prp->normal ? bindless_tex_fast(prp->normal) :
+					     0u;
+			poid = prp->orm ? bindless_tex_fast(prp->orm) : 0u;
+			pn = pbr_pack_u8(prp->nrm, 2.5f);
+			pr = pbr_pack_u8(prp->rough, 2.0f);
+			pm = pbr_pack_u8(prp->metal, 2.0f);
+			ps = pbr_pack_u8(prp->spec, 4.0f);
+			em_s = (prp->em[0] + prp->em[1] + prp->em[2] > 0.0f) ?
+				       1.0f :
+				       0.0f;
+			pext[0] = prp->pom;
+			pext[1] = prp->wet;
+			pext[2] = 0.0f;
+			pext[3] = em_s;
+			pext[4] = prp->em[0];
+			pext[5] = prp->em[1];
+			pext[6] = prp->em[2];
+			pext[7] = 0.0f;
+			pdc[0] = ov->dst_inst;
+			pdc[1] = 32u;
+			pdc[2] = ptid;
+			pdc[3] = psid;
+			pdc[4] = (pnid & 0xffffu) | (poid << 16);
+			pdc[5] = prp->pbr_flags;
+			pdc[6] = pn | (pr << 8) | (pm << 16) | (ps << 24);
+			pdc[7] = ptid & 0xffffu;
+			memcpy(&pdc[8], pext, sizeof(pext));
+			vkCmdPushConstants(cb, g_world.layout, st, 0,
+					   sizeof(pdc), pdc);
+			prp->vb->used = g_serial;
+			atx->used = g_serial;
+			atx->rec = g_cb_index;
+			if (prp->normal) {
+				prp->normal->used = g_serial;
+				prp->normal->rec = g_cb_index;
+			}
+			if (prp->orm) {
+				prp->orm->used = g_serial;
+				prp->orm->rec = g_cb_index;
+			}
+			vkCmdDraw(cb, prp->nverts, 1, 0, 0);
+			++drew;
+		}
+	}
+	return drew;
 }
 
 static int world_draw(const GfxWorldFrame *f)
@@ -12408,15 +13306,36 @@ static int world_draw(const GfxWorldFrame *f)
 	{
 		GfxTex *prev = NULL;
 
+		if (g_pbr.zone_cfg_id != gfx_pbr_pack_get_zone())
+			pbr_apply_zone_cfg();
+		pbr_stream_pump();
 		for (uint32_t i = 0; i < f->nitem; ++i) {
 			GfxTex *t = f->item[i].tex;
 
 			if (t && t != prev) {
 				prev = t;
-				if (t->type == GFX_TEX_2D)
+				if (t->type == GFX_TEX_2D) {
 					tex_sample_fast(t);
+					pbr_prepare_tex(t);
+				}
 			}
 		}
+		if (g_mesh.on) {
+			mesh_ensure_loaded();
+			for (uint32_t pi = 0; pi < g_mesh.nprops; ++pi) {
+				struct pbr_prop *p = &g_mesh.props[pi];
+
+				if (p->albedo)
+					tex_sample_fast(p->albedo);
+				if (p->normal)
+					tex_sample_fast(p->normal);
+				if (p->orm)
+					tex_sample_fast(p->orm);
+			}
+		}
+		pbr_prop_ov_collect(&g_wov, f->item, f->nitem, f->ninst, 1);
+		if (g_pbr.dumping)
+			pbr_dump_world_geom(f);
 	}
 	if (!begin_pass()) {
 		g_pass_next = -1;
@@ -12430,14 +13349,90 @@ static int world_draw(const GfxWorldFrame *f)
 	struct {
 		float vp[16];
 		float params[4];
+		float pbr_env[4];
+		float pbr_cam[4];
 	} fu;
-	gfx_mat_mul(fu.vp, f->view, f->proj);
+	float vinv[16];
+	int has_wy = g_pbr.has_water_y || g_pbr.zone_water_has ||
+		     g_pbr.auto_water_has;
+
+	memcpy(fu.vp, f->view_proj, sizeof(fu.vp));
 	fu.params[0] = f->alpha_ref, fu.params[1] = f->pixel[0],
-	fu.params[2] = f->pixel[1], fu.params[3] = 0.0f;
+	fu.params[2] = f->pixel[1];
+	fu.params[3] = g_rt->vf == VK_FORMAT_R16G16B16A16_SFLOAT &&
+		       g_fxs.tonemap > 0.0f;
+	fu.pbr_env[0] = g_pbr.has_water_y    ? g_pbr.water_y :
+			g_pbr.zone_water_has ? g_pbr.zone_water_y :
+					       g_pbr.auto_water_y;
+	fu.pbr_env[1] = has_wy ? 1.0f : 0.0f;
+	fu.pbr_env[2] = (float)fmod((double)gfx_now_ns() * 1e-9, 3600.0);
+	fu.pbr_env[3] = g_pbr.on ? 1.0f : 0.0f;
+	if (gfx_mat_inverse(vinv, f->view)) {
+		fu.pbr_cam[0] = vinv[12];
+		fu.pbr_cam[1] = vinv[13];
+		fu.pbr_cam[2] = vinv[14];
+		memcpy(g_pbr.cam_pos, &vinv[12], 12);
+		g_pbr.has_cam_pos = 1;
+	} else {
+		fu.pbr_cam[0] = fu.pbr_cam[1] = fu.pbr_cam[2] = 0.0f;
+	}
+	fu.pbr_cam[3] = g_pbr.global ? 1.0f : 0.0f;
+	if (f->ninst > 0) {
+		const GfxWorldInst *wi0 = &f->inst[0];
+		float s1l = wi0->sun_col[0] + wi0->sun_col[1] + wi0->sun_col[2];
+		float s2l =
+			wi0->sun2_col[0] + wi0->sun2_col[1] + wi0->sun2_col[2];
+		const float *sc = (wi0->sun2_dir[3] > 0.0f && s2l > s1l) ?
+					  wi0->sun2_col :
+					  wi0->sun_col;
+
+		memcpy(g_pbr.sun_col, sc, 12);
+		memcpy(g_pbr.amb_col, wi0->ambient, 12);
+		g_pbr.has_scene_light = 1;
+	}
 	VkDescriptorBufferInfo bi[4];
 	bi[0] = ring_put(&fu, sizeof fu);
 	size_t isz = (size_t)f->ninst * sizeof(GfxWorldInst);
-	bi[1] = ring_put(f->inst, isz);
+	int draw_props = g_mesh.on && g_mesh.loaded && g_mesh.nprops &&
+			 f->ninst > 0 && g_mesh.draw_serial != g_serial;
+	uint32_t extra_insts = (draw_props ? 1u : 0u) + g_wov.count;
+
+	if (extra_insts && f->ninst > 0) {
+		VkBuffer ibuf;
+		VkDeviceSize ioff;
+		size_t tot = isz + (size_t)extra_insts * sizeof(GfxWorldInst);
+		uint8_t *dst = (uint8_t *)ring(tot, 16, &ibuf, &ioff);
+		uint32_t slot = f->ninst;
+
+		memcpy(dst, f->inst, isz);
+		if (draw_props) {
+			GfxWorldInst id_inst = f->inst[0];
+			static const float idm[16] = {
+				1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+			};
+
+			memcpy(id_inst.world, idm, 64);
+			memcpy(id_inst.world_inv, idm, 64);
+			memcpy(dst + (size_t)slot * sizeof(GfxWorldInst),
+			       &id_inst, sizeof(id_inst));
+			slot++;
+		}
+		for (uint32_t oi = 0; oi < g_wov.count; ++oi) {
+			struct pbr_prop_inst_draw *ov = &g_wov.items[oi];
+			const GfxWorldInst *src = &f->inst[ov->src_inst];
+			GfxWorldInst wi = *src;
+
+			gfx_mat_mul(wi.world, ov->local, src->world);
+			if (!gfx_mat_inverse(wi.world_inv, wi.world))
+				memcpy(wi.world_inv, src->world_inv, 64);
+			memcpy(dst + (size_t)slot * sizeof(GfxWorldInst), &wi,
+			       sizeof(wi));
+			ov->dst_inst = slot++;
+		}
+		bi[1] = (VkDescriptorBufferInfo){ ibuf, ioff, tot };
+	} else {
+		bi[1] = ring_put(f->inst, isz);
+	}
 	GfxWorldLight none;
 	memset(&none, 0, sizeof none);
 	uint32_t nl = f->nlight ? f->nlight : 1;
@@ -12497,6 +13492,9 @@ static int world_draw(const GfxWorldFrame *f)
 			if (!it->vb || !tex || !it->count ||
 			    tex->type != GFX_TEX_2D)
 				continue;
+			if (g_wov.count && i < g_wov.rep_cap &&
+			    g_wov.replaced[i])
+				continue;
 			if (it->flags & GFX_WORLD_BLEND) {
 				ord[no].key = 0;
 				ord[no++].idx = i;
@@ -12509,7 +13507,9 @@ static int world_draw(const GfxWorldFrame *f)
 				uint64_t at, c, stp, vbh, tid;
 
 				if (!q->vb || !qt || !q->count ||
-				    qt->type != GFX_TEX_2D) {
+				    qt->type != GFX_TEX_2D ||
+				    (g_wov.count && i < g_wov.rep_cap &&
+				     g_wov.replaced[i])) {
 					++i;
 					continue;
 				}
@@ -12536,9 +13536,16 @@ static int world_draw(const GfxWorldFrame *f)
 			if (no - run_start > 1)
 				sort_keys(&ord[run_start], no - run_start);
 		}
+		uint32_t w_time16 =
+			(uint32_t)(fmod((double)gfx_now_ns() * 1e-9, 600.0) *
+				   100.0) &
+			0xffffu;
 		for (uint32_t k = 0; k < no; ++k) {
 			const GfxWorldItem *it = &f->item[ord[k].idx];
 			GfxTex *tex = it->tex ? it->tex : g_white2d;
+			GfxTex *draw_tex = g_pbr.on && tex->pbr_albedo ?
+						   tex->pbr_albedo :
+						   tex;
 			int blend = (it->flags & GFX_WORLD_BLEND) != 0;
 			int at = (it->flags & GFX_WORLD_ATEST) != 0;
 			int pk_idx = blend << 1 | at;
@@ -12550,8 +13557,13 @@ static int world_draw(const GfxWorldFrame *f)
 			VkSampler sp;
 			VkWriteDescriptorSet iw[2];
 			VkDescriptorImageInfo ii;
-			uint32_t dc[4];
+			uint32_t dc[16];
 
+			if (pbr_has_hides() && it->inst < f->ninst &&
+			    pbr_item_hidden(it, f->inst[it->inst].world))
+				continue;
+			if (g_pbr.dumping && it->tex)
+				pbr_note_draw(it->tex, 0, it->count);
 			if (!(found >> pk_idx & 1)) {
 				pipes[pk_idx] = world_pipeline(
 					0, wk | (at ? WK_ATEST : 0), sv, blend,
@@ -12597,15 +13609,20 @@ static int world_draw(const GfxWorldFrame *f)
 			sk = it->samp;
 			sk.addr_u = sk.addr_v = sk.addr_w =
 				(it->flags & GFX_WORLD_CLAMP) ? 3 : 1;
-			if (g_fxs.fx != 0.0f && g_fxs.aniso > 1.0f &&
-			    tex->levels > 1 && tex->levels < 32 &&
+			if (g_pbr.on && (tex->pbr_flags & PBR_ANTITILE))
+				sk.addr_u = sk.addr_v = 1;
+			if ((g_fxs.fx != 0.0f || g_pbr.on) &&
+			    (g_fxs.aniso > 1.0f || g_pbr.on) &&
+			    draw_tex->levels > 1 && draw_tex->levels < 32 &&
 			    sk.min >= 2 &&
-			    tex->filled == (1u << tex->levels) - 1) {
+			    draw_tex->filled == (1u << draw_tex->levels) - 1) {
+				float an = g_fxs.aniso > 1.0f ? g_fxs.aniso :
+								16.0f;
+
 				sk.min = 3;
 				sk.mip = 2;
-				sk.max_aniso = (uint8_t)(g_fxs.aniso > 16.0f ?
-								 16.0f :
-								 g_fxs.aniso);
+				sk.max_aniso =
+					(uint8_t)(an > 16.0f ? 16.0f : an);
 			}
 			spk = sampler_pack_key(&sk);
 			if (spk != last_pk) {
@@ -12614,7 +13631,7 @@ static int world_draw(const GfxWorldFrame *f)
 			}
 			sp = last_sp;
 			sid = last_sid;
-			tid = bindless_tex_fast(tex);
+			tid = bindless_tex_fast(draw_tex);
 			if (it->vb->b != last_vb) {
 				bi[3] = (VkDescriptorBufferInfo){
 					it->vb->b, 0, VK_WHOLE_SIZE
@@ -12625,14 +13642,14 @@ static int world_draw(const GfxWorldFrame *f)
 				last_vb = it->vb->b;
 			}
 			if (!g_has_bindless &&
-			    (tex->view != last_tex || sp != last_samp)) {
+			    (draw_tex->view != last_tex || sp != last_samp)) {
 				ii = (VkDescriptorImageInfo){
-					sp, tex->view,
+					sp, draw_tex->view,
 					VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 				};
 				desc_write(&iw[inw++], W_TEX, COMB_SAMP_TYPE,
 					   NULL, &ii);
-				last_tex = tex->view;
+				last_tex = draw_tex->view;
 				last_samp = sp;
 			}
 			if (inw)
@@ -12642,6 +13659,71 @@ static int world_draw(const GfxWorldFrame *f)
 			dc[1] = it->flags;
 			dc[2] = tid;
 			dc[3] = sid;
+			if (g_pbr.on && (tex->pbr_flags & PBR_ON)) {
+				GfxTex *nt = tex->pbr_normal;
+				GfxTex *ot = tex->pbr_orm;
+				uint32_t nid = nt ? bindless_tex_fast(nt) : 0u;
+				uint32_t oid = ot ? bindless_tex_fast(ot) : 0u;
+				uint32_t orig_id = bindless_tex_fast(tex);
+				uint32_t pn = pbr_pack_u8(tex->pbr_nrm, 2.5f);
+				uint32_t pr = pbr_pack_u8(tex->pbr_rough, 2.0f);
+				uint32_t pm = pbr_pack_u8(tex->pbr_metal, 2.0f);
+				uint32_t ps = pbr_pack_u8(tex->pbr_spec, 4.0f);
+				uint32_t pf = tex->pbr_flags;
+
+				if (tex->w <= 1 && tex->h <= 1 &&
+				    !(pf & PBR_HAS_ALBEDO))
+					pf |= PBR_UNTEX;
+				dc[4] = (nid & 0xffffu) | (oid << 16);
+				dc[5] = pf;
+				dc[6] = pn | (pr << 8) | (pm << 16) |
+					(ps << 24);
+				dc[7] = (orig_id & 0xffffu) | (w_time16 << 16);
+				{
+					float ext[8] = {
+						tex->pbr_pom, tex->pbr_wet,
+						0.0f,	      0.0f,
+						0.0f,	      0.0f,
+						0.0f,	      0.0f
+					};
+
+					memcpy(&dc[8], ext, sizeof(ext));
+				}
+				if (tex->pbr_albedo) {
+					tex->pbr_albedo->used = g_serial;
+					tex->pbr_albedo->rec = g_cb_index;
+				}
+				if (tex->pbr_normal) {
+					tex->pbr_normal->used = g_serial;
+					tex->pbr_normal->rec = g_cb_index;
+				}
+				if (tex->pbr_orm) {
+					tex->pbr_orm->used = g_serial;
+					tex->pbr_orm->rec = g_cb_index;
+				}
+			} else if (g_pbr.on && g_pbr.global && !blend) {
+				uint32_t pf = PBR_ON | PBR_WET_ZONE;
+
+				if (tex->w <= 1 && tex->h <= 1) {
+					pf |= PBR_UNTEX;
+					if (has_wy)
+						pf |= PBR_WATER;
+				}
+				dc[4] = 0;
+				dc[5] = pf;
+				dc[6] = 102u | (140u << 8) | (0u << 16) |
+					(54u << 24);
+				dc[7] = (tid & 0xffffu) | (w_time16 << 16);
+				{
+					float ext[8] = { 0.0f, 0.65f, 0.0f,
+							 0.0f, 0.0f,  0.0f,
+							 0.0f, 0.0f };
+
+					memcpy(&dc[8], ext, sizeof(ext));
+				}
+			} else {
+				memset(&dc[4], 0, 12 * sizeof(uint32_t));
+			}
 			vkCmdPushConstants(cb, g_world.layout,
 					   VK_SHADER_STAGE_VERTEX_BIT |
 						   VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -12653,6 +13735,147 @@ static int world_draw(const GfxWorldFrame *f)
 				  it->first, 0);
 			++drew;
 		}
+		if (draw_props) {
+			const VkPrimitiveTopology tri_list =
+				VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+			const VkDescriptorType ssbo_type =
+				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			GfxSampler psk = { 0 };
+			uint64_t pspk;
+			uint32_t psid = 0;
+
+			g_mesh.draw_serial = g_serial;
+			psk.addr_u = psk.addr_v = psk.addr_w = 1;
+			psk.mag = 2;
+			psk.min = 3;
+			psk.mip = 2;
+			psk.max_aniso = 16;
+			pspk = sampler_pack_key(&psk);
+			(void)sampler_by_key(&psk, pspk, &psid);
+			for (uint32_t pi = 0; pi < g_mesh.nprops; ++pi) {
+				struct pbr_prop *prp = &g_mesh.props[pi];
+
+				if (!prp->vb || !prp->ntris)
+					continue;
+				int pat = (prp->flags & 2u) != 0;
+				int ppk = pat ? 1 : 0;
+
+				if (!(found >> ppk & 1)) {
+					pipes[ppk] = world_pipeline(
+						0, wk | (pat ? WK_ATEST : 0),
+						sv, 0, depth);
+					found |= 1u << ppk;
+				}
+				VkPipeline pp = pipes[ppk];
+
+				if (!pp)
+					continue;
+				if (pp != cur) {
+					vkCmdBindPipeline(
+						cb,
+						VK_PIPELINE_BIND_POINT_GRAPHICS,
+						pp);
+					cur = pp;
+				}
+				if (write != 1) {
+					vkCmdSetDepthWriteEnable(
+						cb, depth ? VK_TRUE : VK_FALSE);
+					write = 1;
+				}
+				int pc = (prp->flags & 1u) ? 0 : 2;
+
+				if (pc != cull) {
+					VkCullModeFlags cm =
+						pc == 2 ?
+							VK_CULL_MODE_BACK_BIT :
+							VK_CULL_MODE_NONE;
+
+					vkCmdSetCullMode(cb, cm);
+					cull = pc;
+				}
+				if (bias != f->zbias_opaque) {
+					vkCmdSetDepthBias(
+						cb, -(float)f->zbias_opaque,
+						0.0f,
+						-(float)f->zbias_opaque * 0.5f);
+					bias = f->zbias_opaque;
+				}
+				if (topo != 0) {
+					vkCmdSetPrimitiveTopology(cb, tri_list);
+					topo = 0;
+				}
+				if (prp->vb->b != last_vb) {
+					VkWriteDescriptorSet pw;
+
+					bi[3] = (VkDescriptorBufferInfo){
+						prp->vb->b, 0, VK_WHOLE_SIZE
+					};
+					desc_write(&pw, W_VB, ssbo_type, &bi[3],
+						   NULL);
+					p_push(cb,
+					       VK_PIPELINE_BIND_POINT_GRAPHICS,
+					       g_world.layout, 0, 1, &pw);
+					last_vb = prp->vb->b;
+				}
+				GfxTex *atx = prp->albedo ? prp->albedo :
+							    g_white2d;
+				uint32_t ptid = bindless_tex_fast(atx);
+				uint32_t pnid =
+					prp->normal ?
+						bindless_tex_fast(prp->normal) :
+						0u;
+				uint32_t poid =
+					prp->orm ? bindless_tex_fast(prp->orm) :
+						   0u;
+				uint32_t pn = pbr_pack_u8(prp->nrm, 2.5f);
+				uint32_t pr = pbr_pack_u8(prp->rough, 2.0f);
+				uint32_t pm = pbr_pack_u8(prp->metal, 2.0f);
+				uint32_t ps = pbr_pack_u8(prp->spec, 4.0f);
+				uint32_t pdc[16];
+				float em_s =
+					(prp->em[0] + prp->em[1] + prp->em[2] >
+					 0.0f) ?
+						1.0f :
+						0.0f;
+				float pext[8] = { prp->pom,   prp->wet,
+						  0.0f,	      em_s,
+						  prp->em[0], prp->em[1],
+						  prp->em[2], 0.0f };
+
+				pdc[0] = f->ninst;
+				pdc[1] = 32u; /* normalize normals */
+				pdc[2] = ptid;
+				pdc[3] = psid;
+				pdc[4] = (pnid & 0xffffu) | (poid << 16);
+				pdc[5] = prp->pbr_flags;
+				pdc[6] = pn | (pr << 8) | (pm << 16) |
+					 (ps << 24);
+				pdc[7] = ptid & 0xffffu;
+				memcpy(&pdc[8], pext, sizeof(pext));
+				vkCmdPushConstants(
+					cb, g_world.layout,
+					VK_SHADER_STAGE_VERTEX_BIT |
+						VK_SHADER_STAGE_FRAGMENT_BIT,
+					0, sizeof(pdc), pdc);
+				prp->vb->used = g_serial;
+				atx->used = g_serial;
+				atx->rec = g_cb_index;
+				if (prp->normal) {
+					prp->normal->used = g_serial;
+					prp->normal->rec = g_cb_index;
+				}
+				if (prp->orm) {
+					prp->orm->used = g_serial;
+					prp->orm->rec = g_cb_index;
+				}
+				vkCmdDraw(cb, prp->nverts, 1, 0, 0);
+				++drew;
+			}
+		}
+		if (g_wov.count && f->ninst > 0)
+			drew += world_draw_prop_ov(cb, f, wk, sv, depth, pipes,
+						   &found, &cur, &write, &cull,
+						   &bias, &topo, &last_vb);
 	}
 	g_bound = VK_NULL_HANDLE,
 	g_dyn.valid = 0; /* the game's next draw binds its own */
@@ -12680,10 +13903,170 @@ int gfx_chars_draw(const GfxCharFrame *f)
 	return r;
 }
 
+struct char_pc_data {
+	float params[4];
+	uint32_t palette, state, mirror, tex;
+	float lag[4];
+	uint32_t env, env_tex, pad0, pad1;
+	float cam[4];
+	uint32_t orig_tex, pbr_extra, pad2, pad3;
+};
+
+static int chars_try_override(const GfxCharFrame *f, const GfxCharItem *it,
+			      struct pbr_char_ov_draw **cov, uint32_t *ncov,
+			      uint32_t *cov_cap)
+{
+	struct pbr_char_gpu *cg = pbr_char_gpu_get(it, 0);
+
+	if (!cg || it->palette + cg->max_bone >= f->nbones ||
+	    (it->nbones && cg->max_bone >= it->nbones))
+		return 0;
+	if (pbr_char_ov_seen(*cov, *ncov, it->palette, it->state, cg->model_id))
+		return 1;
+	if (*ncov == *cov_cap) {
+		uint32_t nc = *cov_cap ? *cov_cap * 2u : 64u;
+		struct pbr_char_ov_draw *nv =
+			(struct pbr_char_ov_draw *)realloc(
+				*cov, (size_t)nc * sizeof(*nv));
+
+		if (!nv)
+			return 1;
+		*cov = nv;
+		*cov_cap = nc;
+	}
+	(*cov)[*ncov].cg = cg;
+	(*cov)[*ncov].orig = it;
+	(*cov)[*ncov].palette = it->palette;
+	(*cov)[*ncov].state = it->state;
+	(*ncov)++;
+	return 1;
+}
+
+static int chars_draw_ov(VkCommandBuffer cb, const GfxCharFrame *f,
+			 const struct pbr_char_ov_draw *cov, uint32_t ncov,
+			 VkPipeline p_plain, VkPipeline *cur_pipe, int *topo,
+			 int shadow, int lamps, struct char_pc_data *pc,
+			 VkBuffer *last_vb, VkBuffer *last_uv,
+			 VkBuffer *last_ib, VkIndexType *last_itype,
+			 VkImageView *last_tex, VkSampler *last_samp)
+{
+	const VkPipelineBindPoint bp = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	const VkShaderStageFlags st = VK_SHADER_STAGE_VERTEX_BIT |
+				      VK_SHADER_STAGE_FRAGMENT_BIT;
+	const VkDescriptorType ssbo = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	const VkImageLayout ro = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	GfxSampler msk = { 0 };
+	uint32_t msid = 0;
+	VkSampler msp;
+	int drew = 0;
+
+	msk.addr_u = msk.addr_v = msk.addr_w = 1;
+	msk.mag = 2;
+	msk.min = 3;
+	msk.mip = 2;
+	msk.max_aniso = 16;
+	msp = sampler_by_key(&msk, sampler_pack_key(&msk), &msid);
+	if (*cur_pipe != p_plain) {
+		vkCmdBindPipeline(cb, bp, p_plain);
+		*cur_pipe = p_plain;
+	}
+	if (*topo != 0) {
+		vkCmdSetPrimitiveTopology(cb,
+					  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		*topo = 0;
+	}
+	for (uint32_t ci = 0; ci < ncov; ++ci) {
+		const struct pbr_char_ov_draw *ov = &cov[ci];
+
+		if (shadow || lamps)
+			char_lag(f, ov->orig, pc->lag);
+		for (uint32_t p = 0; p < ov->cg->nprims; ++p) {
+			struct pbr_char_gpu_prim *pr = &ov->cg->prims[p];
+			GfxTex *atx = pr->albedo ? pr->albedo : g_white2d;
+			uint32_t tid = bindless_tex_fast(atx);
+			uint32_t nid =
+				pr->normal ? bindless_tex_fast(pr->normal) : 0u;
+			uint32_t oid = pr->orm ? bindless_tex_fast(pr->orm) :
+						 0u;
+			uint32_t pn = pbr_pack_u8(pr->nrm, 2.5f);
+			uint32_t prg = pbr_pack_u8(pr->rough, 2.0f);
+			uint32_t pm = pbr_pack_u8(pr->metal, 2.0f);
+			uint32_t ps = pbr_pack_u8(pr->spec, 4.0f);
+			uint32_t pss = pbr_pack_u8(pr->sss, 1.0f);
+			uint32_t psh = pbr_pack_u8(pr->sheen, 1.0f);
+			VkDescriptorBufferInfo vbi, ubi;
+			VkDescriptorImageInfo ii;
+			VkWriteDescriptorSet iw[3];
+			uint32_t inw = 0;
+
+			if (pr->vb->b != *last_vb) {
+				vbi = (VkDescriptorBufferInfo){ pr->vb->b, 0,
+								VK_WHOLE_SIZE };
+				desc_write(&iw[inw++], W_VB, ssbo, &vbi, NULL);
+				*last_vb = pr->vb->b;
+			}
+			if (pr->uv->b != *last_uv) {
+				ubi = (VkDescriptorBufferInfo){ pr->uv->b, 0,
+								VK_WHOLE_SIZE };
+				desc_write(&iw[inw++], W_UV, ssbo, &ubi, NULL);
+				*last_uv = pr->uv->b;
+			}
+			if (!g_has_bindless &&
+			    (atx->view != *last_tex || msp != *last_samp)) {
+				ii = (VkDescriptorImageInfo){ msp, atx->view,
+							      ro };
+				desc_write(&iw[inw++], W_TEX, COMB_SAMP_TYPE,
+					   NULL, &ii);
+				*last_tex = atx->view;
+				*last_samp = msp;
+			}
+			if (inw)
+				p_push(cb, bp, g_world.layout, 0, inw, iw);
+			pc->palette = ov->palette;
+			pc->state = ov->state;
+			pc->mirror = 0u;
+			pc->tex = (msid << 16) | (tid & 0xffffu);
+			pc->env = 0u;
+			pc->env_tex = 0u;
+			pc->pad0 = (nid & 0xffffu) | (oid << 16);
+			pc->pad1 = (pr->pbr_flags & 0xffu) | (pn << 8) |
+				   (prg << 16) | (pm << 24);
+			pc->orig_tex = tid & 0xffffu;
+			pc->pbr_extra = ps | (pss << 8) | (psh << 16) |
+					(1u << 24);
+			vkCmdPushConstants(cb, g_world.layout, st, 0,
+					   sizeof(*pc), pc);
+			if (pr->ib->b != *last_ib ||
+			    *last_itype != VK_INDEX_TYPE_UINT32) {
+				vkCmdBindIndexBuffer(cb, pr->ib->b, 0,
+						     VK_INDEX_TYPE_UINT32);
+				*last_ib = pr->ib->b;
+				*last_itype = VK_INDEX_TYPE_UINT32;
+			}
+			pr->vb->used = pr->uv->used = pr->ib->used = g_serial;
+			atx->used = g_serial;
+			atx->rec = g_cb_index;
+			if (pr->normal) {
+				pr->normal->used = g_serial;
+				pr->normal->rec = g_cb_index;
+			}
+			if (pr->orm) {
+				pr->orm->used = g_serial;
+				pr->orm->rec = g_cb_index;
+			}
+			vkCmdDrawIndexed(cb, pr->nidx, 1, 0, 0, 0);
+			++drew;
+		}
+	}
+	return drew;
+}
+
 static int chars_draw(const GfxCharFrame *f)
 {
 	if (!g_dev || !f->nitem || !f->nbones || !world_init())
 		return 0;
+	if (g_pbr.dumping)
+		pbr_dump_char_geom(f);
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
 	int timed = gfx_pass_timing_on();
 	if (timed)
@@ -12704,15 +14087,23 @@ static int chars_draw(const GfxCharFrame *f)
 	{
 		GfxTex *prev = NULL, *prev_e = NULL;
 
+		pbr_stream_pump();
 		for (uint32_t i = 0; i < f->nitem; ++i) {
-			GfxTex *t = f->item[i].tex;
-			GfxTex *et = f->item[i].env ? f->item[i].env_tex : NULL;
+			const GfxCharItem *it = &f->item[i];
+			GfxTex *t = it->tex;
+			GfxTex *et = it->env ? it->env_tex : NULL;
+			struct pbr_char_gpu *cg;
 
 			if (t && t != prev) {
 				prev = t;
-				if (t->type == GFX_TEX_2D)
+				if (t->type == GFX_TEX_2D) {
 					tex_sample_fast(t);
+					pbr_prepare_tex(t);
+				}
 			}
+			cg = pbr_char_gpu_get(it, 1);
+			if (cg)
+				pbr_char_gpu_sample(cg);
 			if (et && et != prev_e) {
 				prev_e = et;
 				if (et != g_rt && (et->type == GFX_TEX_2D ||
@@ -12747,21 +14138,27 @@ static int chars_draw(const GfxCharFrame *f)
 		    last_ecube = VK_NULL_HANDLE;
 	VkSampler last_samp = VK_NULL_HANDLE, last_esamp = VK_NULL_HANDLE,
 		  last_ecsamp = VK_NULL_HANDLE;
-	struct {
-		float params[4];
-		uint32_t palette, state, mirror, tex;
-		float lag[4];
-		uint32_t env, env_tex, pad0, pad1;
-	} pc = { { f->alpha_ref, f->pixel[0], f->pixel[1], 0.0f },
-		 0,
-		 0,
-		 0,
-		 0,
-		 { 0.0f, 0.0f, 0.0f, 0.0f },
-		 0,
-		 0,
-		 0,
-		 0 };
+	struct char_pc_data pc = { { f->alpha_ref, f->pixel[0], f->pixel[1],
+				     0.0f },
+				   0,
+				   0,
+				   0,
+				   0,
+				   { 0.0f, 0.0f, 0.0f, 0.0f },
+				   0,
+				   0,
+				   0,
+				   0,
+				   { 0.0f, 0.0f, 0.0f, 0.0f },
+				   0,
+				   0,
+				   0,
+				   0 };
+
+	if (g_pbr.has_cam_pos)
+		memcpy(pc.cam, g_pbr.cam_pos, 12);
+	else if (g_shd.on)
+		memcpy(pc.cam, g_shd.u.cam, 12);
 
 	bi[0] = ring_put(f->palette, psz);
 	bi[1] = ring_put(f->state, ssz);
@@ -12809,7 +14206,9 @@ static int chars_draw(const GfxCharFrame *f)
 	{
 		static struct sort_key *ord;
 		static uint32_t ocap;
-		uint32_t no = 0;
+		static struct pbr_char_ov_draw *cov;
+		static uint32_t cov_cap;
+		uint32_t no = 0, ncov = 0;
 		uint64_t last_pk = 0, last_epk = 0;
 		VkSampler last_sp = VK_NULL_HANDLE, last_esp = VK_NULL_HANDLE;
 		uint32_t last_sid = 0, last_esid = 0;
@@ -12835,6 +14234,8 @@ static int chars_draw(const GfxCharFrame *f)
 			if (!it->vb || !it->uv || !it->ib || !it->tex ||
 			    !it->count || it->tex->type != GFX_TEX_2D ||
 			    it->state >= f->nstate || it->palette >= f->nbones)
+				continue;
+			if (chars_try_override(f, it, &cov, &ncov, &cov_cap))
 				continue;
 			et = it->env && it->env - 1 < f->nenv && f->env ?
 				     it->env_tex :
@@ -12901,11 +14302,30 @@ static int chars_draw(const GfxCharFrame *f)
 								      t_list);
 				topo = strip;
 			}
-			tid = bindless_tex_fast(it->tex);
-			pk = sampler_pack_key(&it->samp);
+			if (g_pbr.dumping && it->tex)
+				pbr_note_draw(it->tex, 1, it->count);
+			GfxTex *ctex = g_pbr.on && it->tex->pbr_albedo ?
+					       it->tex->pbr_albedo :
+					       it->tex;
+			tid = bindless_tex_fast(ctex);
+			GfxSampler csk = it->samp;
+
+			if ((g_fxs.fx != 0.0f || g_pbr.on) &&
+			    (g_fxs.aniso > 1.0f || g_pbr.on) &&
+			    ctex->levels > 1 && ctex->levels < 32 &&
+			    csk.min >= 2 &&
+			    ctex->filled == (1u << ctex->levels) - 1) {
+				float an = g_fxs.aniso > 1.0f ? g_fxs.aniso :
+								16.0f;
+
+				csk.min = 3;
+				csk.mip = 2;
+				csk.max_aniso =
+					(uint8_t)(an > 16.0f ? 16.0f : an);
+			}
+			pk = sampler_pack_key(&csk);
 			if (pk != last_pk) {
-				last_sp = sampler_by_key(&it->samp, pk,
-							 &last_sid);
+				last_sp = sampler_by_key(&csk, pk, &last_sid);
 				last_pk = pk;
 			}
 			sp = last_sp;
@@ -12994,6 +14414,54 @@ static int chars_draw(const GfxCharFrame *f)
 			pc.env_tex = 0u;
 			if (use_env)
 				pc.env_tex = (esid << 16) | (etid & 0xffffu);
+			if (g_pbr.on && (it->tex->pbr_flags & PBR_ON)) {
+				GfxTex *nt = it->tex->pbr_normal;
+				GfxTex *ot = it->tex->pbr_orm;
+				uint32_t nid = nt ? bindless_tex_fast(nt) : 0u;
+				uint32_t oid = ot ? bindless_tex_fast(ot) : 0u;
+				uint32_t pn =
+					pbr_pack_u8(it->tex->pbr_nrm, 2.5f);
+				uint32_t pr =
+					pbr_pack_u8(it->tex->pbr_rough, 2.0f);
+				uint32_t pm =
+					pbr_pack_u8(it->tex->pbr_metal, 2.0f);
+				uint32_t ps =
+					pbr_pack_u8(it->tex->pbr_spec, 4.0f);
+				uint32_t pss =
+					pbr_pack_u8(it->tex->pbr_sss, 1.0f);
+				uint32_t psh =
+					pbr_pack_u8(it->tex->pbr_sheen, 1.0f);
+
+				pc.pad0 = (nid & 0xffffu) | (oid << 16);
+				pc.pad1 = (it->tex->pbr_flags & 0xffu) |
+					  (pn << 8) | (pr << 16) | (pm << 24);
+				pc.orig_tex = bindless_tex_fast(it->tex) &
+					      0xffffu;
+				pc.pbr_extra = ps | (pss << 8) | (psh << 16) |
+					       (1u << 24);
+				if (it->tex->pbr_albedo) {
+					it->tex->pbr_albedo->used = g_serial;
+					it->tex->pbr_albedo->rec = g_cb_index;
+				}
+				if (it->tex->pbr_normal) {
+					it->tex->pbr_normal->used = g_serial;
+					it->tex->pbr_normal->rec = g_cb_index;
+				}
+				if (it->tex->pbr_orm) {
+					it->tex->pbr_orm->used = g_serial;
+					it->tex->pbr_orm->rec = g_cb_index;
+				}
+			} else if (g_pbr.on && g_pbr.global) {
+				pc.pad0 = 0u;
+				pc.pad1 = PBR_ON | (102u << 8) | (140u << 16);
+				pc.orig_tex = tid & 0xffffu;
+				pc.pbr_extra = 64u;
+			} else {
+				pc.pad0 = 0u;
+				pc.pad1 = 0u;
+				pc.orig_tex = 0u;
+				pc.pbr_extra = 0u;
+			}
 			if (shadow || lamps)
 				char_lag(f, it, pc.lag);
 			vkCmdPushConstants(cb, g_world.layout,
@@ -13014,6 +14482,12 @@ static int chars_draw(const GfxCharFrame *f)
 					 ic, it->first, 0, 0);
 			++drew;
 		}
+		if (ncov)
+			drew += chars_draw_ov(cb, f, cov, ncov, p_plain,
+					      &cur_pipe, &topo, shadow, lamps,
+					      &pc, &last_vb, &last_uv, &last_ib,
+					      &last_itype, &last_tex,
+					      &last_samp);
 	}
 	g_bound = VK_NULL_HANDLE, g_dyn.valid = 0;
 done:
@@ -13616,7 +15090,8 @@ static void tlas_info(VkAccelerationStructureGeometryKHR *tg,
 	tl->type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
 	tl->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
 	tl->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-	tl->geometryCount = 1, tl->pGeometries = tg;
+	tl->geometryCount = 1;
+	tl->pGeometries = tg;
 }
 
 /*
@@ -13816,15 +15291,37 @@ void gfx_gi_zone(const GfxGiZone *z)
 	g_gi.updated = 0;
 	g_gi.clear = 1; /* every probe afresh */
 	g_gi.cold = 1;
+	g_pbr.auto_water_has = 0;
+	g_pbr.auto_water_y = 0.0f;
+	pbr_apply_zone_cfg();
+	if (g_pbr.vram_budget &&
+	    g_pbr.vram_used > (g_pbr.vram_budget * 3u) / 4u)
+		pbr_vram_evict((g_pbr.vram_budget * 3u) / 4u);
 	gi_warm_start();
 	if (!z || !z->nitem || !gi_init())
 		return;
 	uint64_t t0 = gfx_now_ns();
 	uint32_t ntri = 0;
 
-	for (uint32_t i = 0; i < z->nitem; ++i)
-		if (z->item[i].vb && z->item[i].inst < z->nworld)
-			ntri += z->item[i].count;
+	if (g_mesh.on && !g_mesh.loaded)
+		mesh_ensure_loaded();
+	for (uint32_t i = 0; i < z->nitem; ++i) {
+		if (!z->item[i].vb || z->item[i].inst >= z->nworld)
+			continue;
+		if (pbr_has_hides() &&
+		    pbr_item_hidden(&z->item[i],
+				    z->world + 16 * (size_t)z->item[i].inst))
+			continue;
+		ntri += z->item[i].count;
+	}
+	if (g_mesh.on && g_mesh.loaded) {
+		for (uint32_t pi = 0; pi < g_mesh.nprops; ++pi) {
+			const struct pbr_prop *p = &g_mesh.props[pi];
+
+			if (p->vb && p->ntris && !(p->flags & 4u))
+				ntri += p->ntris;
+		}
+	}
 	if (!ntri)
 		return;
 	const VkBufferUsageFlags SB = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
@@ -13856,15 +15353,22 @@ void gfx_gi_zone(const GfxGiZone *z)
 
 		if (!it->vb || it->inst >= z->nworld)
 			continue;
+		if (pbr_has_hides() &&
+		    pbr_item_hidden(it, z->world + 16 * (size_t)it->inst))
+			continue;
 		memcpy(fi.world, z->world + 16 * (size_t)it->inst, 64);
 		memcpy(fi.inv, z->world_inv + 16 * (size_t)it->inst, 64);
 		fi.first = it->first, fi.count = it->count, fi.prim = it->prim,
 		fi.tri = at;
 		fi.flags = (it->flags & GFX_WORLD_TWOSIDED) ? 2u : 0u,
 		fi.level = 0, fi.pad[0] = fi.pad[1] = 0;
+		if (g_pbr.on && it->tex && it->tex->type == GFX_TEX_2D)
+			pbr_resolve(it->tex);
 		GfxTex *t = it->tex && it->tex->view &&
 					    it->tex->type == GFX_TEX_2D ?
-				    it->tex :
+				    (g_pbr.on && it->tex->pbr_albedo ?
+					     it->tex->pbr_albedo :
+					     it->tex) :
 				    NULL;
 		if (t) {
 			fi.flags |= 1u;
@@ -13911,6 +15415,82 @@ void gfx_gi_zone(const GfxGiZone *z)
 		vkCmdDispatch(cb, (it->count + 63) / 64, 1, 1);
 		it->vb->used = g_serial;
 		at += it->count;
+	}
+	if (g_mesh.on && g_mesh.loaded && g_mesh.nprops) {
+		const VkImageLayout ro =
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		static const float idm[16] = {
+			1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+		};
+
+		for (uint32_t pi = 0; pi < g_mesh.nprops; ++pi) {
+			struct pbr_prop *p = &g_mesh.props[pi];
+
+			if (!p->vb || !p->ntris || (p->flags & 4u))
+				continue;
+			memcpy(fi.world, idm, 64);
+			memcpy(fi.inv, idm, 64);
+			fi.first = 0;
+			fi.count = p->ntris;
+			fi.prim = GFX_TRIANGLELIST;
+			fi.tri = at;
+			fi.flags = (p->flags & 1u) ? 2u : 0u;
+			fi.level = 0;
+			fi.pad[0] = fi.pad[1] = 0;
+			GfxTex *pt = p->albedo && p->albedo->view ? p->albedo :
+								    NULL;
+			if (pt) {
+				fi.flags |= 1u;
+				uint32_t lv = 0,
+					 w = pt->w < pt->h ? pt->w : pt->h;
+
+				while (w > 8 && lv + 1 < pt->levels)
+					w >>= 1, ++lv;
+				uint32_t full =
+					pt->levels < 32 ?
+						(1u << pt->levels) - 1u :
+						0u;
+
+				fi.level = pt->levels > 1 &&
+							   pt->filled == full ?
+						   lv :
+						   0;
+				tex_transition(
+					cb, pt, ro,
+					VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+					VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+				pt->used = g_serial;
+				pt->rec = g_cb_index;
+			}
+			VkDescriptorBufferInfo fbi = ring_put(&fi, sizeof(fi)),
+					       vbi = { p->vb->b, 0,
+						       VK_WHOLE_SIZE };
+			VkDescriptorImageInfo ti = {
+				g_gi.rep, pt ? pt->view : g_dummy2d->view,
+				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+			};
+			VkWriteDescriptorSet w[5];
+
+			desc_write(&w[0], GB_VB,
+				   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &vbi,
+				   NULL);
+			desc_write(&w[1], GB_TX,
+				   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				   NULL, &ti);
+			desc_write(&w[2], GB_POS,
+				   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &pbi,
+				   NULL);
+			desc_write(&w[3], GB_ATTR,
+				   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &abi,
+				   NULL);
+			desc_write(&w[4], GB_FI,
+				   VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &fbi,
+				   NULL);
+			gi_push(cb, w, 5);
+			vkCmdDispatch(cb, (p->ntris + 63) / 64, 1, 1);
+			p->vb->used = g_serial;
+			at += p->ntris;
+		}
 	}
 	full_barrier(cb);
 	VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
@@ -15221,6 +16801,7 @@ static void rt_pass(GfxTex *target, int load, VkPipeline p, const float *vp,
 	desc_write(&w[0], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &bi[0], NULL);
 	for (int i = 0; i < 9; ++i) {
 		int t = i < 6 ? i : i == 8 ? 6 : -1;
+
 		if (t >= 0) {
 			GfxTex *tex = t < n && in ? in[t] : NULL;
 			VkSampler smp = fx_sampler(tex, VK_NULL_HANDLE, 0);
@@ -15327,6 +16908,8 @@ static void water_scene(const GfxScene *s, const float *vinv, const FxU *u,
 			   g_fx.up[2] * vinv[8 + j];
 	gfx_normalize3(w->p2);
 	w->p2[3] = fmaxf(g_fxs.water_foam_width, 1e-3f);
+	w->proj_xy[0] = s->proj[0], w->proj_xy[1] = s->proj[5],
+	w->proj_xy[2] = s->proj[8], w->proj_xy[3] = s->proj[9];
 	g_fx.wu_serial = g_serial;
 }
 
@@ -15335,14 +16918,73 @@ static void water_scene(const GfxScene *s, const float *vinv, const FxU *u,
  */
 static int water_mode(const GfxDraw *d)
 {
-	if (!d->water || g_fxs.fx == 0.0f || g_fxs.water <= 0.0f ||
-	    g_fx.wu_serial != g_serial || d->vs.rhw || d->vs.prog ||
-	    d->fs.prog || !d->pipe.blend || g_rt_face || g_rt_level)
+	if (!d->water || (g_fxs.fx == 0.0f && !g_pbr.on) ||
+	    g_fxs.water <= 0.0f || g_fx.wu_serial != g_serial || d->vs.rhw ||
+	    d->vs.prog || d->fs.prog || !d->pipe.blend || g_rt_face ||
+	    g_rt_level)
 		return 0;
 	if (d->pipe.src == 5 && d->pipe.dst == 6 &&
 	    d->pipe.op == 1) /* SRCALPHA, INVSRCALPHA, ADD */
-		return 1;
+		return g_pbr.on && !g_pbr_no_rt && g_has_rt && g_gi.tlas &&
+				       g_gi.attr.b ?
+			       4 :
+			       1;
 	return d->pipe.src == 2 ? 3 : 2; /* ONE: the color fades as well */
+}
+
+static void water_scene_pbr(const GfxScene *s, const GfxTex *ct)
+{
+	float vinv[16];
+
+	if (!s || !ct || s->proj[11] == 0.0f || !gfx_mat_inverse(vinv, s->view))
+		return;
+	struct WaterU *w = &g_fx.wu;
+	float minz, maxz;
+
+	memcpy(&minz, &s->vp[4], 4);
+	memcpy(&maxz, &s->vp[5], 4);
+	if (maxz <= minz)
+		minz = 0.0f, maxz = 1.0f;
+	memcpy(w->iv, vinv, 64);
+	memcpy(w->view, s->view, 64);
+	w->zp[0] = s->proj[10];
+	w->zp[1] = s->proj[14];
+	w->zp[2] = minz;
+	w->zp[3] = maxz;
+	w->hand[0] = s->proj[11] < 0.0f ? -1.0f : 1.0f;
+	w->hand[1] = (float)fmod((double)gfx_now_ns() * 1e-9, 3600.0);
+	w->hand[2] = g_fxs.water_refract;
+	w->hand[3] = g_fxs.water_foam;
+	w->size[0] = (float)ct->w;
+	w->size[1] = (float)ct->h;
+	w->size[2] = 1.0f / (float)ct->w;
+	w->size[3] = 1.0f / (float)ct->h;
+	if (g_shd.on && g_shd.u.dir[3] > 0.0f) {
+		memcpy(w->sun, g_shd.u.dir, 12);
+		w->sun[3] = 1.0f;
+	} else {
+		w->sun[0] = 0.0f, w->sun[1] = -1.0f, w->sun[2] = 0.0f,
+		w->sun[3] = 0.0f;
+	}
+	if (g_pbr.has_scene_light) {
+		memcpy(w->suncol, g_pbr.sun_col, 12);
+	} else {
+		w->suncol[0] = 1.0f;
+		w->suncol[1] = 0.96f;
+		w->suncol[2] = 0.88f;
+	}
+	w->suncol[3] = g_fxs.water_spec;
+	memcpy(w->sky, s->fogcolor, 12);
+	w->sky[3] = g_fxs.water_reflect;
+	w->p[0] = g_fxs.water_clarity;
+	w->p[1] = fmaxf(g_fxs.water_soft, 1e-3f);
+	w->p[2] = fmaxf(g_fxs.water_ripple, 0.24f);
+	w->p[3] = fmaxf(g_fxs.water_scale, 1.85f);
+	w->p2[0] = 0.0f, w->p2[1] = -1.0f, w->p2[2] = 0.0f;
+	w->p2[3] = fmaxf(g_fxs.water_foam_width, 1e-3f);
+	w->proj_xy[0] = s->proj[0], w->proj_xy[1] = s->proj[5],
+	w->proj_xy[2] = s->proj[8], w->proj_xy[3] = s->proj[9];
+	g_fx.wu_serial = g_serial;
 }
 
 /*
@@ -15380,10 +17022,12 @@ static int water_capture(void)
 /*
  * The water's bindings for a draw (gfx_msl.h: 16-18) into w. Returns how many.
  */
-static uint32_t water_bind(VkWriteDescriptorSet *w, VkDescriptorBufferInfo *bi,
-			   VkDescriptorImageInfo *ii)
+static uint32_t water_bind(int water, VkWriteDescriptorSet *w,
+			   VkDescriptorBufferInfo *bi,
+			   VkDescriptorImageInfo *ii,
+			   VkWriteDescriptorSetAccelerationStructureKHR *wa)
 {
-	*bi = ring_put(&g_fx.wu, sizeof(g_fx.wu));
+	bi[0] = ring_put(&g_fx.wu, sizeof(g_fx.wu));
 	ii[0] = (VkDescriptorImageInfo){
 		g_lin_samp, g_fx.wcol->view,
 		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -15404,10 +17048,26 @@ static uint32_t water_bind(VkWriteDescriptorSet *w, VkDescriptorBufferInfo *bi,
 		if (i)
 			w[i].pImageInfo = &ii[i - 1];
 		else
-			w[i].pBufferInfo = bi;
+			w[i].pBufferInfo = &bi[0];
+	}
+	uint32_t nw = 3;
+
+	if (water == 4 && g_has_rt && g_gi.tlas && g_gi.attr.b) {
+		static int logged_rt_water;
+
+		if (!logged_rt_water) {
+			logged_rt_water = 1;
+			fprintf(stderr,
+				"[recomp] gfx: PBR hardware RT water reflections active (mode 4)\n");
+		}
+		bi[1] = (VkDescriptorBufferInfo){ g_gi.attr.b, 0,
+						  VK_WHOLE_SIZE };
+		as_write(&w[nw++], B_WATER_AS, wa, &g_gi.tlas);
+		desc_write(&w[nw++], B_WATER_ATTR,
+			   VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bi[1], NULL);
 	}
 	g_fx.wcol->used = g_fx.wdep->used = g_serial;
-	return 3;
+	return nw;
 }
 
 static void water_forget(const GfxTex *t)
@@ -15630,9 +17290,29 @@ static const char POST_GLSL[] =
 	"// the HDR scene (scene_hdr): a target's first level copied into its float replacement, texel for texel\n"
 	"void main() { oc = texelFetch(t0, ivec2(gl_FragCoord.xy), 0); }\n"
 	"#elif defined(POST_HDR_TONE)\n"
-	"// the tonemap (the pixel as it was, from a copy): 0 neutral (clamped), 1 a highlight shoulder, 2 ACES, normalised to\n"
-	"// the white point; u.bloom: mode, exposure, white point, knee; u.aux.x: fused bloom scale (t1)\n"
+	"// the tonemap (the pixel as it was, from a copy): 0 neutral (clamped), 1 a highlight shoulder, 2 ACES, 3 AgX Punchy;\n"
+	"// u.bloom: mode, exposure, white point, knee; u.aux.x: fused bloom scale (t1)\n"
 	"vec3 aces(vec3 x) { return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14); }\n"
+	"vec3 agx_default_contrast(vec3 x) {\n"
+	"  vec3 x2 = x * x, x4 = x2 * x2;\n"
+	"  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;\n"
+	"}\n"
+	"vec3 agx_punchy(vec3 val) {\n"
+	"  const mat3 agx_in = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,\n"
+	"                           0.0784335999999992, 0.878468636469772, 0.0784336,\n"
+	"                           0.0792237451477643, 0.0791661274605434, 0.879142973793104);\n"
+	"  const mat3 agx_out = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,\n"
+	"                            -0.0980208811401368, 1.15190312990417, -0.0980434501171241,\n"
+	"                            -0.0990297440797205, -0.0989611768448433, 1.15107367264116);\n"
+	"  val = max(agx_in * val, vec3(1e-10));\n"
+	"  val = clamp((log2(val) - (-12.47393)) / (4.026069 - (-12.47393)), 0.0, 1.0);\n"
+	"  val = agx_default_contrast(val);\n"
+	"  val = clamp(agx_out * val, 0.0, 1.0);\n"
+	"  float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));\n"
+	"  val = pow(max(val, vec3(0.0)), vec3(1.18));\n"
+	"  val = clamp(mix(vec3(luma), val, 1.24), 0.0, 1.0);\n"
+	"  return val;\n"
+	"}\n"
 	"void main() {\n"
 	"  vec4 c = texelFetch(t0, ivec2(gl_FragCoord.xy), 0);\n"
 	"  vec3 v = c.rgb;\n"
@@ -15648,9 +17328,11 @@ static const char POST_GLSL[] =
 	"      v = mix(h, vec3(r), clamp((m - 1.0) / (u.bloom.z - 1.0), 0.0, 1.0) * 0.5); // the brightest toward white\n"
 	"    }\n"
 	"    v = clamp(v, 0.0, 1.0);\n"
-	"  } else {\n"
+	"  } else if (u.bloom.x < 2.5) {\n"
 	"    vec3 t = aces(pow(v, vec3(2.2)) * u.bloom.y) / aces(vec3(u.bloom.z));\n"
 	"    v = pow(clamp(t, 0.0, 1.0), vec3(1.0 / 2.2));\n"
+	"  } else {\n"
+	"    v = agx_punchy(pow(v, vec3(2.2)) * u.bloom.y);\n"
 	"  }\n"
 	"  // then the colour grade (u.dof: strength, saturation, contrast; scene_fx's without HDR), on the picture as shown\n"
 	"  vec3 x = clamp(mix(vec3(dot(v, vec3(0.2126, 0.7152, 0.0722))), v, u.dof.y), 0.0, 1.0);\n"
@@ -15724,16 +17406,23 @@ static const char FOG_GLSL[] =
 	"  vec4 p;    // density at the camera's height, its falloff with height, the lamps' halo strength, the 8-bit dither\n"
 	"  vec4 vp;   // the scene's viewport in its target\n"
 	"  vec4 lt;   // the lamps' tiles: origin x, y, tiles across, down (0: no lamps)\n"
-	"  vec4 dbg;  // x: fog_debug; y: how far above the game's light its lantern hangs (the halo's centre)\n"
+	"  vec4 dbg;  // x: fog_debug; y: how far above the game's light its lantern hangs; z: pbr_sky; w: time\n"
 	"} u;\n"
 	"layout(location = 0) in vec2 vuv;\n"
 	"layout(location = 0) out vec4 oc;\n"
-	"layout(set = 0, binding = 1) uniform sampler2D t0;\n" AIR_GLSL
+	"layout(set = 0, binding = 1) uniform sampler2D t0;\n" AIR_GLSL PBR_SKY_GLSL
 	"void main() {\n"
 	"  vec2 fp = gl_FragCoord.xy;\n"
 	"  float d0 = texelFetch(t0, ivec2(fp), 0).r;\n"
-	"  if (d0 >= 0.99999) { oc = vec4(0.0); return; } // the sky: the game's own, with its own haze\n"
 	"  vec2 n = vec2((fp.x - u.vp.x) / u.vp.z * 2.0 - 1.0, 1.0 - (fp.y - u.vp.y) / u.vp.w * 2.0);\n"
+	"  if (d0 >= 0.99999) {\n"
+	"    if (u.dbg.z > 0.5) {\n"
+	"      vec4 ws = u.ivp * vec4(n, 0.5, 1.0);\n"
+	"      oc = vec4(pbr_eval_sky(normalize(ws.xyz / ws.w), u.sun.xyz, u.dbg.w), 1.0);\n"
+	"      return;\n"
+	"    }\n"
+	"    oc = vec4(0.0); return;\n"
+	"  }\n"
 	"  vec4 w = u.ivp * vec4(n, d0, 1.0);\n"
 	"  vec3 v = w.xyz / w.w;\n"
 	"  float l = length(v), d = min(l, u.cam.w);\n"
@@ -15903,7 +17592,7 @@ static const char SHAFT_GLSL[] =
 	"}\n"
 	"#else\n"
 	"// onto the scene (screen-blended): the four small texels round each pixel, weighted by how near they are and how\n"
-	"// alike in distance; t0 the scene's depth, t1 the resolved shafts, t2 what got through (the fog volume's)\n"
+	"// alike in distance; t0 the scene's depth, t1 the resolved shafts, t2 what got through (the fog volume's)\n" PBR_SKY_GLSL
 	"void main() {\n"
 	"  vec2 fp = gl_FragCoord.xy;\n"
 	"  float d0 = texelFetch(t0, ivec2(fp), 0).r, dist;\n"
@@ -15930,6 +17619,13 @@ static const char SHAFT_GLSL[] =
 	"  vec3 c = ws > 1e-6 ? sum / ws : vec3(0.0);\n"
 	"  if (u.hist.z != 0.0) { oc = vec4(clamp(c * abs(u.hist.z), 0.0, 1.0), 1.0); return; } // shafts_debug: the term alone\n"
 	"  if (u.wind.w > 0.5) { // the fog volume: the scene dimmed by the air, what it scatters added (premultiplied over)\n"
+	"    if (sky && u.fs.y > 0.5) {\n"
+	"      float sd;\n"
+	"      vec3 sdir = su_dir(fp, d0, sd);\n"
+	"      vec3 scol = pbr_eval_sky(sdir, u.sun.xyz, u.fs.z);\n"
+	"      oc = vec4(scol + max(c, 0.0), 1.0);\n"
+	"      return;\n"
+	"    }\n"
 	"    float a = sky ? 0.0 : clamp(1.0 - (ws > 1e-6 ? tsum / ws : 1.0), 0.0, 1.0);\n"
 	"    float r = u.hist.w > 0.0 ? 0.0 : (fract(sin(dot(fp, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;\n"
 	"    oc = vec4(max(c + r, 0.0), a);\n"
@@ -16380,6 +18076,8 @@ static void scene_fog(GfxTex *color, const GfxScene *s)
 	u.vp[0] = vx, u.vp[1] = vy, u.vp[2] = vw, u.vp[3] = vh;
 	fog_lamp_tiles(u.lt);
 	u.dbg[0] = g_fxs.fog_debug, u.dbg[1] = g_fxs.fog_lamp_lift;
+	u.dbg[2] = g_pbr.on ? 1.0f : 0.0f;
+	u.dbg[3] = (float)fmod((double)gfx_now_ns() * 1e-9, 3600.0);
 	flush_pass();
 	GfxTex *in[3] = { depth, NULL, NULL };
 	VkSampler ns[3] = { g_near_samp, VK_NULL_HANDLE, VK_NULL_HANDLE };
@@ -16508,6 +18206,8 @@ static void post_shafts(GfxTex *color, const GfxScene *s, GfxTex *depth,
 		u.fs[0] = fminf(fmaxf(g_fxs.fog_shade, 0.0f), 1.0f) *
 			  fminf(fmaxf(g_shd.u.info[2], 0.0f),
 				1.0f); /* (as strong as the shadows) */
+		u.fs[1] = g_pbr.on ? 1.0f : 0.0f;
+		u.fs[2] = (float)fmod((double)gfx_now_ns() * 1e-9, 3600.0);
 		fog_lamp_tiles(u.lt);
 	}
 	u.p[3] = (float)fmod((double)g_serial * 0.6180339887, 1.0);
@@ -17522,6 +19222,8 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
 	g_fx.grade_on = 0;
 	if (g_fxs.fx != 0.0f)
 		scene_fx(color, s);
+	else if (g_pbr.on && g_fxs.water > 0.0f)
+		water_scene_pbr(s, color);
 	scene_fog(color, s);
 	scene_veil(color, s);
 	post_effects(color,
@@ -18456,16 +20158,21 @@ static void surface_drop(void)
 	}
 }
 
-static void surface_backoff(void)
+static void swap_backoff(void)
 {
 	int pw = atomic_load_explicit(&g_win_pw, memory_order_relaxed);
 	int ph = atomic_load_explicit(&g_win_ph, memory_order_relaxed);
 
-	surface_drop();
 	g_swap_win_w = pw;
 	g_swap_win_h = ph;
-	g_surface_lost = 1;
 	g_surface_retry_ns = gfx_now_ns() + 250000000ull;
+}
+
+static void surface_backoff(void)
+{
+	surface_drop();
+	g_surface_lost = 1;
+	swap_backoff();
 }
 
 static int recreate_surface(void)
@@ -18533,9 +20240,9 @@ static int swap_create(void)
 {
 	if (!g_surface && !g_surface_lost)
 		return 0;
-	if (!g_surface && g_surface_retry_ns &&
-	    gfx_now_ns() < g_surface_retry_ns)
+	if (g_surface_retry_ns && gfx_now_ns() < g_surface_retry_ns)
 		return 0;
+	g_surface_retry_ns = 0;
 	int recreated = 0;
 
 	if (!g_surface) {
@@ -18558,15 +20265,25 @@ static int swap_create(void)
 			g_phys, g_surface, &caps);
 	}
 	if (cr != VK_SUCCESS) {
+		if (cr != g_caps_err_logged) {
+			fprintf(stderr,
+				"[recomp] gfx: surface capabilities failed: %d\n",
+				(int)cr);
+			g_caps_err_logged = cr;
+		}
 		if (cr == VK_ERROR_SURFACE_LOST_KHR || recreated)
 			surface_backoff();
+		else
+			swap_backoff();
 		g_can_hold = 0;
 		set_present_holds(0);
 		return 0;
 	}
+	g_caps_err_logged = VK_SUCCESS;
 	int pw = atomic_load_explicit(&g_win_pw, memory_order_relaxed);
 	int ph = atomic_load_explicit(&g_win_ph, memory_order_relaxed);
 	VkExtent2D ext = caps.currentExtent;
+
 	if (ext.width == 0xFFFFFFFFu) {
 		if (pw <= 0 || ph <= 0) {
 			g_can_hold = 0;
@@ -18663,14 +20380,19 @@ static int swap_create(void)
 				g_swap_err_logged = r;
 			}
 			surface_backoff();
-		} else if (g_swap_err_logged != r) {
-			fprintf(stderr, "[recomp] gfx: swapchain failed: %d\n",
-				(int)r);
-			g_swap_err_logged = r;
+		} else {
+			if (g_swap_err_logged != r) {
+				fprintf(stderr,
+					"[recomp] gfx: swapchain failed: %d\n",
+					(int)r);
+				g_swap_err_logged = r;
+			}
+			swap_backoff();
 		}
 		return 0;
 	}
 	g_swap_err_logged = VK_SUCCESS;
+	g_surface_retry_ns = 0;
 	g_swap_format = sf.format;
 	g_swap_extent = ext;
 	g_swap_win_w = pw > 0 ? pw : (int)ext.width;
@@ -19230,6 +20952,8 @@ void gfx_present(GfxTex *bb)
 	 * runs.
 	 */
 	shadow_frame_end();
+	if (g_pbr.dumping)
+		pbr_flush_manifest();
 	if (g_gt_on > 0)
 		gt_mark(GT_PRESENT);
 	if ((g_surface || g_surface_lost) && bb && bb->use != GFX_USE_DEPTH) {
@@ -19247,7 +20971,7 @@ void gfx_present(GfxTex *bb)
 		    (pw != g_swap_win_w || ph != g_swap_win_h)) {
 			if (g_swap)
 				g_swap_stale = 1;
-			if (g_surface_lost) {
+			if (g_surface_lost || g_surface_retry_ns) {
 				g_swap_win_w = pw;
 				g_swap_win_h = ph;
 				g_surface_retry_ns = 0;
@@ -19507,6 +21231,7 @@ int gfx_init(void *window, int vsync)
 		if (g_vsync != vsync) {
 			g_vsync = vsync;
 			g_swap_stale = 1;
+			g_surface_retry_ns = 0;
 			if (!vsync) {
 				g_can_hold = 0;
 				set_present_holds(0);
@@ -19939,6 +21664,17 @@ int gfx_init(void *window, int vsync)
 		B_WATER_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
 		VK_SHADER_STAGE_FRAGMENT_BIT, NULL
 	};
+	if (g_has_rt) {
+		b[nb++] = (VkDescriptorSetLayoutBinding){
+			B_WATER_AS,
+			VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1,
+			VK_SHADER_STAGE_FRAGMENT_BIT, NULL
+		};
+		b[nb++] = (VkDescriptorSetLayoutBinding){
+			B_WATER_ATTR, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+			VK_SHADER_STAGE_FRAGMENT_BIT, NULL
+		};
+	}
 	VkDescriptorSetLayoutCreateInfo dl = {
 		VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
 	};
@@ -20031,6 +21767,7 @@ int gfx_init(void *window, int vsync)
 	const char *show = getenv("FFXI_FPS");
 	if (show && show[0] == '0')
 		g_fxs.fps = 0.0f;
+	pbr_init();
 
 	vk_cache_load();
 	if (!g_sync_pipelines) {

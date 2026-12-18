@@ -384,6 +384,11 @@ typedef struct GfxDraw {
 uint64_t gfx_window_flags(void);
 /* Brings the device up on an SDL window. 0 on failure (nothing is drawn, nothing fails). */
 int gfx_init(void *sdl_window, int vsync);
+/*
+ * Metal on the iPhone: everything the game made, given back when it ends,
+ * for the next run in the same process.
+ */
+void gfx_shutdown(void);
 /* A window of this many pixels: the back buffer's new size after Reset. */
 void gfx_resize(uint32_t w, uint32_t h);
 #if defined(XI_GFX_VULKAN)
@@ -543,7 +548,6 @@ typedef struct GfxWorldLight {
 	float att[4]; /* attenuation 0, 1, 2 */
 } GfxWorldLight;
 typedef struct GfxWorldInst {
-	float wvp[16]; /* world x view x projection, multiplied as d3d8.c does for the game's draws */
 	float world[16];
 	float world_inv[16];
 	float sun_dir[4]; /* toward the light; w = 1 when there is one */
@@ -563,9 +567,14 @@ typedef struct GfxWorldItem {
 	uint32_t inst; /* into GfxWorldFrame.inst */
 	uint32_t flags; /* GFX_WORLD_* */
 	GfxSampler samp; /* as the game set stage 0 (its addressing from flags) */
+	uint64_t mesh_hash; /* FNV-1a of local submesh vertices (0 unknown) */
+	float center[3]; /* local submesh AABB center */
+	float extent[3]; /* local submesh AABB half-extents */
 } GfxWorldItem;
 typedef struct GfxWorldFrame {
 	float view[16], proj[16];
+	/* Project shared edges with the same matrix for every instance. */
+	float view_proj[16];
 	uint32_t vp[6]; /* D3DVIEWPORT8 */
 	float pixel[2]; /* 1 / the viewport's width and height in the game's pixels: D3D's pixel centres (the
                             * generated functions' position fixup, gfx_msl.c) */
@@ -637,6 +646,8 @@ typedef struct GfxCharItem {
 	uint32_t env; /* the environment-mapped layer (gfx_chars_env): 1 + its GfxCharFrame.env, 0 none */
 	GfxTex *env_tex; /* ... stage 1's texture (2D or cube) */
 	GfxSampler env_samp;
+	uint64_t mesh_hash; /* FNV-1a of Os2 bone-space vertices (0 unknown) */
+	uint32_t nbones; /* actor bone count in palette */
 } GfxCharItem;
 /* An environment-mapped material's stage 1, as the game sets it: the camera-space normal (kind 1) or reflection
  * vector (kind 2) through D3DTS_TEXTURE1 (three coordinates), MODULATEALPHA_ADDCOLOR over stage 0 (the colour plus

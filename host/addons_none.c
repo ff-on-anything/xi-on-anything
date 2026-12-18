@@ -181,6 +181,10 @@ void addons_frame(void)
 {
 }
 #endif
+int addons_control_frame(void)
+{
+	return 0;
+}
 void addons_shutdown(void)
 {
 }

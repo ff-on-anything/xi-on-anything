@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "pace.h"
+#include "sim_clock.h"
 
 #define MS 1e6
 #define FRAMES 4000
@@ -304,6 +305,84 @@ static unsigned int trace_work(const char *path, double **out)
 	return n;
 }
 
+static void fixed_steps(unsigned int fps)
+{
+	struct sim_clock s = { .fps = fps, .active = 1 };
+	unsigned int whole = 0, ticks = 0, ms = 0;
+
+	sim_rate(&s, 10, 0);
+	for (unsigned int i = 0; i < fps; i++) {
+		uint64_t now = (i + 1) * 100000000ull / fps;
+		uint32_t delta;
+
+		expect("10x", "due", sim_wait_ns(&s, now), 0, 0);
+		whole += sim_advance(&s);
+		delta = sim_net_ms(&s);
+		ms += delta;
+		ticks += delta != 0;
+		if (delta)
+			expect("network", "tick ms", delta, 33, 34);
+	}
+	expect("simulation", "sixtieths", whole, 60, 60);
+	expect("simulation", "ticks", ticks, 30, 30);
+	expect("simulation", "ms", ms, 1000, 1000);
+	expect("simulation", "early", sim_wait_ns(&s, 100000000), 1,
+	       SIM_POLL_NS);
+}
+
+static void loader_turn(void)
+{
+	struct sim_clock s = { .fps = 100, .active = 1 };
+
+	sim_rate(&s, 10, 0);
+	expect("10x", "early", sim_frame_wait_ns(&s, 0, 1), 1000000, 1000000);
+	expect("10x", "almost due", sim_frame_wait_ns(&s, 900000, 1),
+	       SIM_YIELD_NS, SIM_YIELD_NS);
+	expect("10x", "late", sim_frame_wait_ns(&s, 1100000, 1), SIM_YIELD_NS,
+	       SIM_YIELD_NS);
+	expect("10x", "no waiter", sim_frame_wait_ns(&s, 1100000, 0), 0, 0);
+	sim_advance(&s);
+	expect("10x", "next deadline", sim_frame_wait_ns(&s, 1350000, 1),
+	       650000, 650000);
+	sim_rate(&s, 1, 0);
+	expect("1x", "late", sim_frame_wait_ns(&s, 11000000, 1), 0, 0);
+}
+
+static void simulation(void)
+{
+	struct sim_clock s = { .fps = 60, .active = 1 };
+	uint64_t now = 1000000000;
+
+	fixed_steps(30);
+	fixed_steps(60);
+	fixed_steps(120);
+	fixed_steps(144);
+	loader_turn();
+	expect("invalid", "rate", sim_rate(&s, -1, 0), 0, 0);
+	expect("invalid", "rate", sim_rate(&s, NAN, 0), 0, 0);
+	expect("invalid", "rate", sim_rate(&s, INFINITY, 0), 0, 0);
+	sim_rate(&s, 0.25, 0);
+	expect("running", "step", sim_step(&s, 1), 0, 0);
+	sim_rate(&s, 0, 0);
+	expect("paused", "wait", sim_frame_wait_ns(&s, now, 1), SIM_POLL_NS,
+	       SIM_POLL_NS);
+	expect("paused", "empty step", sim_step(&s, 0), 0, 0);
+	expect("paused", "step", sim_step(&s, 24), 1, 1);
+	expect("busy", "step", sim_step(&s, 1), 0, 0);
+	expect("busy", "rate", sim_rate(&s, 1, now), 0, 0);
+	for (int i = 0; i < 24; i++) {
+		expect("step", "wait", sim_frame_wait_ns(&s, now, 1), 0, 0);
+		sim_advance(&s);
+	}
+	expect("step", "ms", sim_elapsed_ms(&s), 400, 400);
+	expect("step", "paused", sim_wait_ns(&s, now), 1, SIM_POLL_NS);
+	sim_rate(&s, s.resume, now);
+	expect("resume", "rate", s.rate, 0.25, 0.25);
+	expect("resume", "early", sim_wait_ns(&s, now + 65000000), 1666666,
+	       1666667);
+	expect("resume", "due", sim_wait_ns(&s, now + 67000000), 0, 0);
+}
+
 int main(int argc, char **argv)
 {
 	const struct display hz100 = {
@@ -340,6 +419,7 @@ int main(int argc, char **argv)
 				    1500,   15 * MS,  NULL, 0 };
 	struct result r;
 
+	simulation();
 	follows("uncapped 100 Hz, 15 ms work", &hz100, &slow, 0, 62, 68, 93);
 	follows("the same, two images", &hz100_two, &slow, 0, 58, 68, 93);
 	follows("60 on 100 Hz", &hz100, &mid, 60, 59.5, 60.5, 99);

@@ -143,7 +143,10 @@ int gfx_backends(const struct gfx_backend_info **list);
  */
 int gfx_select(const char *id);
 #else
-#if defined(__APPLE__)
+#if defined(XI_GFX_NULL)
+#define GFX_ONLY_ID "null"
+#define GFX_ONLY_TITLE "Headless"
+#elif defined(__APPLE__)
 #define GFX_ONLY_ID "metal"
 #define GFX_ONLY_TITLE "Metal"
 #elif defined(_WIN32)

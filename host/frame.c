@@ -38,20 +38,28 @@
  * steps once per sixtieth of wall clock (frame_net_wait). It steps once a
  * frame and gives up at 3600 (FFXI-3001).
  *
+ * FFXI_TIME_SCALE selects fixed steps in the world. A frame always
+ * advances 1 / FFXI_SIM_FPS seconds, even when running ahead of real
+ * time. Lobby waits and the display clock stay on real time.
+ * FFXI_GROUP_CLOCK_FD hands those steps to a group clock (group_clock.h).
+ *
  * FFXI_FRAMELOG=1 logs the frame rate, the mean delta and the sixtieths
  * handed out each second.
  */
 #include "frame.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "addons/addons.h"
 #include "addons/game.h"
 #include "build.h"
 #include "frametrace.h"
 #include "gfx.h"
+#include "group_clock.h"
 #include "gthread.h"
 #include "pace.h"
 #include "plat.h"
@@ -95,8 +103,53 @@ static const uint32_t WAIT_SITES[] = {
 }; /* the lobby's counted waits */
 #endif
 
-static int
-	g_on; /* this frame: the player's uncapped frame rate, the real delta handed out */
+#if HAVE_FRAME && defined(XI_GFX_NULL) && defined(FFXI_LOGIN_NOTICE)
+#include "direct_login.h"
+#include "winapi/ws2.h"
+#define HAVE_LOGIN 1
+static struct direct_login g_login;
+
+static uint32_t frame_login_poll(uint32_t caller, uint32_t ms)
+{
+	return login_poll_ms(&g_login, caller, ms);
+}
+#endif
+
+int frame_login_start(const char *name)
+{
+#if HAVE_LOGIN
+	if (!login_start(&g_login, name))
+		return 0;
+	ws2_wait_ms = frame_login_poll;
+	return 1;
+#else
+	(void)name;
+	return 0;
+#endif
+}
+
+const char *frame_login_status(const char **name)
+{
+#if HAVE_LOGIN
+	*name = g_login.name;
+	if (g_login.step == LOGIN_FAILED)
+		return "failed";
+	if (g_login.step == LOGIN_READY)
+		return "ready";
+	if (g_login.step == LOGIN_ZONING)
+		return "zoning";
+	if (g_login.name)
+		return "lobby";
+#else
+	(void)name;
+#endif
+	return NULL;
+}
+
+struct sim_clock frame_sim;
+static struct group_clock g_group;
+
+static int g_on; /* the host supplies this frame's delta */
 static int
 	g_menus30; /* this frame: out of the world at the player's 60 fps or uncapped, kept to the menus' 30 fps pace */
 static int
@@ -220,20 +273,8 @@ static void seen_report(void)
 	memset(g_seen, 0, sizeof g_seen);
 }
 
-/*
- * The pacer, with the game object in esi. Runs after it stored its delta
- * (+0x28) and the same clamped to 20 (+0x2c).
- */
-static void frame_pace(Guest *g)
+static void steady_delta(uint64_t now, double dt)
 {
-	if (!g_on)
-		return;
-	uint64_t now = rt_monotonic_ns();
-	double dt = g_last ? (double)(now - g_last) * 60e-9 : 1.0;
-
-	if (!++g_frame)
-		g_frame = 1;
-	g_last = now;
 	if (dt > 20.0)
 		dt = 20.0; /* a stall (loading, a dragged window) steps no further than the game's own cap */
 	if (dt < 1e-3)
@@ -291,14 +332,49 @@ static void frame_pace(Guest *g)
 	g_whole = (uint32_t)g_carry;
 	g_carry -= g_whole;
 	frametrace_pace(raw, median, dt, g_whole, wall - world);
+}
+
+/*
+ * The pacer, with the game object in esi. Runs after it stored its delta
+ * (+0x28) and the same clamped to 20 (+0x2c).
+ */
+static void frame_pace(Guest *g)
+{
+	if (!g_on)
+		return;
+	uint64_t now = rt_monotonic_ns();
+	double raw = g_last ? (double)(now - g_last) * 60e-9 : 1.0;
+
+	if (!++g_frame)
+		g_frame = 1;
+	g_last = now;
+	if (frame_sim.active) {
+		g_dt = 60.0 / frame_sim.fps;
+		g_whole = sim_advance(&frame_sim);
+		/* Recast timers read a separate count of sixtieths. */
+		wr32(g->esi + 0x38, g_whole);
+		g_carry = (double)(frame_sim.frames * 60 % frame_sim.fps) /
+			  frame_sim.fps;
+		frametrace_pace(raw, g_dt, g_dt, g_whole, 0);
+	}
+#if HAVE_LOGIN
+	else if (login_pending(&g_login)) {
+		login_fade(&g_login, g->esi);
+		/* One full lobby tick per frame until the map takes over. */
+		g_dt = 2.0;
+		g_whole = 2;
+	}
+#endif
+	else
+		steady_delta(now, raw);
 	g_ticks += g_whole;
 	if (!g_ticks)
 		g_ticks = 1; /* as the game's counter: never 0 */
-	float f = (float)dt;
+	float f = (float)g_dt;
 	if (g_mode != MODE_ORIG)
 		wrf32(g->esi + 0x28, f), wrf32(g->esi + 0x2c, f);
 	if (g_log) {
-		++g_log_frames, g_log_dt += dt, g_log_whole += g_whole;
+		++g_log_frames, g_log_dt += g_dt, g_log_whole += g_whole;
 		if (!g_log_since)
 			g_log_since = now;
 		if (now - g_log_since >= 1000000000ull) {
@@ -415,6 +491,24 @@ static void frame_yield(Guest *g)
 	int counted = 0;
 	for (unsigned i = 0; i < FFXI_FRAME_WAIT_SITE_COUNT; ++i)
 		counted |= WAIT_SITES[i] == ret;
+#if HAVE_LOGIN
+	if (login_pending(&g_login)) {
+		uint32_t flag = rt_arg(g, 0);
+
+		/* Fades count frames. Network polls still yield to the game. */
+		if (counted && !flag) {
+			rt_return(g, 0, 0);
+			return;
+		}
+		if (flag && flag != UINT32_MAX &&
+		    !login_choice(&g_login, ret, flag, rd32(g->esp + 16))) {
+			rt_log("[recomp] direct login stopped at %08x\n", ret);
+			g_login.step = LOGIN_FAILED;
+		}
+		rt_orig_frame_yield(g);
+		return;
+	}
+#endif
 	/* a wait on a flag (nonzero argument) ends when the flag is set */
 	if (!g_menus30 || g_mode == MODE_ORIG || rt_arg(g, 0) || !counted ||
 	    thirtieths()) {
@@ -448,6 +542,47 @@ static uint64_t g_net_due;
 static uint32_t
 	g_net_ms; /* the connection clock's milliseconds of the frames skipped */
 
+static uint64_t g_sim_epoch;
+static uint64_t g_zone_ns, g_zone_ms;
+
+/* Outside a group the server keeps running while the client loads. */
+static void sim_zone(const uint8_t *p, size_t n)
+{
+	uint32_t sec, ms;
+
+	if (n < 0x3c || (p[0] | (p[1] & 1) << 8) != 0x00a)
+		return;
+	memcpy(&sec, p + 0x38, sizeof(sec));
+	memcpy(&ms, p + 0x34, sizeof(ms));
+	g_zone_ns = rt_monotonic_ns();
+	g_zone_ms = SDL_Swap32LE(sec) * 1000ull + SDL_Swap32LE(ms);
+}
+
+/*
+ * Zone-in sets the connection's Earth seconds and milliseconds. The
+ * calendar reads those too. Anchor them once per visit, then give the
+ * send timers one thirtieth at a time, including the fractional ms.
+ */
+static int sim_net_tick(uint32_t clock)
+{
+	uint64_t ms = sim_elapsed_ms(&frame_sim);
+	uint32_t delta = sim_net_ms(&frame_sim);
+	uint64_t stamp = group_earth_ms(&g_group, &frame_sim);
+
+	/* A group session sets the calendar. The epoch carries it on after. */
+	if (stamp)
+		g_sim_epoch = stamp - ms;
+	else
+		stamp = g_sim_epoch + ms;
+	wr32(clock, (uint32_t)(rt_monotonic_ns() / 1000000));
+	wr32(clock + 12, (uint32_t)(stamp / 1000));
+	wr32(clock + 16, (uint32_t)(stamp % 1000));
+	/* A replay's wall timestamps must not pull the game back to 1x. */
+	wr32(clock + 20, 0);
+	wr32(clock + 8, delta);
+	return delta != 0;
+}
+
 static void frame_net(Guest *g)
 {
 	if (!g_on || g_mode == MODE_ORIG) {
@@ -463,6 +598,13 @@ static void frame_net(Guest *g)
 	const uint64_t tick = 1000000000ull / 30;
 	uint64_t now = rt_monotonic_ns();
 
+	if (frame_sim.active && clock) {
+		if (sim_net_tick(clock))
+			rt_orig_frame_net(g);
+		else
+			rt_return(g, (g->eax & ~0xffu) | 1u, 0);
+		return;
+	}
 	if (g_net_due && now < g_net_due && !thirtieths()) {
 		if (clock)
 			g_net_ms += rd32(clock + 8);
@@ -756,6 +898,21 @@ static void frame_gate(Guest *g)
 static void frame_gate_back(Guest *g)
 {
 	ST(0) *= gate_scale();
+}
+#endif
+
+#if HAVE_FRAME && defined(FFXI_HOOK_FRAME_FALL)
+extern GuestFn rt_hook_frame_fall;
+
+/*
+ * The actor gains fall speed with the frame delta, but the fadd adds a
+ * whole sixtieth of travel to the height each frame. Take the excess
+ * off the height first, leaving the speed for the next frame alone.
+ */
+static void frame_fall(Guest *g)
+{
+	if (g_on && g_mode == MODE_SPLIT && g_dt < 1.0)
+		ST(0) -= rdf32(g->esi + 0xf4) * (1.0 - g_dt);
 }
 #endif
 
@@ -1144,6 +1301,49 @@ int frame_supported(void)
 #endif
 }
 
+static void sim_setup(void)
+{
+	const char *s = getenv("FFXI_TIME_SCALE");
+	const char *hz = getenv("FFXI_SIM_FPS");
+	char *end;
+	long fps = 60;
+	double rate;
+
+	if (!s || !*s)
+		return;
+	if (!frame_supported() || g_mode != MODE_SPLIT) {
+		rt_log("[recomp] simulation needs the normal frame hooks\n");
+		return;
+	}
+	if (hz && *hz) {
+		fps = strtol(hz, &end, 10);
+		if (*end || fps < 30 || fps > 1000) {
+			rt_log("[recomp] FFXI_SIM_FPS needs 30 to 1000\n");
+			return;
+		}
+	}
+	errno = 0;
+	rate = strtod(s, &end);
+	frame_sim.resume = 1;
+	if (errno == ERANGE || *end || !sim_rate(&frame_sim, rate, 0)) {
+		rt_log("[recomp] invalid FFXI_TIME_SCALE\n");
+		return;
+	}
+	frame_sim.fps = (unsigned int)fps;
+#if HAVE_FRAME
+	addons_packet_tap(sim_zone);
+#endif
+	rt_log("[recomp] simulation: %g x, %ld frames per game second\n", rate,
+	       fps);
+}
+
+static void group_log(void)
+{
+	if (g_group.note[0])
+		rt_log("[recomp] group clock: %s\n", g_group.note);
+	g_group.note[0] = 0;
+}
+
 void frame_setup(void)
 {
 	const char *s = getenv("FFXI_FPS_LIMIT");
@@ -1168,6 +1368,12 @@ void frame_setup(void)
 		 !strcmp(s, "whole") ? MODE_WHOLE :
 		 !strcmp(s, "orig")  ? MODE_ORIG :
 				       MODE_SPLIT;
+	sim_setup();
+	s = getenv("FFXI_GROUP_CLOCK_FD");
+	if (s && *s) {
+		group_open(&g_group, s, frame_sim.fps);
+		group_log();
+	}
 	for (s = getenv("FFXI_FRAME_FLIP"); s && *s && g_nflip < 64;) {
 		char *end;
 		unsigned long a = strtoul(s, &end, 16);
@@ -1205,6 +1411,9 @@ void frame_setup(void)
 		frame_gate;
 	rt_hook_frame_gate7 = frame_gate;
 	rt_hook_frame_gate_back = frame_gate_back;
+#endif
+#ifdef FFXI_HOOK_FRAME_FALL
+	rt_hook_frame_fall = frame_fall;
 #endif
 #if HAVE_REMOTE
 	rt_hook_frame_remote1 = rt_hook_frame_remote2 = frame_remote;
@@ -1448,12 +1657,116 @@ static void limit_frame(uint64_t now)
 	g_next += period;
 }
 
-void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced)
+#if HAVE_FRAME
+/* The window is closing. A held group session cannot run frames to quit. */
+static int sim_quit(uint64_t now)
+{
+	SDL_PumpEvents();
+	if (!SDL_HasEvent(SDL_EVENT_QUIT) &&
+	    !SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED))
+		return 0;
+	if (frame_sim.owned) {
+		rt_log("[recomp] group clock: window closed while held\n");
+		exit(1);
+	}
+	sim_rate(&frame_sim, 1, now);
+	return 1;
+}
+
+static void sim_present(int active, uint64_t now)
+{
+	uint64_t wait;
+	int held;
+
+	if (active != frame_sim.active) {
+		uint32_t clock = rd32(FFXI_FRAME_NET_CLOCK);
+
+		frame_sim.active = active;
+		frame_sim.pending = 0;
+		sim_anchor(&frame_sim, now);
+		sim_net_ms(&frame_sim);
+		if (active && clock) {
+			uint64_t ms =
+				rd32(clock + 12) * 1000ull + rd32(clock + 16);
+
+			if (frame_sim.owned) {
+				ms = group_earth_ms(&g_group, &frame_sim);
+				g_zone_ns = 0;
+			} else if (g_zone_ns) {
+				double load = (now - g_zone_ns) / 1e6 *
+					      frame_sim.rate;
+
+				if (load < UINT32_MAX * 1000.0)
+					ms = g_zone_ms + (uint64_t)load;
+				g_zone_ns = 0;
+			}
+			g_sim_epoch = ms - sim_elapsed_ms(&frame_sim);
+		}
+		g_last = g_net_due = g_next = 0;
+		g_net_ms = 0;
+		g_carry = g_dt_sum = 0;
+	}
+	group_frame(&g_group, &frame_sim, now);
+	group_log();
+	held = group_held(&g_group, &frame_sim);
+	if (!active && !held)
+		return;
+	wait = held ? SIM_POLL_NS :
+		      sim_frame_wait_ns(&frame_sim, now,
+					rt_load32_relaxed(&rt_lock_contended));
+	while (wait) {
+		uint64_t woke;
+		int locked = gt_holds();
+
+		if (wait < SIM_POLL_NS) {
+			wait_until(now + wait, now, &woke);
+			break;
+		}
+		if (locked)
+			gt_unlock();
+		if (!group_sleep(&g_group, SIM_POLL_MS))
+			plat_sleep_ms(SIM_POLL_MS);
+		if (locked)
+			gt_lock();
+		if (held || frame_sim.rate * frame_sim.fps < 5) {
+			if (sim_quit(now))
+				break;
+			if (!addons_control_frame() && !frame_sim.rate &&
+			    !frame_sim.owned) {
+				rt_log("[recomp] no control port, resuming\n");
+				sim_rate(&frame_sim, frame_sim.resume, now);
+			}
+		}
+		now = rt_monotonic_ns();
+		group_frame(&g_group, &frame_sim, now);
+		group_log();
+		held = group_held(&g_group, &frame_sim);
+		if (!held && !frame_sim.active)
+			break;
+		wait = held ? SIM_POLL_NS : sim_wait_ns(&frame_sim, now);
+	}
+}
+#endif
+
+void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
+		   int world)
 {
 	motion_log();
 	g_menus30 = menus30, g_unpaced = unpaced;
-	if ((g_env_limit ? g_env_limit : limit) != g_limit)
-		g_limit = g_env_limit ? g_env_limit : limit, g_next = 0;
+	if (g_env_limit)
+		limit = g_env_limit;
+#if HAVE_LOGIN
+	if (login_pending(&g_login)) {
+		if (world)
+			g_login.step = g_login.step == LOGIN_ZONING ?
+					       LOGIN_READY :
+					       LOGIN_FAILED;
+		else
+			limit = 600;
+	}
+#endif
+	if (limit != g_limit)
+		g_limit = limit, g_next = 0;
 #if HAVE_FRAME
 	if (uncapped != g_on) {
 		g_on = uncapped;
@@ -1463,8 +1776,10 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced)
 		g_net_ms =
 			0; /* (a tick held back then would give the next uncapped stretch its milliseconds) */
 		rt_log("[recomp] frame: %s\n",
-		       g_on ? "uncapped, the world at the wall clock's speed" :
-			      "the game's own pacing");
+		       !g_on ? "the game's own pacing" :
+		       frame_sim.fps && world ?
+			       "fixed simulation steps" :
+			       "uncapped, the world at the wall clock's speed");
 	}
 #endif
 	uint64_t now = rt_monotonic_ns();
@@ -1474,6 +1789,16 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced)
 	double hz;
 
 	g_aimed = 0;
+#if HAVE_FRAME
+	if (frame_sim.fps) {
+		sim_present(world && g_on, now);
+		if (frame_sim.active) {
+			gfx_present_tag = 0;
+			gfx_present_at_ns = 0;
+			return;
+		}
+	}
+#endif
 	if (g_pace_on) {
 		shown_take(now);
 		pace_display(display_hz(now),

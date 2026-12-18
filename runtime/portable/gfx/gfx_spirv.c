@@ -85,6 +85,13 @@ char *gfx_spirv_source(const char *source)
 		"[[vk::binding(9, 0)]] TextureCube txc[8];");
 	REPLACE("SamplerState smp[] : register(s0);",
 		"[[vk::binding(10, 0)]] SamplerState smp[8];");
+	/* Vulkan binds each stage's texture and sampler at the stage's index */
+	REPLACE("#define TX2(i) tx2[ti[(i) >> 2][(i) & 3]]",
+		"#define TX2(i) tx2[i]");
+	REPLACE("#define TXC(i) txc[ti[(i) >> 2][(i) & 3]]",
+		"#define TXC(i) txc[i]");
+	REPLACE("#define SMP(i) smp[si[(i) >> 2][(i) & 3]]",
+		"#define SMP(i) smp[i]");
 	/*
 	 * HLSL column-major matrices reinterpret D3D's row-vector matrix bytes.
 	 */

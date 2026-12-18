@@ -1,0 +1,1 @@
+librqbit-dualstack-sockets 0.7.0 (Apache-2.0), with one change: src/bind_device.rs treats iOS like macOS.

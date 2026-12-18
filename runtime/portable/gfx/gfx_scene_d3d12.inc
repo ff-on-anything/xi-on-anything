@@ -476,16 +476,9 @@ static int world_draw(const GfxWorldFrame *f)
 	uint32_t color = (uint32_t)g_rt->dxfmt,
 		 dsv = ds ? (uint32_t)ds->dxfmt : DXGI_FORMAT_UNKNOWN;
 	ID3D12GraphicsCommandList *l = scn_begin();
-	float vp[16],
-		params[4] = { f->alpha_ref, f->pixel[0], f->pixel[1], 0.0f };
+	float params[4] = { f->alpha_ref, f->pixel[0], f->pixel[1], 0.0f };
 
-	for (int i = 0; i < 4; ++i)
-		for (int j = 0; j < 4; ++j)
-			vp[4 * i + j] = f->view[4 * i] * f->proj[j] +
-					f->view[4 * i + 1] * f->proj[4 + j] +
-					f->view[4 * i + 2] * f->proj[8 + j] +
-					f->view[4 * i + 3] * f->proj[12 + j];
-	scn_wf(l, vp, params);
+	scn_wf(l, f->view_proj, params);
 	GfxWorldLight none;
 
 	memset(&none, 0, sizeof none);

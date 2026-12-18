@@ -262,6 +262,7 @@ void user32_adopt_window(void *sdl_window)
 	g_adopt = sdl_window;
 }
 
+#ifdef XI_DUMP_TOOLS
 int user32_hidden(void)
 {
 	static int hidden = -1;
@@ -273,6 +274,7 @@ int user32_hidden(void)
 	}
 	return hidden;
 }
+#endif
 
 static void sdl_up(void)
 {

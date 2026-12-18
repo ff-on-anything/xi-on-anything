@@ -228,6 +228,35 @@ The latest event is also in `state.json` beside the recordings
 latest, so a script that must see every event reads the frame log's `m,`
 lines.
 
+## Test contact and recasts
+
+In #98, walking into a monster above 60 fps could leave the player
+stuck. The [fixed frame controls](../../docs/running.md#speed-up-or-step-through-a-test)
+let a test exercise that path even on a machine that draws fewer frames.
+
+```sh
+python3 tools/replay/contact_test.py --game "$FFXI_GAME" --huffman "$FFXI_HUFFMAN"
+```
+
+Use a matching `build/host64-headless` and the LandSandBoat `res` folder
+with `compress.dat` and `decompress.dat`. The test uses five loopback
+ports starting at 55300. Set `--control-port` to move them together.
+
+The test puts one hornet from `crowd-1.jsonl` in the player's path and
+pauses the client. It holds forward for five steps of 48 frames each.
+The player should stop briefly at the hornet and walk through by the
+last step. The scene holds still because the replay server sends
+recorded packets on real time.
+
+The test also checks that an ability's recast timer counts down by
+600 ticks in ten game seconds. Add `--full-recast` to step through
+the rest of the recorded cooldown, about 28 game minutes. The test
+checks the timer every ten game seconds and at expiry.
+
+On the 2025-11-12 client, run the same command with
+`FFXI_FRAME_FLIP=100a55ee,100a856d` to reproduce the old failure.
+Those two addresses are specific to that build.
+
 ## Measure
 
     python3 tools/replay/replayreport.py frames-20261003-165743.csv [--json]

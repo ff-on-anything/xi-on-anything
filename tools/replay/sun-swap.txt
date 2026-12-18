@@ -1,0 +1,6 @@
+# Watch the ground in North Gustaberg through 06:00 and 18:00. It should
+# brighten or darken gradually as the sun and moon trade places.
+#   python3 tools/replay/replay.py run tools/replay/sun-swap.txt --play swap
+scenes/home-1.jsonl --home --label home
+scenes/crowd-1.jsonl --label sunrise --group swap --zone 106 --at 82.42,0,207.81,64 --hour 5:48 --weather none --length 35
+scenes/crowd-1.jsonl --label sunset --group swap --zone 106 --at 82.42,0,207.81,64 --hour 17:48 --weather none --length 35

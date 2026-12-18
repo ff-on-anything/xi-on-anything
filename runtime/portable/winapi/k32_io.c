@@ -377,6 +377,7 @@ static void trace_miss(const char *api, const char *path)
  * FFXI_OPEN_LOG=<file>: every file the guest opens, with the milliseconds
  * since the first, to tell which DATs a model or a zone reads
  */
+#ifdef XI_DUMP_TOOLS
 static void log_open(const char *path)
 {
 	static FILE *f;
@@ -398,6 +399,9 @@ static void log_open(const char *path)
 		fflush(f);
 	}
 }
+#else
+#define log_open(path) ((void)0)
+#endif
 
 static void sh_CreateFileA(Guest *g)
 {

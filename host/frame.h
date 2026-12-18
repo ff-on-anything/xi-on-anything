@@ -3,16 +3,23 @@
  * delta in sixtieths of a second, not at least one whole sixtieth a frame.
  * So the world keeps its speed at any frame rate.
  *
- * It is on only while the player's frame rate is Uncapped (divisor 0). 30
- * and 60 fps, and an addon's divisor (FastCS's 0, which runs cutscenes
- * fast), work as the game does them. But at any divisor of 0 the wait for
- * the server keeps wall-clock pace, or a zone change times out
- * (frame_net_wait).
+ * FFXI_TIME_SCALE selects fixed steps in the world and sets the game's
+ * divisor to 0. At any divisor of 0, the wait for the server keeps
+ * wall-clock pace, or a zone change times out (frame_net_wait).
  */
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
+
+#include "sim_clock.h"
+
+/* Game thread only. The control port can change time between frames. */
+extern struct sim_clock frame_sim;
+
+/* A headless test may select one character for the initial sign-in. */
+int frame_login_start(const char *name);
+const char *frame_login_status(const char **name);
 
 /*
  * Installs the hooks and reads FFXI_FPS_LIMIT (a frame cap while uncapped,
@@ -22,7 +29,7 @@
 void frame_setup(void);
 /*
  * Called from the Present hook each frame.
- *   uncapped  the player's uncapped frame rate is in effect
+ *   uncapped  the host supplies the frame delta
  *   menus30   the menus out of the world keep their 30 fps pace (the
  *             player's 60 fps or uncapped there)
  *   limit     the player's cap while uncapped (Frame Rate 60, 120, 144; 0
@@ -30,8 +37,10 @@ void frame_setup(void);
  *             FFXI_FPS_LIMIT, when set, replaces it.
  *   unpaced   the game's divisor is 0, the player's or an addon's. The wait
  *             for the server then keeps wall-clock pace (frame_net_wait).
+ *   world     the character is in a zone. Only then can simulation run.
  */
-void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced);
+void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
+		   int world);
 /*
  * Whether this build can run uncapped at the game's speed. Config > Display
  * offers Uncapped only then.

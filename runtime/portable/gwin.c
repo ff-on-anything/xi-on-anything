@@ -83,6 +83,17 @@ static void unlock(void)
 	plat_atomic_cas32(&g_lock, 1, 0);
 }
 
+#ifdef PLAT_QUIT
+void gwin_end(void)
+{
+#if defined(RT_GUEST_WINDOW)
+	if (rt_guest_base)
+		plat_unreserve(rt_guest_base, WINDOW + PAGE);
+	rt_guest_base = NULL;
+#endif
+}
+#endif
+
 int gwin_init(void)
 {
 #if defined(RT_GUEST_WINDOW)

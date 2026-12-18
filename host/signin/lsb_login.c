@@ -96,10 +96,12 @@ typedef int sock_t;
 #endif
 #endif
 
-#if !defined(_WIN32) /* Windows has its own TLS: SChannel */
+#if !defined(FFXI_UWP) /* the UWP app has its own TLS */
 #include <mbedtls/ssl.h>
 #include <psa/crypto.h>
+#if !defined(_WIN32)
 #include <pthread.h>
+#endif
 #if MBEDTLS_VERSION_MAJOR < 4
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
@@ -194,6 +196,10 @@ static sock_t tcp_connect(uint32_t server, uint16_t port, int timeout_ms,
  * non-blocking socket with nothing to read), or -1 once the link is
  * closed or broken. The certificate is not checked, because private
  * servers use self-signed ones.
+ *
+ * The TLS is mbedtls. On Windows it is SChannel first, and mbedtls when
+ * SChannel's handshake fails: SChannel has TLS 1.3 only on Windows 11 and
+ * Server 2022, and servers like Phoenix speak nothing older.
  */
 #if defined(FFXI_UWP)
 /* the app's TLS (Windows.Networking.Sockets): auth exchange only */
@@ -248,6 +254,7 @@ typedef struct TlsConn {
 	sock_t s;
 	int nonblocking; /* the caller made s non-blocking after the handshake */
 #if defined(_WIN32)
+	int mb; /* mbedtls carries this connection, not SChannel */
 	/* SChannel: manual handshake; records en/decrypted in place */
 	CredHandle cred;
 	CtxtHandle ctx;
@@ -258,7 +265,7 @@ typedef struct TlsConn {
 		plain_len; /* plain: one record decrypted, not read yet */
 	char in[32768];
 	char plain[32768];
-#else
+#endif
 	mbedtls_ssl_context ssl;
 	mbedtls_ssl_config conf;
 #if MBEDTLS_VERSION_MAJOR < 4
@@ -266,7 +273,6 @@ typedef struct TlsConn {
 	mbedtls_ctr_drbg_context drbg;
 #endif
 	int inited, ready; /* the contexts are set up; the handshake is done */
-#endif
 } TlsConn;
 
 #if defined(_WIN32)
@@ -383,7 +389,7 @@ static int tls_credentials(int attempt, CredHandle *cred)
 					 NULL, cred, NULL) == SEC_E_OK;
 }
 
-static void tls_close(TlsConn *t)
+static void sch_close(TlsConn *t)
 {
 	if (t->have_ctx)
 		DeleteSecurityContext(&t->ctx), t->have_ctx = 0;
@@ -396,9 +402,11 @@ static void tls_close(TlsConn *t)
 	t->got = t->plain_at = t->plain_len = 0;
 }
 
-static int tls_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
+/* 1 on success, 0 if the server is out of reach, -1 if TLS failed */
+static int sch_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
 		    size_t errn)
 {
+	int r = -1;
 	memset(t, 0, sizeof *t);
 	t->s = SOCK_BAD;
 	/*
@@ -406,15 +414,17 @@ static int tls_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
 	 * credentials. Nothing has been sent yet.
 	 */
 	for (int attempt = 0; attempt < 2; ++attempt) {
-		tls_close(t);
+		sch_close(t);
 		if (!tls_credentials(attempt, &t->cred)) {
 			snprintf(err, errn, "TLS setup failed");
 			continue;
 		}
 		t->have_cred = 1;
 		t->s = tcp_connect(server, port, TIMEOUT_MS, err, errn);
-		if (t->s == SOCK_BAD)
+		if (t->s == SOCK_BAD) {
+			r = 0;
 			break;
+		}
 		if (tls_drive(t, err, errn)) {
 			if (QueryContextAttributesA(&t->ctx,
 						    SECPKG_ATTR_STREAM_SIZES,
@@ -424,12 +434,12 @@ static int tls_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
 			break;
 		}
 	}
-	tls_close(t);
-	return 0;
+	sch_close(t);
+	return r;
 }
 
 /* record by record */
-static int tls_write(TlsConn *t, const void *p, size_t n)
+static int sch_write(TlsConn *t, const void *p, size_t n)
 {
 	const SecPkgContext_StreamSizes *sz = &t->sizes;
 	size_t cap = sz->cbHeader + sz->cbMaximumMessage + sz->cbTrailer;
@@ -460,7 +470,7 @@ static int tls_write(TlsConn *t, const void *p, size_t n)
 	return ok;
 }
 
-static long tls_read(TlsConn *t, void *p, size_t n)
+static long sch_read(TlsConn *t, void *p, size_t n)
 {
 	for (;;) {
 		if (t->plain_len) {
@@ -530,7 +540,8 @@ static long tls_read(TlsConn *t, void *p, size_t n)
 		t->got += (size_t)k;
 	}
 }
-#else
+#endif
+
 static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
 	TlsConn *t = (TlsConn *)ctx;
@@ -587,12 +598,36 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len)
  * there. The lobby's connections are non-blocking after their handshake,
  * and their threads sleep outside it.
  */
+#if defined(_WIN32)
+static SRWLOCK g_tls_lock = SRWLOCK_INIT;
+
+static void tls_lock(void)
+{
+	AcquireSRWLockExclusive(&g_tls_lock);
+}
+
+static void tls_unlock(void)
+{
+	ReleaseSRWLockExclusive(&g_tls_lock);
+}
+#else
 static pthread_mutex_t g_tls_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void tls_close(TlsConn *t)
+static void tls_lock(void)
+{
+	pthread_mutex_lock(&g_tls_lock);
+}
+
+static void tls_unlock(void)
+{
+	pthread_mutex_unlock(&g_tls_lock);
+}
+#endif
+
+static void mb_close(TlsConn *t)
 {
 	if (t->inited) {
-		pthread_mutex_lock(&g_tls_lock);
+		tls_lock();
 		if (t->ready)
 			mbedtls_ssl_close_notify(&t->ssl);
 		mbedtls_ssl_free(&t->ssl);
@@ -601,21 +636,21 @@ static void tls_close(TlsConn *t)
 		mbedtls_ctr_drbg_free(&t->drbg);
 		mbedtls_entropy_free(&t->entropy);
 #endif
-		pthread_mutex_unlock(&g_tls_lock);
+		tls_unlock();
 		t->inited = t->ready = 0;
 	}
 	if (t->s != SOCK_BAD)
 		sock_close(t->s), t->s = SOCK_BAD;
 }
 
-static int tls_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
-		    size_t errn)
+static int mb_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
+		   size_t errn)
 {
 	memset(t, 0, sizeof *t);
 	t->s = tcp_connect(server, port, TIMEOUT_MS, err, errn);
 	if (t->s == SOCK_BAD)
 		return 0;
-	pthread_mutex_lock(&g_tls_lock);
+	tls_lock();
 	mbedtls_ssl_init(&t->ssl);
 	mbedtls_ssl_config_init(&t->conf);
 #if MBEDTLS_VERSION_MAJOR < 4
@@ -655,23 +690,23 @@ static int tls_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
 				(unsigned)-r);
 			goto fail;
 		}
-	pthread_mutex_unlock(&g_tls_lock);
+	tls_unlock();
 	t->ready = 1;
 	return 1;
 fail:
-	pthread_mutex_unlock(&g_tls_lock);
-	tls_close(t);
+	tls_unlock();
+	mb_close(t);
 	return 0;
 }
 
-static int tls_write(TlsConn *t, const void *p, size_t n)
+static int mb_write(TlsConn *t, const void *p, size_t n)
 {
 	int waited = 0;
 	for (size_t done = 0; done < n;) {
-		pthread_mutex_lock(&g_tls_lock);
+		tls_lock();
 		int r = mbedtls_ssl_write(
 			&t->ssl, (const unsigned char *)p + done, n - done);
-		pthread_mutex_unlock(&g_tls_lock);
+		tls_unlock();
 		if (r > 0)
 			done += (size_t)r, waited = 0;
 		else if ((r == MBEDTLS_ERR_SSL_WANT_READ ||
@@ -685,17 +720,83 @@ static int tls_write(TlsConn *t, const void *p, size_t n)
 	return 1;
 }
 
-static long tls_read(TlsConn *t, void *p, size_t n)
+static long mb_read(TlsConn *t, void *p, size_t n)
 {
-	pthread_mutex_lock(&g_tls_lock);
-	int r = mbedtls_ssl_read(&t->ssl, (unsigned char *)p, n);
-	pthread_mutex_unlock(&g_tls_lock);
+	int r;
+
+	tls_lock();
+	r = mbedtls_ssl_read(&t->ssl, (unsigned char *)p, n);
+	tls_unlock();
 	if (r > 0)
 		return r;
 	if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE ||
 	    r == MBEDTLS_ERR_SSL_TIMEOUT || r == TLS_TICKET)
 		return 0;
 	return -1;
+}
+
+#if defined(_WIN32)
+/* set once SChannel has failed and mbedtls has not: later links skip it */
+static LONG g_tls_mb;
+
+static int tls_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
+		    size_t errn)
+{
+	char why[160] = "";
+
+	if (!InterlockedCompareExchange(&g_tls_mb, 0, 0)) {
+		int r = sch_open(t, server, port, err, errn);
+
+		if (r >= 0)
+			return r;
+		snprintf(why, sizeof(why), "%s", err);
+	}
+	if (!mb_open(t, server, port, err, errn))
+		return 0;
+	t->mb = 1;
+	if (!InterlockedExchange(&g_tls_mb, 1))
+		fprintf(stderr, "[lsb] SChannel: %s; using mbedtls instead\n",
+			why);
+	return 1;
+}
+
+static void tls_close(TlsConn *t)
+{
+	if (t->mb)
+		mb_close(t);
+	else
+		sch_close(t);
+}
+
+static int tls_write(TlsConn *t, const void *p, size_t n)
+{
+	return t->mb ? mb_write(t, p, n) : sch_write(t, p, n);
+}
+
+static long tls_read(TlsConn *t, void *p, size_t n)
+{
+	return t->mb ? mb_read(t, p, n) : sch_read(t, p, n);
+}
+#else
+static int tls_open(TlsConn *t, uint32_t server, uint16_t port, char *err,
+		    size_t errn)
+{
+	return mb_open(t, server, port, err, errn);
+}
+
+static void tls_close(TlsConn *t)
+{
+	mb_close(t);
+}
+
+static int tls_write(TlsConn *t, const void *p, size_t n)
+{
+	return mb_write(t, p, n);
+}
+
+static long tls_read(TlsConn *t, void *p, size_t n)
+{
+	return mb_read(t, p, n);
 }
 #endif
 
@@ -1092,6 +1193,34 @@ static int relay_start(uint32_t server, uint16_t view_port, char *err,
 	return 1;
 }
 #endif
+
+void lsb_end(int close_them)
+{
+	sock_t s = g_data.s;
+#if defined(LSB_LOBBY_TLS)
+	if (g_data.tls)
+		s = g_data.tls->s;
+#endif
+	if (!g_data.server || s == SOCK_BAD)
+		return;
+	if (!close_them) {
+		shutdown(s, 2); /* both ways: data_thread's recv returns */
+		return;
+	}
+#if defined(LSB_LOBBY_TLS)
+	if (g_data.tls) {
+		tls_close(g_data.tls);
+		free(g_data.tls);
+	} else
+#endif
+		sock_close(g_data.s);
+#if defined(LSB_LOBBY_TLS)
+	if (g_relay != SOCK_BAD)
+		sock_close(g_relay);
+	g_relay = SOCK_BAD;
+#endif
+	memset(&g_data, 0, sizeof(g_data));
+}
 
 int net_resolve_ipv4(const char *name, uint32_t *out)
 {

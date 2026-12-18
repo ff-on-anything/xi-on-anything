@@ -193,7 +193,7 @@ int d3d8_world_sampler_front(GfxSampler *out);
 void d3d8_world_sampler_fix(uint32_t iface, GfxSampler *s);
 /* the scene renderer drew the world into the current target with this camera: a scene for the effects (scene.c) */
 void d3d8_world_scene(const float view[16], const float proj[16],
-		      const uint32_t vp[6]);
+		      const uint32_t vp[6], uint32_t zone_items);
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 
 /*

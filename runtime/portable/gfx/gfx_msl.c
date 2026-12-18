@@ -203,7 +203,7 @@ static const char WATER_MSL[] =
 static const char WATER_GLSL[] =
 	"layout(std140, set = 0, binding = 16) uniform WUB {\n"
 	"  mat4 iv, view;\n"
-	"  vec4 zp, hand, size, sun, suncol, sky, p, p2;\n"
+	"  vec4 zp, hand, size, sun, suncol, sky, p, p2, proj_xy;\n"
 	"} wu;\n"
 	"layout(set = 0, binding = 17) uniform sampler2D wcol;\n"
 	"layout(set = 0, binding = 18) uniform sampler2D wdep;\n"
@@ -237,6 +237,122 @@ static const char WATER_GLSL[] =
 	"  return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);\n"
 	"}\n";
 
+static const char WATER_RT_GLSL[] =
+	"layout(set = 0, binding = 20) uniform accelerationStructureEXT w_gas;\n"
+	"layout(std430, set = 0, binding = 21) readonly buffer WAB { uvec2 w_attr[]; };\n"
+	"float w_sgn(float v) { return v >= 0.0 ? 1.0 : -1.0; }\n"
+	"vec3 w_unoct(vec2 e) {\n"
+	"  vec3 v = vec3(e, 1.0 - abs(e.x) - abs(e.y));\n"
+	"  if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(w_sgn(v.x), w_sgn(v.y));\n"
+	"  return normalize(v);\n"
+	"}\n"
+	"float w_h2(vec2 p) {\n"
+	"  p = fract(p * vec2(123.34, 456.21));\n"
+	"  p += dot(p, p + 45.32);\n"
+	"  return fract(p.x * p.y);\n"
+	"}\n"
+	"float w_vn(vec2 p) {\n"
+	"  vec2 i = floor(p), f = fract(p);\n"
+	"  f = f * f * (3.0 - 2.0 * f);\n"
+	"  return mix(mix(w_h2(i), w_h2(i + vec2(1.0, 0.0)), f.x),\n"
+	"             mix(w_h2(i + vec2(0.0, 1.0)), w_h2(i + vec2(1.0, 1.0)), f.x), f.y);\n"
+	"}\n"
+	"float w_fbm(vec2 p) {\n"
+	"  float s = 0.0, a = 0.5;\n"
+	"  mat2 m = mat2(0.80, -0.60, 0.60, 0.80);\n"
+	"  for (int i = 0; i < 4; ++i) {\n"
+	"    s += a * w_vn(p);\n"
+	"    p = m * p * 2.03 + vec2(13.7, 7.3);\n"
+	"    a *= 0.5;\n"
+	"  }\n"
+	"  return s;\n"
+	"}\n"
+	"vec3 w_eval_sky_lin(vec3 dir, vec3 sdir, float t) {\n"
+	"  float up = clamp(dot(dir, wu.p2.xyz), 0.0, 1.0);\n"
+	"  float mu = dot(dir, sdir);\n"
+	"  vec3 sky_l = pow(max(wu.sky.rgb, vec3(0.0)), vec3(2.2));\n"
+	"  vec3 sun_l = pow(max(wu.suncol.rgb, vec3(0.0)), vec3(2.2));\n"
+	"  float day_k = clamp(dot(wu.sky.rgb, vec3(0.299, 0.587, 0.114)) * 1.65, 0.04, 1.0);\n"
+	"  vec3 zen = mix(vec3(0.005, 0.011, 0.032), vec3(0.055, 0.19, 0.58), day_k * day_k);\n"
+	"  vec3 mid = mix(sky_l * 0.65 + vec3(0.008, 0.016, 0.042), vec3(0.22, 0.48, 0.84), day_k * day_k);\n"
+	"  vec3 hor = mix(sky_l * 1.1 + vec3(0.006, 0.010, 0.022), mix(sky_l, vec3(0.82, 0.88, 0.94), 0.45), day_k);\n"
+	"  vec3 col = mix(hor, mid, pow(up, 0.38));\n"
+	"  col = mix(col, zen, pow(up, 0.85));\n"
+	"  float sun_az = pow(max(mu * 0.5 + 0.5, 0.0), 3.0);\n"
+	"  col += sun_l * (0.42 * pow(1.0 - up, 4.0) * (0.30 + 0.70 * sun_az) * wu.sun.w);\n"
+	"  if (wu.sun.w > 0.5) {\n"
+	"    float mie = pow(max(mu, 0.0), 10.0) * 0.32 + pow(max(mu, 0.0), 96.0) * 1.2;\n"
+	"    float disc = smoothstep(0.99935, 0.99975, mu) * 6.0;\n"
+	"    col += sun_l * (mie + disc);\n"
+	"  }\n"
+	"  if (up > 0.02) {\n"
+	"    float hp = 1.0 / (up + 0.14);\n"
+	"    vec2 p = dir.xz * hp * 1.35 + vec2(t * 0.008, t * 0.004);\n"
+	"    float w1 = w_fbm(p * 0.65 + vec2(2.4, -1.7));\n"
+	"    float c0 = w_fbm(p * 1.15 + vec2(w1 * 0.85, -w1 * 0.55));\n"
+	"    float dens = smoothstep(0.42, 0.76, c0);\n"
+	"    float c1 = w_fbm((p + sdir.xz * 0.28) * 1.15 + vec2(w1 * 0.85, -w1 * 0.55));\n"
+	"    float lit = exp(-max(c1 - c0, 0.0) * 4.5);\n"
+	"    vec3 c_sh = mix(vec3(0.012, 0.018, 0.036), vec3(0.24, 0.34, 0.52), day_k * day_k);\n"
+	"    vec3 c_hi = mix(sky_l * 0.8 + sun_l * 0.35, sun_l * 1.15 + vec3(0.32, 0.30, 0.28), day_k);\n"
+	"    vec3 c_col = mix(c_sh, c_hi, clamp(lit * 0.78 + 0.22, 0.0, 1.0));\n"
+	"    col = mix(col, c_col, dens * smoothstep(0.02, 0.22, up) * 0.85);\n"
+	"  }\n"
+	"  return col;\n"
+	"}\n"
+	"float w_caustic_cell(vec2 p) {\n"
+	"  vec2 n = floor(p), f = fract(p);\n"
+	"  float md = 8.0;\n"
+	"  for (int j = -1; j <= 1; ++j) {\n"
+	"    for (int i = -1; i <= 1; ++i) {\n"
+	"      vec2 g = vec2(float(i), float(j));\n"
+	"      vec2 o = vec2(w_h2(n + g), w_h2(n + g + vec2(17.3, 31.7)));\n"
+	"      o = 0.5 + 0.42 * sin(wu.hand.y * 1.35 + 6.2831 * o);\n"
+	"      vec2 r = g + o - f;\n"
+	"      md = min(md, dot(r, r));\n"
+	"    }\n"
+	"  }\n"
+	"  return sqrt(md);\n"
+	"}\n"
+	"float w_caustics(vec2 xz) {\n"
+	"  float a = w_caustic_cell(xz * 0.75 + vec2(wu.hand.y * 0.12, -wu.hand.y * 0.08));\n"
+	"  float b = w_caustic_cell(xz * 1.15 - vec2(wu.hand.y * 0.10, wu.hand.y * 0.14));\n"
+	"  return pow(clamp(min(a, b) * 1.25, 0.0, 1.0), 3.2);\n"
+	"}\n"
+	"vec3 water_rt_reflect(vec3 o, vec3 R, vec3 sky_base, float hz) {\n"
+	"  vec3 sky_lin = w_eval_sky_lin(R, wu.sun.xyz, wu.hand.y);\n"
+	"  rayQueryEXT q;\n"
+	"  rayQueryInitializeEXT(q, w_gas, gl_RayFlagsOpaqueEXT, 0xFFu, o, 0.08, R, 240.0);\n"
+	"  while (rayQueryProceedEXT(q)) {}\n"
+	"  vec3 rt_lin = sky_lin;\n"
+	"  if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {\n"
+	"    uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));\n"
+	"    uvec2 at = w_attr[prim];\n"
+	"    vec4 alb = unpackUnorm4x8(at.x);\n"
+	"    vec3 hn = w_unoct(unpackUnorm2x16(at.y) * 2.0 - 1.0);\n"
+	"    float t = rayQueryGetIntersectionTEXT(q, true);\n"
+	"    if (dot(hn, R) > 0.0 && alb.a > 0.0) hn = -hn;\n"
+	"    vec3 X = o + R * t + hn * 0.08;\n"
+	"    float nl = max(dot(hn, wu.sun.xyz), 0.0);\n"
+	"    float vis = 1.0;\n"
+	"    if (wu.sun.w > 0.5 && nl > 0.0) {\n"
+	"      rayQueryEXT sq;\n"
+	"      rayQueryInitializeEXT(sq, w_gas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFFu, X, 0.06, wu.sun.xyz, 250.0);\n"
+	"      while (rayQueryProceedEXT(sq)) {}\n"
+	"      vis = rayQueryGetIntersectionTypeEXT(sq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;\n"
+	"    }\n"
+	"    vec3 alb_l = pow(max(alb.rgb, vec3(0.0)), vec3(2.2));\n"
+	"    float day_k = clamp(dot(wu.sky.rgb, vec3(0.299, 0.587, 0.114)) * 1.65, 0.05, 1.0);\n"
+	"    vec3 sun_l = pow(max(wu.suncol.rgb, vec3(0.0)), vec3(2.2)) * 2.2;\n"
+	"    float hemi = clamp(dot(hn, wu.p2.xyz) * 0.5 + 0.5, 0.0, 1.0);\n"
+	"    vec3 amb = mix(vec3(0.14, 0.13, 0.11), vec3(0.26, 0.42, 0.68), hemi) * (day_k * day_k);\n"
+	"    vec3 hit_l = alb_l * (amb + sun_l * (nl * vis * wu.sun.w)) * 1.25;\n"
+	"    float ff = clamp(t / 220.0, 0.0, 1.0);\n"
+	"    rt_lin = mix(hit_l, sky_lin, ff * ff);\n"
+	"  }\n"
+	"  return pow(max(rt_lin, vec3(0.0)), vec3(1.0 / 2.2));\n"
+	"}\n";
+
 /* water over col (the game's fogged color; f is the fog factor when fogged) */
 static void emit_water(Sb *b, const GfxFsKey *k, const char *col)
 {
@@ -245,7 +361,7 @@ static void emit_water(Sb *b, const GfxFsKey *k, const char *col)
 		"  {\n  float wfog = %s;\n  float2 px = in.pos.xy;\n  float zw = in.ez;\n"
 		"  float thick0 = water_thick(wu, wdep, px, zw);\n  float soft = smoothstep(0.0, wu.p.y, thick0);\n",
 		k->fog ? "f" : "1.0");
-	if (k->water != 1) {
+	if (k->water != 1 && k->water != 4) {
 		sb_printf(b, "  %s%s *= soft;\n  }\n", col,
 			  k->water == 3 ? "" : ".a");
 		return;
@@ -279,7 +395,7 @@ static void emit_water(Sb *b, const GfxFsKey *k, const char *col)
 		"  float fres = 0.02 + 0.98 * pow(1.0 - saturate(dot(N, V)), 5.0);\n"
 		"  float3 R = reflect(-V, N);\n"
 		"  float hz = 1.0 - saturate(abs(dot(R, wu.p2.xyz)));\n"
-		"  c = mix(c, mix(wu.sky.rgb, wu.sky.rgb * 1.15 + 0.04, hz * hz), fres * wu.sky.a);\n"
+		"%s"
 		"  float3 H = normalize(wu.sun.xyz + V);\n"
 		"  c += wu.suncol.rgb * (pow(saturate(dot(N, H)), 300.0) * wu.suncol.a * wu.sun.w * saturate(dot(Ng, wu.sun.xyz) * 4.0) * wfog);\n"
 		/* foam where it is shallow, broken up */
@@ -290,7 +406,30 @@ static void emit_water(Sb *b, const GfxFsKey *k, const char *col)
 		"  %s = float4(c, soft);\n  }\n",
 		b->glsl ? "texture(wcol, pr * wu.size.zw)" :
 			  "wcol.sample(wsamp, pr * wu.size.zw)",
-		col, col, col, col);
+		col, col,
+		k->water == 4 && b->glsl == 1 ?
+			"  bool wlifted = thick0 <= 0.02;\n"
+			"  float wt = wlifted ? 2.4 : thick0;\n"
+			"  if (wlifted) thick0 = 2.4;\n"
+			"  soft = wlifted ? 0.98 : smoothstep(0.0, 0.06, thick0);\n"
+			"  N = normalize(Ng - (G - dot(G, Ng) * Ng) * 0.22);\n"
+			"  R = reflect(-V, N);\n"
+			"  float3 Rr = dot(R, wu.p2.xyz) < 0.02 ? normalize(R + wu.p2.xyz * (0.02 - dot(R, wu.p2.xyz))) : R;\n"
+			"  float3 rcol = water_rt_reflect(pw + wu.p2.xyz * 0.28, Rr, wu.sky.rgb, hz);\n"
+			"  float3 pbed = pw - V * clamp(wt, 0.0, 12.0);\n"
+			"  float caust = w_caustics(pbed.xz + wu.sun.xz * clamp(wt, 0.0, 6.0) * 0.35) * exp(-wt * 0.14);\n"
+			"  float3 beh_l = pow(max(behind, float3(0.0)), float3(2.2));\n"
+			"  float3 abs_k = exp(-wt * float3(0.24, 0.09, 0.08));\n"
+			"  float wday = clamp(dot(wu.sky.rgb, float3(0.299, 0.587, 0.114)) * 1.65, 0.05, 1.0);\n"
+			"  float3 wdeep = float3(0.020, 0.095, 0.115) * (wday * wday);\n"
+			"  float3 refr_l = (wlifted ? wdeep : beh_l * abs_k + wdeep * (1.0 - abs_k)) + float3(0.42, 0.68, 0.64) * (caust * 1.05 * wu.sun.w * wday * wday);\n"
+			"  float3 refl_l = pow(max(rcol, float3(0.0)), float3(2.2));\n"
+			"  float rmix = clamp(0.50 + pow(1.0 - saturate(dot(N, V)), 2.6) * 0.47, 0.50, 0.97);\n"
+			"  float3 linw = mix(refr_l, refl_l, rmix) * 0.94;\n"
+			"  linw = (linw * (2.51 * linw + 0.03)) / (linw * (2.43 * linw + 0.59) + 0.14);\n"
+			"  c = pow(saturate(linw), float3(1.0 / 2.2));\n" :
+			"  c = mix(c, mix(wu.sky.rgb, wu.sky.rgb * 1.15 + 0.04, hz * hz), fres * wu.sky.a);\n",
+		col, col);
 }
 
 /*
@@ -1713,6 +1852,10 @@ static char *glsl_generate(int dialect, const GfxVsKey *vk, const GfxFsKey *fk,
 	uint32_t smask = 0;
 
 	b.glsl = dialect;
+	if (fk->water == 4 && dialect == 1)
+		sb_printf(&b, "#ifdef GFX_FS\n"
+			      "#extension GL_EXT_ray_query : require\n"
+			      "#endif\n");
 	sb_printf(&b, "%s", GLSL_PRELUDE);
 	emit_vout(&b, vk);
 	sb_printf(&b, "#ifdef GFX_VS\n");
@@ -1750,8 +1893,11 @@ static char *glsl_generate(int dialect, const GfxVsKey *vk, const GfxFsKey *fk,
 	} else
 		emit_ff_vs(&b, vk);
 	sb_printf(&b, "#else\n");
-	if (fk->water)
+	if (fk->water) {
 		sb_printf(&b, "%s", WATER_GLSL);
+		if (fk->water == 4 && dialect == 1)
+			sb_printf(&b, "%s", WATER_RT_GLSL);
+	}
 	for (int i = 0; i < 8; ++i) {
 		int t = fk->prog || i < fk->nstages ? fk->st[i].tex : 0;
 		if (t)

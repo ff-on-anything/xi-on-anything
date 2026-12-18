@@ -180,6 +180,75 @@ static void test_cull(void)
 	}
 }
 
+/*
+ * Mirrored tiles miss the middle pixel by 0.0002 units on each side.
+ * Red and green both exceed white under MODULATE2X. Blue stays below
+ * the shoulder and alpha uses MODULATE4X.
+ */
+static void test_world_tiles(void)
+{
+	struct {
+		float x, y, z, nx, ny, nz;
+		uint32_t color;
+		float u, v;
+	} verts[4] = { 0 };
+	GfxWorldFrame f = { 0 };
+	GfxWorldInst inst[2] = { 0 };
+	GfxWorldItem item[2] = { 0 };
+	uint32_t texel = 0x20ffa040;
+	GfxTex *tex;
+	GfxBuf *vb;
+
+	if (!gfx_world_supported())
+		return;
+	for (int i = 0; i < 4; ++i) {
+		verts[i].x = (i & 1) ? 0.03125f : 0.0002f;
+		verts[i].y = (i & 2) ? -1 : 1;
+		verts[i].z = 0.5f;
+		verts[i].nz = -1;
+		verts[i].color = 0xffffffff;
+	}
+	vb = gfx_buf_create(sizeof(verts));
+	gfx_buf_upload(vb, verts, sizeof(verts));
+	tex = gfx_tex_create(GFX_TEX_2D, 21, 1, 1, 1, GFX_USE_SAMPLE);
+	gfx_tex_upload(tex, 0, 0, &texel, 4);
+	for (int i = 0; i < 2; ++i) {
+		identity(inst[i].world);
+		identity(inst[i].world_inv);
+		inst[i].world[0] = inst[i].world_inv[0] = i ? -1 : 1;
+		for (int j = 0; j < 3; ++j)
+			inst[i].ambient[j] = 1;
+		memset(inst[i].light, -1, sizeof(inst[i].light));
+		item[i].inst = i;
+		item[i].vb = vb;
+		item[i].tex = tex;
+		item[i].flags = GFX_WORLD_TWOSIDED;
+		item[i].prim = GFX_TRIANGLESTRIP;
+		item[i].count = 2;
+	}
+	identity(f.view);
+	identity(f.proj);
+	f.proj[0] = 32;
+	memcpy(f.view_proj, f.proj, sizeof(f.proj));
+	memcpy(f.vp, VP, sizeof(VP));
+	f.pixel[0] = 1.0f / W;
+	f.pixel[1] = 1.0f / H;
+	f.inst = inst;
+	f.item = item;
+	f.ninst = f.nitem = 2;
+	for (f.mode = 1; f.mode <= 2; ++f.mode) {
+		gfx_clear(0, NULL, 3, 0xff000000, 1.0f, 0, VP);
+		CHECK(gfx_world_draw(&f), "world tiles did not draw");
+		readback();
+		CHECK(near(px(8, 16), 0x80f4ea80, 1),
+		      "world highlights %u: %08x", f.mode, px(8, 16));
+		CHECK(px(16, 16) == px(8, 16) && px(24, 16) == px(8, 16),
+		      "world edge %u: %08x", f.mode, px(16, 16));
+	}
+	gfx_buf_destroy(vb);
+	gfx_tex_destroy(tex);
+}
+
 static void test_texture(void)
 {
 	gfx_clear(0, NULL, 3, 0xFF000000u, 1.0f, 0, VP);
@@ -1889,7 +1958,19 @@ static void test_scene_effects(void)
 int main(int argc, char **argv)
 {
 	SDL_Window *win = NULL;
-	if (argc > 1 && !strcmp(argv[1], "--window")) {
+	int window = argc > 1 && !strcmp(argv[1], "--window");
+
+#ifdef __linux__
+	/* SDL loads Vulkan through its video driver even without a window. */
+	if (!window) {
+		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+		if (!SDL_Init(SDL_INIT_VIDEO)) {
+			printf("no video driver: %s\n", SDL_GetError());
+			return 1;
+		}
+	}
+#endif
+	if (window) {
 		if (!SDL_Init(SDL_INIT_VIDEO) ||
 		    !(win = SDL_CreateWindow(
 			      "gfx_test", 640, 360,
@@ -1920,6 +2001,7 @@ int main(int argc, char **argv)
 	test_clear();
 	test_rhw_edges();
 	test_cull();
+	test_world_tiles();
 	test_texture();
 	test_sdf();
 	test_alpha();

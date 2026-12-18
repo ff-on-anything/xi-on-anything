@@ -14,6 +14,10 @@ Requests run as tasks on the game thread, one frame at a time. So a request
 may wait on frames, for key holds, frame captures and waits.
 
 Commands:
+  time                     simulation rate, frames and elapsed game ms
+  scale {rate}             game seconds per real second (FFXI_TIME_SCALE)
+  pause, resume            stop or restore the last positive rate
+  step {frames}            advance a paused world, default 400 game ms
   state                    sign-in state, the player, zone, position, target,
                            menu, chat input
   chat_send {line}         a line as if typed. /commands and //commands run.
@@ -269,7 +273,8 @@ local function position(i)
 end
 
 local function state()
-    local s = { login_status = game.login_status(), menu = menu_name() }
+    local s = { login_status = game.login_status(), menu = menu_name(),
+        direct_login = game.direct_login() }
     local text = xi.chat.input()
     s.chat_input = text and plain(text) or nil
     local pi = game.player_index()
@@ -450,6 +455,30 @@ local function run_lua(a)
 end
 
 local commands = {
+    time = function() return xi.simulation('time') end,
+    scale = function(a) return xi.simulation('scale', a.rate) end,
+    pause = function() return xi.simulation('scale', 0) end,
+    resume = function()
+        local t = xi.simulation('time')
+        if t.scale == 0 then return xi.simulation('scale', t.resume_scale) end
+        return t
+    end,
+    step = function(a)
+        local t = xi.simulation('time')
+        local n = a.frames
+        if n == nil then
+            if t.fps % 5 ~= 0 then error('specify a whole number of frames') end
+            n = t.fps * 2 / 5
+        end
+        local goal = t.frames + n
+        t = xi.simulation('step', n)
+        while t.pending > 0 do
+            coroutine.sleepf(1)
+            t = xi.simulation('time')
+        end
+        if t.frames < goal then error('left the world during the step') end
+        return t
+    end,
     state = function() return state() end,
     chat_send = function(a)
         if type(a.line) ~= 'string' then error('chat_send: line') end
@@ -588,6 +617,9 @@ local function listen()
 end
 
 server = listen()
+if not server and os.getenv('FFXI_TIME_SCALE') then
+    error('control port unavailable')
+end
 xi.events.on('frame', poll)
 xi.events.on('unload', function()
     release_keys()

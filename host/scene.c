@@ -115,11 +115,10 @@ enum {
 
 typedef struct Pick {
 	uint32_t inst, env;
-	float world[16], inv[16], wvp[16];
+	float world[16], inv[16];
 	uint32_t light
 		[GFX_WORLD_LIGHTS]; /* pool entries (D3DLIGHT8 at +8), 0 none */
 	uint32_t flags; /* GFX_WORLD_NORMALIZE */
-	uint8_t has_wvp;
 } Pick;
 
 typedef struct List {
@@ -299,6 +298,19 @@ static void read_mat(float *m, uint32_t a)
 #endif
 }
 
+#if defined(HAVE_SCENE) || defined(HAVE_CHARS)
+static uint64_t scene_fnv1a(uint64_t h, const void *data, size_t n)
+{
+	const uint8_t *p = (const uint8_t *)data;
+
+	for (size_t i = 0; i < n; ++i) {
+		h ^= p[i];
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+#endif
+
 #ifdef HAVE_SCENE
 static uint32_t shadow_zone_key(uint32_t mgr);
 
@@ -330,12 +342,14 @@ enum {
 
 struct sub_box {
 	uint32_t vb, count, prim;
+	uint64_t mesh_hash;
 	float center[3], extent[3];
 	uint8_t used, valid;
 };
 
 struct zone_sub {
 	uint32_t texo, vb, count, need;
+	uint64_t mesh_hash;
 	uint8_t blend, twosided, has_box;
 	float center[3], extent[3];
 	GfxTex *tex;
@@ -370,7 +384,7 @@ static struct zone_tex_slot g_ztex[ZTEX_SLOTS];
 static uint32_t g_zm_zone_key;
 static uint32_t g_batch_no = 1;
 static uint32_t g_pick_batch;
-static float g_pick_view[16], g_pick_proj[16], g_pick_vp[16];
+static float g_pick_vp[16];
 static int g_pick_vp_ok;
 
 static void zone_cache_clear(void)
@@ -479,8 +493,10 @@ static GfxTex *zone_tex_resolve(uint32_t iface, GfxSampler *samp_out)
 }
 
 static int sub_box_get(uint32_t vb, uint32_t prim, uint32_t count,
-		       float center[3], float extent[3])
+		       float center[3], float extent[3], uint64_t *mesh_hash)
 {
+	if (mesh_hash)
+		*mesh_hash = 0;
 	if (!g_sboxes) {
 		g_sboxes = (struct sub_box *)calloc(SUB_BOX_SLOTS,
 						    sizeof(*g_sboxes));
@@ -504,6 +520,8 @@ static int sub_box_get(uint32_t vb, uint32_t prim, uint32_t count,
 				if (e->valid) {
 					memcpy(center, e->center, 12);
 					memcpy(extent, e->extent, 12);
+					if (mesh_hash)
+						*mesh_hash = e->mesh_hash;
 				}
 				return e->valid;
 			}
@@ -514,14 +532,20 @@ static int sub_box_get(uint32_t vb, uint32_t prim, uint32_t count,
 		uint32_t vsize = 0;
 		uint32_t vmem = d3d8_world_vmem(vb, &vsize);
 		int ok = 0;
+		uint64_t mh = 0;
 		float lo[3] = { 1e30f, 1e30f, 1e30f };
 		float hi[3] = { -1e30f, -1e30f, -1e30f };
 
 		if (vmem && nverts && (uint64_t)nverts * 36u <= vsize) {
+			uint32_t hdr[2] = { prim, count };
+
 			ok = 1;
+			mh = scene_fnv1a(14695981039346656037ull, hdr,
+					 sizeof(hdr));
 #if defined(RT_GUEST_WINDOW) && !defined(FFXI_WII)
 			const uint8_t *vp = (const uint8_t *)GUEST_PTR(vmem);
 
+			mh = scene_fnv1a(mh, vp, (size_t)nverts * 36u);
 			for (uint32_t vi = 0; vi < nverts; ++vi, vp += 36) {
 				float p[3];
 
@@ -573,6 +597,7 @@ static int sub_box_get(uint32_t vb, uint32_t prim, uint32_t count,
 		e->vb = vb;
 		e->count = count;
 		e->prim = prim;
+		e->mesh_hash = ok ? (mh ? mh : 1ull) : 0ull;
 		e->used = 1;
 		e->valid = (uint8_t)ok;
 		++g_nsboxes;
@@ -583,6 +608,8 @@ static int sub_box_get(uint32_t vb, uint32_t prim, uint32_t count,
 			}
 			memcpy(center, e->center, 12);
 			memcpy(extent, e->extent, 12);
+			if (mesh_hash)
+				*mesh_hash = e->mesh_hash;
 		}
 		return ok;
 	}
@@ -740,8 +767,10 @@ static int zone_collect_subs(uint32_t prim, uint32_t ngroups, uint32_t groups,
 			sub->need = (uint32_t)need64;
 			sub->blend = rd16(s + SUB_BLEND) != 0;
 			sub->twosided = rd16(s + SUB_TWOSIDED) != 0;
-			sub->has_box = (uint8_t)sub_box_get(
-				vb, prim, count, sub->center, sub->extent);
+			sub->has_box = (uint8_t)sub_box_get(vb, prim, count,
+							    sub->center,
+							    sub->extent,
+							    &sub->mesh_hash);
 			sub->tex = t;
 			sub->buf = b;
 			sub->samp = samp;
@@ -914,14 +943,16 @@ static void slot_lights(uint32_t inst, uint32_t list, int deferred,
 
 static void pick_vp_load(uint32_t mgr)
 {
+	float view[16], proj[16];
+
 	g_pick_vp_ok = 0;
 	if (!mgr)
 		return;
-	read_mat(g_pick_view, mgr + MGR_VIEW);
-	read_mat(g_pick_proj, mgr + MGR_PROJ);
-	if (g_pick_proj[0] != 0.0f && g_pick_proj[5] != 0.0f &&
-	    (g_pick_proj[11] != 0.0f || g_pick_proj[15] != 0.0f)) {
-		mat_mul(g_pick_vp, g_pick_view, g_pick_proj);
+	read_mat(view, mgr + MGR_VIEW);
+	read_mat(proj, mgr + MGR_PROJ);
+	if (proj[0] != 0.0f && proj[5] != 0.0f &&
+	    (proj[11] != 0.0f || proj[15] != 0.0f)) {
+		mat_mul(g_pick_vp, view, proj);
 		g_pick_vp_ok = 1;
 	}
 }
@@ -1016,7 +1047,6 @@ uint32_t scene_zone_pick(uint32_t inst, uint32_t model, uint32_t lights,
 	if (!n)
 		return 0;
 	p.inst = inst, p.env = rd32(inst + INST_ENV), p.flags = 0;
-	p.has_wvp = 0;
 	read_mat(p.world, inst + INST_WORLD);
 	read_mat(p.inv, inst + INST_INV);
 	if (moving) {
@@ -1029,11 +1059,11 @@ uint32_t scene_zone_pick(uint32_t inst, uint32_t model, uint32_t lights,
 	float pl[6][4], apl[6][3];
 	int do_cull = g_cull && !moving && g_pick_vp_ok;
 
-	if (g_pick_vp_ok) {
-		mat_mul(p.wvp, p.world, g_pick_vp);
-		p.has_wvp = 1;
-		if (do_cull)
-			frustum_planes(p.wvp, pl, apl);
+	if (do_cull) {
+		float wvp[16];
+
+		mat_mul(wvp, p.world, g_pick_vp);
+		frustum_planes(wvp, pl, apl);
 	}
 	for (uint32_t i = 0; i < n; ++i) {
 		const struct zone_sub *sub = &subs[i];
@@ -1055,6 +1085,14 @@ uint32_t scene_zone_pick(uint32_t inst, uint32_t model, uint32_t lights,
 		it.flags = (sub->blend ? GFX_WORLD_BLEND : 0) |
 			   (sub->twosided ? GFX_WORLD_TWOSIDED : 0) |
 			   inst_flags;
+		it.mesh_hash = sub->mesh_hash;
+		if (sub->has_box) {
+			memcpy(it.center, sub->center, 12);
+			memcpy(it.extent, sub->extent, 12);
+		} else {
+			memset(it.center, 0, 12);
+			memset(it.extent, 0, 12);
+		}
 		list_add(deferred   ? &g_late :
 			 sub->blend ? &g_blend :
 				      &g_opaque,
@@ -1227,7 +1265,7 @@ static void env_light(EnvLight *e, uint32_t env, uint32_t mgr)
 	}
 	light_factor(L1);
 	dir_light(e->sun_dir, e->sun_col, L1);
-	sky_turn(e->sun_dir);
+	sky_turn_sun(e->sun_dir);
 	if (env) {
 		float k = sky_swap();
 
@@ -1235,7 +1273,7 @@ static void env_light(EnvLight *e, uint32_t env, uint32_t mgr)
 	}
 	light_factor(L2);
 	dir_light(e->sun2_dir, e->sun2_col, L2);
-	sky_turn(e->sun2_dir);
+	sky_turn_sun(e->sun2_dir);
 	color4(e->ambient, amb);
 	color4(e->fog_col, fogc);
 	float day = scene_day();
@@ -1584,31 +1622,27 @@ static void shadow_gather(uint32_t mgr, int i, const float *cam)
 							    36u)
 						continue;
 					GfxWorldItem it;
-					memset(&it, 0, sizeof it);
-					if (atest) {
-						uint32_t
-							texo = rd32(sb +
-								    SUB_TEX),
-							iface = texo ? rd32(texo +
-									    0x40) :
-								       0;
-						if (texo && !iface)
-							iface = rd32(texo +
-								     0x44);
-						it.tex =
-							iface ? d3d8_world_texture(
-									iface) :
-								NULL;
-						it.flags =
-							it.tex ?
-								GFX_WORLD_ATEST :
-								0;
+					uint32_t texo = rd32(sb + SUB_TEX);
+					uint32_t iface =
+						texo ? rd32(texo + 0x40) : 0;
+
+					memset(&it, 0, sizeof(it));
+					if (texo && !iface)
+						iface = rd32(texo + 0x44);
+					it.tex = iface ? d3d8_world_texture(
+								 iface) :
+							 NULL;
+					if (atest && it.tex) {
+						it.flags = GFX_WORLD_ATEST;
 						it.samp.addr_u =
 							it.samp.addr_v =
 								it.samp.addr_w =
 									1,
 						it.samp.mag = it.samp.min = 2;
 					}
+					(void)sub_box_get(vb, prim, count,
+							  it.center, it.extent,
+							  &it.mesh_hash);
 					it.vb = b, it.count = count,
 					it.prim = prim, it.inst = g_sh.nworld;
 					list_add(&g_sh.items, &it);
@@ -2269,15 +2303,10 @@ static void flush(void)
 		g_lights =
 			(GfxWorldLight *)malloc(g_caplights * sizeof *g_lights);
 	}
-	float f_view[16], f_proj[16], vp_mat[16];
+	float f_view[16], f_proj[16];
 
 	read_mat(f_view, mgr + MGR_VIEW);
 	read_mat(f_proj, mgr + MGR_PROJ);
-	int same_vp = g_pick_vp_ok && mat_eq(f_view, g_pick_view) &&
-		      mat_eq(f_proj, g_pick_proj);
-
-	if (!same_vp)
-		mat_mul(vp_mat, f_view, f_proj);
 	static EnvLight envs[64];
 	uint32_t nenvs = 0, nlights = 0, seen[256];
 	for (uint32_t i = 0; i < g_npicks; ++i) {
@@ -2292,10 +2321,6 @@ static void flush(void)
 			env_light(ne, p->env, mgr);
 			e = ne;
 		}
-		if (same_vp && p->has_wvp)
-			memcpy(w->wvp, p->wvp, sizeof(w->wvp));
-		else
-			mat_mul(w->wvp, p->world, vp_mat);
 		memcpy(w->world, p->world, sizeof(w->world));
 		memcpy(w->world_inv, p->inv, sizeof w->world_inv);
 		memcpy(w->sun_dir, e->sun_dir, sizeof w->sun_dir),
@@ -2328,6 +2353,7 @@ static void flush(void)
 	memset(&f, 0, sizeof f);
 	memcpy(f.view, f_view, sizeof f_view);
 	memcpy(f.proj, f_proj, sizeof f_proj);
+	mat_mul(f.view_proj, f_view, f_proj);
 	memcpy(f.vp, vp, sizeof vp);
 	f.pixel[0] = gvp[2] ? 1.0f / (float)gvp[2] : 0.0f,
 	f.pixel[1] = gvp[3] ? 1.0f / (float)gvp[3] : 0.0f;
@@ -2361,9 +2387,7 @@ static void flush(void)
 		gfx_chars_draw(
 			&cf); /* characters after the zone, as the game does */
 	if (total || (have_chars && cf.nitem))
-		d3d8_world_scene(
-			f_view, f_proj,
-			vp); /* the effects' scene: the game's draws in view */
+		d3d8_world_scene(f_view, f_proj, vp, total);
 	++g_count.flushes;
 done:
 	/*
@@ -2427,6 +2451,7 @@ struct Mesh {
 	uint32_t res, src,
 		n; /* the resource, its source vertices, vertices built */
 	uint32_t vbuf, cmd;
+	uint64_t mesh_hash; /* FNV-1a of rigid + weighted GfxCharVertex */
 	uint32_t used_frame;
 	GfxBuf *vb,
 		*uv; /* the vertices; their texture coordinates (the game's buffer is a dynamic one) */
@@ -2667,6 +2692,15 @@ static struct Mesh *mesh_build(uint32_t res, uint32_t vbuf, uint32_t total)
 		}
 		cv_bones(o, rd16(desc + 4 * (nr + i)),
 			 rd16(desc + 4 * (nr + i) + 2), remap);
+	}
+	{
+		uint32_t hdr[2] = { nr, nw };
+		uint64_t mh =
+			scene_fnv1a(14695981039346656037ull, hdr, sizeof(hdr));
+
+		if (nr + nw > 0)
+			mh = scene_fnv1a(mh, v, (size_t)(nr + nw) * sizeof(*v));
+		m->mesh_hash = mh ? mh : 1ull;
 	}
 	for (uint32_t i = 0; i < nd; ++i) {
 		uint32_t s = rd16(dup + 2 * i);
@@ -3468,6 +3502,8 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
 				it->env_tex = env_index ? env_tex : NULL;
 				if (env_index)
 					it->env_samp = env_samp;
+				it->mesh_hash = mesh->mesh_hash;
+				it->nbones = nb;
 				++g_ccount.items;
 			}
 		}

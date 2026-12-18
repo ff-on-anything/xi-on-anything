@@ -5,6 +5,10 @@
         generated/ (Square Enix code: generated/ is gitignored, never committed)
   python3 tools/build_posix.py boot64 --game <folder>    the boot test (R3.1)
   python3 tools/build_posix.py host64 --game <folder>    the game host, with SDL3
+  python3 tools/build_posix.py host64-headless --game <folder> [--kit <dir>]
+        Linux host with no display or GPU, for CPU profiling
+  python3 tools/build_posix.py host64-headless-vk --game <folder> [--kit <dir>]
+        Linux host with no display, drawing only for screenshots
   python3 tools/build_posix.py gfxtest                   the graphics back end and the D3D8 front end,
         offscreen, without the game (tests/gfx/gfx_test.c, tests/gfx/d3d8_test.c)
   python3 tools/build_posix.py vfstest                   the game's paths to host paths (runtime/portable/vfs.c),
@@ -14,7 +18,7 @@
         (runtime/portable/gfx/gfx_key.h), without a GPU (tests/gfx/gfx_key_test.c)
   python3 tools/build_posix.py pacetest                  frame pacing
         (host/pace.c) against a made-up display, without the game
-        (tests/host/pace_test.c)
+        (tests/host/pace_test.c), plus the group clock on Linux
   python3 tools/build_posix.py giltest                   gil counter input
         (host/gil_input.h), without the game (tests/host/gil_input_test.c)
   python3 tools/build_posix.py datuitest --game <folder>  the game's UI art read from its DATs (host/ui/datui.c):
@@ -60,6 +64,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -166,6 +171,7 @@ if GFX_QUEUE:
     GFX_CFLAGS.append('-DGFX_QUEUE')
 if sys.platform == 'darwin' and not VK_ON_MAC:
     GFX_SOURCES = ['runtime/portable/gfx/gfx_fx.c', 'runtime/portable/gfx/gfx_scene.c', 'runtime/portable/gfx/gfx_msl.c', 'runtime/portable/gfx/gfx_msl_shaders.c',
+                   'runtime/portable/gfx/gfx_pbr_pack.c',
                    'runtime/portable/gfx/gfx_upscale.c',
                    'runtime/portable/gfx/gfx_metal.m']
     GFX_LIBS = ['-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'Foundation',
@@ -177,6 +183,7 @@ if sys.platform == 'darwin' and not VK_ON_MAC:
 else:
     # Vulkan 1.3 (gfx_vulkan.c), its shaders compiled with glslang, memory through VMA (third_party/vma)
     GFX_SOURCES = ['runtime/portable/gfx/gfx_fx.c', 'runtime/portable/gfx/gfx_scene.c', 'runtime/portable/gfx/gfx_msl.c', 'runtime/portable/gfx/gfx_msl_shaders.c',
+                   'runtime/portable/gfx/gfx_pbr_pack.c',
                    'runtime/portable/gfx/gfx_vulkan.c', 'runtime/portable/gfx/gfx_vma.cpp', 'third_party/volk/volk.c']
     if GFX_QUEUE:
         GFX_SOURCES.append('runtime/portable/gfx/gfx_queue.c')
@@ -222,7 +229,7 @@ HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d
                 'runtime/portable/winapi/input.c', 'runtime/portable/winapi/dinput.c', 'runtime/portable/winapi/ws2.c', 'host/host64.c',
                 'host/signin/lsb_login.c', 'host/ui/datui.c', 'host/ui/uidraw.c', 'host/modern.c', 'host/padmap.c', 'host/cexi.c', 'host/discord.c', 'host/frame.c', 'host/scene.c', 'host/ps2fix.c', 'host/texload.c', 'host/texcache.c', 'host/signin/signin.c', 'host/sewave.c', 'host/ui/ui_art.c', 'host/ui/vicons.c', 'host/signin/keychain.c', 'host/appdefaults.c',
                 'runtime/portable/geometry/geometry_hooks.c',
-                'host/frametrace.c', 'host/pace.c',
+                'host/frametrace.c', 'host/pace.c', 'host/group_clock.c',
                 'host/kzpose.c', 'host/kzpose_core.c', 'host/kzpose_fast.c',
                 'host/kzpose_trace.c', 'host/calclight.c', 'host/envfast.c',
                 'host/mathfast.c', 'host/ftol.c', 'host/uifast.c',
@@ -359,7 +366,13 @@ def compile_stale(sources, objdir, extra):
         objs.append(obj)
         deps = obj[:-2] + '.d'
         if build.gcc_out_of_date(ROOT, os.path.join(ROOT, obj), os.path.join(ROOT, deps)):
-            flags = CFLAGS + extra + (GEN_WARNINGS if s.startswith('generated/') else [])
+            flags = CFLAGS + extra
+            if s.startswith('generated/'):
+                flags += GEN_WARNINGS
+                # Debug info for 160 MB of generated C costs a third of
+                # the compile time and most of the object size.
+                if not os.environ.get('XI_GEN_DEBUG'):
+                    flags = [f for f in flags if f != '-g']
             cc = CC
             if s.endswith('.m'):  # Objective-C: references counted by hand (gfx_metal.m)
                 flags = [f for f in flags if f != '-std=c11'] + ['-fno-objc-arc']
@@ -369,6 +382,7 @@ def compile_stale(sources, objdir, extra):
             jobs.append(cc + ['-c'] + flags + ['-MMD', '-MF', deps, s, '-o', obj])
     if jobs:
         print('compiling %d of %d' % (len(jobs), len(sources)))
+        t0 = time.monotonic()
         failed = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
             for n, (cmd, rc) in enumerate(zip(jobs, ex.map(lambda c: subprocess.call(c, cwd=ROOT), jobs)), 1):
@@ -381,6 +395,8 @@ def compile_stale(sources, objdir, extra):
             # (a player's first build on a Steam Deck); a real error fails again, alone
             retry = [cmd for cmd in jobs if cmd[-3] in failed]
             failed = [cmd[-3] for cmd in retry if subprocess.call(cmd, cwd=ROOT)]
+        secs = time.monotonic() - t0
+        print(f'time compile {objdir} {secs:.1f}s')
         if failed:
             raise SystemExit('failed: ' + ', '.join(failed))
     return objs
@@ -404,7 +420,9 @@ def translate():
     if sys.platform == 'linux':
         os.environ.setdefault('XI_TRANSLATE_PORTABLE_WII', '1')
     build.write_build_h()
+    t0 = time.monotonic()
     build.recomp('generated/all', ['--all'])
+    print(f'time translate {time.monotonic() - t0:.1f}s')
 
 
 def boot64(game):
@@ -503,7 +521,24 @@ def kit(out):
     print('kit in %s: %d libraries, %d sources left for the device' % (out, len(libs), len(device)))
 
 
-def host64_kit(game, kitdir):
+def link_headless(objs, flags, libs, from_kit=False):
+    """Build the Linux host without the Vulkan device or render queue."""
+    host = [s for s in HOST_SOURCES if s not in GFX_SOURCES]
+    sources = (PORTABLE + host + ADDON_SOURCES + SAMPLER_SOURCES +
+               ['runtime/portable/gfx/gfx_null.c'])
+    objdir = 'build/obj/host64-headless'
+    if from_kit:
+        sources.append('host/kit_mem.c')
+        objdir += '-kit'
+    flags = flags + ['-DXI_GFX_NULL', '-DXI_SAMPLER_POSIX']
+    objs = objs + compile_stale(sources, objdir, flags)
+    output = 'build/host64-headless'
+    run((CXX if from_kit else CC) + PIE_LINK + ['-o', output] + objs + libs +
+        ['-rdynamic'])
+    print(f'built {output}')
+
+
+def host64_kit(game, kitdir, target='host64'):
     """host64 from a kit (kit()): the translation and the build.h sources compiled here, the rest linked
     from the kit's archives."""
     kitdir = os.path.abspath(kitdir)
@@ -526,26 +561,39 @@ def host64_kit(game, kitdir):
                           ['-I', 'generated/ffxi'] + gen_flags)
     # the headers: SDL3's public ones are the same on every platform (third_party/sdl3/include)
     addon_cflags, _ = addons(make=False)
-    kit_gfx = ['-DXI_GFX_VULKAN'] + (['-DGFX_QUEUE']
-                                     if k.get('gfx_queue') else [])
     inc = (['-I', 'third_party/sdl3/include'] + thirdparty.flags('mbedtls') +
-           addon_cflags + kit_gfx)
+           addon_cflags)
+    libs = [os.path.join(kitdir, 'lib', lib) for lib in k['libs']
+            if lib != 'libxi.a']
+    if target == 'host64-headless':
+        # libxi.a contains Vulkan and its callers. Reuse just the libraries.
+        run([sys.executable, 'tools/embed_lua.py'])
+        libs = ['-Wl,--start-group'] + libs + ['-Wl,--end-group'] + k['system']
+        return link_headless(objs, inc, libs, from_kit=True)
+    inc.append('-DXI_GFX_VULKAN')
+    if target == 'host64-headless-vk':
+        inc.append('-DXI_HEADLESS_VK')
+    if k.get('gfx_queue'):
+        inc.append('-DGFX_QUEUE')
     if k.get('sampler'):
         inc.append('-DXI_SAMPLER_POSIX')
     # and host/kit_mem.c: compiler_rt's memcpy, memcmp and the rest local to host64, so its libraries use
     # glibc's. In the same call: the folder's .flags records one set, and another would rebuild them all
-    objs += compile_stale(k['device_sources'] + ['host/kit_mem.c'], 'build/obj/host64-kit', inc)
-    libs = [os.path.join(kitdir, 'lib', l) for l in k['libs'] if l != 'libxi.a']
+    objs += compile_stale(k['device_sources'] + ['host/kit_mem.c'],
+                          f'build/obj/{target}-kit', inc)
     # libxi.a whole, as the other builds link every object: addons find win32_ffi.c's and gdifont_ffi.c's
     # functions by name (ffi.C), so nothing references them and an archive would leave them out
     xi = ['-Wl,--whole-archive', os.path.join(kitdir, 'lib', 'libxi.a'), '-Wl,--no-whole-archive']
-    run(CXX + PIE_LINK + ['-o', 'build/host64'] + objs + xi + ['-Wl,--start-group'] + libs + ['-Wl,--end-group'] + k['system'] +
-        ['-rdynamic'])
-    buildinfo.stamp(os.path.join(ROOT, 'build', 'runtime.json'))
-    print('built build/host64 from the kit; run: build/host64 --game %s --server <name>' % shlex.quote(game))
+    output = f'build/{target}'
+    run(CXX + PIE_LINK + ['-o', output] + objs + xi + ['-Wl,--start-group'] +
+        libs + ['-Wl,--end-group'] + k['system'] + ['-rdynamic'])
+    if target == 'host64':
+        buildinfo.stamp(os.path.join(ROOT, 'build', 'runtime.json'))
+    print(f'built {output} from the kit; run: {output} --game '
+          f'{shlex.quote(game)} --server <name>')
 
 
-def host64(game):
+def host64(game, target='host64'):
     translate()
     run([sys.executable, 'recomp/recomp.py', '--meta', build.FFXI_META, '--image', GEN_FFXI_IMAGE, '--retail',
          build.FFXI_RETAIL, '--module', 'ffxi', '--out', 'generated/ffxi', '--all'])
@@ -557,11 +605,18 @@ def host64(game):
     objs += compile_stale(generated('ffxi'), 'build/ffxi64',
                           ['-I', 'generated/ffxi'] + GEN_CFLAGS)
     addon_cflags, addon_libs = addons()
-    objdir = 'build/obj/host64-vk' if VK_ON_MAC else 'build/obj/host64'
+    if target == 'host64-headless':
+        flags = sdl_cflags + tls_cflags + addon_cflags
+        libs = sdl_libs + tls_libs + addon_libs + ['-lm', '-lpthread', '-lrt']
+        return link_headless(objs, flags, libs)
+    output = HOST64 if target == 'host64' else f'build/{target}'
+    objdir = 'build/obj/' + os.path.basename(output)
+    flags = sdl_cflags + tls_cflags + addon_cflags + GFX_CFLAGS
+    if target == 'host64-headless-vk':
+        flags.append('-DXI_HEADLESS_VK')
     objs += compile_stale(
         PORTABLE + HOST_SOURCES + ADDON_SOURCES + SAMPLER_SOURCES, objdir,
-        sdl_cflags + tls_cflags + addon_cflags + GFX_CFLAGS +
-        ['-DXI_SAMPLER_POSIX'])
+        flags + ['-DXI_SAMPLER_POSIX'])
     # -export_dynamic: addons' ffi.C finds D3DX and Win32 (host/addons/d3d_ffi.c, win32_ffi.c) with
     # dlsym(RTLD_DEFAULT), so their symbols stay in the executable's export table
     export = ['-Wl,-export_dynamic'] if sys.platform == 'darwin' else ['-rdynamic']
@@ -571,15 +626,31 @@ def host64(game):
     if sys.platform == 'darwin':  # Apple's linker warns of a library twice
         libs = [f for i, f in enumerate(libs)
                 if not f.startswith('-l') or f not in libs[:i]]
-    run(CC + PIE_LINK + ['-o', HOST64] + objs + libs + export)
-    buildinfo.stamp(os.path.join(ROOT, 'build', 'runtime.json'))
-    print(f'built {HOST64}; run: {HOST64} --game {shlex.quote(game)} '
+    run(CC + PIE_LINK + ['-o', output] + objs + libs + export)
+    if target == 'host64':
+        buildinfo.stamp(os.path.join(ROOT, 'build', 'runtime.json'))
+    print(f'built {output}; run: {output} --game {shlex.quote(game)} '
           '--server <name>')
 
 
 def gfxtest():
     """The back end alone (gfx_test), then the D3D8 front end on it through its COM thunks (d3d8_test)."""
     sdl_cflags, sdl_libs = sdl()
+    d3d = PORTABLE + [
+        'runtime/portable/winapi/user32.c',
+        'runtime/portable/winapi/input.c',
+        'runtime/portable/winapi/d3d8.c',
+        'tests/gfx/d3d8_test.c',
+    ]
+    if sys.platform == 'linux':
+        objs = compile_stale(
+            d3d + ['runtime/portable/gfx/gfx_null.c'],
+            'build/d3d8test-null',
+            sdl_cflags + ['-DXI_GFX_NULL', '-UXI_HEADLESS_VK'])
+        run(CC + ['-o', 'build/d3d8_test_null'] + objs + sdl_libs +
+            ['-lm', '-lpthread'])
+        run(['build/d3d8_test_null'])
+
     # gfx_test and d3d8_test include raw gfx.h and test the back end directly
     # without the render queue.
     gfx = [s for s in GFX_SOURCES if not s.endswith('/gfx_queue.c')]
@@ -587,16 +658,7 @@ def gfxtest():
                          sdl_cflags)
     run(CC + ['-o', 'build/gfx_test'] + objs + sdl_libs + GFX_LIBS)
     run(['build/gfx_test'])
-    objs = compile_stale(
-        PORTABLE + gfx + [
-            'runtime/portable/winapi/user32.c',
-            'runtime/portable/winapi/input.c',
-            'runtime/portable/winapi/d3d8.c',
-            'tests/gfx/d3d8_test.c',
-        ],
-        'build/d3d8test',
-        sdl_cflags,
-    )
+    objs = compile_stale(d3d + gfx, 'build/d3d8test', sdl_cflags)
     run(CC + ['-o', 'build/d3d8_test'] + objs + sdl_libs + GFX_LIBS + ['-lm', '-lpthread'])
     run(['build/d3d8_test'])
 
@@ -625,11 +687,19 @@ def keytest():
 
 
 def pacetest():
-    """host/pace.c against a made-up display: tests/host/pace_test.c."""
+    """Test display pacing and the Linux group clock without the game."""
     os.makedirs(os.path.join(ROOT, 'build'), exist_ok=True)
     run(CC + CFLAGS + ['-I', 'host', '-o', 'build/pace_test',
                        'tests/host/pace_test.c', 'host/pace.c', '-lm'])
     run(['build/pace_test'])
+    if sys.platform == 'linux':
+        run(CC + CFLAGS + ['-I', 'host', '-o', 'build/group_clock_test',
+                           'tests/host/group_clock_test.c',
+                           'host/group_clock.c', '-lm'])
+        run(['build/group_clock_test'])
+        run(CC + CFLAGS + ['-I', 'host', '-o', 'build/direct_login_test',
+                           'tests/host/direct_login_test.c'])
+        run(['build/direct_login_test'])
 
 
 def giltest():
@@ -837,7 +907,7 @@ def main():
     ap.add_argument('target', choices=[
         'prepare', 'boot64', 'host64', 'gfxtest', 'vfstest', 'keytest',
         'grasstest', 'pacetest', 'giltest', 'datuitest', 'app', 'kit',
-        'desktop'])
+        'desktop', 'host64-headless', 'host64-headless-vk'])
     ap.add_argument('--out', default='build/kit')  # kit: where it goes
     ap.add_argument('--kit')  # host64: build from this kit
     ap.add_argument('--game', default=os.path.expanduser('~/SquareEnix/FINAL FANTASY XI'))
@@ -857,6 +927,8 @@ def main():
     ap.add_argument('--ui-aspect')
     ap.add_argument('--dats')
     args = ap.parse_args()
+    if args.target.startswith('host64-headless') and sys.platform != 'linux':
+        ap.error(f'{args.target} requires Linux')
     if args.target == 'gfxtest':
         return gfxtest()
     if args.target == 'vfstest':
@@ -885,9 +957,9 @@ def main():
     elif args.target == 'boot64':
         boot64(game)
     elif args.kit:
-        host64_kit(game, args.kit)
+        host64_kit(game, args.kit, args.target)
     else:
-        host64(game)
+        host64(game, args.target)
 
 
 if __name__ == '__main__':

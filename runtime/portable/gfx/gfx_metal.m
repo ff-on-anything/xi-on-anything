@@ -160,6 +160,8 @@ struct GfxTex {
 	uint64_t up_serial;
 	/* every render target and depth surface (g_targets) */
 	GfxTex *next_target;
+	/* every texture (g_live_tex), for gfx_shutdown */
+	GfxTex *live_next, **live_at;
 };
 
 typedef struct Chunk {
@@ -987,7 +989,30 @@ struct GfxBuf {
 	uint64_t used; /* the last frame serial that drew from it */
 	uint64_t up_last,
 		up_prev; /* the frames of its last two uploads (buf_volatile) */
+	GfxBuf *live_next, **live_at; /* g_live_buf */
 };
+
+/*
+ * Every texture and buffer made and not yet destroyed: what gfx_shutdown
+ * gives back when the game ends without destroying its own.
+ */
+static GfxTex *g_live_tex;
+static GfxBuf *g_live_buf;
+
+#define LIVE_ADD(head, o)                                  \
+	do {                                               \
+		(o)->live_next = (head);                   \
+		if (head)                                  \
+			(head)->live_at = &(o)->live_next; \
+		(head) = (o);                              \
+		(o)->live_at = &(head);                    \
+	} while (0)
+#define LIVE_DEL(o)                                             \
+	do {                                                    \
+		*(o)->live_at = (o)->live_next;                 \
+		if ((o)->live_next)                             \
+			(o)->live_next->live_at = (o)->live_at; \
+	} while (0)
 
 /*
  * A static buffer the game keeps rewriting (uploaded in two frames out of the
@@ -1008,6 +1033,7 @@ GfxBuf *gfx_buf_create(uint32_t size)
 	b->size = size;
 	b->b = [g_dev newBufferWithLength:size
 				  options:MTLResourceStorageModeShared];
+	LIVE_ADD(g_live_buf, b);
 	return b;
 }
 
@@ -1020,6 +1046,7 @@ void gfx_buf_destroy(GfxBuf *b)
 		return;
 	sun_cache_forget(b->b);
 	[b->b release]; /* command buffers using it hold their own references */
+	LIVE_DEL(b);
 	free(b);
 }
 
@@ -1144,6 +1171,7 @@ GfxTex *gfx_tex_create(int type, uint32_t fmt, uint32_t w, uint32_t h,
 		}
 		if (use != GFX_USE_SAMPLE)
 			t->next_target = g_targets, g_targets = t;
+		LIVE_ADD(g_live_tex, t);
 		return t;
 	}
 }
@@ -1172,6 +1200,7 @@ void gfx_tex_destroy(GfxTex *t)
 	[t->tex release];
 	for (int i = 0; i < GFX_READBACKS; ++i)
 		[t->rb[i] release];
+	LIVE_DEL(t);
 	free(t);
 }
 
@@ -2445,7 +2474,7 @@ static id<MTLSamplerState> sampler(const GfxSampler *k)
 
 /*
  * The same, with mips picked bias levels finer (negative for the upscaler's
- * world). With bias 0, or on Metal without sampler bias (before macOS 26), this
+ * world). With bias 0, on Metal before macOS 26, or with an older SDK, this
  * is sampler().
  */
 static Map g_bsamplers;
@@ -2453,6 +2482,7 @@ static id<MTLSamplerState> sampler_bias(const GfxSampler *k, float bias)
 {
 	if (bias == 0.0f || k->mip == 0)
 		return sampler(k);
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
 	if (@available(macOS 26.0, iOS 26.0, *)) {
 		struct {
 			GfxSampler k;
@@ -2489,6 +2519,7 @@ static id<MTLSamplerState> sampler_bias(const GfxSampler *k, float bias)
 		map_put(&g_bsamplers, &key, sizeof key, s);
 		return s;
 	}
+#endif
 	return sampler(k);
 }
 
@@ -6932,7 +6963,7 @@ static const char WORLD_MSL[] =
 		LAMP_MSL GI_MSL AO_MSL
 	"struct WF { float4x4 vp; float4 params; };\n" /* params: alpha reference 0..255, the pixel-centre fixup */
 	"struct WL { float4 pos, diffuse, ambient, att; };\n"
-	"struct WI { float4x4 wvp, world, world_inv; float4 sun_dir, sun_col, sun2_dir, sun2_col, ambient, fog, fog_col; int4 light; };\n"
+	"struct WI { float4x4 world, world_inv; float4 sun_dir, sun_col, sun2_dir, sun2_col, ambient, fog, fog_col; int4 light; };\n"
 	"struct WD { uint inst, flags; };\n"
 	"struct VI { float3 pos [[attribute(0)]]; float3 nrm [[attribute(1)]]; float4 col [[attribute(2)]]; float2 uv [[attribute(3)]]; };\n"
 	"struct VO { float4 pos [[position]]; float2 uv; float4 col; float3 sun; float3 wpos; float3 nrm; float z;\n"
@@ -6992,7 +7023,10 @@ static const char WORLD_MSL[] =
 	"  float3 n = (float4(v.nrm, 0.0) * in.world_inv).xyz;\n"
 	"  if (D.flags & 32u) n = normalize(n);\n"
 	"  VO o;\n"
-	"  o.pos = in.wvp * float4(v.pos, 1.0);\n"
+	/* Join rotated terrain tiles on the world grid, as in WORLD_GLSL. */
+	"  float3 grid = round(wp.xyz);\n"
+	"  wp.xyz = select(wp.xyz, grid, abs(wp.xyz - grid) < 0.0005);\n"
+	"  o.pos = F.vp * wp;\n"
 	"  o.z = o.pos.w;\n"
 	"  o.pos.x += o.pos.w * F.params.y;\n" /* D3D's pixel centres onto Metal's, as gfx_msl.c's fixup */
 	"  o.pos.y -= o.pos.w * F.params.z;\n"
@@ -7071,7 +7105,12 @@ static const char WORLD_MSL[] =
 	"    c = saturate(c + sun);\n"
 	"  } else if (k_pixel || k_ao) c = saturate(c + sun);\n"
 	"  float4 tx = t.sample(s, i.uv);\n"
-	"  float4 o = float4(saturate(2.0 * tx.rgb * c), saturate(4.0 * tx.a * i.col.a));\n" /* MODULATE2X, MODULATE4X */
+	"  float3 rgb = 2.0 * tx.rgb * c;\n"
+	"  if (F.params.w == 0.0) {\n"
+	"    float3 hi = max(rgb - 0.75, 0.0);\n"
+	"    rgb = min(rgb, 0.75) + hi / (1.0 + 4.0 * hi);\n"
+	"  }\n"
+	"  float4 o = float4(rgb, saturate(4.0 * tx.a * i.col.a));\n"
 	"  if (k_atest && !(o.a * 255.0 > F.params.x)) discard_fragment();\n"
 	"  if (k_spec && k_shadow) {\n" /* the sun's (or moon's) highlight, where it reaches, and the lamps' */
 	"    constant WI& in = I[i.inst];\n"
@@ -8165,9 +8204,11 @@ static int world_draw(const GfxWorldFrame *f)
 			float vp[16];
 			float params[4];
 		} fu;
-		mat_mul(fu.vp, f->view, f->proj);
+		memcpy(fu.vp, f->view_proj, sizeof(fu.vp));
 		fu.params[0] = f->alpha_ref, fu.params[1] = f->pixel[0],
-		fu.params[2] = f->pixel[1], fu.params[3] = 0.0f;
+		fu.params[2] = f->pixel[1];
+		fu.params[3] = cf == MTLPixelFormatRGBA16Float &&
+			       g_fxs.tonemap > 0.0f;
 		id<MTLBuffer> fb, ib, lb;
 		NSUInteger fo, io, lo;
 		memcpy(ring(sizeof fu, 256, &fb, &fo), &fu, sizeof fu);
@@ -13516,6 +13557,12 @@ static uint64_t mono_ns(void)
 	return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
+/* The iOS SDK's headers leave these out of MTLDrawable; the objects have them. */
+@protocol XIShownDrawable <MTLDrawable>
+@property (nonatomic, readonly) CFTimeInterval presentedTime;
+- (void)addPresentedHandler:(void (^)(id<XIShownDrawable>))block;
+@end
+
 /*
  * Tells the host when the display shows this drawable: for frame pacing
  * (gfx_present_tag's frame) and for a frame trace. asked is mono_ns before
@@ -13536,7 +13583,8 @@ static void tell_shown(id<CAMetalDrawable> drawable, uint64_t asked)
 		return;
 	uint64_t called = mono_ns();
 
-	[drawable addPresentedHandler:^(id<MTLDrawable> d) {
+	[(id<XIShownDrawable>)drawable addPresentedHandler:^(
+					       id<XIShownDrawable> d) {
 		CFTimeInterval t = d.presentedTime;
 
 		if (t <= 0.0)
@@ -14381,3 +14429,74 @@ int gfx_init(void *window, int vsync)
 		return 1;
 	}
 }
+
+#if TARGET_OS_IPHONE
+/* g_pipes holds PipeEntry structs, the rest objects or PIPE_FAILED. */
+static void map_clear(Map *m)
+{
+	for (uint32_t i = 0; i < m->cap; ++i) {
+		MapEnt *e = &m->e[i];
+		void *o = (__bridge void *)e->obj;
+
+		if (!e->hash)
+			continue;
+		if (m == &g_pipes) {
+			PipeEntry *pe = (PipeEntry *)o;
+
+			o = atomic_load(&pe->state);
+			free(pe);
+		}
+		if (o && o != PIPE_FAILED)
+			[(__bridge id)o release];
+		free(e->key);
+	}
+	free(m->e);
+	memset(m, 0, sizeof *m);
+}
+
+void gfx_shutdown(void)
+{
+	if (!g_dev)
+		return;
+	@autoreleasepool {
+		submit(1);
+		/* the queue runs in order: this one done, all before it are */
+		id<MTLCommandBuffer> c = [g_queue commandBuffer];
+		[c commit];
+		[c waitUntilCompleted];
+		/* the last frame's handler, which may run just after */
+		for (int i = 0;
+		     i < 1000 && atomic_load(&g_completed) + 1 < g_serial; ++i)
+			usleep(1000);
+		while (atomic_load(&g_pipes_building))
+			usleep(1000);
+		if (g_pipe_file_queue)
+			dispatch_sync(g_pipe_file_queue, ^{
+				      });
+		while (g_live_tex)
+			gfx_tex_destroy(g_live_tex);
+		while (g_live_buf)
+			gfx_buf_destroy(g_live_buf);
+		Map *maps[] = { &g_libs,     &g_pipes,	     &g_depths,
+				&g_samplers, &g_clear_pipes, &g_bsamplers };
+		for (size_t i = 0; i < sizeof maps / sizeof *maps; ++i)
+			map_clear(maps[i]);
+		for (int i = 0; i < FRAMES; ++i) {
+			Frame *f = &g_frames[i];
+			for (uint32_t j = 0; j < f->nchunks; ++j)
+				[f->chunks[j].buf release];
+			free(f->chunks);
+		}
+		[g_wall.tex release];
+		[g_scratch_depth release];
+		[g_world_drawn release];
+		[g_labels release];
+		if (g_view)
+			SDL_Metal_DestroyView(g_view);
+		[g_queue release];
+		[g_dev release];
+		g_dev = nil;
+	}
+	fprintf(stderr, "[recomp] gfx: Metal given back\n");
+}
+#endif

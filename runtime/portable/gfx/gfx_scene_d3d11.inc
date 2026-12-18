@@ -354,7 +354,7 @@ static int world_draw(const GfxWorldFrame *f)
 	ID3D11DeviceContext *x = g_ctx;
 	float params[4] = { f->alpha_ref, f->pixel[0], f->pixel[1], 0.0f };
 
-	scn_wf(NULL, params);
+	scn_wf(f->view_proj, params);
 	scn_srv(1, 1, 1, ib);
 	scn_srv(1, 1, 2, lb);
 	int pixel = f->mode == 2, shadow = g_scn.on;

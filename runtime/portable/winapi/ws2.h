@@ -3,8 +3,16 @@
 
 #include <stdint.h>
 
+/* Optional timeout for an event wait, by the caller's return address. */
+extern uint32_t (*ws2_wait_ms)(uint32_t caller, uint32_t ms);
+
 /* Starts host networking and registers the shims (before the images are mapped). */
 void ws2_init(void);
+/*
+ * The game's sockets, when it has ended: shut down (close_them 0), which
+ * wakes a thread blocked on one, then closed once those threads are gone.
+ */
+void ws2_end(int close_them);
 /* Where the game's hosts are: gethostbyname answers the game's domain and every name under it with
  * this IPv4 address (host byte order) instead of asking DNS, whose answer is Square Enix's. */
 void ws2_set_game_server(uint32_t ipv4_host_order);

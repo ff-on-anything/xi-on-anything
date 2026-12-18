@@ -13,7 +13,13 @@
 
 #include <stdint.h>
 
+#include "plat.h"
+
 int gwin_init(void);
+#ifdef PLAT_QUIT
+/* The game has ended and its threads are gone: the window is given back. */
+void gwin_end(void);
+#endif
 
 /* Pages. `addr` 0 = anywhere. Reserving marks granules used without committing them. */
 uint32_t gwin_reserve(uint32_t addr, uint32_t size);

@@ -60,6 +60,9 @@ needs:
                       as moving. Optional, as a group
   frame_gate_back     (hook) after frame_gate7's fcom, which keeps the step:
                       puts it back
+  frame_fall          (hook) the actor's fall speed added to its height.
+                      Above 60 fps the host takes only this frame's share.
+                      Optional
   frame_kmul1..3, frame_karg1..5, frame_kst, frame_klerp, frame_vcount1..2,
   frame_vstep1..2     (hooks) and frame_once_sites: loops that step once per
                       sixtieth (an actor's drawn position and heading, the
@@ -215,6 +218,8 @@ GATES = [
 # the x87 stack (hooked at the fcom and at the add after, to put it back):
 # fcom [0.01]; add esp,0x20; fnstsw ax
 GATE_KEEP = pat('d815 k 83c420 dfe0 2500410000')
+# After the first step's 0.4 cap, load height and add fall speed.
+FALL = pat('c786 f4000000 cdcccc3e d94424 ? d886 f4000000')
 # Loops that step something per sixtieth: "for each sixtieth of the delta"
 # (t = dt; do {...; t -= 1} while t > 0, or n = (int)dt; for i < n). A
 # fraction runs such a float loop once, so above 60 fps it steps once a frame,
@@ -470,6 +475,10 @@ def optional_hooks(img, lo, hi, base, getters):
         for i, a in enumerate(gates + keeps):
             out[f'frame_gate{i + 1}'] = a
         out['frame_gate_back'] = keeps[0] + 6
+
+    falls = hits(FALL, 14)
+    if want('fall speed', falls, 1, 'frame_fall'):
+        out['frame_fall'] = falls[0]
 
     remotes = hits(REMOTE1, 0x1d) + hits(REMOTE2, 0xb)
     if want('actor moves', remotes, 2, 'frame_remote*'):

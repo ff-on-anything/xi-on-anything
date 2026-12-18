@@ -120,6 +120,29 @@ int plat_thread_start(void (*fn)(void *), void *arg);
 int plat_thread_start_core(
 	void (*fn)(void *), void *arg,
 	int core); /* one that never ends, on that core where it can */
+#if defined(FFXI_IOS)
+/*
+ * Ending the threads plat_thread_start made, for a host that runs the game
+ * again in the same process (the iPhone launcher). Once asked, each one ends
+ * at its next wait, sleep or quit point. plat_threads_quit wakes them and
+ * returns how many are still running after ms milliseconds.
+ */
+#define PLAT_QUIT 1
+uint32_t plat_threads_quit(uint32_t ms);
+void plat_quit_point(void);
+int plat_quitting(void);
+/* Gives back an address range plat_reserve made, committed pages and all. */
+void plat_unreserve(void *p, size_t size);
+#else
+static inline void plat_quit_point(void)
+{
+}
+
+static inline int plat_quitting(void)
+{
+	return 0;
+}
+#endif
 int plat_thread_start_render(
 	void (*fn)(void *),
 	void *arg); /* the render thread (the Switch: core 1, alone) */

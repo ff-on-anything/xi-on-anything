@@ -35,6 +35,8 @@ typedef struct AddonsSetup {
 void addons_init(const AddonsSetup *s);
 /* Every frame, from the D3D8 Present hook (game thread, guest lock held). */
 void addons_frame(void);
+/* While the game is paused, run only the control port's tasks. */
+int addons_control_frame(void);
 /*
  * Call when the game is ending (/shutdown, the window closing). Runs every
  * addon's unload, once.

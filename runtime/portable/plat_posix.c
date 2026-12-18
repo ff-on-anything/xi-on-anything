@@ -27,6 +27,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -413,6 +414,13 @@ void plat_decommit(void *p, size_t size)
 	mmap(p, size, PROT_NONE,
 	     MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
 }
+
+#ifdef PLAT_QUIT
+void plat_unreserve(void *p, size_t size)
+{
+	munmap(p, size);
+}
+#endif
 #endif
 
 /* --- threads ------------------------------------------------------------------------------------- */
@@ -842,6 +850,96 @@ static void wii_thread_end(const ThreadStart *s, pthread_t self, int slot)
 	}
 }
 #endif
+#ifdef PLAT_QUIT
+/*
+ * Each thread plat_thread_start made has a slot holding the address it waits
+ * on, so plat_threads_quit can wake it. A thread with no free slot still
+ * ends, at its next wait that times out or its next quit point.
+ */
+#define QUIT_SLOTS 256u
+static uint32_t g_quit; /* set: the threads are to end */
+static uint32_t g_threads; /* plat_thread_start's threads still running */
+static uint32_t g_slot_used[QUIT_SLOTS];
+static uintptr_t g_waiting[QUIT_SLOTS]; /* each one's wait address */
+static RT_TLS jmp_buf *t_quit; /* the way back to thread_entry */
+static RT_TLS uint32_t t_slot; /* the slot's index + 1, or 0 */
+
+int plat_quitting(void)
+{
+	return t_quit && __atomic_load_n(&g_quit, __ATOMIC_SEQ_CST);
+}
+
+void plat_quit_point(void)
+{
+	if (plat_quitting())
+		longjmp(*t_quit, 1);
+}
+
+static void wait_begin(const void *addr)
+{
+	if (t_slot)
+		__atomic_store_n(&g_waiting[t_slot - 1], (uintptr_t)addr,
+				 __ATOMIC_SEQ_CST);
+	plat_quit_point();
+}
+
+static void wait_end(void)
+{
+	if (t_slot)
+		__atomic_store_n(&g_waiting[t_slot - 1], 0, __ATOMIC_SEQ_CST);
+	plat_quit_point();
+}
+
+static void thread_run(ThreadStart *s)
+{
+	jmp_buf out;
+
+	for (uint32_t i = 0; i < QUIT_SLOTS && !t_slot; ++i)
+		if (!plat_atomic_cas32(&g_slot_used[i], 0, 1))
+			t_slot = i + 1;
+	t_quit = &out;
+	if (!setjmp(out))
+		s->fn(s->arg);
+	t_quit = NULL;
+	if (t_slot) {
+		g_waiting[t_slot - 1] = 0;
+		__atomic_store_n(&g_slot_used[t_slot - 1], 0, __ATOMIC_SEQ_CST);
+		t_slot = 0;
+	}
+	plat_atomic_add32(&g_threads, ~0u);
+	plat_wake_all32(&g_threads);
+}
+
+uint32_t plat_threads_quit(uint32_t ms)
+{
+	uint64_t end = rt_monotonic_ns() + (uint64_t)ms * 1000000u;
+
+	__atomic_store_n(&g_quit, 1, __ATOMIC_SEQ_CST);
+	/*
+	 * A wake can land between a thread's check and its wait, and be lost,
+	 * so wake them again until they are gone.
+	 */
+	for (;;) {
+		plat_wake_all32(&g_quit);
+		for (uint32_t i = 0; i < QUIT_SLOTS; ++i) {
+			uintptr_t a = __atomic_load_n(&g_waiting[i],
+						      __ATOMIC_SEQ_CST);
+
+			if (a)
+				plat_wake_all32((uint32_t *)a);
+		}
+		uint32_t n = __atomic_load_n(&g_threads, __ATOMIC_SEQ_CST);
+
+		if (!n || rt_monotonic_ns() >= end)
+			return n;
+		plat_wait32_ms(&g_threads, n, 10);
+	}
+}
+#else
+#define wait_begin(addr) ((void)(addr))
+#define wait_end() ((void)0)
+#endif
+
 static void *thread_entry(void *p)
 {
 #ifdef FFXI_WII
@@ -852,7 +950,11 @@ static void *thread_entry(void *p)
 #ifdef FFXI_WII
 	int slot = wii_stack_paint(&s);
 #endif
+#ifdef PLAT_QUIT
+	thread_run(&s);
+#else
 	s.fn(s.arg);
+#endif
 #ifdef FFXI_WII
 	wii_thread_end(&s, self, slot);
 #endif
@@ -1115,9 +1217,15 @@ static int plat_thread_start_posix(void (*fn)(void *), void *arg)
 		8u << 20); /* translated frames are large; Windows gives 1 MB+ and grows */
 #endif
 	pthread_t t;
+#ifdef PLAT_QUIT
+	plat_atomic_add32(&g_threads, 1);
+#endif
 	int r = pthread_create(&t, &a, thread_entry, s);
 	pthread_attr_destroy(&a);
 	if (r) {
+#ifdef PLAT_QUIT
+		plat_atomic_add32(&g_threads, ~0u);
+#endif
 #ifdef FFXI_WII
 		stack_give(s->stack_mem, s->stack);
 #endif
@@ -1176,6 +1284,13 @@ uint32_t plat_wii_files_writing(void)
 #endif
 void plat_sleep_us(uint32_t us)
 {
+#ifdef PLAT_QUIT
+	if (t_quit && us >= 1000) {
+		plat_wait32_ms(&g_quit, 0, us / 1000);
+		return;
+	}
+	plat_quit_point();
+#endif
 	struct timespec t = { (time_t)(us / 1000000u),
 			      (long)(us % 1000000u) * 1000L };
 	while (nanosleep(&t, &t) != 0 && errno == EINTR) {
@@ -1186,6 +1301,13 @@ void plat_sleep_ms(uint32_t ms)
 {
 #ifdef FFXI_WII
 	EXIT_POINT();
+#endif
+#ifdef PLAT_QUIT
+	/* a wait plat_threads_quit can cut short */
+	if (t_quit) {
+		plat_wait32_ms(&g_quit, 0, ms);
+		return;
+	}
 #endif
 	if (ms == ~0u) {
 		for (;;)
@@ -1288,8 +1410,10 @@ static void wii_wake_all(uintptr_t addr)
 void plat_wait32(volatile uint32_t *addr, uint32_t expected)
 {
 #if defined(__APPLE__)
+	wait_begin((const void *)addr);
 	os_sync_wait_on_address((void *)addr, expected, 4,
 				OS_SYNC_WAIT_ON_ADDRESS_NONE);
+	wait_end();
 #elif defined(__EMSCRIPTEN__)
 	emscripten_futex_wait(addr, expected, INFINITY);
 #elif defined(__SWITCH__)
@@ -1309,10 +1433,12 @@ void plat_wait32_ms(volatile uint32_t *addr, uint32_t expected, uint32_t ms)
 		return;
 	}
 #if defined(__APPLE__)
+	wait_begin((const void *)addr);
 	os_sync_wait_on_address_with_timeout((void *)addr, expected, 4,
 					     OS_SYNC_WAIT_ON_ADDRESS_NONE,
 					     OS_CLOCK_MACH_ABSOLUTE_TIME,
 					     (uint64_t)ms * 1000000u);
+	wait_end();
 #elif defined(__EMSCRIPTEN__)
 	emscripten_futex_wait(addr, expected, (double)ms);
 #elif defined(__SWITCH__)

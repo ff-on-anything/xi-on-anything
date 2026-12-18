@@ -112,6 +112,9 @@ static void gi_gather(uint32_t mgr)
 					it.flags = rd16(sb + SUB_TWOSIDED) ?
 							   GFX_WORLD_TWOSIDED :
 							   0;
+					(void)sub_box_get(vb, prim, count,
+							  it.center, it.extent,
+							  &it.mesh_hash);
 					list_add(&g_gi.items, &it);
 					added = 1;
 				}

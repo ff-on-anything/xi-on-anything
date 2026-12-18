@@ -60,6 +60,12 @@ int lsb_parse_version(const char *s, int out[3]);
  * the view connection. Returns 1, or 0 with a message.
  */
 int lsb_login(const LsbLogin *l, char *err, size_t errn);
+/*
+ * The login data connection, when the game has ended: shut down
+ * (close_them 0), which ends its thread, then closed with the relay's
+ * listener once the threads are gone.
+ */
+void lsb_end(int close_them);
 
 /* A server name or dotted quad as IPv4 (host order); 0 if unresolved. */
 int net_resolve_ipv4(const char *name, uint32_t *out);

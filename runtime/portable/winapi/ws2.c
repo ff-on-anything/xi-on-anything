@@ -823,6 +823,7 @@ static void net_watch(void *unused)
 {
 	(void)unused;
 	for (;;) {
+		plat_quit_point();
 		if (g_nw != NW_DRY) {
 			plat_wait32(&g_nw, NW_READ);
 			continue;
@@ -1314,13 +1315,18 @@ static void sh_WSACloseEvent(Guest *g)
 	RET(k_close(ARG(0)), 1);
 }
 
+uint32_t (*ws2_wait_ms)(uint32_t caller, uint32_t ms);
+
 /* WSAWaitForMultipleEvents(cEvents, lphEvents, fWaitAll, dwTimeout, fAlertable): WAIT_* values match */
 static void sh_WSAWaitForMultipleEvents(Guest *g)
 {
-	uint32_t n = ARG(0), hs[64];
+	uint32_t n = ARG(0), hs[64], ms = ARG(3);
+
 	for (uint32_t i = 0; i < n && i < 64; ++i)
 		hs[i] = rd32(ARG(1) + 4 * i);
-	RET(k_wait(hs, n < 64 ? n : 64, ARG(2) != 0, ARG(3)), 5);
+	if (ws2_wait_ms)
+		ms = ws2_wait_ms(rd32(g->esp), ms);
+	RET(k_wait(hs, n < 64 ? n : 64, ARG(2) != 0, ms), 5);
 }
 
 /* the watcher: records network events for sockets with an event, and sets it */
@@ -1512,6 +1518,22 @@ static const ShimDef WS2[] = {
 	{ "ws2_32.dll", "WSAEnumNetworkEvents", sh_WSAEnumNetworkEvents },
 	{ NULL, NULL, NULL },
 };
+
+void ws2_end(int close_them)
+{
+	lock();
+	for (int i = 0; i < MAX_SOCKS; ++i) {
+		if (!g_socks[i].used)
+			continue;
+		if (close_them) {
+			host_close(g_socks[i].h);
+			g_socks[i].used = 0;
+		} else {
+			shutdown(g_socks[i].h, 2); /* both ways */
+		}
+	}
+	unlock();
+}
 
 void ws2_init(void)
 {

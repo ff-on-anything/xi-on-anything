@@ -32,6 +32,7 @@
 #include "gthread.h"
 #include "gwin.h"
 #include "host.h"
+#include "../frame.h"
 #include "../modern.h"
 #include "res.h"
 #include "plat.h"
@@ -1122,6 +1123,51 @@ static int x_time(lua_State *L)
 	return 1;
 }
 
+static int x_simulation(lua_State *L)
+{
+	struct sim_clock *s = &frame_sim;
+	const char *cmd = luaL_checkstring(L, 1);
+
+	if (!s->fps)
+		return luaL_error(L, "start with FFXI_TIME_SCALE");
+	if (s->owned && strcmp(cmd, "time"))
+		return luaL_error(L, "the group clock owns the simulation");
+	if (!strcmp(cmd, "step")) {
+		double n = luaL_checknumber(L, 2);
+
+		if (!(n >= 1 && n <= 1000000) || n != (unsigned int)n)
+			return luaL_error(L, "expected 1 to 1000000 frames");
+		if (!sim_step(s, (unsigned int)n))
+			return luaL_error(L, "step needs an idle paused world");
+	} else if (!strcmp(cmd, "scale")) {
+		double rate = luaL_checknumber(L, 2);
+
+		if (!sim_rate(s, rate, rt_monotonic_ns()))
+			return luaL_error(L,
+					  "invalid rate or step in progress");
+	} else if (strcmp(cmd, "time")) {
+		return luaL_error(L, "unknown simulation command");
+	}
+	lua_createtable(L, 0, 8);
+	lua_pushboolean(L, s->active);
+	lua_setfield(L, -2, "active");
+	lua_pushboolean(L, s->owned);
+	lua_setfield(L, -2, "group");
+	lua_pushnumber(L, s->rate);
+	lua_setfield(L, -2, "scale");
+	lua_pushnumber(L, s->resume);
+	lua_setfield(L, -2, "resume_scale");
+	lua_pushinteger(L, s->fps);
+	lua_setfield(L, -2, "fps");
+	lua_pushnumber(L, (double)s->frames);
+	lua_setfield(L, -2, "frames");
+	lua_pushnumber(L, (double)sim_elapsed_ms(s));
+	lua_setfield(L, -2, "elapsed_ms");
+	lua_pushinteger(L, s->pending);
+	lua_setfield(L, -2, "pending");
+	return 1;
+}
+
 /*
  * Open a web page in the player's browser when an addon asks. Never from the
  * harness: surveys run every addon's commands, and a wiki link would open the
@@ -1277,6 +1323,10 @@ void xi_lua_open(lua_State *L, Addon *a)
 	lua_setfield(L, LUA_REGISTRYINDEX, "xi.addon");
 	lua_newtable(L);
 	luaL_register(L, NULL, MISC);
+	if (!strcmp(a->name, "control")) {
+		lua_pushcfunction(L, x_simulation);
+		lua_setfield(L, -2, "simulation");
+	}
 	sub(L, "memory", MEMORY);
 	sub(L, "chat", CHAT);
 	sub(L, "ui", UI);

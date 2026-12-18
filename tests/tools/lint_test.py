@@ -54,7 +54,18 @@ class Parse(unittest.TestCase):
 
 
 class Scope(unittest.TestCase):
-    """A folder named on the command line takes the files git names in it."""
+    """Lint uses the PR base and any paths given on the command line."""
+
+    def test_fork_base(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                lint, 'ROOT', tmp):
+            lint.git('init', '-q')
+            lint.git('-c', 'user.name=Test', '-c', 'user.email=test@localhost',
+                     'commit', '--allow-empty', '--no-gpg-sign', '-m', 'base')
+            lint.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            self.assertEqual(lint.default_base(), 'origin/main')
+            lint.git('update-ref', 'refs/remotes/upstream/main', 'HEAD')
+            self.assertEqual(lint.default_base(), 'upstream/main')
 
     def test_nested_prefix(self):
         folder = os.path.join(lint.ROOT, 'host', 'addons')

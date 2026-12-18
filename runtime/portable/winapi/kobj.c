@@ -284,6 +284,12 @@ uint32_t k_wait(const uint32_t *handles, uint32_t n, int all, uint32_t ms)
 	uint32_t tid = plat_thread_id();
 	uint64_t deadline =
 		ms == ~0u ? ~0ull : rt_monotonic_ns() + (uint64_t)ms * 1000000u;
+	/* a thread polling a signaled object or a zero timeout never sleeps */
+	if (plat_quitting()) {
+		if (gt_holds())
+			gt_unlock();
+		plat_quit_point();
+	}
 	for (;;) {
 		lock();
 		KObject *objs[64];

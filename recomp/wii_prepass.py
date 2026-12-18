@@ -96,8 +96,11 @@ def translator(prog, e):
     return x86c.FunctionTranslator(prog, e, prog.functions[e])
 
 
-def run(prog, patched, module):
-    """The pre-passes, before any function is translated."""
+def run(prog, patched, module, scan_all=None, args=None):
+    """The pre-passes, before any function is translated.
+
+    scan_all(args, prog), if given, scans every function (as the loop
+    below does) for the caller, in other processes."""
     if module:
         # FFXiMain's table.c alone carries the words for the loader to
         # check, and the module has no _ftol of its own.
@@ -105,10 +108,13 @@ def run(prog, patched, module):
     prog.wii_opaque = set(prog.wraps) | set(patched)
     scans, cc_uses = {}, {}
     if prog.flags_nf or prog.x87_mode or prog.x87cmp or prog.ftol_sum:
-        for e in sorted(prog.entries):
-            t = translator(prog, e)
-            scans[e] = t.x87_scan()
-            cc_uses[e] = getattr(t, 'cc_has_use', False)
+        if scan_all:
+            scans, cc_uses = scan_all(args, prog)
+        else:
+            for e in sorted(prog.entries):
+                t = translator(prog, e)
+                scans[e] = t.x87_scan()
+                cc_uses[e] = getattr(t, 'cc_has_use', False)
     if prog.flags_nf:
         flags(prog, scans)
     if prog.x87cmp:

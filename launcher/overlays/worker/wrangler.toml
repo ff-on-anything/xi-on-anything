@@ -1,0 +1,18 @@
+# The launcher's DAT overlay downloads (src-tauri/src/serverfiles.rs). The bucket is private:
+# only this Worker reads it, and only for a request with an app token.
+name = "xioa-overlays"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+routes = [{ pattern = "xioa.rubyred.dev", custom_domain = true }]
+
+[[r2_buckets]]
+binding = "PACKS"
+bucket_name = "xioa-overlays"
+
+# APP_TOKENS: comma-separated tokens the launchers carry, one per release line,
+# so an old one can be dropped. Set with `wrangler secret put APP_TOKENS`.
+
+[[ratelimits]]
+name = "LIMIT"
+namespace_id = "1001"
+simple = { limit = 600, period = 60 }

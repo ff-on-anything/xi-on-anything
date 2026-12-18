@@ -3,9 +3,9 @@
   python tools/build_mingw.py host64 [--out build\\mingw]
 
 Builds the same game host as tools/build.py host64 (Direct3D 12 and 11,
-SChannel, SDL3) with llvm-mingw's clang and lld, so a player's PC needs no
-Visual Studio. The launcher can carry this toolchain because it may be
-redistributed. MSVC may not. llvm-mingw has everything except SDL3, which
+SChannel and mbedtls, SDL3) with llvm-mingw's clang and lld, so a player's
+PC needs no Visual Studio. The launcher can carry this toolchain because it
+may be redistributed. MSVC may not. llvm-mingw has everything except SDL3, which
 comes from its development package (SDL3_DIR, as for build.py). lld links
 its import library as it is.
 
@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -106,6 +107,7 @@ def compile_stale(env, sources, objdir, extra):
             jobs.append(cmd + ['-MMD', '-MF', deps, s, '-o', obj])
     if jobs:
         print('compiling %d of %d' % (len(jobs), len(sources)), flush=True)
+        t0 = time.monotonic()
         failed = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as ex:
             results = ex.map(lambda c: subprocess.run(c, cwd=ROOT, env=env, capture_output=True, text=True), jobs)
@@ -115,6 +117,8 @@ def compile_stale(env, sources, objdir, extra):
                     sys.stderr.write(r.stderr[-3000:])
                 if PROGRESS:
                     print('@progress %d %d' % (n, len(jobs)), flush=True)
+        secs = time.monotonic() - t0
+        print(f'time compile {objdir} {secs:.1f}s', flush=True)
         if failed:
             raise SystemExit('failed: ' + ', '.join(failed))
     return objs
@@ -159,7 +163,12 @@ def host64(env, out):
     if build.BUILD is None:
         buildinfo.current()  # exits: run tools/prepare.py first
     build.write_build_h()
+    # The smaller translation forms build_posix.py uses.
+    os.environ.setdefault('XI_TRANSLATE_FAST', '1')
+    os.environ.setdefault('XI_RECOMP_X87CMP', '1')
+    t0 = time.monotonic()
     build.translate()
+    print(f'time translate {time.monotonic() - t0:.1f}s', flush=True)
     build.rt_shaders(env)  # generated/gfx_rt_dxil.h, which gfx_d3d12.c includes (GFX_RT_NONE without dxc)
     gen = lambda sub: ['generated/%s/%s' % (sub, f) for f in sorted(os.listdir(os.path.join(ROOT, 'generated', sub)))
                        if f.endswith('.c')]
@@ -174,6 +183,9 @@ def host64(env, out):
                           sdl_inc + gnu(build.HOST_INCLUDES) +
                           gnu(build.MULTI_CFLAGS))
     objs += addon_objects(env, sdl_inc)
+    for n, (inc, sources) in enumerate(build.mbedtls_groups()):
+        objs += compile_stale(env, sources, f'{OBJ}/mbedtls{n}',
+                              gnu(inc) + ['-w', '-DNDEBUG'])
     res = os.path.join(OBJ, 'host64.res.o')
     run(env, ['llvm-windres', '-O', 'coff', '-o', res, 'platforms/windows/host64.rc'])
     objs.append(res)

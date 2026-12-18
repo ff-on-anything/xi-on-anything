@@ -114,6 +114,49 @@ The kit is built for the machine it runs on: `xi-kit-linux-x86_64.tar.gz` with `
 `xi-kit-linux-aarch64.tar.gz` with `kit-aarch64.json`. For the arm64 one, pass
 `--platform linux/arm64` to both docker commands.
 
+### Headless Linux hosts
+
+Both Linux hosts run without a display. Use [command-line sign-in](running.md#the-sign-in-screen).
+Menus, addons, the game clock and the frame limit still run. Neither host
+opens a visible window or replaces `build/host64`.
+
+Set `GAME` to the Final Fantasy XI folder. From the repository root after
+`prepare`, choose one of these builds. With a Linux kit, use its compilers
+and add `--kit build/kit` to either build command.
+
+For CPU profiling without a GPU, use SDL 3 with its dummy video driver.
+The null renderer skips Vulkan and the render queue. It has no frames to
+capture. It reports actors as visible when the game checks for occlusion.
+The game still checks interaction range. Set `FFXI_PROFILE=1` to log frame
+times.
+
+```sh
+python3 tools/build_posix.py host64-headless --game "$GAME"
+```
+
+For screenshots, use SDL 3 with its offscreen video driver and Vulkan 1.3.
+This build keeps graphics resources on the device and skips drawing
+between captures.
+
+```sh
+python3 tools/build_posix.py host64-headless-vk --game "$GAME"
+```
+
+Run `build/host64-headless-vk` with `FFXI_CONTROL=1` and send the
+[control port](../host/addons/lua/control.lua) a `capture` request.
+Wait for its reply before requesting another. The client draws the next
+complete frame, including the UI, and saves it in XIF1 format. The first
+capture can take longer while Vulkan compiles pipelines.
+
+This build uses the game's Direct3D draws for the world and characters.
+It disables the separate scene renderer and the Direct3D worker. To test
+capture without the game, run this from the repository root with the
+regular Linux build dependencies.
+
+```sh
+XI_CFLAGS=-DXI_HEADLESS_VK python3 tools/build_posix.py gfxtest
+```
+
 ## Windows
 
 Step by step: [platforms/windows.md](platforms/windows.md).
