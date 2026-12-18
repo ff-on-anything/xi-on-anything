@@ -773,13 +773,13 @@ def kept_files(url, folder, patterns, fresh):
 
 
 def build_pc_client():
-    """Builds host64 with the zone dumper. Returns the .exe's path."""
+    """Builds host64-dump, the game with the zone dumper. Returns its path."""
     kind, folder = pc_compiler()
     env = dict(os.environ, SDL3_DIR=str(sdl3()), PYTHONUNBUFFERED='1')
     if kind == 'vs':
         note('building with Visual Studio')
-        run([sys.executable, HERE / 'build.py', 'host64'], env)
-        return ROOT / 'build' / 'host64.exe'
+        run([sys.executable, HERE / 'build.py', 'host64-dump'], env)
+        return ROOT / 'build' / 'host64-dump.exe'
     note(f'building with llvm-mingw ({folder})')
     env['LLVM_MINGW'] = str(folder)
     dkp = devkitpro()
@@ -788,9 +788,9 @@ def build_pc_client():
         msys = dkp.parent.parent if dkp.parent.name == 'opt' else dkp / 'msys2'
         env['PATH'] = env['PATH'] + os.pathsep + str(msys / 'usr/bin')
     out = OUT / 'pc'
-    run([sys.executable, HERE / 'build_mingw.py', 'host64', '--out', out],
+    run([sys.executable, HERE / 'build_mingw.py', 'host64-dump', '--out', out],
         env)
-    return out / 'host64.exe'
+    return out / 'host64-dump.exe'
 
 
 def compress_dat():

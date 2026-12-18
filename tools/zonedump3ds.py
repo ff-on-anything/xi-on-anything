@@ -1,9 +1,9 @@
 """Zone packs for the 3DS client, dumped from the PC client.
 
-  py -3.12 tools/zonedump3ds.py --game <folder> --client <host64.exe>
+  py -3.12 tools/zonedump3ds.py --game <folder> --client <host64-dump.exe>
                                 --huffman <folder with compress.dat>
                                 [--zones all|missing|<list>] [--redo]
-                                [--windows N] [--hidden]
+                                [--windows N] [--hidden] [--loopback N]
                                 [--out build/3ds/xinet/zones]
 
 A zone's geometry and textures are only known once the game has loaded
@@ -21,7 +21,7 @@ zones:
      A room is the model the zone-in names (MOG_ROOMS), not a zone.
 
 --windows runs N copies of the game at once, each with a static server
-of its own on its own loopback address (127.0.0.10 on) and control port,
+of its own on its own loopback address (127.0.0.10 on, or --loopback) and control port,
 and its own dump and data folders (w<k> under --dumps, the first's
 --dumps itself). They take the zones and rooms from one list. Only the
 first writes the graphics pipeline cache the copies share
@@ -153,7 +153,7 @@ class Session:
         self.a = a
         self.server = self.client = self.ctl = None
         self.dumps = a.dumps if k == 0 else os.path.join(a.dumps, f'w{k}')
-        ip = f'127.0.0.{10 + k}'
+        ip = f'127.0.0.{a.loopback + k}'
         os.makedirs(self.dumps, exist_ok=True)
         log = os.path.join(self.dumps, 'server.log')
         with open(log, 'w', encoding='utf-8') as f:
@@ -358,7 +358,7 @@ def dump(a, places):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n', maxsplit=1)[0])
     ap.add_argument('--game', required=True)
-    ap.add_argument('--client', required=True, help='host64.exe')
+    ap.add_argument('--client', required=True, help='host64-dump.exe')
     ap.add_argument('--huffman', required=True,
                     help='a folder with compress.dat')
     ap.add_argument('--zones', default='missing')
@@ -371,6 +371,8 @@ def main():
                     help="the first copy's; the others' follow it")
     ap.add_argument('--windows', type=int, default=1,
                     help='copies of the game at once (default 1)')
+    ap.add_argument('--loopback', type=int, default=10,
+                    help="last byte of the first copy's 127.0.0.x")
     ap.add_argument('--hidden', action='store_true',
                     help='show no game window')
     a = ap.parse_args()

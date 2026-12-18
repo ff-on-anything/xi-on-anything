@@ -5,7 +5,8 @@
   py -3.12 tools/fxrec3ds.py <recordings> --out <folder> --models
   py -3.12 tools/fxrec3ds.py <folder> --compress
 
-The PC client records with FFXI_FXREC (runtime/portable/winapi/d3d8.c):
+The PC client (host64-dump) records with FFXI_FXREC
+(runtime/portable/winapi/d3d8_fxrec.inc):
 each recording's folder (<recordings>/<spell>/) holds rec.bin, each
 texture it drew (tex_<handle>.bin) and meta.json (the spell, where its
 target stood and the second recorded before its cast).
