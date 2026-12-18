@@ -41,8 +41,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import model3ds  # noqa: E402  pylint: disable=wrong-import-position
-import xidat  # noqa: E402  pylint: disable=wrong-import-position
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xidat3ds as xidat  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
 SOUND, SCHEDULER = 0x3D, 7
 RUN, RUN_OR_PLAY, PLAY = 0x03, 0x57, 0x0A

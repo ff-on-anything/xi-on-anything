@@ -46,8 +46,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import char3ds  # noqa: E402  pylint: disable=wrong-import-position
-import xidat  # noqa: E402  pylint: disable=wrong-import-position
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xidat3ds as xidat  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 MESH, TEXTURE, ROUTE, FOLDER, END = 0x25, 0x20, 0x3E, 0x01, 0x00

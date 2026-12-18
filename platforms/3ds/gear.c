@@ -1,7 +1,7 @@
 /*
  * Characters put together on the console from their race and Look, out
  * of tools/gear3ds.py's files: tables.bin says which gear files a Look
- * wears (tools/xifiles.py), gear.pak holds each file's piece, and a race
+ * wears (tools/xifiles3ds.py), gear.pak holds each file's piece, and a race
  * file holds the skeleton and the idle, walk and run, each in layers.
  *
  * A kind (a race and a Look) is made once and shared by every character
@@ -60,7 +60,7 @@
 #define RACES 8
 /*
  * the bodies a Look's race gives: the eight races, then a child's (the
- * Look's race 29 to 31) as 9 to 11 (tools/xifiles.py)
+ * Look's race 29 to 31) as 9 to 11 (tools/xifiles3ds.py)
  */
 #define BODIES 11
 #define FIRST_CHILD 29
@@ -1330,7 +1330,7 @@ static struct model *load_model(u32 number)
 	return m;
 }
 
-/* a race's model in a slot as a gear file (tools/xifiles.py) */
+/* a race's model in a slot as a gear file (tools/xifiles3ds.py) */
 static u32 gear_file(int race, int slot, u32 model)
 {
 	for (int g = 0; g < GROUPS; ++g) {

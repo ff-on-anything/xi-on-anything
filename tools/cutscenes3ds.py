@@ -51,8 +51,8 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import xidat  # noqa: E402  pylint: disable=wrong-import-position
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xidat3ds as xidat  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
 BASE = 30704
 SCHEDULE, CAMERA, SOUND = 0x07, 0x06, 0x3D

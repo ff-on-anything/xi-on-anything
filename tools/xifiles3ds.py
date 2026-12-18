@@ -1,6 +1,6 @@
 """Which of FINAL FANTASY XI's DAT files a character is made of.
 
-  py -3.12 tools/xifiles.py <game folder> <race> <look>
+  py -3.12 tools/xifiles3ds.py <game folder> <race> <look>
 
 The game numbers its DAT files. VTABLE.DAT says which ROM folder holds a
 file (ROM, ROM2 to ROM9, each with its own tables) and FTABLE.DAT where in

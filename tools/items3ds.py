@@ -61,7 +61,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 FILES = (73, 74, 75, 76, 77, 91, 55667, 55668, 55670, 55671)

@@ -155,8 +155,8 @@ import collision3ds  # noqa: E402  pylint: disable=wrong-import-position
 import furniture3ds  # noqa: E402  pylint: disable=wrong-import-position
 import sky3ds  # noqa: E402  pylint: disable=wrong-import-position
 import ui3ds  # noqa: E402  pylint: disable=wrong-import-position
-import xidat  # noqa: E402  pylint: disable=wrong-import-position
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xidat3ds as xidat  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 MAGIC = b'XW3W0005'

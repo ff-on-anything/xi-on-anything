@@ -49,7 +49,7 @@ In the zone, chat commands (say them, e.g. "!zone 245"):
   !buffs [id ...]            show these effects' icons (none: clear them),
                              the first ending in 45 s, the rest in 5 minutes
   !pbuffs <k> [id ...]       party member k's effects (0x076)
-  !menu <kind>|all           open a menu of each kind (tools/replay/menutest.py)
+  !menu <kind>|all           open a menu of each kind (tools/replay/menutest3ds.py)
 FFXI_STATIC_DEBUG=1 logs every zone packet the client sends.
 Zone lines work when --sql points at a LandSandBoat sql/ folder (zonelines.sql); its
 zone_settings.sql adds each zone's music.
@@ -76,7 +76,7 @@ import sys
 import threading
 import time
 
-import menutest
+import menutest3ds as menutest
 
 LOG_LOCK = threading.Lock()
 DEBUG = bool(os.environ.get('FFXI_STATIC_DEBUG'))

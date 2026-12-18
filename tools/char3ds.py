@@ -9,8 +9,8 @@
       --out <out.xc3>
 
 A character is a race and a Look, as the game's entity holds them
-(tools/xifiles.py turns them into files). Everything in the pack comes
-from those files (tools/xidat.py): each slot's meshes and textures, and
+(tools/xifiles3ds.py turns them into files). Everything in the pack comes
+from those files (tools/xidat3ds.py): each slot's meshes and textures, and
 the race's skeleton and idle. --from takes the race, the Look, the place
 and the heading from an entity in a character dump's .res file
 (host/scene_chars_dump.inc), and --crowd takes every entity there of a
@@ -38,7 +38,7 @@ not read from the files yet, so it is --scale, 1 for a race not given.
 A character's triangles go into groups of at most 28 bones, two or
 three a character, each drawn as a batch for each texture. Each kind
 also has two far versions, its triangles simplified to the shares
---far-shares gives (0.4 and 0.15 by default, tools/charlod.py), which
+--far-shares gives (0.4 and 0.15 by default, tools/charlod3ds.py), which
 the viewer draws for a character far away and farther. Textures are
 shared by their bytes, and characters of the same race and Look share
 their batches and frames.
@@ -71,10 +71,10 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import charlod  # noqa: E402  pylint: disable=wrong-import-position
+import charlod3ds as charlod  # noqa: E402  pylint: disable=wrong-import-position
 import chars3ds  # noqa: E402  pylint: disable=wrong-import-position
-import xidat  # noqa: E402  pylint: disable=wrong-import-position
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xidat3ds as xidat  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 # a mesh's hide byte, and the material classes it hides (scene.c)
@@ -261,7 +261,7 @@ def rest_position(vert, rest):
 
 def far_tris(tris, rest, share):
     """The triangles simplified to about share of them, each texture's
-    on its own (tools/charlod.py), in their first order.
+    on its own (tools/charlod3ds.py), in their first order.
     """
     out = []
     for tex in sorted({t for t, _ in tris}):

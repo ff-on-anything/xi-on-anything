@@ -76,7 +76,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
 TABLES = (('spells.bin', 55702), ('abilities.bin', 55701))
 NAME_AT = 40

@@ -1,6 +1,6 @@
 """Reads FINAL FANTASY XI's DAT files: the chunks, and the models in them.
 
-  py -3.12 tools/xidat.py chunks <file.DAT>
+  py -3.12 tools/xidat3ds.py chunks <file.DAT>
 
 A DAT file is a run of chunks. Each starts with 16 bytes: a 4-character
 name, then a word with the chunk's type in its low 7 bits and its size in

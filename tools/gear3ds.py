@@ -17,7 +17,7 @@ The console reads gear.pak; the pieces' folder is kept so a run again
 makes only the pieces not there yet.
 
 A piece is the file's meshes in three versions (whole, and simplified to
-40% and 15% of the triangles, tools/charlod.py), each in groups of at
+40% and 15% of the triangles, tools/charlod3ds.py), each in groups of at
 most 28 bones, a batch for each texture and material class. The class
 is kept because what a piece hides depends on the others: each piece
 says which classes it hides (a mesh's hide byte, scene.c hide_set), and
@@ -65,8 +65,8 @@ import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import char3ds  # noqa: E402  pylint: disable=wrong-import-position
-import xidat  # noqa: E402  pylint: disable=wrong-import-position
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xidat3ds as xidat  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 # a motion's layers: the layer number, and which race file it is in
@@ -623,7 +623,7 @@ def battle(out, files, client, races):
 
 def tables(client):
     """The client's tables the console needs to find a Look's files
-    (tools/xifiles.py): "XT3T0002", each body's race file (12: the first
+    (tools/xifiles3ds.py): "XT3T0002", each body's race file (12: the first
     for no race, the eight races, the three children's), then each
     body's, slot's and group's first file and models (11 x 9 x 6
     pairs)."""

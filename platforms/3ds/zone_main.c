@@ -2843,7 +2843,7 @@ static int unpack_rfx(FILE *f, u8 *out, size_t n)
 }
 
 /*
- * An effect's file: compressed (tools/lz11.py, its first byte 0x11) it is
+ * An effect's file: compressed (tools/lz3ds.py, its first byte 0x11) it is
  * decompressed as it is read, so that only what it makes is held. NULL
  * with *size 0 when there is none, or not 0 when the heap had no room.
  */

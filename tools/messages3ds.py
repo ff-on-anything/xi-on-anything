@@ -72,7 +72,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import items3ds  # noqa: E402  pylint: disable=wrong-import-position
 import skills3ds  # noqa: E402  pylint: disable=wrong-import-position
-import xifiles  # noqa: E402  pylint: disable=wrong-import-position
+import xifiles3ds as xifiles  # noqa: E402  pylint: disable=wrong-import-position
 
 MESSAGES, SYSTEM, WORDS, STATUSES = 7027, 7031, 7021, 55725
 # what a name table's code (0x01 0x05 t) names, as the client's codes

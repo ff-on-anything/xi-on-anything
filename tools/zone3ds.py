@@ -447,8 +447,8 @@ def door_leaves(game, zone_number):
     """(tag, x, y, z, turn) of each leaf of the zone's doors."""
     # pylint: disable=import-outside-toplevel
     import collision3ds
-    import xidat
-    import xifiles
+    import xidat3ds as xidat
+    import xifiles3ds as xifiles
     files = xifiles.Files(game)
     path = collision3ds.zone_file(files, zone_number)
     if not path or not os.path.exists(path):

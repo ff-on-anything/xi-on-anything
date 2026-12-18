@@ -358,10 +358,10 @@ files: every mesh, and the animations as well.
 ## Reading the game's model files
 
 A real client reads its characters from the game's DAT files, not from a
-dump of the PC game. `tools/xidat.py` reads them, and checks each part
+dump of the PC game. `tools/xidat3ds.py` reads them, and checks each part
 against a dump of the player-crowd scene.
 
-| Chunk | Type | What `xidat.py` reads | Checked against the game |
+| Chunk | Type | What `xidat3ds.py` reads | Checked against the game |
 | --- | --- | --- | --- |
 | os2 (mesh) | 0x2a | Vertices with their bones and mirrors; the triangles with their texture coordinates | All 82 meshes: every vertex, and every triangle drawn |
 | img (texture) | 0x20 | The name the meshes use, the size, DXT3 texels | — |
@@ -410,7 +410,7 @@ converters now use D3D's v as it is.
 
 ## A character from its race and equipment
 
-`tools/xifiles.py` turns a character's race and Look into the game's file
+`tools/xifiles3ds.py` turns a character's race and Look into the game's file
 numbers, with two tables found by their contents in the client:
 
 - **The gear groups**: for each race and slot, six groups of {first
@@ -489,7 +489,7 @@ triangles.
 ### Far versions
 
 The game's gear files hold one mesh each, with no lower detail one. So
-`tools/charlod.py` makes a far version of each kind. It collapses edges
+`tools/charlod3ds.py` makes a far version of each kind. It collapses edges
 by their quadric error, in the rest pose, until 40% of the triangles are
 left (`--far-share`). A vertex only moves onto one already there, so
 every vertex left keeps its bones, weights and texture coordinates.
@@ -1687,7 +1687,7 @@ gives races 29 to 36 rows 8 to 15, after the eight races'. Races 32 to
 36 are chocobos', which no NPC on LandSandBoat wears. A child's file
 has a skeleton of 68 bones and only the idle, the walk and the run.
 
-`tools/xifiles.py` calls the children bodies 9 to 11, which index the
+`tools/xifiles3ds.py` calls the children bodies 9 to 11, which index the
 tables as a race does. `tools/gear3ds.py` makes their race files
 (`race/9.xr` to `race/11.xr`, from those three motions), their gear's
 pieces (1,152, 7 MB) and `tables.bin` version `XT3T0002` with all
@@ -2272,7 +2272,7 @@ from the search server (LandSandBoat's xi_search, TCP port 54002).
   as another name field, so a name that would run past its player ends
   it.
 
-`tools/replay/menutest.py` serves all of this on the static server
+`tools/replay/menutest3ds.py` serves all of this on the static server
 (`!menu auction`), search server included, with made-up items. Fed the
 client's messages as `xinet_zone.c` builds them, it answered opening,
 the fee, selling, a bid taken, a bid too low and taking a sale back,

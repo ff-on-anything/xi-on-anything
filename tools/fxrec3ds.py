@@ -54,7 +54,7 @@ under a doubling one (MODULATE2X) is doubled, which the 3DS does not.
     indices (32 bits),
     origin x, y, z, scale, texture scale u, v and offset u, v (floats),
     the vertices and the indices (padded to 4)
-  Each file is written in LZ11 (tools/lz11.py), as the card reads at
+  Each file is written in LZ11 (tools/lz3ds.py), as the card reads at
   about 1.5 MB a second and the effects halve. --compress compresses
   the .rfx files in a folder (and its world/ and spells/) that are not.
 
@@ -81,7 +81,7 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import lz11  # noqa: E402  pylint: disable=wrong-import-position
+import lz3ds as lz11  # noqa: E402  pylint: disable=wrong-import-position
 import zone3ds  # noqa: E402  pylint: disable=wrong-import-position
 
 FPS = 20

@@ -63,7 +63,7 @@ static int read_file(const char *path, void *p, size_t n)
 
 /*
  * XI_MENUS=1: asks the static server for each kind of menu
- * (tools/replay/menutest.py) and works each one as a player would,
+ * (tools/replay/menutest3ds.py) and works each one as a player would,
  * printing what came
  */
 static void try_menus(struct xi_zone *z, const struct xi_login *l)

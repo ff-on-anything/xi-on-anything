@@ -28,7 +28,7 @@
 #define REACH 2.5f
 /* a batch's flag (tools/char3ds.py): the batch before's vertices and bones */
 #define SAME_GROUP 0x100
-/* past this, a character draws its far version (tools/charlod.py) */
+/* past this, a character draws its far version (tools/charlod3ds.py) */
 #define AFAR 10.0f
 /* past this, its farther version */
 #define AFARTHER 20.0f
