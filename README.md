@@ -50,6 +50,7 @@ Find your device, then follow its guide. Each guide goes from nothing to the tit
 | **PS4** | Experimental | Jailbroken console, fake PKG (branch `port/ps4`) | [PS4](docs/platforms/ps4.md) |
 | **Nintendo Switch** | Experimental | Homebrew `.nro` for a console running Atmosphère | [Switch](docs/platforms/switch.md) |
 | **Nintendo Wii** | Experimental | Homebrew Channel app, built on your PC | [Wii](docs/platforms/wii.md) |
+| **New 3DS** | Experimental, a separate client written for the 3DS (not the game's own code) | Homebrew app built on a Windows PC; releases on the [xi-on-3dswitch fork](https://github.com/hasanzainul10/xi-on-3dswitch/releases?q=3ds) | [New 3DS](docs/platforms/3ds.md) |
 
 Every device needs two things: your own copy of the game (a `FINAL FANTASY XI` folder from a
 [supported version](docs/new-client-version.md#supported-builds), with `FFXiMain.dll` and `ROM` in
@@ -178,6 +179,7 @@ In short: this repo holds our tools, never the game. The game stays yours, on yo
 In short: our code is MIT; the game and anything built from it is not ours to license.
 
 MIT (`LICENSE`), for this repo's own code. `third_party/` keeps its own licenses (stb: MIT or
-public domain; SDL3 and nanosvg: zlib; Mbed TLS: Apache-2.0). The license does not cover FINAL FANTASY XI:
+public domain; SDL3 and nanosvg: zlib; Mbed TLS: Apache-2.0). The 3DS client's quest tracker uses code from Chronicle (BSD 3-Clause), with
+its license in `platforms/3ds/LICENSE-chronicle`. The license does not cover FINAL FANTASY XI:
 no game files or code derived from them are in this repo, and what the tools produce from your
 install (`generated/`, `build/`) is derived from Square Enix's work, for your own use only.

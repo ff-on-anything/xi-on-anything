@@ -382,6 +382,11 @@ static uint32_t g_cap_esp, g_cap_frame, g_cap_n;
 static uint32_t g_cap_at[32],
 	g_cap_nat; /* <path>.at: draws after which the target is dumped */
 static void cap_present(void);
+#ifdef XI_DUMP_TOOLS
+static void fxr_present(void);
+#else
+#define fxr_present() ((void)0)
+#endif
 static void water_flush(
 	void); /* the PC port's drawing mistakes (fix_water_layers, fix_button_rims) */
 static void fixes_frame(void);
@@ -3695,6 +3700,7 @@ static void present_back(Guest *g)
 	dis_present();
 	g_btn_shadows = 0, g_halo_src = g_halo_low = g_halo_low_tex = 0;
 	cap_present();
+	fxr_present();
 	scene_present();
 	ui_present();
 	lc_present();
@@ -3881,6 +3887,7 @@ static void IDirect3DDevice8_Present(Guest *g)
 	dis_present();
 	g_btn_shadows = 0, g_halo_src = g_halo_low = g_halo_low_tex = 0;
 	cap_present();
+	fxr_present();
 	scene_present();
 	ui_present();
 	lc_present();
@@ -9071,6 +9078,10 @@ static void cap_dump_target(uint32_t n)
 	free(px);
 }
 
+#ifdef XI_DUMP_TOOLS
+#include "d3d8_fxrec.inc"
+#endif
+
 static void cap_draw(GfxDraw *d, uint32_t prim, uint32_t count, uint32_t first,
 		     uint32_t n, uint32_t up_data, uint32_t up_stride)
 {
@@ -9085,9 +9096,11 @@ static void cap_draw(GfxDraw *d, uint32_t prim, uint32_t count, uint32_t first,
 	const uint32_t *crs = g_dev.cur.rs;
 	const uint32_t *ct = g_dev.cur.tss[0];
 	fprintf(f,
-		" atest %u func %u ref %u blend %u %u/%u op %u tss0 c%u(%x,%x) a%u(%x,%x) tss1 c%u",
+		" atest %u func %u ref %u blend %u %u/%u op %u tss0 c%u(%x,%x) a%u(%x,%x) tss1 c%u(%x,%x) a%u tex1 %08x tf %08x",
 		crs[15], crs[25], crs[24], crs[27], crs[19], crs[20], crs[171],
-		ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], g_dev.cur.tss[1][1]);
+		ct[1], ct[2], ct[3], ct[4], ct[5], ct[6], g_dev.cur.tss[1][1],
+		g_dev.cur.tss[1][2], g_dev.cur.tss[1][3], g_dev.cur.tss[1][4],
+		g_dev.cur.tex[1], crs[60]);
 	Obj *t = obj(g_dev.cur.tex[0]);
 	if (t)
 		fprintf(f, " tex %08x %ux%u fmt %u filt %u/%u",
@@ -10527,6 +10540,11 @@ static void draw_packet(uint32_t prim, uint32_t count, uint32_t start,
 	if (g_cap)
 #endif
 		cap_draw(d, prim, count, first, nverts, up_data, up_stride);
+#ifdef XI_DUMP_TOOLS
+	if (g_fxr)
+		fxr_draw(d, prim, count, start, indices, index_size, up_data,
+			 up_stride);
+#endif
 	g_u_mutated = 0;
 	if (d->vs.rhw &&
 	    (g_dev.rt == g_dev.backbuffer || menu_target(cur_rt()))) {
@@ -12647,6 +12665,35 @@ uint32_t d3d8_world_vmem(uint32_t iface, uint32_t *size)
 		*size = b->size;
 	return mem;
 }
+
+#ifdef XI_ZONE_DUMP
+uint32_t d3d8_world_texmem(uint32_t iface, uint32_t max, uint32_t *format,
+			   uint32_t *width, uint32_t *height, uint32_t *bytes)
+{
+	Obj *t, *s = NULL;
+
+	d3dw_sync_at("d3d8_world_texmem");
+	t = obj(iface);
+	if (!t || t->kind != O_TEXTURE || !t->nsubs)
+		return 0;
+	for (uint32_t i = 0; i < t->nsubs; ++i) {
+		Obj *l = obj(t->subs[i]);
+
+		if (!l || !l->mem)
+			continue;
+		s = l;
+		if (l->width <= max && l->height <= max)
+			break;
+	}
+	if (!s)
+		return 0;
+	*format = s->format;
+	*width = s->width;
+	*height = s->height;
+	*bytes = s->size;
+	return s->mem;
+}
+#endif
 
 GfxBuf *d3d8_world_ibuf(uint32_t iface, uint32_t *size, uint32_t *index_size)
 {

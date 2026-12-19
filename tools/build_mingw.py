@@ -159,7 +159,9 @@ def addon_objects(env, sdl_inc):
     return objs + [luajit(env)]
 
 
-def host64(env, out):
+def host64(env, out, dump=False):
+    name = 'host64-dump' if dump else 'host64'
+    extra = ['-DXI_DUMP_TOOLS', '-DXI_ZONE_DUMP'] if dump else []
     if build.BUILD is None:
         buildinfo.current()  # exits: run tools/prepare.py first
     build.write_build_h()
@@ -179,9 +181,11 @@ def host64(env, out):
     objs = compile_stale(env, gen('all'), OBJ + '/all64', ['-I', 'generated/all'])
     objs += compile_stale(env, gen('ffxi'), OBJ + '/ffxi64', ['-I', 'generated/ffxi'])
     host = build.PORTABLE + build.HOST_SOURCES + build.MULTI_SOURCES
-    objs += compile_stale(env, host, OBJ + '/host64',
+    if dump:
+        host = host + ['host/zone_dump.c']
+    objs += compile_stale(env, host, OBJ + '/' + name,
                           sdl_inc + gnu(build.HOST_INCLUDES) +
-                          gnu(build.MULTI_CFLAGS))
+                          gnu(build.MULTI_CFLAGS) + extra)
     objs += addon_objects(env, sdl_inc)
     for n, (inc, sources) in enumerate(build.mbedtls_groups()):
         objs += compile_stale(env, sources, f'{OBJ}/mbedtls{n}',
@@ -190,10 +194,10 @@ def host64(env, out):
     run(env, ['llvm-windres', '-O', 'coff', '-o', res, 'platforms/windows/host64.rc'])
     objs.append(res)
     os.makedirs(os.path.join(ROOT, out), exist_ok=True)
-    exe = os.path.join(out, 'host64.exe')
+    exe = os.path.join(out, name + '.exe')
     # -static: libc++ and libunwind inside the exe (the UCRT is Windows' own). The D3DX and gdifonts
     # stand-ins are __declspec(dllexport), so host64.exe exports them for addons' ffi.C, as with link.
-    rsp = os.path.join(ROOT, OBJ, 'host64.rsp')
+    rsp = os.path.join(ROOT, OBJ, name + '.rsp')
     with open(rsp, 'w') as f:
         f.write('\n'.join('"%s"' % posix(o) for o in objs))
     # -mwindows: a GUI program, so Windows opens no console beside the game; its output still reaches
@@ -207,10 +211,10 @@ def host64(env, out):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('target', choices=['host64'])
+    ap.add_argument('target', choices=['host64', 'host64-dump'])
     ap.add_argument('--out', default=os.path.join('build', 'mingw'))
     a = ap.parse_args()
-    host64(toolchain(), a.out)
+    host64(toolchain(), a.out, a.target == 'host64-dump')
 
 
 if __name__ == '__main__':

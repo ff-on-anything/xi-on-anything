@@ -22,6 +22,7 @@ from you:
 | Android (ARM64) | Experimental | Debug APK | [android.md](android.md) |
 | Nintendo Switch | Experimental | Homebrew `.nro`, built on your PC | [switch.md](switch.md) |
 | Nintendo Wii | Experimental | Homebrew Channel app, built on your PC | [wii.md](wii.md) |
+| New 3DS | Experimental, a separate client for the 3DS | Homebrew `.3dsx` or `.cia`, built on a Windows PC | [3ds.md](3ds.md) |
 
 ## Where each port's code is
 

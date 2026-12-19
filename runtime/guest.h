@@ -837,9 +837,52 @@ RT_INLINE uint16_t fstsw(Guest *g)
 	return fstsw_top(g, g->top);
 }
 
+/*
+ * Rounding without the C library, for |x| below RT_RND_SMALL. ARM before
+ * ARMv8 has no instruction that rounds a double, so trunc, floor, ceil and
+ * nearbyint are library calls there. It does convert to int32 toward zero
+ * in one instruction, and the rest follows from that exactly: the fraction
+ * x - t is exact, and every rounding keeps the sign of x (so -0.3 rounds
+ * to -0.0). Defined everywhere so a host test can check it against libm.
+ */
+#define RT_RND_SMALL 2147483647.0
+RT_INLINE double frnd_small(unsigned int cw, double x)
+{
+	int32_t t = (int32_t)x;
+	double r = (double)t, d = x - r;
+
+	switch ((cw >> 10) & 3u) {
+	case 0:
+		if (d > 0.5 || (d == 0.5 && (t & 1)))
+			r += 1.0;
+		else if (d < -0.5 || (d == -0.5 && (t & 1)))
+			r -= 1.0;
+		break;
+	case 1:
+		if (r > x)
+			r -= 1.0;
+		break;
+	case 2:
+		if (r < x)
+			r += 1.0;
+		break;
+	default:
+		break;
+	}
+	return copysign(r, x);
+}
+
+#if defined(__arm__) && __ARM_ARCH < 8
+#define RT_RND_FAST 1
+#else
+#define RT_RND_FAST 0
+#endif
+
 /* Round per the control word's RC field (00 nearest-even, 01 down, 10 up, 11 truncate). */
 RT_INLINE double frnd_cw(unsigned cw, double x)
 {
+	if (RT_RND_FAST && fabs(x) < RT_RND_SMALL)
+		return frnd_small(cw, x);
 	switch ((cw >> 10) & 3u) {
 	case 0:
 		return nearbyint(
@@ -860,12 +903,19 @@ RT_INLINE double frnd(Guest *g, double x)
 /* FIST/FISTP: out of range or NaN stores the "integer indefinite" value. */
 RT_INLINE int16_t fist16_cw(unsigned cw, double x)
 {
+	if (RT_RND_FAST && fabs(x) < RT_RND_SMALL) {
+		int32_t v = (int32_t)frnd_small(cw, x);
+
+		return v < -32768 || v > 32767 ? (int16_t)0x8000 : (int16_t)v;
+	}
 	double r = frnd_cw(cw, x);
 	return (r != r || r < -32768.0 || r > 32767.0) ? (int16_t)0x8000 :
 							 (int16_t)r;
 }
 RT_INLINE int32_t fist32_cw(unsigned cw, double x)
 {
+	if (RT_RND_FAST && fabs(x) < RT_RND_SMALL)
+		return (int32_t)frnd_small(cw, x);
 	double r = frnd_cw(cw, x);
 	return (r != r || r < -2147483648.0 || r > 2147483647.0) ?
 		       (int32_t)0x80000000u :
@@ -873,6 +923,9 @@ RT_INLINE int32_t fist32_cw(unsigned cw, double x)
 }
 RT_INLINE int64_t fist64_cw(unsigned cw, double x)
 {
+	/* through int32: VFPv2 has no conversion to int64 (__aeabi_d2lz) */
+	if (RT_RND_FAST && fabs(x) < RT_RND_SMALL)
+		return (int32_t)frnd_small(cw, x);
 	double r = frnd_cw(cw, x);
 	return (r != r || r < -9223372036854775808.0 ||
 		r >= 9223372036854775808.0) ?

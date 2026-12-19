@@ -51,6 +51,12 @@ REGS_CALLS = fast('XI_REGS_CALLS')  # recomp/regs_across_calls.py
 # recomp/flags_across_calls.py: pass arithmetic flags across a call only
 # when they are read.
 FLAGS_CALLS = fast('XI_FLAGS_CALLS')
+# XI_DIV32=1: a 32-bit `div`/`idiv` divides in 32 bits when edx holds only
+# eax's zero or sign extension, as it nearly always does. A 32-bit host
+# without a 64-bit divide (the 3DS's ARM11) otherwise calls a library
+# routine for every one. Not part of XI_TRANSLATE_FAST, so the Switch's
+# translation stays as it is.
+DIV32 = os.environ.get('XI_DIV32') == '1'
 
 
 class _Every:
@@ -988,6 +994,10 @@ class FunctionTranslator(wii_cuts.WiiCuts):
             if mn == 'imul':
                 return ['{ int64_t p = (int64_t)(int32_t)eax * (int64_t)(int32_t)%s; eax = (uint32_t)p; edx = (uint32_t)((uint64_t)p >> 32); '
                         'cf = of = p != (int64_t)(int32_t)eax; }' % v]
+            if mn == 'div' and DIV32:
+                return self.div32(v, hexu(ins.address))
+            if mn == 'idiv' and DIV32:
+                return self.idiv32(v, hexu(ins.address))
             if mn == 'div':
                 return ['{ uint64_t n = ((uint64_t)edx << 32) | eax; uint32_t d = %s; if (!d || n / d > 0xFFFFFFFFull) RT_DIVIDE(%s); '
                         'eax = (uint32_t)(n / d); edx = (uint32_t)(n %% d); }' % (v, hexu(ins.address))]
@@ -1021,6 +1031,34 @@ class FunctionTranslator(wii_cuts.WiiCuts):
         return ['{ int32_t n = (int16_t)eax; int32_t d = (int8_t)%s; if (!d) RT_DIVIDE(%s); { int32_t q = n / d; '
                 'if (q > 127 || q < -128) RT_DIVIDE(%s); eax = (eax & 0xFFFF0000u) | (((uint32_t)(n %% d) & 0xFFu) << 8) | ((uint32_t)q & 0xFFu); } }'
                 % (v, hexu(ins.address), hexu(ins.address))]
+
+    @staticmethod
+    def div32(v, at):
+        """div r/m32 (XI_DIV32): a 32-bit quotient needs no check."""
+        return [
+            f'{{ uint32_t d = {v}; if (!d) RT_DIVIDE({at});',
+            '  if (!edx) { uint32_t q = eax / d; edx = eax % d; eax = q; }',
+            '  else { uint64_t n = ((uint64_t)edx << 32) | eax;',
+            f'    if (n / d > 0xFFFFFFFFull) RT_DIVIDE({at});',
+            '    eax = (uint32_t)(n / d); edx = (uint32_t)(n % d); } }',
+        ]
+
+    @staticmethod
+    def idiv32(v, at):
+        """idiv r/m32 (XI_DIV32): only INT32_MIN / -1 overflows in 32 bits."""
+        return [
+            f'{{ int32_t d = (int32_t){v}; if (!d) RT_DIVIDE({at});',
+            '  if (edx == (uint32_t)((int32_t)eax >> 31)) {',
+            '    int32_t a = (int32_t)eax;',
+            f'    if (a == INT32_MIN && d == -1) RT_DIVIDE({at});',
+            '    eax = (uint32_t)(a / d); edx = (uint32_t)(a % d); }',
+            '  else { int64_t n = (int64_t)(((uint64_t)edx << 32) | eax);',
+            f'    if (n == INT64_MIN && d == -1) RT_DIVIDE({at});',
+            '    int64_t q = n / d;',
+            f'    if (q > INT32_MAX || q < INT32_MIN) RT_DIVIDE({at});',
+            '    eax = (uint32_t)(int32_t)q;',
+            '    edx = (uint32_t)(int32_t)(n % d); } }',
+        ]
 
     def bittest(self, ins, mn):
         d, s = ins.operands
