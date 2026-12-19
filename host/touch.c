@@ -48,6 +48,8 @@
 #include "gwin.h"
 #include "../runtime/portable/winapi/input.h"
 #include "modern.h"
+#include "addons/host.h"
+#include "mods/mods.h"
 
 void touch_init(void);
 void touch_frame(int in_game);
@@ -101,6 +103,7 @@ enum Ctl {
 	C_RESET, /* editing: puts every group back */
 	C_DONE, /* editing: keeps the layout */
 	C_DRAG, /* editing: a finger moving a group */
+	C_MOD, /* a finger a mod took (host/mods) */
 };
 
 /* the groups that move together when the layout is edited */
@@ -553,14 +556,19 @@ static void layout(SDL_Window *win, int controls)
 		l2x = left + 16 + PILL_W, l1x = left + 28 + 3 * PILL_W;
 		r2x = sx + sw - 16 - PILL_W, r1x = sx + sw - 28 - 3 * PILL_W;
 	}
+	/* Hidden while a mod replaces them. */
+	int palettes = !mods_blocks(MOD_BLOCK_MACROS),
+	    face = !mods_blocks(MOD_BLOCK_FACE_BUTTONS);
 	g_group = G_LEFT;
-	add(C_TRIGGER, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, GFX_TOUCH_PILL, 0, "L2",
-	    l2x, ly, PILL_W, PILL_H);
+	if (palettes)
+		add(C_TRIGGER, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, GFX_TOUCH_PILL, 0,
+		    "L2", l2x, ly, PILL_W, PILL_H);
 	add(C_BUTTON, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, GFX_TOUCH_PILL, 0, "L1",
 	    l1x, ly, PILL_W, PILL_H);
 	g_group = G_RIGHT;
-	add(C_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, GFX_TOUCH_PILL, 0, "R2",
-	    r2x, ry, PILL_W, PILL_H);
+	if (palettes)
+		add(C_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, GFX_TOUCH_PILL,
+		    0, "R2", r2x, ry, PILL_W, PILL_H);
 	add(C_BUTTON, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, GFX_TOUCH_PILL, 0,
 	    "R1", r1x, ry, PILL_W, PILL_H);
 	g_group = G_MENU;
@@ -570,16 +578,18 @@ static void layout(SDL_Window *win, int controls)
 	    sx + sw * 0.5f + 44, sel_y, 36, PILL_H);
 	/* the face buttons, Target above them */
 	g_group = G_FACE;
-	add(C_BUTTON, SDL_GAMEPAD_BUTTON_NORTH, GFX_TOUCH_BUTTON,
-	    GFX_SYM_TRIANGLE, NULL, fx, fy - FACE_GAP, FACE, FACE);
-	add(C_KEY, SDL_SCANCODE_F8, GFX_TOUCH_PILL, 0, "Target", fx,
-	    fy - FACE_GAP - FACE - 10 - PILL_H, 34, PILL_H);
-	add(C_BUTTON, SDL_GAMEPAD_BUTTON_SOUTH, GFX_TOUCH_BUTTON, GFX_SYM_CROSS,
-	    NULL, fx, fy + FACE_GAP, FACE, FACE);
-	add(C_BUTTON, SDL_GAMEPAD_BUTTON_WEST, GFX_TOUCH_BUTTON, GFX_SYM_SQUARE,
-	    NULL, fx - FACE_GAP, fy, FACE, FACE);
-	add(C_BUTTON, SDL_GAMEPAD_BUTTON_EAST, GFX_TOUCH_BUTTON, GFX_SYM_CIRCLE,
-	    NULL, fx + FACE_GAP, fy, FACE, FACE);
+	if (face) {
+		add(C_BUTTON, SDL_GAMEPAD_BUTTON_NORTH, GFX_TOUCH_BUTTON,
+		    GFX_SYM_TRIANGLE, NULL, fx, fy - FACE_GAP, FACE, FACE);
+		add(C_KEY, SDL_SCANCODE_F8, GFX_TOUCH_PILL, 0, "Target", fx,
+		    fy - FACE_GAP - FACE - 10 - PILL_H, 34, PILL_H);
+		add(C_BUTTON, SDL_GAMEPAD_BUTTON_SOUTH, GFX_TOUCH_BUTTON,
+		    GFX_SYM_CROSS, NULL, fx, fy + FACE_GAP, FACE, FACE);
+		add(C_BUTTON, SDL_GAMEPAD_BUTTON_WEST, GFX_TOUCH_BUTTON,
+		    GFX_SYM_SQUARE, NULL, fx - FACE_GAP, fy, FACE, FACE);
+		add(C_BUTTON, SDL_GAMEPAD_BUTTON_EAST, GFX_TOUCH_BUTTON,
+		    GFX_SYM_CIRCLE, NULL, fx + FACE_GAP, fy, FACE, FACE);
+	}
 	/* the D-pad, above the stick's place */
 	g_group = G_DPAD;
 	add(C_BUTTON, SDL_GAMEPAD_BUTTON_DPAD_UP, GFX_TOUCH_BUTTON, GFX_SYM_UP,
@@ -769,12 +779,29 @@ static void sticks(void)
 	want_axis(SDL_GAMEPAD_AXIS_RIGHTY, axis(ry));
 }
 
+/* A finger at x, y (points) for the mods. 1 if a mod has it. */
+static int mod_pointer(SDL_FingerID id, int phase, float x, float y)
+{
+	int ww = 0, wh = 0;
+	float ux, uy;
+
+	if (!g_win || !SDL_GetWindowSize(g_win, &ww, &wh))
+		return 0;
+	xi_window_to_ui(x * g_scale, y * g_scale, ww, wh, &ux, &uy);
+	return mods_pointer((int)(id & 0x7FFFFFFF), phase, ux, uy);
+}
+
 static void finger_down(const SDL_TouchFingerEvent *e, float x, float y, int w,
 			int h)
 {
 	Finger *f = finger(0);
 	if (!f)
 		return;
+	if (!g_editing && mod_pointer(e->fingerID, MOD_DOWN, x, y)) {
+		*f = (Finger){ e->fingerID, -1,		  C_MOD, x, y, x,
+			       y,	    e->timestamp, 0,	 0, 0 };
+		return;
+	}
 	int i = hit(x, y);
 	*f =
 		(Finger){ e->fingerID,	i, C_NONE, x, y, x, y,
@@ -806,7 +833,9 @@ static void finger_down(const SDL_TouchFingerEvent *e, float x, float y, int w,
 static void finger_moved(Finger *f, float x, float y)
 {
 	f->x = x, f->y = y;
-	if (f->what == C_DRAG && g_safe.w > 0 && g_win) {
+	if (f->what == C_MOD)
+		mod_pointer(f->id, MOD_MOVE, x, y);
+	else if (f->what == C_DRAG && g_safe.w > 0 && g_win) {
 		g_off[f->group][0] = f->ox + (x - f->x0) / g_safe.w;
 		g_off[f->group][1] = f->oy + (y - f->y0) / g_safe.h;
 		layout(g_win, 1);
@@ -817,6 +846,14 @@ static void finger_moved(Finger *f, float x, float y)
 static void finger_up(const SDL_TouchFingerEvent *e, Finger *f, float x,
 		      float y)
 {
+	if (f->what == C_MOD) {
+		mod_pointer(f->id,
+			    e->type == SDL_EVENT_FINGER_CANCELED ? MOD_CANCEL :
+								   MOD_UP,
+			    x, y);
+		memset(f, 0, sizeof(*f));
+		return;
+	}
 	int over = f->ctl >= 0 &&
 		   hit(x, y) == f->ctl; /* like iOS: fires on release over it */
 	if (f->what == C_TOGGLE && over) {

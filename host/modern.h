@@ -107,6 +107,13 @@ void modern_set_addons(const ModernAddons *ops);
  * sign-in screen).
  */
 void modern_open_gamepad(void);
+/*
+ * Config > Shadows (58) as the player set it. The host holds the game's
+ * value at Off while the sun's shadows draw; a set while held is kept for
+ * when it lets go. -1 before there is a Config. Game thread.
+ */
+int modern_shadows(void);
+void modern_set_shadows(int v);
 
 /*
  * Tests' hold on Config's rows (/menu). modern_menu_set sets the first row

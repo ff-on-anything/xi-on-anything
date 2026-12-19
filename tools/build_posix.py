@@ -248,8 +248,14 @@ HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d
                 'host/mod_list.c', 'generated/mods/mods_table.c'
                 ] + build.mods.sources() + GFX_SOURCES
 # the addon host (host/addons/, docs/addons.md): C, C++ (ImGui) and its embedded Lua
-ADDON_SOURCES = sorted('host/addons/' + f for f in os.listdir(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'host', 'addons'))
-                       if f.endswith('.c') or f.endswith('.cpp')) + ['generated/addons_lua.c']
+# with the mods (host/mods/), which draw and take input through it
+_HOST = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    'host')
+ADDON_SOURCES = sorted(
+    'host/' + d + '/' + f for d in ('addons', 'mods')
+    for f in os.listdir(os.path.join(_HOST, d))
+    if f.endswith('.c') or f.endswith('.cpp')) + ['generated/addons_lua.c']
 ADDON_LIBS = ('luajit', 'imgui', 'luasocket', 'lfs', 'sqlite')
 # The PlayOnline sign-in is not in this repository. XI_POL names a folder
 # whose xi-build.json lists the C sources to compile (one implements

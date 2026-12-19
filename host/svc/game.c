@@ -53,6 +53,8 @@
  * - SetTarget (Ashita, 4 hits, use 0): 0x1007A617. The call at +0x16 goes
  *   to 0x10157B40, thiscall on [0x1057876C] (target_t*) with
  *   (entity_t*, 1, 0).
+ * - language (ours): on 2026-12-03, 0x1025CC90 +2 = 0x10457BD8 -> the
+ *   client's config object. +8 is its text language.
  *
  * The function-shaped ones (job levels, known spells and abilities, master
  * flags) are decoded from their instruction bytes, which hold the offsets
@@ -226,6 +228,9 @@ static const pattern_def patterns[XI_P_COUNT] = {
 	[XI_P_SET_TARGET] = { "target.settarget",
 			      "8B0D????????83C40885C974??85C074??6A006A0150E8",
 			      0, 0, RD_MATCH },
+	[XI_P_LANGUAGE] = { "language",
+			    "8B0D????????8A51188B410884D2790F83F802740583F8037505B80100000050E8",
+			    2, 0, RD_U32 },
 };
 
 enum { ST_NEW, ST_OK, ST_MISSING };
@@ -880,6 +885,58 @@ uint32_t xi_game_castbar(void)
 	return p && xi_mapped(p, XI_SIZE_castbar_t) ? p : 0;
 }
 
+/*
+ * The cast bar object lives for the whole session. Its window (+0x08) is
+ * set only while the bar is up. The game tests the same field (2026-12-03
+ * 0x1007b5dd). CastType 0 is magic.
+ */
+int xi_game_casting(float *done)
+{
+	uint32_t c = xi_game_castbar();
+	float max = 0, count = 0;
+
+	if (!c || !xi_game_rd32(c + XI_OFS_castbar_m_pParentMCD) ||
+	    xi_game_rd32(c + XI_OFS_castbar_CastType) != 0)
+		return 0;
+	xi_game_rd(c + XI_OFS_castbar_Max, &max, 4);
+	xi_game_rd(c + XI_OFS_castbar_Count, &count, 4);
+	if (done)
+		*done = max > 0 ? fminf(fmaxf(1 - count / max, 0), 1) : 1;
+	return 1;
+}
+
+/*
+ * The client's text language. The game picks its own string files by this
+ * setting (2026-12-03 0x1025cc90). 2 and 3 are the old German and French
+ * clients, which count as English when +0x18 bit 7 is set.
+ */
+int xi_game_language(void)
+{
+	uint32_t g = xi_game_ptr_value(XI_P_LANGUAGE);
+	uint32_t cfg = g ? xi_game_rd32(g) : 0, lang;
+
+	if (!cfg)
+		return 1;
+	lang = xi_game_rd32(cfg + 8);
+	if ((lang == 2 || lang == 3) && xi_game_rd8(cfg + 0x18) & 0x80)
+		return 1;
+	return lang != 0;
+}
+
+/* The game's own test in /refa all (2026-12-03 0x1007becb). */
+int xi_game_own_trust(uint32_t entity)
+{
+	int32_t me = xi_game_player_index();
+
+	return entity && me >= 0 &&
+	       xi_game_rd16(entity + XI_OFS_entity_TrustOwnerTargetIndex) ==
+		       (uint16_t)me &&
+	       xi_game_rd32(entity + XI_OFS_entity_Render +
+			    XI_OFS_render_Flags3) >>
+			       22 &
+		       1;
+}
+
 int xi_game_party_member_icons(uint32_t member, int16_t out[32])
 {
 	uint32_t p = xi_game_party_icons();
@@ -1196,30 +1253,57 @@ int xi_game_pet(uint32_t *mpp, uint32_t *tp, uint32_t *index)
 
 int xi_game_set_target(uint32_t index)
 {
-#ifdef XI_GAME_NO_GUEST_CALL
-	(void)index;
-	return 0;
-#else
-	uint32_t site = xi_game_ptr_value(XI_P_SET_TARGET), g, rel;
+	return xi_game_set_target_as(index, 1) >= 0;
+}
+
+/*
+ * The target manager SetTarget is called on, and SetTarget itself, both
+ * read from the call site the pattern finds.
+ */
+static int set_target_site(uint32_t *mgr_global, uint32_t *fn)
+{
+	uint32_t site = xi_game_ptr_value(XI_P_SET_TARGET), rel;
 	static const uint8_t op_ecx[] = { 0x8B, 0x0D },
 			     op_call[] = { 0x50, 0xE8 };
-	if (!imm_after(site, 2, op_ecx, 2, &g) ||
+
+	if (!imm_after(site, 2, op_ecx, 2, mgr_global) ||
 	    !imm_after(site, 0x17, op_call, 2, &rel))
 		return 0;
+	*fn = site + 0x1B + rel;
+	return 1;
+}
+
+uint32_t xi_game_target_manager(void)
+{
+	uint32_t g, fn;
+
+	return set_target_site(&g, &fn) ? xi_game_rd32(g) : 0;
+}
+
+int xi_game_set_target_as(uint32_t index, int keep)
+{
+#ifdef XI_GAME_NO_GUEST_CALL
+	(void)index;
+	(void)keep;
+	return -1;
+#else
+	uint32_t g, fn;
+
+	if (!set_target_site(&g, &fn))
+		return -1;
 	/*
 	 * The game's SetTarget takes the entity's actor, not the entity. It
 	 * reads the entity back from the actor's +0x70 (0x10158060 on
 	 * 2025-11-12). An entity out of render range has no actor.
 	 */
-	uint32_t fn = site + 0x1B + rel, target = xi_game_rd32(g),
-		 ent = xi_game_entity(index);
+	uint32_t target = xi_game_rd32(g), ent = xi_game_entity(index);
 	uint32_t actor = ent ? xi_game_rd32(ent + XI_OFS_entity_ActorPointer) :
 			       0;
 	if (target == 0 || actor == 0 || xi_game_rd32(actor + 0x70) != ent)
-		return 0;
-	uint32_t args[3] = { actor, 1, 0 };
-	guest_thiscall(fn, target, 3, args);
-	return 1;
+		return -1;
+	uint32_t args[3] = { actor, keep ? 1u : 0u, 0 };
+
+	return (int)guest_thiscall(fn, target, 3, args);
 #endif
 }
 
