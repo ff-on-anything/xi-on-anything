@@ -375,6 +375,11 @@ that could otherwise consume that space. The terrain tables fall back
 to the heap when there is too little room. Look for
 `[zonegx] Terrain tables use 129 KB of MEM1` in the startup log.
 
+With terrain light rounding, shadow batching and the MEM1 settings
+above, two Wii runs of the 2025-11-12 client reached 21.08 and
+20.98 FPS in crowded Markets. Both drew 151 character groups per
+frame. The 1,024 frames took 48.70 seconds, or 47.56 ms per frame.
+
 The optional `FFXI_GX_G1COUNT` palette counter needs 512 KB.
 The game allocates that table only when counting is enabled.
 
