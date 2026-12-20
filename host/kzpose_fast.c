@@ -50,6 +50,10 @@
 
 #include "runtime.h"
 
+#if defined(FFXI_WII)
+#include "heap_watch.h"
+#endif
+
 #if defined(__SSE2__) || defined(_M_X64) || \
 	(defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
@@ -109,6 +113,18 @@ struct kzpose_fast_work {
 
 struct kzpose_fast_work *kzpose_fast_new(void)
 {
+#if defined(FFXI_WII)
+	const char *mem1 = getenv("FFXI_KZPOSE_MEM1");
+
+	if (!mem1 || mem1[0] != '0') {
+		/* Leave libogc the same reserve as the character packets. */
+		void *p = xi_mem1_take(sizeof(struct kzpose_fast_work),
+				       128u << 10);
+
+		if (p)
+			return p;
+	}
+#endif
 	return (struct kzpose_fast_work *)calloc(
 		1, sizeof(struct kzpose_fast_work));
 }
@@ -454,37 +470,7 @@ static void mat_mul_c(float *T, const float *A, const float *B)
 }
 
 #if defined(FFXI_WII) && defined(__GNUC__)
-/*
- * The same on the Broadway's paired singles (BM 2.3.4, 12): B's rows as eight
- * pairs in f0-f7, each row of A as two in f8-f9, its two halves of T in
- * f10-f11: lo = B0lo a0 + B1lo a1 + B2lo a2 + B3lo a3 (ps_muls0, ps_madds1,
- * ps_madds0, ps_madds1), the same for hi; each row of T stored after its row of
- * A was read, so T may be A (and B, read first). psq_l / psq_st with GQR0
- * (floats, no scale: platform.h's rule, psq_wii.h) and word-aligned addresses
- */
-#define KZF_PS_ROW(o)                 \
-	"psq_l 8," o "(%1),0,0\n\t"   \
-	"psq_l 9," o "+8(%1),0,0\n\t" \
-	"ps_muls0 10,0,8\n\t"         \
-	"ps_muls0 11,1,8\n\t"         \
-	"ps_madds1 10,2,8,10\n\t"     \
-	"ps_madds1 11,3,8,11\n\t"     \
-	"ps_madds0 10,4,9,10\n\t"     \
-	"ps_madds0 11,5,9,11\n\t"     \
-	"ps_madds1 10,6,9,10\n\t"     \
-	"ps_madds1 11,7,9,11\n\t"     \
-	"psq_st 10," o "(%0),0,0\n\t" \
-	"psq_st 11," o "+8(%0),0,0\n\t"
-static void mat_mul_ps(float *T, const float *A, const float *B)
-{
-	__asm__ volatile(
-		"psq_l 0,0(%2),0,0\n\tpsq_l 1,8(%2),0,0\n\tpsq_l 2,16(%2),0,0\n\tpsq_l 3,24(%2),0,0\n\tpsq_l 4,32(%2),0,0\n\tpsq_l 5,40(%2),0,0\n\tpsq_l 6,48(%2),0,0\n\tpsq_l 7,56(%2),0,0\n\t" KZF_PS_ROW(
-			"0") KZF_PS_ROW("16") KZF_PS_ROW("32") KZF_PS_ROW("48")
-		:
-		: "b"(T), "b"(A), "b"(B)
-		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8",
-		  "fr9", "fr10", "fr11", "memory");
-}
+#include "mat4_wii.h"
 #define KZF_HAVE_PS 1
 static int g_ps; /* set by kzpose_fast_ps_set once the self-test passed */
 #elif defined(KZF_HAVE_SSE2)
@@ -523,7 +509,7 @@ static inline void mat_mul(float *T, const float *A, const float *B)
 {
 #if defined(KZF_HAVE_PS)
 	if (g_ps) {
-		mat_mul_ps(T, A, B);
+		wii_mat_mul(T, A, B);
 		return;
 	}
 #elif defined(KZF_HAVE_SSE2)
@@ -577,7 +563,7 @@ int kzpose_fast_selftest(char *why, unsigned int nwhy)
 		A[15] = 1.0f;
 		mat_mul_c(T1, A, B);
 #if defined(KZF_HAVE_PS)
-		mat_mul_ps(T2, A, B);
+		wii_mat_mul(T2, A, B);
 #else
 		mat_mul_sse2(T2, A, B);
 #endif
@@ -589,7 +575,7 @@ int kzpose_fast_selftest(char *why, unsigned int nwhy)
 			memcpy(T2, A, sizeof(A));
 			mat_mul_c(T1, T1, B);
 #if defined(KZF_HAVE_PS)
-			mat_mul_ps(T2, T2, B);
+			wii_mat_mul(T2, T2, B);
 #else
 			mat_mul_sse2(T2, T2, B);
 #endif

@@ -285,7 +285,9 @@ void plat_decommit(void *p, size_t size)
 /*
  * KB of MEM2 to give the guest as frames. The host keeps 11 MB for its heap
  * when the MMU's tables fit in MEM1, else 12. Graphics add the texture budget
- * plus 4 MB, and the profiler or screenshot buffers 1 MB more. At 16:9 the
+ * plus 4 MB. Native terrain needs another 5 MB to stay above the
+ * memory floor when moving from Markets to Mines. The profiler or
+ * screenshots take 1 MB more. At 16:9 the
  * wider view's zone lists are kept too. FFXI_WII_HOST_MB sets the whole keep.
  * FFXI_WII_FRAMES_OLD=1 rounds to whole MB, as older builds did.
  */
@@ -300,6 +302,7 @@ static uint32_t frames_kb(const char *swap)
 	uint32_t free2 = free2_kb >> 10;
 	const char *h = getenv("FFXI_WII_HOST_MB");
 	const char *gfx = getenv("FFXI_WII_GFX");
+	const char *zone = getenv("FFXI_GX_ZONEGX");
 	const char *tex = getenv("FFXI_WII_TEX_MB");
 	const char *prof = getenv("FFXI_WII_PROFILE");
 	const char *shot = getenv("FFXI_GX_SHOT");
@@ -307,8 +310,11 @@ static uint32_t frames_kb(const char *swap)
 	int whole_mb = old && old[0] == '1';
 	uint32_t pics = 0;
 
-	if (!(gfx && gfx[0] == '0'))
+	if (!(gfx && gfx[0] == '0')) {
 		pics = 4u + (tex ? (uint32_t)strtoul(tex, NULL, 10) : 12u);
+		if (!zone || !*zone || atoi(zone))
+			pics += 5u;
+	}
 	uint32_t diag = (prof && *prof) || (shot && *shot) ? 1u : 0u;
 	uint32_t cut_kb = (11u + pics + diag) << 10;
 	uint32_t need_kb = xi_mmu_tables_kb(

@@ -2360,6 +2360,8 @@ static int stage_alloc(void)
 enum {
 	/* MEM1 left to the heap for small requests */
 	MEM1_KEEP_KB = 16,
+	/* Space for the terrain, character and pose tables plus libogc. */
+	MEM1_GX_KB = 448,
 	CARVE_N = 5
 };
 struct Mem1Carve {
@@ -2376,7 +2378,7 @@ struct Mem1Carve {
 static int carve_plan(struct Mem1Carve *c, uint32_t htab_bytes,
 		      const uint32_t bytes[CARVE_N], void **t)
 {
-	const uintptr_t keep = (uintptr_t)MEM1_KEEP_KB << 10;
+	uintptr_t keep = (uintptr_t)MEM1_KEEP_KB << 10;
 	const uintptr_t lo = ((uintptr_t)SYS_GetArena1Lo() + 31u) &
 			     ~(uintptr_t)31u,
 			hi = (uintptr_t)SYS_GetArena1Hi() & ~(uintptr_t)31u;
@@ -2386,6 +2388,8 @@ static int carve_plan(struct Mem1Carve *c, uint32_t htab_bytes,
 
 	if (at < lo + keep)
 		return 0;
+	if (env_is("FFXI_WII_GX_MEM1", "1") && at - lo >= (MEM1_GX_KB << 10))
+		keep = (uintptr_t)MEM1_GX_KB << 10;
 	memset(c, 0, sizeof(*c));
 	c->lo = lo;
 	c->cur = at;

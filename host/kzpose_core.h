@@ -140,7 +140,7 @@ enum {
  * Level 2 (FFXI_KZPOSE=2, the kzposefast lever; host/kzpose_fast.c): f_1002a140
  * as kzpose_run, its steps done in single precision in host arrays and written
  * to the guest once at the end; a call it does not take is level 1's. Its own
- * state (about 60 KB), made once
+ * state lasts for the game. On Wii it can live in MEM1.
  */
 struct kzpose_fast_work *kzpose_fast_new(void);
 void kzpose_run_fast(Guest *g, const struct kzpose_env *e,
