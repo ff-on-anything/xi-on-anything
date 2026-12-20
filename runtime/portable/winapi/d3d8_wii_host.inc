@@ -2169,6 +2169,26 @@ static const GfxLight *cq_lights(const State *s)
 	return g_zq.lc->light;
 }
 
+static inline int cq_find(const struct D3d8CpktWays *ws,
+			  const struct D3d8CpktWay *tag)
+{
+	for (int j = 0; j < D3D8_CPKT_WAYS; ++j) {
+		const struct D3d8CpktWay *w = &ws->w[j];
+
+		if ((w->slot || w->frame) && w->tex0 == tag->tex0 &&
+		    w->crset == tag->crset && w->half == tag->half &&
+		    w->v[4] == tag->v[4] && w->v[0] == tag->v[0] &&
+		    w->v[1] == tag->v[1] && w->v[2] == tag->v[2] &&
+		    w->v[3] == tag->v[3] && w->tex1 == tag->tex1 &&
+		    w->nst == tag->nst && w->halves == tag->halves &&
+		    w->pal == tag->pal && w->tg[0] == tag->tg[0] &&
+		    w->tg[1] == tag->tg[1] && w->tg[2] == tag->tg[2] &&
+		    w->tg[3] == tag->tg[3])
+			return j;
+	}
+	return -1;
+}
+
 /*
  * the whole path for the group: a capture armed where a way is to be bound (the
  * back end's budget, the way's negative mark), the way bound to the record it
@@ -2201,10 +2221,16 @@ static int cq_whole(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 
 	if (at >= 0 && tag) {
 		if (lkey && tag->half == 0xFF) {
-			/* (the whole path kept it, its begin's step's) */
 			const int h = g_cq.fn->set_half(lkey);
 
 			tag->half = h >= 0 ? (uint8_t)h : 0xFF;
+			/* The draw can resolve a tag we already have. */
+			if (slot && h >= 0) {
+				int match = cq_find(ws, tag);
+
+				if (match >= 0)
+					at = match;
+			}
 		}
 		struct D3d8CpktWay *w = &ws->w[at];
 
@@ -2388,8 +2414,9 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 	if (nst > 4)
 		return st->gate[CQ_G_STAGES]++,
 		       cq_whole(gr, draws, verts, NULL, -1, NULL, 0, NULL);
-	/* the tag */
 	struct D3d8CpktWay tag;
+	GfxTex *textures[4];
+	int dirty = 0;
 
 	memset(&tag, 0, sizeof(tag));
 	if (cq_vword(s, tag.v))
@@ -2397,8 +2424,18 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 		       cq_whole(gr, draws, verts, NULL, -1, NULL, 0, NULL);
 	tag.tex0 = s->tex[0],
 	tag.tex1 = (g_cq_mut & CQM_TEX1_OUT) ? 0 : s->tex[1];
-	for (uint32_t i = 0; i < nst; ++i)
-		tag.tg[i] = (g_cq_mut & CQM_TG_OUT) ? 0 : zp_tgen(s->tex[i]);
+	for (uint32_t i = 0; i < nst; ++i) {
+		const Obj *t = obj(s->tex[i]);
+
+		if (t && !(g_cq_mut & CQM_TG_OUT))
+			tag.tg[i] = t->gen;
+		textures[i] = NULL;
+		if (t && t->gpu &&
+		    (t->kind == O_TEXTURE || t->kind == O_CUBE)) {
+			dirty |= t->dirty;
+			textures[i] = t->repl ? t->repl : t->gpu;
+		}
+	}
 	tag.crset = cq_rset(nst), tag.nst = (uint8_t)nst,
 	tag.halves = gr->half ? 2u : 1u;
 	tag.pal = gr->pal != NULL;
@@ -2411,32 +2448,20 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 
 	tag.half = 0;
 	if (lkey) {
-		const int h = g_cq.fn->set_half(lkey);
+		int h = g_cq.fn->set_half(lkey);
 
+		if (h < 0 && g_cq.fn->prepare && !s->rs[29] && !g_cq.lk.wvz) {
+			/* Settle pending draws before changing lights. */
+			if (g_zq.open)
+				zq_exit(0);
+			h = g_cq.fn->prepare(lkey, wv, packet_light_state(s));
+		}
 		tag.half = h >= 0 ? (uint8_t)h : 0xFF;
 	}
 	HC_END(WL_HC_CLKEY);
 	if (g_cq_mut & CQM_HALF_OUT)
 		tag.half = tag.half == 0xFF ? 0xFF : 0;
-	/* the way */
-	int sel = -1;
-
-	for (int j = 0; j < D3D8_CPKT_WAYS; ++j) {
-		const struct D3d8CpktWay *w = &ws->w[j];
-
-		if ((w->slot || w->frame) && w->tex0 == tag.tex0 &&
-		    w->crset == tag.crset && w->half == tag.half &&
-		    w->v[4] == tag.v[4] && w->v[0] == tag.v[0] &&
-		    w->v[1] == tag.v[1] && w->v[2] == tag.v[2] &&
-		    w->v[3] == tag.v[3] && w->tex1 == tag.tex1 &&
-		    w->nst == tag.nst && w->halves == tag.halves &&
-		    w->pal == tag.pal && w->tg[0] == tag.tg[0] &&
-		    w->tg[1] == tag.tg[1] && w->tg[2] == tag.tg[2] &&
-		    w->tg[3] == tag.tg[3]) {
-			sel = j;
-			break;
-		}
-	}
+	const int sel = tag.half == 0xFF ? -1 : cq_find(ws, &tag);
 	const uint64_t tb = t0 ? gfx_now_ns() : 0;
 
 	if (sel >= 0 && !ws->w[sel].slot) {
@@ -2482,20 +2507,8 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 
 	if (!rec)
 		miss = CQ_M_STALE;
-	else
-		for (uint32_t i = 0; i < nst; ++i) {
-			const Obj *t = obj(s->tex[i]);
-
-			if (t && t->gpu &&
-			    (t->kind == O_TEXTURE || t->kind == O_CUBE) &&
-			    t->dirty) {
-				/*
-				 * (the whole path uploads it: texture_for_draw)
-				 */
-				miss = CQ_M_TEXDIRTY;
-				break;
-			}
-		}
+	else if (dirty)
+		miss = CQ_M_TEXDIRTY;
 	GfxDraw *hd = g_cq.hd;
 	const GfxLight *lights = NULL;
 
@@ -2506,15 +2519,10 @@ int d3d8_chars_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts,
 			miss = CQ_M_HEAD;
 	}
 	if (miss == CQ_M_COUNT) {
-		for (int i = 0; i < 8; ++i)
+		for (uint32_t i = 0; i < nst; ++i)
+			hd->tex[i] = textures[i];
+		for (uint32_t i = nst; i < 8; ++i)
 			hd->tex[i] = NULL;
-		for (uint32_t i = 0; i < nst; ++i) {
-			const Obj *t = obj(s->tex[i]);
-
-			if (t && t->gpu &&
-			    (t->kind == O_TEXTURE || t->kind == O_CUBE))
-				hd->tex[i] = t->repl ? t->repl : t->gpu;
-		}
 		unsigned int sw = 0;
 
 		if (game_shadow_hidden(hd))

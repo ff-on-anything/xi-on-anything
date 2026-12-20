@@ -1619,6 +1619,7 @@ extern uint32_t wl_d3d8_z4_mutation;
 void wl_d3d8_cpkt_arm(bool on, uint32_t sets);
 void wl_d3d8_cpkt_capture(WlD3d8Device *dev, uint64_t lkey);
 void wl_d3d8_cpkt_set_next(uint64_t lkey, unsigned mode);
+int wl_d3d8_cpkt_prepare_lights(WlD3d8Device *dev, uint64_t key, const float wv[16]);
 int wl_d3d8_cpkt_set_half(uint64_t lkey); // the set kept under lkey: its half (0 or 1), -1 none
 void wl_d3d8_cpkt_reset(void);            // the characters' programs and light sets given up (their records first: the caller's)
 unsigned wl_d3d8_cpkt_programs(void);

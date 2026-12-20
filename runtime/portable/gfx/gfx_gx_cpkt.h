@@ -88,6 +88,8 @@ struct GxCpktStats {
 struct GxCpkt {
 	int armed;
 	struct Zone4 store; /* the characters' records */
+	struct Z4Heads *heads;
+	struct Z4HeadHeld held;
 	struct ZpTab *tab; /* their handles (the heap's) */
 	uint32_t sets; /* the light sets' slots (FFXI_GX_CPKT_SETS) */
 	/* the whole path's next group, as the front armed it */
@@ -188,6 +190,11 @@ static void cpkt_flush(struct GxCpkt *c)
 		c->store.st.flushed++;
 	while (c->store.lru_head)
 		zone4_drop(&c->store, c->store.lru_head);
+	if (c->heads) {
+		c->heads->n = 0;
+		memset(c->heads->idx, 0, sizeof(c->heads->idx));
+	}
+	c->held.pkt = NULL;
 	wl_d3d8_cpkt_reset();
 }
 
@@ -464,6 +471,7 @@ static void cpkt_first(struct GxCpkt *c, const GfxDraw *d)
 		return;
 	}
 	z4_head_of(&e->head, d);
+	e->head_id = c->heads ? z4_heads_id(c->heads, &e->head) : 0;
 	e->has_head = 1;
 	const uint32_t slot = zp_ref(c->tab, &e->zslot, e);
 
@@ -578,12 +586,21 @@ static void cpkt_fell(struct GxCpkt *c)
  * the way's record as the front reads it (its head: the packet's vertex,
  * fragment, blend and depth keys)
  */
-static inline int cpkt_head(void *rec, GfxDraw *hd)
+static inline int cpkt_head(struct GxCpkt *c, void *rec, GfxDraw *hd)
 {
 	const struct Z4Entry *e = (const struct Z4Entry *)rec;
 
 	if (!e || !e->has_head)
 		return 0;
+	if (e->head_id && e->head_id != Z4_HEAD_NONE) {
+		uint32_t id = e->head_id;
+
+		/* The light key also uses the packet as scratch space. */
+		if (z4_head_give(hd, c->heads, id, &c->held, 0))
+			hd->vs.lighting = c->heads->h[id].vs.lighting;
+		return 1;
+	}
+	c->held.pkt = NULL;
 	z4_head_to(hd, &e->head);
 	return 1;
 }

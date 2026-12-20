@@ -1011,6 +1011,8 @@ struct D3d8CpktFns {
 	 * (gfx_gx.c cpkt_mem)
 	 */
 	void *(*alloc)(size_t bytes);
+	int (*prepare)(uint64_t key, const float wv[16],
+		       const struct GfxDraw *d);
 };
 /*
  * taken's why: none taken for the budget (armed again at the next miss), for

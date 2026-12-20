@@ -3951,7 +3951,8 @@ typedef struct CpktSet {
     uint64_t key;
     uint32_t stamp, ver;
     bool valid, eye, half;
-    WlGxDirectLighting lighting; // (begin's: its normal matrix the capture's instance's, made again for each instance at a run)
+    /* The key covers the lights. Each instance supplies its own normal matrix. */
+    WlGxDirectLighting lighting;
     uint32_t material;
 } CpktSet;
 typedef struct Cpkt {
@@ -5488,6 +5489,7 @@ static bool pkt_light_made_as(WlD3d8Device *dev, const WlD3d8PktIn *in, uint64_t
             rg.p_hi[k] = x.box_hi[k];
         }
         rg.p_known = x.box_known;
+        rg.zone = &x;
         rg.vpos = NULL, rg.vstep = rg.vcount = 0;
         half_fast = !pt_pending && d3d8_ff_half_holds(rg.c_lo, rg.c_hi, lh_b, lh_a);
         dev->x.bv_vtx = vrange && x.vtx != NULL && x.vtx_n != 0u ? x.vtx : NULL;
@@ -6106,6 +6108,43 @@ static bool cpkt_lighting_same(const WlGxDirectLighting *a, const WlGxDirectLigh
            memcmp(a->attenuation, b->attenuation, sizeof a->attenuation) == 0;
 }
 
+static void cpkt_keep(uint64_t key, const WlGxDirectLighting *lighting, uint32_t material,
+                      bool half, bool eye) {
+    CpktSet *l, *b;
+    unsigned k;
+
+    l = cpkt_set_find(key);
+    if (l == NULL) {
+        // (the bucket's empty way, else its least recently used)
+        b = cpkt_bucket(key);
+        l = &b[0];
+        for (k = 0; k < 4u; k++) {
+            if (!b[k].valid) {
+                l = &b[k];
+                break;
+            }
+            l = b[k].stamp < l->stamp ? &b[k] : l;
+        }
+    }
+    l->valid = true, l->key = key;
+    l->lighting = *lighting, l->material = material, l->half = half, l->eye = eye;
+    l->stamp = ++g_cpk->clock, l->ver = ++g_cpk->clock; // (another number at each fill: GX's held set is compared by it)
+    g_cpk->last = l, g_cpk->last_key = key;
+    g_cpk->st.sets_kept++;
+}
+
+int wl_d3d8_cpkt_prepare_lights(WlD3d8Device *dev, uint64_t key, const float wv[16]) {
+    const WlD3d8External input = { .direct = true };
+    WlD3d8ZgxMat m = { 0 };
+
+    if (!g_cpk || !key || g_cpk->pend_mode || g_cpk->cap ||
+        wl_d3d8_zgx_lmake(dev, &input, wv, &m) != WL_D3D8_ZGX_OK ||
+        !m.lit || m.inst || m.vtx_material || m.market_why)
+        return -1;
+    cpkt_keep(key, &m.lighting, m.material, m.half, m.eye);
+    return m.half;
+}
+
 // (begin's end, a key pending) the light set begin's own step made for the draw (d3d8_ff_begin, d3d8_ff_known: what
 // d3d8_ff_lighting sends), kept under the caller's key (mode 1), or compared with the set kept under it (mode 2: the dry check's
 // item 4, every field but the normal matrix, which a run makes for its instance). Only a set GX lights with lights of its own: no
@@ -6113,8 +6152,7 @@ static bool cpkt_lighting_same(const WlGxDirectLighting *a, const WlGxDirectLigh
 static void cpkt_note(WlD3d8Device *dev, const WlD3d8External *x, const D3d8FfDraw *ffd, bool lit) {
     const uint64_t key = g_cpk->pend_key;
     const unsigned mode = g_cpk->pend_mode;
-    CpktSet *l, *b;
-    unsigned k;
+    CpktSet *l;
 
     (void)dev;
     g_cpk->pend_mode = 0, g_cpkt_pending = false;
@@ -6139,24 +6177,7 @@ static void cpkt_note(WlD3d8Device *dev, const WlD3d8External *x, const D3d8FfDr
         }
         return;
     }
-    l = cpkt_set_find(key);
-    if (l == NULL) {
-        // (the bucket's empty way, else its least recently used)
-        b = cpkt_bucket(key);
-        l = &b[0];
-        for (k = 0; k < 4u; k++) {
-            if (!b[k].valid) {
-                l = &b[k];
-                break;
-            }
-            l = b[k].stamp < l->stamp ? &b[k] : l;
-        }
-    }
-    l->valid = true, l->key = key;
-    l->lighting = ffd->lighting, l->material = ffd->material, l->half = ffd->half, l->eye = ffd->eye;
-    l->stamp = ++g_cpk->clock, l->ver = ++g_cpk->clock; // (another number at each fill: GX's held set is compared by it)
-    g_cpk->last = l, g_cpk->last_key = key;
-    g_cpk->st.sets_kept++;
+    cpkt_keep(key, &ffd->lighting, ffd->material, ffd->half, ffd->eye);
 }
 
 static void cpkt_arrays(const WlD3d8Z4Rec *r, const WlD3d8CpktIn *in, unsigned h);
@@ -6220,6 +6241,11 @@ bool wl_d3d8_cpkt_draw(WlD3d8Device *dev, WlD3d8Z4Rec *r, const WlD3d8CpktIn *in
     bool eye = false, use_eye;
     unsigned s, h;
     const int pal = wl_d3d8_z4_rec_palette(r);
+    /*
+     * A palette list loads each position and normal before its first
+     * vertex. A dry draw stops before the list and reads the registers.
+     */
+    const bool indexed_rows = pal >= 0 && !dry;
     const float *blk[2] = {NULL, NULL};
 
     g_pkt.dry = 0;
@@ -6273,9 +6299,8 @@ bool wl_d3d8_cpkt_draw(WlD3d8Device *dev, WlD3d8Z4Rec *r, const WlD3d8CpktIn *in
         // ---- (xi P3 step 3) a palette record: its halves' blocks composed by the caller for the position and normal matrices this
         // run loads (the class's: begin's numbers, which a palette draw's begin gives its caller; the identity normal matrix unlit),
         // had before anything is sent
-        float P[3][4], N[3][3];
-
-        memcpy(P, use_eye ? c->pos_e : c->pos, sizeof P);
+        const float (*P)[4] = use_eye ? c->pos_e : c->pos;
+        float N[3][3];
         if (r->lit) {
             d3d8_ff_normal_rows(g_pkt.nwv, eye && d3d8_ff_eye_flip(dev), N);
         } else {
@@ -6288,7 +6313,8 @@ bool wl_d3d8_cpkt_draw(WlD3d8Device *dev, WlD3d8Z4Rec *r, const WlD3d8CpktIn *in
         }
         g_cpkt_dry_pal = dry != 0u;
         if (dry != 0u) {
-            memcpy(g_cpkt_dry_pos, P, sizeof P), memcpy(g_cpkt_dry_nrm, N, sizeof N);
+            memcpy(g_cpkt_dry_pos, P, sizeof g_cpkt_dry_pos);
+            memcpy(g_cpkt_dry_nrm, N, sizeof N);
         }
     } else if (dry != 0u) {
         g_cpkt_dry_pal = false;
@@ -6360,26 +6386,30 @@ bool wl_d3d8_cpkt_draw(WlD3d8Device *dev, WlD3d8Z4Rec *r, const WlD3d8CpktIn *in
 
         if (g_pkt.held_pos != c->serial || g_pkt.held_pos_eye != use_eye) {
             if (!PKT_MUT(1) || g_pkt.held_pos == 0u) {
-                wl_gx_direct_position_matrix(pos);
+                if (!indexed_rows)
+                    wl_gx_direct_position_matrix(pos);
                 if (!PKT_MUT(5) || g_pkt.held_pos == 0u) {
                     wl_gx_direct_projection(proj, c->ortho);
                 }
             }
             g_pkt.held_pos = c->serial, g_pkt.held_pos_eye = use_eye;
-            g_pkt.st.pos_loads++, g_pkt.st.proj_loads++;
+            g_pkt.st.pos_loads += !indexed_rows;
+            g_pkt.st.proj_loads++;
         }
     }
     dev->dstats.xf_draws++;
     // ---- the lights: the set and the instance's normal matrix, when either is not what GX holds; the material
     wl_hitclock_begin(WL_HC_CDLIGHT); // (xi: the set loaded, added to the find's)
     if (r->lit) {
-        if (g_pkt.held_cs != ls || g_pkt.held_cs_ver != ls->ver || g_pkt.held_nrm != c->serial || g_pkt.held_nrm_eye != eye) {
+        if (g_pkt.held_cs != ls || g_pkt.held_cs_ver != ls->ver ||
+            (!indexed_rows && (g_pkt.held_nrm != c->serial ||
+                               g_pkt.held_nrm_eye != eye))) {
             if ((!PKT_MUT(2) && !CPKT_MUT(2)) || g_pkt.held_cs == NULL) {
-                WlGxDirectLighting l = ls->lighting;
+                WlGxDirectLighting *l = &ls->lighting;
 
-                d3d8_ff_normal_rows(g_pkt.nwv, eye && d3d8_ff_eye_flip(dev), l.normal_matrix);
-                if (!wl_gx_direct_lighting_normal(&l)) {
-                    (wl_gx_direct_lighting)(&l);
+                d3d8_ff_normal_rows(g_pkt.nwv, eye && d3d8_ff_eye_flip(dev), l->normal_matrix);
+                if (!wl_gx_direct_lighting_normal(l)) {
+                    (wl_gx_direct_lighting)(l);
                     g_pkt.st.set_loads++;
                 } else {
                     g_pkt.st.nrm_loads++;

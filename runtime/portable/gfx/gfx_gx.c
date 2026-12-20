@@ -5416,7 +5416,7 @@ static int cpkt_set_half_fn(uint64_t lkey)
 }
 static int cpkt_head_fn(void *rec, GfxDraw *hd)
 {
-	return cpkt_head(rec, hd);
+	return cpkt_head(g_cpk, rec, hd);
 }
 static void cpkt_arm_fn(uint64_t lkey, int cap, int cmp, void *old)
 {
@@ -5430,9 +5430,29 @@ static void cpkt_exit_fn(unsigned int cause)
 {
 	wl_d3d8_pkt_exit(g_dev, cause);
 }
+static int cpkt_prepare(uint64_t key, const float wv[16], const GfxDraw *d)
+{
+	if (!g_up || !g_dev || !L.valid || !d->vs.lighting)
+		return -1;
+	for (uint32_t i = 0; i < d->vs.nlights; i++)
+		if (d->vs.light_type[i] != 3)
+			return -1;
+
+	set_lighting(d);
+	if (!L.valid || L.fvf != 0x112u || L.decl) {
+		wl_d3d8_set_vertex_shader(g_dev, NULL);
+		wl_d3d8_set_fvf(g_dev, 0x112u);
+		L.fvf = 0x112u;
+		L.decl = NULL;
+	}
+	wl_d3d8_set_transform(g_dev, 6, wv);
+	memcpy(L.wv, wv, sizeof(L.wv));
+	return wl_d3d8_cpkt_prepare_lights(g_dev, key, wv);
+}
+
 static struct D3d8CpktFns g_cpk_fns = {
 	NULL,	     &g_z4_epoch,   cpkt_set_half_fn, cpkt_head_fn, cpkt_run_fn,
-	cpkt_arm_fn, cpkt_taken_fn, cpkt_exit_fn,     cpkt_mem
+	cpkt_arm_fn, cpkt_taken_fn, cpkt_exit_fn,     cpkt_mem,	    NULL
 };
 
 static void cpkt_arm_env(void)
@@ -5498,6 +5518,7 @@ static void cpkt_arm_env(void)
 			(lk && atoi(lk) > 0 ? (uint32_t)atoi(lk) : 192u) << 10,
 			dry > 0 || zone4_env("FFXI_GX_ZPKT_DRY"));
 	}
+	c->heads = calloc(1, sizeof(*c->heads));
 	g_cpk = c;
 	g_cpk_fns.tab = c->tab;
 	d3d8_cpkt_hook(&g_cpk_fns, dry, g_cpk_log > 0, g_cpk_log);
@@ -5507,6 +5528,8 @@ static void cpkt_arm_env(void)
 		g_cpk_pal = pe && *pe ? atoi(pe) != 0 : 1;
 		d3d8_cpkt_palette(g_cpk_pal);
 	}
+	g_cpk_fns.prepare = zone4_env("FFXI_GX_CPKT_LIGHTS") ? cpkt_prepare :
+							       NULL;
 	g_cpk_armed = 1;
 	rt_log("[cpkt] the characters on the packet runtime armed (P3 steps 1 and 3): a stage B group whose way names its record drawn in segments of the zone's protocol, its lists called where GX holds another record's, the instance's matrices, the light set, fog and texture factor where they moved, each half's arrays and the segment's list (a palette group's: the bind columns, each half's block and the segment's palette list); records %u KB, %u captures a frame, %u light sets, the palette groups %s%s%s (FFXI_GX_CPKT_DRY=N, _LOG, _KB, _BUILD, _SETS, _PAL=0; the cpkt and cpktpal levers)\n",
 	       c->store.cap >> 10, c->store.build, c->sets,

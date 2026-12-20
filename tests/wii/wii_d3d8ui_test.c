@@ -1208,7 +1208,8 @@ static void hc_scene_draw(const struct GfxDraw *d)
 }
 static struct D3d8CpktFns g_hc_fns = { &g_hc_tab, &g_hc_epoch, hc_set_half,
 				       hc_head,	  hc_run,      hc_arm,
-				       hc_taken,  hc_exit,     NULL };
+				       hc_taken,  hc_exit,     NULL,
+				       NULL };
 
 /*
  * a game's call that moves no state (LASTPIXEL set to its own value through the
@@ -1643,6 +1644,16 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 		      g_hc_runs == runs0 + 2 && g_hc_last.lkey != k0,
 	      "cpkt: a light's colour another, its set unknown (a miss, kept by the whole path), then a hit under the new key (sets %d)",
 	      sets);
+	{
+		const struct D3d8CpktWays *cache = ways;
+		int used = 0;
+
+		for (int i = 0; i < D3D8_CPKT_WAYS; ++i)
+			used += cache->w[i].slot != 0;
+		CHECK(used == 3,
+		      "Changing the light colour used %d slots, expected 3",
+		      used);
+	}
 	/*
 	 * a declaration's vertex shader (an odd handle: the characters'
 	 * streams, as the game's), lit as an FVF's: its group's light set keyed
@@ -1660,10 +1671,6 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 
 		d3d8_host_vs(vsh);
 		const int runs1 = g_hc_runs;
-		/*
-		 * (a first sight takes no way used this frame; the tests above
-		 * used four)
-		 */
 		d3d8_cpkt_test_next_frame();
 		(void)d3d8_chars_group(grp, 2, 12, &ways);
 		(void)d3d8_chars_group(grp, 2, 12, &ways);
@@ -1783,8 +1790,10 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 	d3d8_cpkt_hook(&g_hc_fns, 1, 0, 0);
 	d3d8_cpkt_stats(&f0);
 	at = g_nrec;
+	const uint32_t counts[] = { 0, 2, 7 };
+
 	for (int k = 0; k < 3; ++k) {
-		(void)d3d8_chars_group(grp, 2, 12, &ways);
+		(void)d3d8_chars_group(grp, counts[k], 12, &ways);
 		d3d8_host_rs(60, 0x80102030u + 0x00010101u * (uint32_t)k);
 	}
 	d3d8_cpkt_stats(&f1);
@@ -1911,20 +1920,26 @@ static void cpkt_checks(struct GfxNative *grp, uint32_t vb, uint32_t ib)
 		 * The recorder's records put back after: the tests below read
 		 * theirs from it.
 		 */
-		const int n = 4000, keep = g_nrec;
+		const int n = 16000, keep = g_nrec;
 		const uint32_t vkeep = g_vused;
+		/* A scheduler pause can exceed the time of the whole loop. */
+#ifdef CLOCK_THREAD_CPUTIME_ID
+		const clockid_t timer = CLOCK_THREAD_CPUTIME_ID;
+#else
+		const clockid_t timer = CLOCK_MONOTONIC;
+#endif
 
 		game_call();
 		(void)d3d8_chars_group(grp, 2, 12, &ways);
-		clock_gettime(CLOCK_MONOTONIC, &a);
+		clock_gettime(timer, &a);
 		for (int k = 0; k < n; ++k)
 			(void)d3d8_chars_group(grp, 2, 12, &ways);
-		clock_gettime(CLOCK_MONOTONIC, &b);
+		clock_gettime(timer, &b);
 		game_call();
 		d3d8_cpkt_set(0);
 		for (int k = 0; k < n; ++k)
 			(void)d3d8_native_group(grp, 2, 12);
-		clock_gettime(CLOCK_MONOTONIC, &c);
+		clock_gettime(timer, &c);
 		d3d8_cpkt_set(1);
 		g_nrec = keep;
 		g_vused = vkeep;

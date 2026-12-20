@@ -1775,6 +1775,8 @@ static void test_scenes(void)
 				what, sizeof(what),
 				"%s: palette groups drawn by the runtime from palette records (a list call a half)",
 				SCENES[s]);
+			check(g_rb.pkt.pos_loads < g_rb.pkt.proj_loads,
+			      "Palette lists supply their own positions");
 			check(g_rb.pal_hits > 0 &&
 				      g_rb.cs.pal_draws == g_rb.pal_hits &&
 				      g_rb.cs.pal_halves ==
@@ -1989,6 +1991,7 @@ static void test_store(void)
 	struct GxCpkt *c = (struct GxCpkt *)calloc(1, sizeof(*c));
 
 	cpkt_init_a(c, 256u << 10, 64, 128, NULL);
+	c->heads = calloc(1, sizeof(*c->heads));
 	wl_d3d8_cpkt_reset();
 	wl_d3d8_z4_reset();
 	wl_d3d8_z4_enable(true);
@@ -2011,10 +2014,42 @@ static void test_store(void)
 	check(!s0 && why == D3D8_CPKT_TOOK_LATER && st->deferred == 1 &&
 		      st->armed == 0 && st->made == 0,
 	      "store: a capture whose light set is unknown at begin: nothing captured (deferred, taken's LATER)");
+	const uint64_t key = lkey_of(S_LIT, 0, 0);
+	const int half = wl_d3d8_cpkt_set_half(key);
+	WlD3d8CpktStats before, after;
+	float wv[16];
+
+	world_of(S_LIT, g_frame_no, 0, wv);
+	wl_d3d8_cpkt_reset();
+	wl_d3d8_set_vertex_shader(dev, NULL);
+	wl_d3d8_set_fvf(dev, 0x112u);
+	check(half >= 0 && wl_d3d8_cpkt_set_half(key) < 0 &&
+		      wl_d3d8_cpkt_prepare_lights(dev, key, wv) == half,
+	      "Directional lights choose the same scale before the draw");
+	wl_d3d8_set_vertex_shader(dev, g_vs);
+	wl_d3d8_cpkt_stats(&before);
+	wl_d3d8_cpkt_set_next(key, 2);
+	(void)whole_path(dev, NULL, S_LIT, 0, 0, 0);
+	wl_d3d8_cpkt_stats(&after);
+	check(after.sets_compared == before.sets_compared + 1 &&
+		      after.sets_different == before.sets_different,
+	      "Prepared lights match the full character draw");
 	const uint32_t sa = store_group(c, dev, 0, 0, 1, &why);
 
 	check(sa && st->made == 1 && st->armed == 1,
 	      "store: the set known (kept by the whole path), the capture made");
+	struct Z4Entry *entry = c->store.lru_head;
+	GfxDraw packet = { 0 };
+
+	check(entry && entry->head_id && cpkt_head(c, entry, &packet) &&
+		      c->held.pkt == &packet,
+	      "The first character draw keeps the captured state");
+	packet.vs.lighting = 1;
+	packet.vs.nlights = 2;
+	packet.vs.light_type[0] = 3;
+	check(entry && cpkt_head(c, entry, &packet) &&
+		      z4_head_same(&packet, &entry->head),
+	      "A repeated draw restores the fields used by the light key");
 	/*
 	 * another actor, its set unknown: the record of the key its whole
 	 * path's set takes bound after it, nothing captured
@@ -2100,6 +2135,9 @@ static void test_store(void)
 	wl_d3d8_present(dev);
 	wl_d3d8_pkt_model(false);
 	cpkt_flush(c);
+	check(c->heads && !c->heads->n && !c->held.pkt,
+	      "Flushing drops the saved character state");
+	free(c->heads);
 	free(c->tab);
 	free(c);
 	if (g_vs)
