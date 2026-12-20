@@ -3192,13 +3192,16 @@ int gxc_pal_selftest(char *why, unsigned int nwhy)
 }
 
 struct PalTerm {
-	uint32_t stamp, key;
-	float q[24];
+	uint32_t key;
+	uint16_t stamp, slot;
 };
 enum { PAL_TERMS = 1024 };
 static struct PalTerm g_pal_terms[PAL_TERMS];
+/* Keep one pose's matrices together even when their keys hash far apart. */
+static _Alignas(32) float g_pal_rows[PAL_TERMS][24];
+static uint16_t g_pal_stamp, g_pal_used;
 static float g_pal_spill[4][24];
-static uint32_t g_pal_stamp, g_pal_spill_at;
+static uint32_t g_pal_spill_at;
 static uint64_t g_pal_compose_n, g_pal_compose_kept, g_pal_terms_made,
 	g_pal_entries;
 
@@ -3222,7 +3225,7 @@ static const float *pal_term(const struct GxcPalRest *rest, const float *pm,
 		struct PalTerm *c = &g_pal_terms[(h + k) & (PAL_TERMS - 1)];
 
 		if (c->stamp == g_pal_stamp && c->key == key)
-			return c->q;
+			return g_pal_rows[c->slot];
 		if (c->stamp != g_pal_stamp) {
 			t = c;
 			break;
@@ -3233,7 +3236,13 @@ static const float *pal_term(const struct GxcPalRest *rest, const float *pm,
 	if (t) {
 		t->stamp = g_pal_stamp;
 		t->key = key;
-		q = t->q;
+		t->slot = g_pal_used++;
+		q = g_pal_rows[t->slot];
+#if defined(GXC_HAVE_PALPS)
+		gxc_zero_line(q);
+		gxc_zero_line(q + 8);
+		gxc_zero_line(q + 16);
+#endif
 	} else
 		q = g_pal_spill[g_pal_spill_at++ & 3u];
 	++g_pal_terms_made;
@@ -3241,45 +3250,44 @@ static const float *pal_term(const struct GxcPalRest *rest, const float *pm,
 				      0, 0, 1, 0, 0, 0, 0, 1 };
 	const float *M = pm + 16 * (pbone < nb ? pbone : 0);
 	const float *sg = SIGN[axis & 3u];
-	double G[16];
+	/* Both transforms read only the first three columns. */
+	double G[12];
 
 	if (!env) {
 		for (int k = 0; k < 3; ++k)
-			for (int c = 0; c < 4; ++c)
-				G[4 * k + c] = (double)sg[k] * M[4 * k + c];
-		for (int c = 0; c < 4; ++c)
-			G[12 + c] = M[12 + c];
+			for (int c = 0; c < 3; ++c)
+				G[3 * k + c] = (double)sg[k] * M[4 * k + c];
+		for (int c = 0; c < 3; ++c)
+			G[9 + c] = M[12 + c];
 	} else {
 		const float *Ri = rest && rbone < rest->n && rest->ok[rbone] ?
 					  rest->inv + 16 * rbone :
 					  ID;
-		double T[16];
 
 		for (int i = 0; i < 4; ++i) {
-			for (int k = 0; k < 3; ++k)
-				T[4 * i + k] = (double)Ri[4 * i + k] * sg[k];
-			T[4 * i + 3] = Ri[4 * i + 3];
+			double x = (double)Ri[4 * i] * sg[0];
+			double y = (double)Ri[4 * i + 1] * sg[1];
+			double z = (double)Ri[4 * i + 2] * sg[2];
+			double w = Ri[4 * i + 3];
+
+			for (int c = 0; c < 3; ++c)
+				G[3 * i + c] = x * M[c] + y * M[4 + c] +
+					       z * M[8 + c] + w * M[12 + c];
 		}
-		for (int i = 0; i < 4; ++i)
-			for (int c = 0; c < 4; ++c)
-				G[4 * i + c] = T[4 * i] * M[c] +
-					       T[4 * i + 1] * M[4 + c] +
-					       T[4 * i + 2] * M[8 + c] +
-					       T[4 * i + 3] * M[12 + c];
 	}
 	for (int r = 0; r < 3; ++r) {
 		for (int k = 0; k < 4; ++k) {
-			double a = (double)P[4 * r] * G[4 * k] +
-				   (double)P[4 * r + 1] * G[4 * k + 1] +
-				   (double)P[4 * r + 2] * G[4 * k + 2];
+			double a = (double)P[4 * r] * G[3 * k] +
+				   (double)P[4 * r + 1] * G[3 * k + 1] +
+				   (double)P[4 * r + 2] * G[3 * k + 2];
 			q[4 * r + k] =
 				(float)(k == 3 ? a + (double)P[4 * r + 3] : a);
 		}
 		for (int k = 0; k < 3; ++k)
 			q[12 + 3 * r + k] =
-				(float)((double)N[3 * r] * G[4 * k] +
-					(double)N[3 * r + 1] * G[4 * k + 1] +
-					(double)N[3 * r + 2] * G[4 * k + 2]);
+				(float)((double)N[3 * r] * G[3 * k] +
+					(double)N[3 * r + 1] * G[3 * k + 1] +
+					(double)N[3 * r + 2] * G[3 * k + 2]);
 	}
 	q[21] = q[22] = q[23] = 0.0f;
 	return q;
@@ -3328,7 +3336,7 @@ static void pal_entry(const struct GxcPal *p, const struct GxcPalSlot *sl,
 void gxc_pal_compose(const struct GxcPal *p, const float *pm, uint32_t nb,
 		     const float P[12], const float N[9], int half, float *out)
 {
-	gxc_pal_compose_ctx(p, pm, nb, P, N, half, out, 0);
+	gxc_pal_compose_ctx(p, pm, nb, P, N, half, out, 0, NULL);
 }
 
 /*
@@ -3344,13 +3352,14 @@ static struct {
 
 void gxc_pal_compose_ctx(const struct GxcPal *p, const float *pm, uint32_t nb,
 			 const float P[12], const float N[9], int half,
-			 float *out, uint32_t gen)
+			 float *out, uint32_t gen, const float *first)
 {
 	const int same = gen && gen == g_pal_ctx.gen && nb == g_pal_ctx.nb &&
 			 p->rest == g_pal_ctx.rest &&
 			 !memcmp(P, g_pal_ctx.P, sizeof(g_pal_ctx.P)) &&
 			 !memcmp(N, g_pal_ctx.N, sizeof(g_pal_ctx.N));
 	if (!same) {
+		g_pal_used = 0;
 		if (++g_pal_stamp == 0)
 			memset(g_pal_terms, 0, sizeof(g_pal_terms)),
 				g_pal_stamp = 1;
@@ -3382,9 +3391,12 @@ void gxc_pal_compose_ctx(const struct GxcPal *p, const float *pm, uint32_t nb,
 			 */
 			float e0[24];
 
-			pal_entry(p, sl, 0, pm, nb, P, N, e0, asm_on);
+			const float *pos = first ? first + 24 * s : e0;
+
+			if (!first)
+				pal_entry(p, sl, 0, pm, nb, P, N, e0, asm_on);
 			pal_entry(p, sl, 1, pm, nb, P, N, o, asm_on);
-			memcpy(o, e0, 48);
+			memcpy(o, pos, 48);
 		} else
 			pal_entry(p, sl, half, pm, nb, P, N, o, asm_on);
 	}

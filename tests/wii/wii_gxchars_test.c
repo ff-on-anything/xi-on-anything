@@ -1331,6 +1331,7 @@ struct Sim {
 };
 static struct Sim g_sim;
 static uint32_t g_sim_calls;
+static uint32_t g_primary_binds;
 void d3d8_host_rs(uint32_t i, uint32_t v)
 {
 	g_sim.rs[i & 255] = v;
@@ -1341,6 +1342,11 @@ void d3d8_host_tss(uint32_t s, uint32_t t, uint32_t v)
 	g_sim.tss[s & 7][t & 31] = v;
 	++g_sim_calls;
 }
+int d3d8_host_plain_cube(uint32_t iface)
+{
+	return iface == TEX_IF_R;
+}
+
 void d3d8_host_texture(uint32_t s, uint32_t i)
 {
 	g_sim.tex[s & 7] = i;
@@ -1365,6 +1371,8 @@ void d3d8_host_get_transform(uint32_t ts, uint32_t w[16])
 }
 void d3d8_host_stream(uint32_t s, uint32_t vb, uint32_t stride)
 {
+	if (s == 0 && vb == VB_POS)
+		++g_primary_binds;
 	g_sim.stream[s & 3] = vb;
 	g_sim.stride[s & 3] = stride;
 	++g_sim_calls;
@@ -2137,6 +2145,7 @@ static uint32_t g_last_n = 3;
 static uint8_t g_envcfg = 1; /* (dev+0x921: 0, no environment maps) */
 /* (light 1's range: 0 taken by f_1000bf30, below 0 refused) */
 static float g_point_range = 10.0f;
+static float g_last_factor = 0.5f;
 static void b_guest(void)
 {
 	glue_guest();
@@ -2170,7 +2179,7 @@ static void b_guest(void)
 	/* the environment's map; class 8 (not 5) */
 	p = s_mat(p, 0x80a0b0c0u, 5, 0.75f, 1, 90.0f, 0, 1);
 	p = s_draw(p, 0x54, 36);
-	p = s_mat(p, 0x80ffffffu, 0, 0.5f, 0, 0, 0, 0);
+	p = s_mat(p, 0x80ffffffu, 0, g_last_factor, 0, 0, 0, 0);
 	p = s_draw(p, 0x5453, STRIP_INDICES - 2);
 	p = s_draw(p, 0x4353, g_last_n);
 	wr16(p, 0xffff);
@@ -2303,15 +2312,16 @@ static void test_stage_b(void)
 
 	g_log[0] = 0;
 	setenv("FFXI_GX_CHARS_LOG", "1", 1);
-	static const char *const VARIANT[3] = {
+	static const char *const VARIANT[4] = {
 		"", " (the windowed factor, a point light of range 0)",
-		" (dev+0x921 0)"
+		" (dev+0x921 0)", " (two materials with the same brightness)"
 	};
-	for (int variant = 0; variant < 3; ++variant) {
+	for (int variant = 0; variant < 4; ++variant) {
 		const int windowed = variant == 1;
 
 		g_point_range = variant == 1 ? 0.0f : 10.0f,
 		g_envcfg = variant == 2 ? 0 : 1;
+		g_last_factor = variant == 3 ? 0.75f : 0.5f;
 		/* stage A: the model drawn with stage A's tag */
 		setenv("FFXI_GX_CHARS", "1", 1);
 		gxchars_setup(1);
@@ -2338,8 +2348,11 @@ static void test_stage_b(void)
 		setenv("FFXI_GX_CHARS", "2", 1);
 		gxchars_setup(1);
 		next_frame();
+		g_primary_binds = 0;
 		int rb = one_way(1, &g, windowed);
 
+		check(!g_primary_binds,
+		      "Mirrored groups use the first half's own arrays");
 		check(rb == 1 && g.esp == STACK + 4 + 0x18,
 		      "stage B: walked here, the wrap returned (ret 0x18)");
 		check(g_groups > 0 && g_groups_bad == 0,
@@ -2422,6 +2435,7 @@ static void test_stage_b(void)
 		check(guest_same,
 		      "stage B: the guest's writes the game's (counters, caches, outputs, hide flags, the stream's resolved textures)");
 	}
+	g_last_factor = 0.5f;
 	g_point_range = 10.0f;
 	g_envcfg = 1;
 	/*
@@ -4118,12 +4132,31 @@ static void test_pal_bytes(void)
 	gxc_pal_free(p);
 }
 
+static void test_pal_stamp(const struct PalFix *f)
+{
+	struct GxcPalSlot slot = { 0 };
+	struct GxcPal p = { .nslots = 1, .slot = &slot };
+	float first[24], other[24], last[24];
+
+	gxc_pal_compose(&p, f->pm, PNB, f->P, f->N, 0, first);
+	/* Overwrite the first row until its 16-bit stamp comes back. */
+	slot.a = 1;
+	for (unsigned int i = 1; i < UINT16_MAX; ++i)
+		gxc_pal_compose(&p, f->pm, PNB, f->P, f->N, 0, other);
+	slot.a = 0;
+	gxc_pal_compose(&p, f->pm, PNB, f->P, f->N, 0, last);
+	check(memcmp(first, other, sizeof(first)) &&
+		      !memcmp(first, last, sizeof(first)),
+	      "A wrapped pose stamp cannot reuse another bone's matrix");
+}
+
 static void test_pal(void)
 {
 	pr_state = 0x1234567u;
 	struct PalFix *f = &g_pf;
 
 	pal_make(f, 0);
+	test_pal_stamp(f);
 	/* the rest table: the inverses */
 	struct GxcPalRest *rest = gxc_pal_rest_make(f->rest, PNB);
 
@@ -4348,6 +4381,11 @@ static void test_pal(void)
 		      "pal: not mirrored, one half, fewer slots, the check clean");
 		static float b0[24 * 4096], b1[24 * 4096];
 
+		gxc_pal_compose(pal, f->pm, PNB, f->P, f->N, 0, blk);
+		gxc_pal_compose(pal, f->pm, PNB, f->P, f->N, 1, b0);
+		gxc_pal_compose_ctx(pal, f->pm, PNB, f->P, f->N, 1, b1, 0, blk);
+		check(!memcmp(b0, b1, 96 * (size_t)pal->nslots),
+		      "Reusing seam positions preserves the mirrored block");
 		gxc_pal_compose(q, f->pm, PNB, f->P, f->N, 0, b0);
 		gxc_pal_compose(q, f->pm, PNB, f->P, f->N, 1, b1);
 		check(!memcmp(b0, b1, 96 * (size_t)q->nslots),
@@ -5459,6 +5497,26 @@ static void pk_env_pre(void)
 	pk_pre();
 	wr8(DEV + 0x921, 1);
 }
+
+static void pk_cube_pre(void)
+{
+	pk_env_pre();
+	wr32(FFXI_SCENE_ENV_TEX, 0);
+}
+
+static void pk_cube_alt(void)
+{
+	pk_cube_pre();
+	wr32(TEXOBJ_R + 0x40, 0);
+	wr32(TEXOBJ_R + 0x44, TEX_IF_R);
+}
+
+static void pk_flat_pre(void)
+{
+	pk_cube_pre();
+	wr32(TEXOBJ_R + 0x40, TEX_IF_A);
+}
+
 static void pk_point_pre(void)
 {
 	pk_pre();
@@ -5570,6 +5628,24 @@ static void test_palskin_glue(void)
 		 */
 		check(ok && n > 0 && g_pk_pal_groups == 0 && d.diff == 0, what);
 	}
+	g_pk_groups = g_pk_pal_groups = 0;
+	check(pk_glue_frames(3, pic, pk_cube_pre) && !g_pk_pal_groups,
+	      "reflection uses CPU skinning by default");
+	setenv("FFXI_GX_PALSKIN_CUBE", "1", 1);
+	gxchars_setup(1);
+	g_pk_groups = g_pk_pal_groups = 0;
+	check(pk_glue_frames(3, pic, pk_cube_pre) && g_pk_pal_groups,
+	      "use the palette for an unused cube");
+	g_pk_groups = g_pk_pal_groups = 0;
+	check(pk_glue_frames(3, pic, pk_cube_alt) && g_pk_pal_groups,
+	      "check the second texture slot when the first is empty");
+	g_pk_groups = g_pk_pal_groups = 0;
+	check(pk_glue_frames(3, pic, pk_flat_pre) && !g_pk_pal_groups,
+	      "keep CPU skinning for a 2D reflection");
+	check(pk_glue_frames(3, pic, pk_env_pre) && !g_pk_pal_groups,
+	      "keep CPU skinning for an environment map with a cube");
+	unsetenv("FFXI_GX_PALSKIN_CUBE");
+	gxchars_setup(1);
 	/*
 	 * the fallback within a draw: every group given a point light by the
 	 * device: the CPU path's arrays made then, the CPU path's picture

@@ -656,10 +656,12 @@ void gxc_pal_compose(const struct GxcPal *p, const float *pm, uint32_t nb,
  * number for pm's contents, 0 none), nb, the rest table and P and N are the
  * same: an actor's meshes compose each bone once a frame. The counts since the
  * start: calls, of them those that kept the terms, terms made, entries written
+ * For a mirrored draw, first may point to the first half from this
+ * same pose and view. Pass NULL to compute either half on its own.
  */
 void gxc_pal_compose_ctx(const struct GxcPal *p, const float *pm, uint32_t nb,
 			 const float P[12], const float N[9], int half,
-			 float *out, uint32_t gen);
+			 float *out, uint32_t gen, const float *first);
 void gxc_pal_compose_counts(uint64_t *composes, uint64_t *kept, uint64_t *terms,
 			    uint64_t *entries);
 /*

@@ -1754,20 +1754,22 @@ static void b_light(uint32_t k, uint32_t *w)
 			return;
 	} else
 		return;
-	uint32_t c[26];
-
-	memcpy(c, w, sizeof(c));
-	float d[3] = { u2f_(c[1]), u2f_(c[2]), u2f_(c[3]) };
+	float d[3] = { u2f_(w[1]), u2f_(w[2]), u2f_(w[3]) };
 
 	if (g_wf[0] > 0.0f && d[0] < 0.8f && d[1] < 0.8f && d[2] < 0.8f) {
+		uint32_t c[26];
+
+		memcpy(c, w, sizeof(c));
 		++g_b.windowed;
 		for (int i = 0; i < 3; ++i) {
 			float p = d[i] * g_wf[i];
 
 			c[1 + i] = f2u_(p < 1.0f ? p : 1.0f);
 		}
+		d3d8_host_light(k, c);
+		return;
 	}
-	d3d8_host_light(k, c);
+	d3d8_host_light(k, w);
 }
 
 /*
@@ -2038,6 +2040,32 @@ static void b_sil_run(const struct GxcProg *pr, uint32_t model, uint32_t vsh,
 }
 #endif
 
+static uint32_t b_actor_lights(struct BOut *o, float f)
+{
+	for (uint32_t k = 0; k < 4; ++k) {
+		const uint32_t L = FFXI_SCENE_ACTOR_LIGHTS + 0x68u * k;
+
+		if (!rd32(L))
+			continue;
+		for (uint32_t w = 0; w < 26; ++w)
+			o->light[w] = rd32(L + 4 * w);
+		for (uint32_t c = 1; c <= 3; ++c)
+			o->light[c] = f2u_(f * u2f_(o->light[c]));
+		o->light_set = 1;
+		b_light(k, o->light);
+	}
+	uint32_t amb = 0;
+
+	for (uint32_t c = 0; c < 3; ++c) {
+		uint32_t v = ftol32((double)rd8(FFXI_SCENE_ACTOR_AMBIENT + c) *
+				    (double)f);
+		amb |= (v > 0xff ? 0xffu : v) << (8 * c);
+	}
+	amb |= (uint32_t)rd8(FFXI_SCENE_ACTOR_AMBIENT + 3) << 24;
+	d3d8_host_rs(139, amb);
+	return amb;
+}
+
 /*
  * The walk. rec 0: drawn (groups given to the back end), the guest's state
  * written; 1 and 2 (the dry check): the device's state set as the game sets it,
@@ -2051,6 +2079,9 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 		   struct BOut *o)
 {
 	struct GxcProg *pr = m->prog;
+	uint32_t factor = 0, amb = 0;
+	int lit = 0;
+
 	const uint32_t dev = rd32(FFXI_SCENE_DEV), envcfg = rd8(dev + 0x921),
 		       tint = rd32(FFXI_SCENE_TINT);
 	const int clog = !rec &&
@@ -2181,31 +2212,12 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 			hidden = rd8(model + 0xa8 + cls) != 0;
 			const float f = rdf32(r + 0x10);
 
-			for (uint32_t k = 0; k < 4; ++k) {
-				const uint32_t L =
-					FFXI_SCENE_ACTOR_LIGHTS + 0x68u * k;
-				if (!rd32(L))
-					continue;
-				for (uint32_t w = 0; w < 26; ++w)
-					o->light[w] = rd32(L + 4 * w);
-				for (uint32_t c = 1; c <= 3; ++c)
-					o->light[c] =
-						f2u_(f * u2f_(o->light[c]));
-				o->light_set = 1;
-				b_light(k, o->light);
+			/* The actor's lights stay fixed within this walk. */
+			if (!lit || factor != f2u_(f)) {
+				amb = b_actor_lights(o, f);
+				factor = f2u_(f);
+				lit = 1;
 			}
-			uint32_t amb = 0;
-
-			for (uint32_t c = 0; c < 3; ++c) {
-				uint32_t v = ftol32(
-					(double)rd8(FFXI_SCENE_ACTOR_AMBIENT +
-						    c) *
-					(double)f);
-				amb |= (v > 0xff ? 0xffu : v) << (8 * c);
-			}
-			amb |= (uint32_t)rd8(FFXI_SCENE_ACTOR_AMBIENT + 3)
-			       << 24;
-			d3d8_host_rs(139, amb);
 			const uint32_t envp = rd32(FFXI_SCENE_ENV_TEX);
 			const char *envpath = "none";
 #ifdef HAVE_SIL
@@ -2304,6 +2316,7 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 					(uint32_t[]){ p + 2, res });
 				wr8(p, rd8(p) | 1);
 				wr32(p + 2, t);
+				lit = 0;
 			}
 			const uint32_t t = rd32(p + 2);
 
@@ -2329,24 +2342,30 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 
 		if (!hidden) {
 			/*
-			 * (each as the game's: the shader, streams 0-2 (3
-			 * cleared in its cache alone), the indices; then the
-			 * mirrored half's streams 0 and 1)
+			 * A group reads its own arrays. Only the recorder
+			 * sees the streams between the two halves.
 			 */
-			o->vs = vsh;
-			if (vsh)
-				d3d8_host_vs(vsh);
-			const uint32_t strides[4] = { 12, 12, 8, 0 };
+			if (rec || !nops) {
+				o->vs = vsh;
+				if (vsh)
+					d3d8_host_vs(vsh);
+				for (uint32_t k = 0; k < 3; ++k) {
+					uint32_t stride = k == 2 ? 8 : 12;
 
-			for (uint32_t k = 0; k < 4; ++k) {
-				o->streams[k] = k < 3 ? vb[k] : 0,
-				o->strides[k] = strides[k];
-				if (o->streams[k])
-					d3d8_host_stream(k, o->streams[k],
-							 strides[k]);
+					o->streams[k] = vb[k];
+					o->strides[k] = stride;
+					if (!rec && mirror && k < 2 &&
+					    vb[k + 3])
+						continue;
+					if (vb[k])
+						d3d8_host_stream(k, vb[k],
+								 stride);
+				}
+				o->streams[3] = 0;
+				o->strides[3] = 0;
+				o->streams_set = 1;
+				d3d8_host_indices(ib, 0);
 			}
-			o->streams_set = 1;
-			d3d8_host_indices(ib, 0);
 			if (rec)
 				rec_dip(s->prim, s->first, n);
 			o->prims += n;
@@ -2354,9 +2373,9 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 			if (mirror) {
 				o->streams[0] = vb[3];
 				o->streams[1] = vb[4];
-				if (vb[3])
+				if (vb[3] && (rec || !nops))
 					d3d8_host_stream(0, vb[3], 12);
-				if (vb[4])
+				if (vb[4] && (rec || !nops))
 					d3d8_host_stream(1, vb[4], 12);
 				if (rec)
 					rec_dip(s->prim, s->first, n);
@@ -2803,8 +2822,8 @@ static void b_dry(Guest *g, struct GxcMesh *m, uint32_t res, uint32_t model,
  * for a group the palette does not draw, for the CPU path's arrays (made then:
  * the rest of the mesh's groups take them too). Taken when stage B walks the
  * mesh, the lever is on, no point light is among the actor's four, the fading
- * actor's rectangle is not followed, the order does not show, no material of
- * its stream takes the environment or reflection map (dev+0x921 1), the mesh's
+ * actor's rectangle is not followed, the order does not show, its materials
+ * need no environment map or sampled reflection texture, the mesh's
  * skeleton is the one its data was built with, and its data is built (the rest
  * pose binding every weighted vertex within FFXI_GX_PALSKIN_GAP; the build
  * budget FFXI_GX_PALSKIN_BUILD a frame, the MEM2 floor, the cap
@@ -2858,7 +2877,7 @@ struct PkMesh {
 	struct GfxPalSkin gp;
 };
 
-static int g_pk_on, g_pk_log;
+static int g_pk_on, g_pk_log, g_pk_cube;
 static uint32_t g_pk_cap = 640u << 10, g_pk_build_max = 8, g_pk_builds;
 static float g_pk_gap = 1e-4f;
 static struct PkRest *g_pk_rest;
@@ -3044,10 +3063,20 @@ static int pk_blocks(void *owner, const float P[12], const float N[9], int lit,
 		     const float *out[2]);
 static int pk_skin(void *owner, struct GfxNative *h0, struct GfxNative *h1);
 
-/*
- * whether a material record of the mesh's stream takes the environment or the
- * reflection's map now (b_walk's tests)
- */
+/* The Wii backend only binds 2D textures at the reflection stage. */
+static int pk_unused_cube(void)
+{
+	if (!g_pk_cube)
+		return 0;
+	uint32_t t = rd32(FFXI_CHARS_B_REFLECT_TEX);
+
+	if (!t)
+		return 0;
+	uint32_t iface = rd32(t + 0x40);
+
+	return d3d8_host_plain_cube(iface ? iface : rd32(t + 0x44));
+}
+
 static int pk_env(const struct GxcProg *pr)
 {
 	const uint32_t dev = rd32(FFXI_SCENE_DEV),
@@ -3061,7 +3090,7 @@ static int pk_env(const struct GxcProg *pr)
 			const uint32_t r = pr->steps[i].at + 2;
 
 			if ((rd16(r + 0xe) && envmap) ||
-			    !(rdf32(r + 0x28) == 0.0f))
+			    (rdf32(r + 0x28) != 0.0f && !pk_unused_cube()))
 				return 1;
 		}
 	return 0;
@@ -3255,9 +3284,10 @@ static int pk_blocks(void *owner, const float P[12], const float N[9], int lit,
 			return 0;
 		gxc_pal_compose_ctx(p, g_pd.bones, g_pd.nb, P, Nn,
 				    (gxchars_palskin_mutation & 1u) ? 0 : h,
-				    b[h], g_pd.gen);
-		pk_written(b[h], bytes);
+				    b[h], g_pd.gen, h ? b[0] : NULL);
 	}
+	for (int h = 0; h < halves; ++h)
+		pk_written(b[h], bytes);
 	g_pk.compose_ns += rt_monotonic_ns() - t0;
 	++g_pk.sets, g_pk.blocks += (uint64_t)halves,
 		g_pk.block_bytes += (uint64_t)bytes * (uint64_t)halves;
@@ -3439,6 +3469,7 @@ static void pk_setup(void)
 	const int want = pk_switch();
 
 	g_pk_log = env_int("FFXI_GX_PALSKIN_LOG", 0);
+	g_pk_cube = env_int("FFXI_GX_PALSKIN_CUBE", 0);
 	/*
 	 * (a setup again, the tests': the cache made again, every mesh's data
 	 * with the old one)
