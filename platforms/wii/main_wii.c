@@ -24,7 +24,6 @@
 #include <unistd.h>
 
 #include <gccore.h>
-#include <network.h>
 #include <ogc/lwp_watchdog.h>
 #include <tuxedo/thread.h>
 #include <wiiuse/wpad.h>
@@ -1604,11 +1603,6 @@ int main(int argc, char **argv)
 	wl_start();
 	xi_arm_crash_capture(argc, argv);
 	cpu_tune(argc, argv);
-	/*
-	 * WiiConnect24 stopped before the network comes up: its requests
-	 * would share IOS's network with the game's for the whole run.
-	 */
-	net_wc24cleanup();
 	xi_wii_start(argc, argv, "host64");
 	devoptab_list[STD_ERR] = &g_err_tab;
 	if (g_tune_text[0])
@@ -1629,6 +1623,8 @@ int main(int argc, char **argv)
 	hwcount_setup();
 	hitclock_setup();
 	/* Up before the game's first socket. libogc's net_init can hang. */
+	puts("Starting the network");
+	fflush(stdout);
 	r = xi_wii_net_up(60000);
 	xi_logf("network: %s (%d)", r < 0 ? "not up" : "up", r);
 	SYS_SetResetCallback(on_reset);
@@ -1640,6 +1636,20 @@ int main(int argc, char **argv)
 	if (pthread_create(&w, NULL, watchdog, NULL) == 0) {
 		xi_wii_set_fatal_hook(on_fatal);
 		xi_logf("way out: Reset, HOME, Start, or FFXI_WII_TIMEOUT");
+	}
+	if (env_is("FFXI_WII_BOOT_TEST", '1')) {
+		/* Give the PC time to connect before closing the log. */
+		for (int i = 0; i < 100 && xi_net_stream_active(); i++) {
+			struct XiNetStreamStats stats;
+
+			xi_net_stream_stats(&stats);
+			if (stats.connects)
+				break;
+			usleep(100000);
+		}
+		xi_logf("Startup test complete");
+		xi_wii_finish(r < 0, 0);
+		return r < 0;
 	}
 	/* Before the pager test too: its reader reads a .dat the game's way. */
 	dat_setup();

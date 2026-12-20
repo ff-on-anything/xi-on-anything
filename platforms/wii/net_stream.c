@@ -107,7 +107,7 @@ static uint32_t now_ms(void)
  * Homebrew Channel has used the network) leaves it asleep for ever. Polling
  * net_get_status avoids that race.
  */
-int xi_wii_net_up(uint32_t timeout_ms)
+static int start_network(uint32_t timeout_ms)
 {
 	uint32_t t0 = now_ms();
 	int r = -1;
@@ -127,6 +127,36 @@ int xi_wii_net_up(uint32_t timeout_ms)
 		if (now_ms() - t0 >= timeout_ms)
 			return r < 0 ? r : -1;
 		usleep(1000000);
+	}
+}
+
+/* The log thread and the game can reach net_init_async together. */
+int xi_wii_net_up(uint32_t timeout_ms)
+{
+	enum { DOWN, STARTING, READY };
+	static int state;
+	uint32_t start = now_ms();
+
+	for (;;) {
+		int expected = DOWN;
+
+		if (__atomic_compare_exchange_n(&state, &expected, STARTING, 0,
+						__ATOMIC_ACQ_REL,
+						__ATOMIC_ACQUIRE)) {
+			uint32_t elapsed = now_ms() - start;
+			int r = start_network(elapsed < timeout_ms ?
+						      timeout_ms - elapsed :
+						      0);
+
+			__atomic_store_n(&state, r < 0 ? DOWN : READY,
+					 __ATOMIC_RELEASE);
+			return r;
+		}
+		if (expected == READY)
+			return 0;
+		if (now_ms() - start >= timeout_ms)
+			return -ETIMEDOUT;
+		usleep(50000);
 	}
 }
 

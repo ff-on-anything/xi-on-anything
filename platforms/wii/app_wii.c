@@ -20,6 +20,7 @@
 #include "plat.h"
 #include <fat.h>
 #include <gccore.h>
+#include <network.h>
 #include <ogc/cond.h>
 #include <ogc/mutex.h>
 #include <ogc/lwp_watchdog.h>
@@ -1053,9 +1054,45 @@ void xi_wii_fatal(const char *line)
 #endif
 }
 
+#if defined(__wii__)
+static uint8_t boot_stack[8192] __attribute__((aligned(32)));
+static int boot_pending;
+
+/*
+ * The game watchdog starts after the drivers. Only the resident loader
+ * can reload IOS after a stalled driver. Stop before the first card write.
+ */
+static void *boot_watch(void *arg)
+{
+	uint64_t start = gettime();
+
+	(void)arg;
+	while (__atomic_load_n(&boot_pending, __ATOMIC_ACQUIRE)) {
+		if (ticks_to_millisecs(gettime() - start) >= 45000) {
+			if (!__atomic_exchange_n(&boot_pending, 0,
+						 __ATOMIC_ACQ_REL))
+				break;
+			(void)IRQ_Disable();
+			xi_wii_ipc_drain(10000);
+			xi_wii_jump_to_loader();
+		}
+		usleep(50000);
+	}
+	return NULL;
+}
+
+static void boot_note(const char *stage)
+{
+	puts(stage);
+	fflush(stdout);
+}
+#endif
+
 void xi_wii_start(int argc, char **argv, const char *log_name)
 {
 #if defined(__wii__)
+	lwp_t watch = LWP_THREAD_NULL;
+
 	/* The game's main did this already, before xiwl. */
 	xi_wii_keep_return_area();
 	keep_stub();
@@ -1073,9 +1110,31 @@ void xi_wii_start(int argc, char **argv, const char *log_name)
 	if (mode->viTVMode & VI_NON_INTERLACE)
 		VIDEO_WaitVSync();
 	g_screen = 1;
+	if (!strcmp(log_name, "host64")) {
+		if (g_have_stub && xi_return_stub_is_loader() &&
+		    xi_return_area_valid()) {
+			__atomic_store_n(&boot_pending, 1, __ATOMIC_RELEASE);
+			if (LWP_CreateThread(&watch, boot_watch, NULL,
+					     boot_stack, sizeof(boot_stack),
+					     75) < 0) {
+				watch = LWP_THREAD_NULL;
+				boot_note("Startup timer unavailable");
+			}
+		}
+		boot_note("Stopping WiiConnect24");
+		net_wc24cleanup();
+	}
+	boot_note("Starting controllers");
 	WPAD_Init();
 	PAD_Init();
+	boot_note("Mounting the SD card");
 	int sd = sd_mount(argc, argv);
+
+	if (watch != LWP_THREAD_NULL) {
+		__atomic_store_n(&boot_pending, 0, __ATOMIC_RELEASE);
+		LWP_JoinThread(watch, NULL);
+	}
+	boot_note("Opening the log");
 #else
 	int sd = 1;
 #endif
