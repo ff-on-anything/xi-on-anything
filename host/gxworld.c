@@ -40,6 +40,7 @@
 #include "gxzone.h"
 #include "runtime.h"
 #if defined(FFXI_WII)
+#include "heap_watch.h"
 #include "zone_time.h"
 #endif
 
@@ -328,10 +329,9 @@ static int box_outside(const float m[16], const float b[6])
 }
 
 /*
- * the body's draws by the level of the model drawn (the instance's near +0x18,
- * middle +0x14, far +0x10; "one": a model in every slot), their vertices, and
- * of them those the back end lit on the processor (its own count around each
- * draw: the Wii's GX)
+ * Level slots are near at +0x18, middle at +0x14 and far at +0x10.
+ * Packet and direct GX draws bypass dev_draw. Only dev_draw can use
+ * lighting on the CPU.
  */
 enum { LV_NEAR, LV_MID, LV_FAR, LV_ONE, LV_N };
 static int g_lodlog;
@@ -341,6 +341,17 @@ static struct {
 		frames;
 	uint64_t since;
 } g_lv;
+
+static inline void lod_draw(uint32_t prim, uint32_t count)
+{
+	if (!g_lodlog)
+		return;
+	++g_lv.draws[g_lv_now];
+	if (count && prim == 4)
+		g_lv.verts[g_lv_now] += 3 * count;
+	else if (count && prim == 5)
+		g_lv.verts[g_lv_now] += count + 2;
+}
 
 static void dev_draw(uint32_t prim, uint32_t start, uint32_t count)
 {
@@ -354,11 +365,7 @@ static void dev_draw(uint32_t prim, uint32_t start, uint32_t count)
 		++g_n.draws;
 		if (be && be->cpu_lit)
 			be->cpu_lit(&d1, &v1);
-		g_lv.draws[g_lv_now]++,
-			g_lv.verts[g_lv_now] += !count	  ? 0 :
-						prim == 4 ? 3 * count :
-						prim == 5 ? count + 2 :
-							    0;
+		lod_draw(prim, count);
 		g_lv.cpu_draws[g_lv_now] += d1 - d0,
 			g_lv.cpu_verts[g_lv_now] += v1 - v0;
 		return;
@@ -807,10 +814,12 @@ static void body(uint32_t mgr, uint32_t inst, uint32_t model, uint32_t list,
 			 */
 			if (g_rec_to ||
 			    !(ways ? d3d8_host_zone4_way(prim, count, zm, k) :
-				     d3d8_host_zone4_draw(prim, count)))
+				     d3d8_host_zone4_draw(prim, count))) {
 				dev_draw(prim, 0, count);
-			else
+			} else {
+				lod_draw(prim, count);
 				++g_n.draws;
+			}
 			wr32(mgr + MGR_DRAWS, rd32(mgr + MGR_DRAWS) + 1);
 			wr32(mgr + MGR_PRIMS, rd32(mgr + MGR_PRIMS) + count);
 		}
@@ -1273,7 +1282,7 @@ void gxworld_frame(void)
 								"one model" };
 			const double fr = (double)g_lv.frames;
 
-			rt_log("[gxworld] lod: a frame, the body's draws by the level drawn:");
+			rt_log("[gxworld] lod: terrain draws per frame");
 			for (int k = 0; k < LV_N; ++k)
 				rt_log("%s %s %.1f (%.0f vertices; the processor's %.1f draws, %.0f vertices)",
 				       k ? "," : "", name[k],

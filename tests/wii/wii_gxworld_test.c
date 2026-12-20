@@ -1975,7 +1975,11 @@ static void test_lod(void)
 	g_log[0] = 0;
 	for (int f = 0; f < 2; ++f) {
 		run_body(0, 3);
+		/* Both packet paths must count the same near model. */
+		g_z4_mode = 1;
+		g_ways_on = g_way_mode = f;
 		run_body(9, 10);
+		g_z4_mode = g_ways_on = g_way_mode = 0;
 		run_body(13, 14);
 		g_now += 1500000000ull;
 		gxworld_frame();
@@ -1998,7 +2002,7 @@ static void test_lod(void)
 			     "far 3.0 (16 vertices; the processor's 3.0 draws, 16 vertices)") &&
 		      strstr(p,
 			     "one model 5.0 (75 vertices; the processor's 0.0 draws, 0 vertices)"),
-	      "FFXI_LODLOG: the body's draws a frame by the level drawn, and the processor's of them");
+	      "FFXI_LODLOG counts packet and device draws by model level");
 }
 
 /*

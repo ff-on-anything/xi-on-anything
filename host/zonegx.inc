@@ -52,6 +52,7 @@
 #include "xbox/d3d8/device/device.h"
 /* (the room rule and the plans by model: zonegx's run-time memory) */
 #include "zgx_mem.h"
+#include <stddef.h>
 
 extern int gxworld_in_body; /* (gxworld.c's, below) */
 /* (host/addons/host.h: a zone-in) */
@@ -67,10 +68,6 @@ void *gfx_gx_nui_texture(void *gpu, int half, const uint32_t sampler[5],
 enum {
 	/* an instance's submeshes past it: the d3d8 path's */
 	/*
-	 * (found through ZGX_SET_BUCKETS chains by key, replaced by a clock;
-	 * 256 bought nothing and cost MEM2)
-	 */
-	/*
 	 * the classes kept across instances and frames, by the instance and z
 	 * bias (static: no heap)
 	 */
@@ -80,9 +77,16 @@ enum {
 	 * took 589 KB of MEM2 at the boot
 	 */
 	ZGX_SUBS = 160,
+#ifdef FFXI_WII_SUN_CACHE
+	/* Keep two frames of about 78 light sets in Markets. */
+	ZGX_SETS = 160,
+	ZGX_SET_BUCKETS = 128,
+#else
 	ZGX_SETS = 64,
 	ZGX_SET_BUCKETS = 32,
+#endif
 	ZGX_CLASSES = 64,
+	ZGX_ORDERED = 192,
 	ZGX_RECIPES = 256,
 	ZGX_RECIPE_CHUNK = 16
 };
@@ -224,9 +228,10 @@ struct ZgSet {
 	WlD3d8ZgxMat m;
 };
 struct ZgKey {
-	uint32_t pass, rs27, rs14, rs22, rs15, addru, addrv, rs143, tex_kind,
-		flags, zbias;
+	uint32_t pass, zbias;
+	uint8_t rs27, rs14, rs22, rs15, addru, addrv, tex_kind, flags;
 };
+_Static_assert(sizeof(struct ZgKey) == 16, "GX key must have no padding");
 /*
  * a class kept: the world-view, z bias and eye form it was made for under the
  * device's inputs env_id (wl_d3d8_zgx_class_env)
@@ -270,11 +275,10 @@ static struct {
 	uint64_t seed, seed_frame_first;
 	uint32_t seed_frame;
 	struct ZgCls cc[ZGX_CLASSES];
+	struct ZgCls *ordered;
+	unsigned int next_class;
 	uint32_t env[WL_D3D8_ZGX_ENV_WORDS], env_id;
 	int env_dirty;
-	/* the normal rows GX holds with held_set's light (held_nrm_ok) */
-	float held_nrm[3][3];
-	int held_nrm_ok;
 	struct GxnCache *recipes;
 	/*
 	 * the lights' key: made again where the instance's stores moved the
@@ -422,10 +426,9 @@ static struct ZgSet *zg_set_find_x(uint64_t key, const struct GfxNative *x,
 			why = why > 3 ? why : 3;
 			continue;
 		}
-		if (e->m.inst &&
-		    (e->owner != x->owner ||
-		     !zg_world_hash_eq(e->world, world) ||
-		     (e->m.market_why && e->zgen != gxzone_gen()))) {
+		if (e->m.inst && (e->owner != x->owner ||
+				  !zg_world_hash_eq(e->world, world) ||
+				  e->zgen != gxzone_gen())) {
 			why = why ? why : 1;
 			continue;
 		}
@@ -447,17 +450,15 @@ static struct ZgSet *zg_set_find_x(uint64_t key, const struct GfxNative *x,
 		g_zg.n.set_miss[why]++;
 	return NULL;
 }
-/*
- * a set taken by the clock (one not found since the hand last passed it; a free
- * one first), out of its bucket's chain, into the key's: the 64 sets as before
- */
+/* The clock gives a recently used set one more turn. */
 static struct ZgSet *zg_set_put(uint64_t key, const struct GfxNative *x,
 				const uint32_t *world, const WlD3d8ZgxMat *m)
 {
 	struct ZgSet *lo = NULL;
 	for (unsigned int n = 0; n <= 2u * ZGX_SETS && !lo; ++n) {
 		struct ZgSet *e = &g_zg.sets[g_zg.set_hand];
-		g_zg.set_hand = (g_zg.set_hand + 1u) % ZGX_SETS;
+		if (++g_zg.set_hand == ZGX_SETS)
+			g_zg.set_hand = 0;
 		if (e->used && e->ref)
 			e->ref = 0;
 		else
@@ -476,12 +477,20 @@ static struct ZgSet *zg_set_put(uint64_t key, const struct GfxNative *x,
 	}
 	if (lo == g_zg.held_set)
 		g_zg.held_set = NULL;
+	/* The recipe owns the prefix. Only the light fields follow it. */
+	const size_t start = offsetof(WlD3d8ZgxMat, lit);
+
 	lo->key = key;
-	lo->owner = x->owner;
-	memcpy(lo->world, world, 64);
-	lo->m = *m;
+	if (m->inst) {
+		lo->owner = x->owner;
+		memcpy(lo->world, world, sizeof(lo->world));
+	}
+	memcpy((uint8_t *)&lo->m + start, (const uint8_t *)m + start,
+	       sizeof(*m) - start);
 	lo->used = ++g_zg.set_clock;
-	lo->zgen = m->market_why ? gxzone_gen() : 0;
+	g_zg.n.set_made++;
+	/* A freed entry can be replaced at the same address. */
+	lo->zgen = m->inst ? gxzone_gen() : 0;
 	lo->ref = 1;
 	lo->frame = g_frame;
 	lo->bucket =
@@ -492,10 +501,13 @@ static struct ZgSet *zg_set_put(uint64_t key, const struct GfxNative *x,
 }
 
 /* a recipe key's flags for a make's light set */
-static uint32_t zg_set_flags(const WlD3d8ZgxMat *m)
+static uint8_t zg_set_flags(const WlD3d8ZgxMat *m, uint32_t normalize)
 {
-	return (uint32_t)m->half | (uint32_t)m->eye << 1 |
-	       (uint32_t)m->vtx_material << 2 | 8u;
+	uint8_t flags = normalize ? 16u : 0u;
+
+	if (m)
+		flags |= m->half | m->eye << 1 | m->vtx_material << 2 | 8u;
+	return flags;
 }
 
 /* a make's verdict as an index of the counters (the last is "other") */
@@ -518,7 +530,6 @@ static struct ZgSet *zg_set_for(const struct GfxNative *x,
 	    set->m.vtx_material != m->vtx_material ||
 	    (market && set->m.market_why != m->market_why)) {
 		set = zg_set_put(g_zg.lkey, x, world, m);
-		g_zg.n.set_made++;
 	}
 	return set;
 }
@@ -586,9 +597,20 @@ static const WlD3d8ZgxClass *zg_class_kept(uint32_t inst, const float wv[16],
 					   uint32_t *serial, int i)
 {
 	const uint32_t env = zg_env();
-	struct ZgCls *e =
-		&g_zg.cc[((inst >> 2) ^ zbias * 0x9e37u) * 2654435761u >> 24 &
-			 (ZGX_CLASSES - 1u)];
+	struct ZgCls *e;
+
+	/*
+	 * A steady view repeats the draw order. Keep the first classes
+	 * apart so unrelated placements cannot evict them. The same
+	 * checks below apply if a placement moves or changes order.
+	 */
+	if (g_zg.ordered && g_zg.next_class < ZGX_ORDERED) {
+		e = &g_zg.ordered[g_zg.next_class++];
+	} else {
+		uint32_t key = (inst >> 2) ^ zbias * 0x9e37u;
+
+		e = &g_zg.cc[(key * 2654435761u >> 24) & (ZGX_CLASSES - 1u)];
+	}
 	if (g_zg.ncls == 2 && g_zg.cls_at[i ^ 1] == &e->c) {
 		/*
 		 * (the instance's other bias in this slot: made into the
@@ -640,6 +662,108 @@ static const WlD3d8ZgxClass *zg_class(uint32_t inst, const float wv[16],
 }
 
 /*
+ * Static placements tend to arrive in the same order. The index only
+ * picks a candidate. Check all three matrices and the box before reusing
+ * a result, even when the zone or draw order changes.
+ */
+enum { ZG_CLIP_ROWS = 160, ZG_CLIP_BOXES = 4 };
+
+struct ZgClipRow {
+	uint32_t world[16];
+	float wv[16], wvp[16], box[ZG_CLIP_BOXES][6];
+	float hull[6];
+	int hull_valid, inside;
+	unsigned int valid, outside;
+};
+
+struct ZgClip {
+	float view[16], proj[16];
+	unsigned int count, next;
+	unsigned int hits, skips;
+	struct ZgClipRow rows[ZG_CLIP_ROWS];
+};
+
+static struct ZgClip *g_clip;
+
+static void zg_project(const uint32_t world[16], float wvp[16])
+{
+	float wm[16];
+	for (int k = 0; k < 16; ++k)
+		wm[k] = u2f(world[k]);
+	float t[16];
+	for (int r = 0; r < 4; ++r)
+		for (int c = 0; c < 4; ++c) {
+			float a = 0;
+			for (int k = 0; k < 4; ++k)
+				a += wm[4 * r + k] * g_zg.seg.view[4 * k + c];
+			t[4 * r + c] = a;
+		}
+	for (int r = 0; r < 4; ++r)
+		for (int c = 0; c < 4; ++c) {
+			float a = 0;
+			for (int k = 0; k < 4; ++k)
+				a += t[4 * r + k] * g_zg.seg.proj[4 * k + c];
+			wvp[4 * r + c] = a;
+		}
+}
+
+static void zg_clip_view(void)
+{
+	if (!g_clip)
+		return;
+	if (memcmp(g_clip->view, g_zg.seg.view, sizeof(g_clip->view)) ||
+	    memcmp(g_clip->proj, g_zg.seg.proj, sizeof(g_clip->proj))) {
+		memcpy(g_clip->view, g_zg.seg.view, sizeof(g_clip->view));
+		memcpy(g_clip->proj, g_zg.seg.proj, sizeof(g_clip->proj));
+		g_clip->count = 0;
+		g_clip->next = 0;
+	}
+}
+
+static struct ZgClipRow *zg_clip_row(const uint32_t world[16])
+{
+	if (!g_clip || g_clip->next >= ZG_CLIP_ROWS)
+		return NULL;
+	unsigned int i = g_clip->next++;
+	struct ZgClipRow *row = &g_clip->rows[i];
+
+	if (i < g_clip->count &&
+	    !memcmp(row->world, world, sizeof(row->world))) {
+		g_clip->hits++;
+		return row;
+	}
+	if (i == g_clip->count)
+		g_clip->count++;
+	memcpy(row->world, world, sizeof(row->world));
+	d3d8_zgx_wv(world, row->wv);
+	zg_project(world, row->wvp);
+	row->hull_valid = 0;
+	row->valid = 0;
+	return row;
+}
+
+static int zg_outside(struct ZgClipRow *row, unsigned int i,
+		      const float wvp[16], const float box[6])
+{
+	if (!row || i >= ZG_CLIP_BOXES)
+		return box_outside(wvp, box);
+	unsigned int bit = 1u << i;
+
+	if ((row->valid & bit) &&
+	    !memcmp(row->box[i], box, sizeof(row->box[i]))) {
+		g_clip->skips++;
+		return (row->outside & bit) != 0;
+	}
+	memcpy(row->box[i], box, sizeof(row->box[i]));
+	row->valid |= bit;
+	if (box_outside(wvp, box))
+		row->outside |= bit;
+	else
+		row->outside &= ~bit;
+	return (row->outside & bit) != 0;
+}
+
+/*
  * every corner of the box inside every plane box_outside tests, by
  * box_outside's own margin: a box within it (a submesh's of the model's) is
  * outside none (its corners' coordinates within the hull's, their rounding far
@@ -660,6 +784,19 @@ static int box_inside(const float m[16], const float b[6])
 			return 0;
 	}
 	return 1;
+}
+
+static int zg_inside(struct ZgClipRow *row, const float wvp[16],
+		     const float box[6])
+{
+	if (!row)
+		return box_inside(wvp, box);
+	if (!row->hull_valid || memcmp(row->hull, box, sizeof(row->hull))) {
+		memcpy(row->hull, box, sizeof(row->hull));
+		row->inside = box_inside(wvp, box);
+		row->hull_valid = 1;
+	}
+	return row->inside;
 }
 
 /*
@@ -721,29 +858,26 @@ static void zg_box_merge(float mbox[6], const float b[6])
 static void zg_lights_send(struct ZgSet *set, const WlD3d8ZgxClass *c,
 			   const struct ZgRec *rec)
 {
-	float nrm[3][3];
+	WlGxDirectLighting *light = &set->m.lighting;
 
-	if (!(g_zg.cuts & ZC_LIGHTS) || g_zg.held_set != set ||
-	    !g_zg.held_nrm_ok) {
-		wl_d3d8_zgx_lights(&set->m, c, rec->eye);
-		if (g_zg.cuts & ZC_LIGHTS) {
-			wl_d3d8_zgx_normal_rows(c, rec->eye, g_zg.held_nrm);
-			g_zg.held_nrm_ok = 1;
+	if ((g_zg.cuts & ZC_LIGHTS) && g_zg.held_set == set) {
+		float nrm[3][3];
+
+		wl_d3d8_zgx_normal_rows(c, rec->eye, nrm);
+		if (!memcmp(nrm, light->normal_matrix, sizeof(nrm))) {
+			g_zg.n.lights_same++;
+			return;
 		}
-		g_zg.n.lights++;
-		return;
-	}
-	wl_d3d8_zgx_normal_rows(c, rec->eye, nrm);
-	if (!memcmp(nrm, g_zg.held_nrm, sizeof(nrm))) {
-		g_zg.n.lights_same++;
-	} else if (wl_gx_direct_lighting_normal_rows((const float (*)[3])nrm)) {
-		memcpy(g_zg.held_nrm, nrm, sizeof(nrm));
-		g_zg.n.lights_nrm++;
+		memcpy(light->normal_matrix, nrm, sizeof(nrm));
+		if (wl_gx_direct_lighting_normal_rows(nrm)) {
+			g_zg.n.lights_nrm++;
+			return;
+		}
 	} else {
-		wl_d3d8_zgx_lights(&set->m, c, rec->eye);
-		memcpy(g_zg.held_nrm, nrm, sizeof(nrm));
-		g_zg.n.lights++;
+		wl_d3d8_zgx_normal_rows(c, rec->eye, light->normal_matrix);
 	}
+	wl_d3d8_zgx_send_lights(light);
+	g_zg.n.lights++;
 }
 
 /*
@@ -795,9 +929,8 @@ static const char *zg_lset_diff(const WlD3d8ZgxMat *m2, const struct ZgSet *set)
 }
 
 /*
- * the instance drawn: 1 drawn natively (its submeshes from `from` on); 0 the
- * segment fell (the caller's body for the rest, the submesh index where it fell
- * in *at, the guest's writes and State made up to there)
+ * Return 1 for a complete draw or -1 to draw the whole instance through
+ * the guest. Only a partial draw (0) needs the next submesh and state.
  */
 static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 		       uint32_t list, int moving, uint32_t esp, uint32_t *at_k,
@@ -966,10 +1099,13 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 	 */
 	HC_BEGIN(WL_HC_ZGXIKEY);
 	const uint32_t sun_slot = rd32(mgr + MGR_SLOT_SUN);
-	if (!g_zg.sun_ok || g_zg.sun_frame != g_frame ||
-	    g_zg.sun_slot != sun_slot) {
+	const int refresh = !g_zg.sun_ok || g_zg.sun_frame != g_frame ||
+			    g_zg.sun_slot != sun_slot;
+
+	if (refresh) {
 		uint32_t w[26];
 		const int has = light_words(FFXI_ZONE_SUN_COPY, w);
+
 		if (has != g_zg.sun_has ||
 		    (has && memcmp(w, g_zg.sunw, sizeof(w))) ||
 		    g_zg.sun_slot != sun_slot)
@@ -979,10 +1115,11 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 		g_zg.sun_has = has, g_zg.sun_ok = 1, g_zg.sun_frame = g_frame,
 		g_zg.sun_slot = sun_slot;
 	}
+	/* Settling the previous draw clears has_sun on the next block. */
+	if (g_zg.sun_has && (refresh || !o->has_sun))
+		memcpy(o->sun, g_zg.sunw, sizeof(o->sun));
 	o->sun_slot = sun_slot;
 	o->has_sun = (uint8_t)g_zg.sun_has;
-	if (g_zg.sun_has)
-		memcpy(o->sun, g_zg.sunw, sizeof(o->sun));
 	if (__builtin_expect(g_zg.lkey_dirty, 0)) {
 		g_zg.lkey = (g_zg.cuts & ZC_KEY) ?
 				    d3d8_zgx_lights_key_seeded(
@@ -1002,30 +1139,17 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 	 * projection (body's)
 	 */
 	HC_BEGIN(WL_HC_ZGXIBOX);
-	float wv[16], wvp[16];
-	d3d8_zgx_wv(o->world, wv);
+	float local_wv[16], tmp[16];
 	const int boxes = g_cull || g_log;
-	if (boxes) {
-		float wm[16];
-		for (int k = 0; k < 16; ++k)
-			wm[k] = u2f(o->world[k]);
-		float t[16];
-		for (int r = 0; r < 4; ++r)
-			for (int c = 0; c < 4; ++c) {
-				float a = 0;
-				for (int k = 0; k < 4; ++k)
-					a += wm[4 * r + k] *
-					     g_zg.seg.view[4 * k + c];
-				t[4 * r + c] = a;
-			}
-		for (int r = 0; r < 4; ++r)
-			for (int c = 0; c < 4; ++c) {
-				float a = 0;
-				for (int k = 0; k < 4; ++k)
-					a += t[4 * r + k] *
-					     g_zg.seg.proj[4 * k + c];
-				wvp[4 * r + c] = a;
-			}
+	struct ZgClipRow *row = boxes ? zg_clip_row(o->world) : NULL;
+	const float *wv = row ? row->wv : local_wv;
+	float *wvp = row ? row->wvp : tmp;
+	unsigned int tested = 0;
+
+	if (!row) {
+		d3d8_zgx_wv(o->world, local_wv);
+		if (boxes)
+			zg_project(o->world, tmp);
 	}
 	/*
 	 * the model wholly inside the view (its box, every submesh's within
@@ -1033,7 +1157,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 	 */
 	const uint32_t zgen = gxzone_gen();
 	int inside = boxes && zm->box_ok && zm->box_gen == zgen &&
-		     box_inside(wvp, zm->box);
+		     zg_inside(row, wvp, zm->box);
 	g_zg.n.box_inside += inside != 0;
 	float mbox[6] = { 0, 0, 0, 0, 0, 0 };
 	int mbox_ok = boxes && !(zm->box_ok && zm->box_gen == zgen), mbox_n = 0;
@@ -1050,6 +1174,15 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 	v.blend_last = rd32(mgr + MGR_BLEND),
 	v.ts_last = rd32(mgr + MGR_TWOSIDED);
 	uint32_t k = 0, grp = grp0;
+	/*
+	 * PS2 DrawBGModel continues a visible group with the same setup.
+	 * Compare the complete GX key. Each group still binds its texture.
+	 */
+	struct ZgRec *last_rec = NULL;
+	struct ZgKey last_key;
+	uint32_t fog_class = 0, fog_color = 0;
+	int fog_type = -1;
+
 #define ZG_FALL(why, part)    \
 	do {                  \
 		HC_END(part); \
@@ -1190,7 +1323,8 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 							box_outside(wvp,
 								    x->box) !=
 							0;
-				} else if (box_outside(wvp, x->box)) {
+				} else if (zg_outside(row, tested++, wvp,
+						      x->box)) {
 					++g_n.outside,
 						g_n.outside_prims += count;
 					if (g_cull) {
@@ -1333,6 +1467,12 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 				ZG_FALL(ZF_CLASS, WL_HC_ZGXCLASS);
 			HC_END(WL_HC_ZGXCLASS);
 			HC_BEGIN(WL_HC_ZGXSET);
+			/* The key stores these states as bytes. */
+			if (__builtin_expect((at.rs27 | at.rs14 | at.rs22 |
+					      at.rs15 | at.addru | at.addrv) >
+						     UINT8_MAX,
+					     0))
+				ZG_FALL(ZF_SHAPE, WL_HC_ZGXSET);
 			struct ZgSet *set = NULL;
 			if (lit) {
 				set = (struct ZgSet *)g_zg.held_set;
@@ -1342,7 +1482,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 				     (set->owner != x->owner ||
 				      !zg_world_hash_eq(set->world,
 							o->world))) ||
-				    (set->m.market_why &&
+				    (set->m.inst &&
 				     set->zgen != gxzone_gen()) ||
 				    (set->m.used_range &&
 				     (memcmp(x->crange, set->m.c_lo, 12) ||
@@ -1361,14 +1501,15 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			}
 			HC_END(WL_HC_ZGXSET);
 			struct ZgKey key;
-			memset(&key, 0, sizeof(key));
+			struct ZgRec *rec = NULL;
+
 			key.pass = g_zg.seg.pass, key.rs27 = at.rs27,
 			key.rs14 = at.rs14, key.rs22 = at.rs22,
 			key.rs15 = at.rs15;
 			key.addru = at.addru, key.addrv = at.addrv,
-			key.rs143 = nz ? 1 : 0,
 			key.tex_kind = gpu ? p->kind : 0;
 			key.zbias = at.rs47;
+			key.flags = zg_set_flags(set ? &set->m : NULL, nz);
 			/*
 			 * a light set not kept made alone, by the device's
 			 * light step, where a recipe of the draw's key and the
@@ -1377,12 +1518,9 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			 * no such recipe, made whole
 			 */
 			if (__builtin_expect(lit && !set, 0)) {
-				struct ZgKey k2 = key;
-				k2.flags = 8u;
 				if (gxn_cache_count(g_zg.recipes)) {
 					WlD3d8ZgxMat lm;
 					HC_BEGIN(WL_HC_ZGXLMAKE);
-					memset(&lm, 0, sizeof(lm));
 					const unsigned int w = d3d8_zgx_lmake(
 						&at, prim, count, wv, &lm);
 					/*
@@ -1408,26 +1546,39 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 							WL_HC_ZGXLMAKE);
 					}
 					if (!w) {
-						k2.flags = zg_set_flags(&lm);
-						if (gxn_cache_find(g_zg.recipes,
-								   &k2))
+						key.flags =
+							zg_set_flags(&lm, nz);
+						rec = gxn_cache_find(
+							g_zg.recipes, &key);
+						if (!rec)
+							g_zg.n.lmade_whole++;
+						else if (lm.eye == c->eye)
+							set = zg_set_put(
+								g_zg.lkey, x,
+								o->world, &lm);
+						else
 							set = zg_set_for(
 								x, o->world,
 								&lm, 0);
-						else
-							g_zg.n.lmade_whole++;
 					} else
 						g_zg.n.lmade_why[zg_why(w)]++;
 					HC_END(WL_HC_ZGXLMAKE);
 				}
 			}
 			HC_BEGIN(WL_HC_ZGXREC);
-			struct ZgRec *rec = NULL;
 			if (!lit || set) {
-				key.flags = set ? zg_set_flags(&set->m) : 0u;
-				rec = (struct ZgRec *)gxn_cache_find(
-					g_zg.recipes, &key);
+				if (!rec) {
+					if (last_rec && !memcmp(&last_key, &key,
+								sizeof(key)))
+						rec = last_rec;
+					else
+						rec = gxn_cache_find(
+							g_zg.recipes, &key);
+				}
+				last_key = key;
 			}
+			/* A miss can clear the cache while making a recipe. */
+			last_rec = rec;
 			HC_END(WL_HC_ZGXREC);
 			if (__builtin_expect(!rec || (lit && !set), 0)) {
 				/*
@@ -1466,7 +1617,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 				}
 				if (lit) {
 					set = zg_set_for(x, o->world, &m, 1);
-					key.flags = zg_set_flags(&m);
+					key.flags = zg_set_flags(&m, nz);
 				}
 				rec = (struct ZgRec *)gxn_cache_find(
 					g_zg.recipes, &key);
@@ -1528,8 +1679,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 					     0)) {
 				gxn_unknown();
 				g_zg.held_tex = NULL, g_zg.held_set = NULL,
-				g_zg.held_cls = 0, g_zg.held_fog_ok = 0,
-				g_zg.held_nrm_ok = 0;
+				g_zg.held_cls = 0, g_zg.held_fog_ok = 0;
 			}
 			gxn_apply(&rec->gxn);
 			HC_END(WL_HC_ZGXAPPLY);
@@ -1646,7 +1796,12 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 			}
 			HC_END(WL_HC_ZGXLIGHTS);
 			HC_BEGIN(WL_HC_ZGXFOG);
-			{
+			/* Fog distances stay fixed within the instance. */
+			uint32_t color = rec->fog_type ? d3d8_zgx_fog_color() :
+							 0;
+
+			if (!g_zg.held_fog_ok || fog_type != rec->fog_type ||
+			    fog_class != cser || fog_color != color) {
 				WlGxDirectFog f;
 				const WlGxDirectFog *fp = NULL;
 				if (rec->fog_type) {
@@ -1654,8 +1809,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 					fm.fog_type = rec->fog_type;
 					wl_d3d8_zgx_fog(&fm, c, g_zg.fogv[0],
 							g_zg.fogv[1],
-							g_zg.fogv[2],
-							d3d8_zgx_fog_color(),
+							g_zg.fogv[2], color,
 							&f);
 					fp = &f;
 				}
@@ -1672,6 +1826,9 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 					g_zg.held_fog_ok = 1;
 					g_zg.n.fogs++;
 				}
+				fog_type = rec->fog_type;
+				fog_class = cser;
+				fog_color = color;
 			}
 			HC_END(WL_HC_ZGXFOG);
 			HC_BEGIN(WL_HC_ZGXCALL);
@@ -1710,6 +1867,7 @@ static int zg_instance(uint32_t mgr, uint32_t inst, uint32_t model,
 				      lit);
 			++g_n.draws;
 			++g_zg.n.draws;
+			lod_draw(prim, count);
 			wr32(mgr + MGR_DRAWS, rd32(mgr + MGR_DRAWS) + 1);
 			wr32(mgr + MGR_PRIMS, rd32(mgr + MGR_PRIMS) + count);
 			HC_END(WL_HC_ZGXBOOKS);
@@ -1787,9 +1945,6 @@ fall:
 	if (mbox_ok && mbox_n && gxzone_gen() == zgen)
 		memcpy(zm->box, mbox, sizeof(zm->box)), zm->box_gen = zgen,
 							zm->box_ok = 1;
-	*at_k = k;
-	v.o = *o;
-	*v_out = v;
 	g_zg.n.inst++;
 	return 1;
 }
@@ -1982,6 +2137,7 @@ static void zg_tail_x(uint32_t mgr, uint32_t inst, uint32_t model,
 				HC_END(WL_HC_ZGXTDEV);
 				++g_zg.n.tail_whole;
 			} else {
+				lod_draw(prim, count);
 				++g_n.draws;
 				++g_zg.n.tail_ways;
 			}
@@ -2321,6 +2477,9 @@ static int zg_take(void)
 	if (g_zg.frame_decided != g_frame + 1u) {
 		g_zg.frame_decided = g_frame + 1u;
 		g_zg.frame_on = g_zg.on;
+		g_zg.next_class = 0;
+		if (g_clip)
+			g_clip->next = 0;
 		g_zg.frame_fell = 0;
 		g_zg.n.frames++;
 		g_zg.n.frames_on += g_zg.frame_on != 0;
@@ -2360,12 +2519,12 @@ static int zg_take(void)
 		g_zg.lkey_dirty = 1;
 		g_zg.sun_ok = 0;
 		g_zg.epoch = wl_gx_shadow_epoch();
-		g_zg.held_nrm_ok = 0;
 		g_zg.env_dirty = 1;
 		/*
 		 * the segment's seed (VIEW, PROJECTION, the pass), and whether
 		 * the frame's first moved from the frame before's
 		 */
+		zg_clip_view();
 		g_zg.seed = d3d8_zgx_view_seed(g_zg.seg.pass);
 		if (g_zg.seed_frame != g_frame + 1u) {
 			g_zg.n.view_moved += g_zg.seed_frame &&
@@ -2447,8 +2606,33 @@ static struct GxnCache *zg_recipes_new(void)
 				  ZGX_RECIPES, ZGX_RECIPE_CHUNK, zgx_room_ok);
 }
 
+/* MEM1 blocks live for the whole run, even across renderer restarts. */
+static void *zg_table(void **block, uint32_t bytes)
+{
+	if (*block) {
+		memset(*block, 0, bytes);
+		return *block;
+	}
+#if defined(FFXI_WII)
+	if (env_int("FFXI_WII_GX_MEM1", 0) == 1) {
+		*block = xi_mem1_take(bytes, 128u << 10);
+		if (*block)
+			return *block;
+	}
+#endif
+	return calloc(1, bytes);
+}
+
 static void zg_setup(void)
 {
+	static void *ordered_mem, *clip_mem;
+	const uint32_t bytes = ZGX_ORDERED * sizeof(*g_zg.ordered);
+
+	if (g_zg.ordered != ordered_mem)
+		free(g_zg.ordered);
+	if (g_clip != clip_mem)
+		free(g_clip);
+	g_clip = NULL;
 	memset(&g_zg, 0, sizeof(g_zg));
 	zgx_plans_init(&g_zg.plans, (uint32_t)sizeof(struct ZgModel),
 		       (uint32_t)sizeof(struct ZgSub));
@@ -2479,6 +2663,15 @@ static void zg_setup(void)
 		g_zg.on = 0;
 		return;
 	}
+	if (env_int("FFXI_GX_CLIP_CACHE", 0) && zgx_room_ok(sizeof(*g_clip)))
+		g_clip = zg_table(&clip_mem, sizeof(*g_clip));
+	if (env_int("FFXI_GX_CLASS_ORDER", 0) && zgx_room_ok(bytes))
+		g_zg.ordered = zg_table(&ordered_mem, bytes);
+	if (clip_mem || ordered_mem)
+		rt_log("[zonegx] Terrain tables use %u KB of MEM1\n",
+		       (unsigned int)(((clip_mem ? sizeof(*g_clip) : 0) +
+				       (ordered_mem ? bytes : 0)) >>
+				      10));
 	d3d8_zgx_arm();
 	d3d8_zgx_room_hook(zgx_room_ok);
 	rt_log("[zonegx] the zone natively into GX: %s%s (FFXI_GX_ZONEGX=%d, FFXI_GX_ZONEGX_DRY=%d); round 3's cuts %#x (FFXI_GX_ZONEGX_CUTS: 1 the plan's binds, 2 the normal matrix alone, 4 the classes kept, 8 the key by words, 16 the call's shape kept)\n",
@@ -2663,6 +2856,11 @@ static void zg_frame_log(uint64_t now)
 		       (unsigned long long)(pl->cleared_bytes >> 10),
 		       un == 0xFFFFFFFFu ? 0u : un, zgx_floor_kb(),
 		       gxroom_floor_kb());
+	}
+	if (g_clip) {
+		rt_log("[zonegx] per frame reused %.1f matrices and %.1f box tests\n",
+		       g_clip->hits / f, g_clip->skips / f);
+		g_clip->hits = g_clip->skips = 0;
 	}
 	const uint64_t keep_dry = g_zg.n.dry_bad + g_zg.n.rdry_bad;
 	char first[300];
