@@ -2,6 +2,7 @@
 """Files a crowd frame's profile samples by chain: ms a frame per chain.
 
   python3 tools/wii_classify.py <dir> <run> <frames> [raw] [-v] [--hz N]
+      [--build 2025-11-12]
   python3 tools/wii_classify.py --selftest
 
 Reads a profile's folded stacks: <dir>/<run>.pk, a pickle of {stack tuple:
@@ -34,6 +35,32 @@ DEVICE_DRAWS = ('f_1000cd00', 'f_1000cc00', 'IDirect3DDevice8_DrawPrimitive',
                 'IDirect3DDevice8_DrawPrimitiveUP',
                 'IDirect3DDevice8_DrawIndexedPrimitive')
 UNATTRIBUTED = 'unattributed (stack cut, no anchor): '
+
+# Guest addresses come from the client's names, hooks and Wii wraps.
+CLIENT_2025 = {
+    'f_100118a0': 'main loop',
+    'f_10074a40': 'tasks',
+    'f_10082b80': 'actor list',
+    'f_100cbb20': 'actor drawing',
+    'f_100c6110': 'actor movement',
+    'f_1002b4f0': 'KzObject draw',
+    'f_10029f50': 'pose',
+    'f_1002c0e0': 'pose',
+    'f_10045e80': 'effects',
+    'f_10183710': 'ground shadow',
+    'f_1017afe0': 'map blocks',
+    'f_101802e0': 'visibility',
+    'f_101807a0': 'visibility',
+    'kz_run': 'pose',
+    'gs_ground': 'ground shadow',
+    'gs_wrap': 'ground shadow',
+    'gxworld_pick': 'terrain',
+    'gxchars_mesh_draw': 'character mesh',
+    'd3d8_chars_group': 'character mesh group',
+    'gxc_pal_compose_ctx': 'matrix palette',
+    'skin_ps': 'character skinning',
+    'gxc_skin': 'character skinning',
+}
 
 
 def kind(f):
@@ -126,20 +153,25 @@ def _anchor_other(f):
     return names.get(f)
 
 
-def chain_of(s):
+def chain_of(s, build=None):
     """The chain a stack (a tuple, outermost first) is filed under."""
     if 'KThreadIdleMain' in s:
         return 'idle (KThreadIdleMain)'
     if 'data_fault' in s or 'xi_mmu_slow' in s:
         return 'pager (data faults)'
     for i in range(len(s) - 1, -1, -1):
-        c = _anchor(s, i)
+        if build == '2025-11-12':
+            # GCC can clone a routine. A wrap moves its code to _body.
+            name = s[i].split('.', 1)[0].removesuffix('_body')
+            c = CLIENT_2025.get(name)
+        else:
+            c = _anchor(s, i)
         if c:
             return c
     if s and s[0] == 'call':
         return 'frame loop outside MainFlow'
     # A stack cut above any anchor, rooted at a device call: counted apart.
-    if any(x in s[:6] for x in DEVICE_DRAWS):
+    if not build and any(x in s[:6] for x in DEVICE_DRAWS):
         return 'device draws, caller cut by the profile depth'
     if s and s[0] in ('gfx_present', 'scene_note'):
         return 'present / scene_note, cut'
@@ -163,6 +195,13 @@ def selftest():
         got = chain_of(s)
         if want not in got:
             raise SystemExit(f'wii_classify selftest: {s} -> {got}')
+    for stack, want in (
+            (('f_100118a0', 'f_1002c0e0_body'), 'pose'),
+            (('f_100cbb20_body', 'skin_ps.constprop.0'), 'character skinning'),
+            (('f_10074a40', 'f_10045e80', 'draw'), 'effects'),
+            (('f_100118a0', 'f_1017df90'), 'main loop')):
+        if chain_of(stack, '2025-11-12') != want:
+            raise SystemExit(f'wrong chain for 2025-11-12 {stack}')
     print('wii_classify selftest ok')
 
 
@@ -181,13 +220,13 @@ def load(folder, run, raw):
     return st
 
 
-def report(st, run, frames, ms, verbose):
+def report(st, run, frames, ms, verbose, build=None):
     ch = collections.Counter()
     kinds = collections.defaultdict(collections.Counter)
     leaves = collections.defaultdict(collections.Counter)
     tot = 0
     for s, m in st.items():
-        c = chain_of(s)
+        c = chain_of(s, build)
         ch[c] += m
         tot += m
         kinds[c][kind(s[-1])] += m
@@ -239,6 +278,8 @@ def main():
                     default=500.0,
                     help='samples a second (default 500)')
     ap.add_argument('--selftest', action='store_true')
+    ap.add_argument('--build', choices=['2025-11-12'],
+                    help='use the guest addresses for this client')
     a = ap.parse_args()
     if a.selftest:
         selftest()
@@ -246,7 +287,8 @@ def main():
     if a.frames is None:
         ap.error('dir, run and frames are needed')
     st = load(a.dir, a.run, a.raw is not None)
-    report(st, a.run, a.frames, (1000.0 / a.hz) / a.frames, a.verbose)
+    report(st, a.run, a.frames, (1000.0 / a.hz) / a.frames, a.verbose,
+           a.build)
     return 0
 
 
