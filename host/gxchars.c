@@ -2182,6 +2182,13 @@ static void b_walk(struct GxcMesh *m, uint32_t res, uint32_t model,
 			}
 #ifdef HAVE_SIL
 			if (sil && rec != 1) {
+				/*
+				 * The game's shadow pass clears stage 1 when
+				 * this mesh has no reflection texture. Keep
+				 * the next group from inheriting one.
+				 */
+				if (!o->tex1)
+					d3d8_host_texture(1, 0);
 				if (nsil < g_sil_cap_segs &&
 				    nsilops + nops <= g_sil_cap_ops) {
 					struct SilSeg *sg = &g_sil_segs[nsil++];

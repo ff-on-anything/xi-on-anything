@@ -2759,6 +2759,12 @@ static void sil_gate_open(void)
 		wr32(MODEL + 0x48 + 8, 0x4321), wr32(MODEL + 0x48 + 12, 0x4322);
 	wr8(MODEL + 0x48 + 4, 0);
 }
+static void sil_after_reflection(void)
+{
+	sil_gate_open();
+	g_sim.tex[1] = 0x999;
+}
+
 static void test_stage_b_sil(void)
 {
 	Guest g;
@@ -2766,7 +2772,7 @@ static void test_stage_b_sil(void)
 	g_log[0] = 0;
 	setenv("FFXI_GX_CHARS_LOG", "1", 1);
 	check(gxchars_sil_get() == 0, "charssil: off by default");
-	g_pre = sil_gate_open;
+	g_pre = sil_after_reflection;
 	static const char *const VARIANT[3] = {
 		"", " (the windowed factor, a point light of range 0)",
 		" (dev+0x921 0)"
@@ -2969,7 +2975,7 @@ static void test_stage_b_sil(void)
 	gxchars_setup(1);
 	for (int bug = 0; bug < 2; ++bug) {
 		b_guest();
-		sil_gate_open();
+		sil_after_reflection();
 		memset(&g, 0, sizeof(g));
 		g.esp = STACK;
 		g_model_on = 1;
