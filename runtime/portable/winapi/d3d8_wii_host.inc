@@ -3,6 +3,8 @@
  * helpers, state save/diff, and (on the Wii) native draw groups.
  */
 
+#include "d3d8_zgx_light.h"
+
 /*
  * --- stage B: the characters' walk's state and draws from the host
  * -----------------------------------------------------------------------------
@@ -64,6 +66,14 @@ void d3d8_host_tss(uint32_t stage, uint32_t type, uint32_t v)
 	st_tss(s, stage, type, v);
 	if (m)
 		m->tss[stage][type] = 1;
+}
+
+int d3d8_host_plain_cube(uint32_t iface)
+{
+	host_sync_worker();
+	const Obj *t = obj(iface);
+
+	return t && t->kind == O_CUBE && t->gpu && !t->dirty && !t->repl;
 }
 
 void d3d8_host_texture(uint32_t stage, uint32_t iface)
@@ -369,6 +379,50 @@ void d3d8_host_draw(uint32_t prim, uint32_t start, uint32_t count)
 #endif
 }
 
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+static GfxDraw *packet_light_state(const State *s)
+{
+	static GfxDraw g_zgld;
+	const uint32_t *rs = s->rs;
+	GfxDraw *d = &g_zgld;
+
+	memset(&d->vs, 0, sizeof(d->vs));
+	memcpy(d->u.mat_d, &s->mat[0], 16);
+	memcpy(d->u.mat_a, &s->mat[4], 16);
+	memcpy(d->u.mat_s, &s->mat[8], 16);
+	memcpy(d->u.mat_e, &s->mat[12], 16);
+	d->u.params[0] = u2f(s->mat[16]);
+	color4(d->u.ambient, rs[139]);
+	d->vs.lighting = 1;
+	d->vs.normalize = rs[143] != 0;
+	d->vs.localviewer = rs[142] != 0;
+	d->vs.specular = rs[29] != 0;
+	if (rs[141]) { /* COLORVERTEX: the material sources */
+		d->vs.src_diffuse = (uint8_t)rs[145];
+		d->vs.src_specular = (uint8_t)rs[146];
+		d->vs.src_ambient = (uint8_t)rs[147];
+		d->vs.src_emissive = (uint8_t)rs[148];
+	}
+	zq_lights(d, s);
+	return d;
+}
+
+void d3d8_zgx_market_enable(int on)
+{
+	g_zgx_market = on;
+}
+
+int d3d8_zgx_market_locked(uint32_t vb)
+{
+	const Obj *o;
+
+	if (!g_locked_vbs)
+		return 0;
+	o = obj(vb);
+	return o && o->vb_locks;
+}
+#endif
+
 #if defined(NUI_BUILT)
 /*
  * --- the zone natively into GX: d3d8.c's side of the crossings (d3d8.h
@@ -562,13 +616,7 @@ static void zgx_books_batch(GfxDraw *d, const uint8_t *cls, uint32_t n)
 		d->caster = 0;
 		return;
 	}
-	for (int i = 0; i < 4; ++i)
-		if (g_scene.tally[i].t == c || !g_scene.tally[i].t || i == 3) {
-			if (g_scene.tally[i].t != c)
-				g_scene.tally[i].t = c, g_scene.tally[i].n = 0;
-			g_scene.tally[i].n += n;
-			break;
-		}
+	scene_tally(c, n, 0);
 	if (g_scene.world && c != g_scene.world) {
 		d->caster = 0;
 		return;
@@ -929,7 +977,6 @@ unsigned int d3d8_zgx_make(const struct D3d8ZgxOwe *at, uint32_t prim,
  * entry and the instance's world-view wv. Nothing of the draw built; State
  * otherwise as it is. 0 made, else why not (the device's, or 100+ d3d8.c's)
  */
-static GfxDraw g_zgld;
 unsigned int d3d8_zgx_lmake(const struct D3d8ZgxOwe *at, uint32_t prim,
 			    uint32_t count, const float wv[16], void *mat)
 {
@@ -956,26 +1003,8 @@ unsigned int d3d8_zgx_lmake(const struct D3d8ZgxOwe *at, uint32_t prim,
 
 	if (!x)
 		return 102;
-	GfxDraw *d = &g_zgld;
+	GfxDraw *d = packet_light_state(s);
 
-	memset(&d->vs, 0, sizeof(d->vs));
-	memcpy(d->u.mat_d, &s->mat[0], 16);
-	memcpy(d->u.mat_a, &s->mat[4], 16);
-	memcpy(d->u.mat_s, &s->mat[8], 16);
-	memcpy(d->u.mat_e, &s->mat[12], 16);
-	d->u.params[0] = u2f(s->mat[16]);
-	color4(d->u.ambient, rs[139]);
-	d->vs.lighting = 1;
-	d->vs.normalize = rs[143] != 0;
-	d->vs.localviewer = rs[142] != 0;
-	d->vs.specular = rs[29] != 0;
-	if (rs[141]) { /* COLORVERTEX: the material sources */
-		d->vs.src_diffuse = (uint8_t)rs[145];
-		d->vs.src_specular = (uint8_t)rs[146];
-		d->vs.src_ambient = (uint8_t)rs[147];
-		d->vs.src_emissive = (uint8_t)rs[148];
-	}
-	fill_lights(d, s);
 	g_zgx_selfn++;
 	const unsigned int w = gfx_gx_zgx_lmake(d, x, wv, mat);
 
@@ -1009,17 +1038,6 @@ const struct GfxNative *d3d8_zgx_zone(uint32_t vb, uint32_t prim,
 	return g_zone_fn(o->guest, o->mem, o->size, 0, prim, count);
 }
 
-void d3d8_zgx_market_enable(int on)
-{
-	g_zgx_market = on;
-}
-int d3d8_zgx_market_locked(uint32_t vb)
-{
-	const Obj *o = obj(vb);
-
-	return o && o->vb_locks;
-}
-
 void *d3d8_zgx_tex(uint32_t iface, int *refused)
 {
 	*refused = 0;
@@ -1034,7 +1052,7 @@ void *d3d8_zgx_tex(uint32_t iface, int *refused)
 	    (g_ui_tex && iface == g_ui_tex))
 		return *refused = 1, NULL;
 	int kind = 0;
-	GfxTex *g = texture_for_draw(iface, &kind);
+	GfxTex *g = texture_for_draw_obj(t, &kind);
 
 	if (!g || t->repl || kind != 1)
 		return *refused = 1, NULL;
@@ -1214,6 +1232,7 @@ uint64_t d3d8_zgx_view_seed(uint32_t pass)
 	ZGX_LANES(a, b, pass);
 	return (uint64_t)a << 32 | b;
 }
+
 uint64_t d3d8_zgx_lights_key_seeded(uint32_t sun_slot, const uint32_t *sun,
 				    uint64_t seed)
 {
@@ -1229,7 +1248,7 @@ uint64_t d3d8_zgx_lights_key_seeded(uint32_t sun_slot, const uint32_t *sun,
 		const uint32_t *v = (uint32_t)i == sun_slot && sun ? sun : l->v;
 
 		for (int k = 0; k < 26; ++k)
-			ZGX_LANES(a, b, v[k]);
+			ZGX_LANES(a, b, zgx_light_word(v, k));
 	}
 	if (sun && (sun_slot >= MAX_LIGHTS || (int)sun_slot >= g_light_top ||
 		    !s->light[sun_slot].enabled)) {
@@ -1240,7 +1259,7 @@ uint64_t d3d8_zgx_lights_key_seeded(uint32_t sun_slot, const uint32_t *sun,
 			   */
 			  0x5bd1e995u);
 		for (int k = 0; k < 26; ++k)
-			ZGX_LANES(a, b, sun[k]);
+			ZGX_LANES(a, b, zgx_light_word(sun, k));
 	}
 	ZGX_LANES(a, b, s->rs[139]);
 	ZGX_LANES(a, b, s->rs[143]);
@@ -2020,8 +2039,20 @@ static uint64_t cq_lkey_make(const State *s, const float *wv, uint8_t wvz,
 				    scratch->vs.nlights;
 	z4h_u32(&h, nl);
 	z4h_put(&h, scratch->vs.light_type, nl);
-	for (uint32_t i = 0; i < nl; ++i)
-		z4h_put(&h, &scratch->u.light[i], sizeof(scratch->u.light[i]));
+	for (uint32_t i = 0; i < nl; ++i) {
+		const GfxLight *light = &scratch->u.light[i];
+
+#if defined(FFXI_WII_SUN_CACHE) && FFXI_WII_SUN_CACHE == 2
+		if (scratch->vs.light_type[i] == 3) {
+			GfxLight key;
+
+			cq_sun_key(&key, light);
+			z4h_put(&h, &key, sizeof(key));
+			continue;
+		}
+#endif
+		z4h_put(&h, light, sizeof(*light));
+	}
 	(void)wv;
 	const uint64_t k = z4h_done(&h);
 
@@ -2112,8 +2143,7 @@ static void cq_note(GfxDraw *hd, const GfxLight *lights, uint32_t draws,
 	z4h_menus_note();
 	g_cq.st.late_hits += g_scene.done != 0;
 	if (!(g_cq_mut & CQM_NOTE_OUT))
-		for (uint32_t i = 0; i < (draws ? draws : 1u); ++i)
-			scene_hoist_x(hd, 1, lights, 1, 1, NULL);
+		scene_hoist_x(hd, 1, lights, 1, draws ? draws : 1u, NULL);
 	edge_note_draw(hd);
 	g_native_resend_carry = 0;
 	g_z3c_serial++;
@@ -2126,11 +2156,7 @@ static void cq_note(GfxDraw *hd, const GfxLight *lights, uint32_t draws,
  */
 static const GfxLight *cq_lights(const State *s)
 {
-	if (!g_zq.lc ||
-	    !(g_zq.lc->ok && g_zq.lc->lval == g_lval &&
-	      g_zq.lc->view == g_lc_view_gen && g_zq.lc->epoch == g_lc_epoch &&
-	      g_zq.lc->on ==
-		      (uint32_t)(g_lightcache | g_lightcache_dry << 1))) {
+	if (!zq_lights_current(g_zq.lc)) {
 		static GfxLight none[GFX_NLIGHTS];
 		GfxDraw *hd = g_cq.hd;
 		const GfxVsKey keep = hd->vs;

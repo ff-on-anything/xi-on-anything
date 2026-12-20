@@ -29,6 +29,7 @@ Switches:
                        multiply-adds, so its floats are the x86's bit for bit
   XI_WII_HITCLOCK=1    the hit clock's probes built in
   XI_WII_KEEP_EH=1     keep the unwind tables
+  XI_WII_SUN_CACHE=1   reuse terrain lighting in steps of 1/256
   XI_WII_BSS_OLD=1     some tables and queues at their desktop sizes
   XI_WII_MEMFASTOLD=1  newlib's memcpy and friends, not xiwl's
 """
@@ -169,10 +170,20 @@ BSS_OLD_SOURCES = ('runtime/portable/gwin.c',
                    'runtime/portable/winapi/user32.c', 'host/modern.c')
 
 
+def sun_cache_flags():
+    """Choose which light keys to round for the Wii renderer."""
+    level = os.environ.get('XI_WII_SUN_CACHE')
+    if level in ('1', '2'):
+        return [f'-DFFXI_WII_SUN_CACHE={level}']
+    return []
+
+
 def per_file(src):
     f = ['-Os'] if src in OS_SOURCES else []
     if os.environ.get('XI_WII_BSS_OLD') == '1' and src in BSS_OLD_SOURCES:
         f.append('-DFFXI_WII_BSS_OLD')
+    if src in ('host/gxworld.c', 'runtime/portable/winapi/d3d8.c'):
+        f.extend(sun_cache_flags())
     return f
 
 
@@ -1492,9 +1503,10 @@ def d3d8ui_test(a):
     out.mkdir(parents=True, exist_ok=True)
     srcs = runtime_sources('runtime/portable/winapi/d3d8.c',
                            'runtime/portable/gfx/gfx_null.c')
+    test_flags = runtime_test_flags(p) + sun_cache_flags()
     objs = compile_many(srcs + [f'{TESTS}/wii_d3d8ui_test.c'],
                         f'd3d8ui-test-{p.name}',
-                        cc=(p.cc, runtime_test_flags(p)))
+                        cc=(p.cc, test_flags))
     exe = out / 'wii_d3d8ui_test'
     wraps = ','.join('--wrap=' + f for f in GFX_RECORD_WRAPS)
     run([p.cc] + (p.link or ['-pie']) + ['-o', exe] + objs +

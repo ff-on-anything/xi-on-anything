@@ -774,6 +774,7 @@ static void zp_present(void);
 static void cq_present(void);
 static uint32_t g_cgen;
 static int g_zgx_market;
+static uint32_t g_locked_vbs;
 static inline void obj_gpu(Obj *o, GfxTex *g)
 {
 	o->gpu = g;
@@ -1006,6 +1007,10 @@ static void obj_destroy(Obj *o)
 	uint32_t idx = rd32(o->guest + 4);
 	wr32(o->guest, 0);
 	gheap_free(o->guest);
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+	if (o->vb_locks)
+		--g_locked_vbs;
+#endif
 	o->kind = O_FREE;
 	if (idx < g_free_hint)
 		g_free_hint = idx;
@@ -2159,13 +2164,10 @@ static inline int lc_geom_differs(const uint32_t *a, const uint32_t *b)
  * matrix's. Values, not generations, are in the key.
  */
 static uint32_t g_rgen = 1, g_lgen = 1, g_world_gen = 1;
-/*
- * g_lval: the lights' values' generation (any word of a light of the device's
- * state, an enable, the material, the AMBIENT render state, a bulk store): the
- * light set's copy and key are made again when it, VIEW's or lightcache's epoch
- * moved
- */
+/* The light key also depends on the material and ambient colour. */
 static uint32_t g_lval = 1;
+/* Light words can change without changing the slot's type or geometry. */
+static uint32_t g_light_words;
 /*
  * g_zgen: the generation of what a zone draw reads of the state that V and the
  * per-draw values are not (zp_read_set, below): bumped by the same stores as
@@ -2303,6 +2305,7 @@ static void lc_light_store(const State *s, uint32_t i, uint32_t *dst,
 			}
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 			g_lval++;
+			g_light_words++;
 #endif
 			memcpy(dst, words, 104);
 		}
@@ -9557,7 +9560,7 @@ static void scene_finish(const char *why)
  * A whole zone can arrive in one batch. Count its meshes separately so
  * characters fading in on a scratch target cannot win by draw count.
  */
-static void scene_tally(GfxTex *c, uint32_t zone_items)
+static void scene_tally(GfxTex *c, uint32_t draws, uint32_t zone_items)
 {
 	int i;
 
@@ -9569,7 +9572,7 @@ static void scene_tally(GfxTex *c, uint32_t zone_items)
 		g_scene.tally[i].n = 0;
 		g_scene.tally[i].zone = 0;
 	}
-	g_scene.tally[i].n++;
+	g_scene.tally[i].n += draws;
 	g_scene.tally[i].zone += zone_items;
 }
 
@@ -9628,7 +9631,7 @@ static void scene_note(GfxDraw *d)
 	    (uint64_t)rt->width * rt->height * 2 <
 		    (uint64_t)g_dev.pp[0] * g_dev.pp[1])
 		return;
-	scene_tally(c, 0);
+	scene_tally(c, 1, 0);
 	/* 3D into other targets - the game draws characters into one partway through the world, then
      * goes on with the world - is not the world's scene: it neither ends nor starts one */
 	if (g_scene.world && c != g_scene.world)
@@ -9746,11 +9749,8 @@ static int scene_hoist(GfxDraw *d, int apply)
  * draw after the scene's end (3D again after the effects ran) taken too, its
  * effects scene_note's for it (the caster 0, the tally, the late counts:
  * integers, nothing else read or moved); the zone's hoist passes 0, as before.
- * why: where 0 is returned, the reason (SH_*). times: the applies that will
- * follow this check (the characters' hit: one for each game draw the group
- * stands for; else 1): where the first of them counts the scene's first draw,
- * the rest see the scene moving, so scene_note's ends (sampled, effects) are
- * asked of them here too
+ * On refusal, why gets the SH_* reason. A group of times draws can
+ * start a scene. Check the remaining draws against the moving scene.
  */
 #define SH_NO(r) (why ? (*why = (unsigned int)(r)) : 0u, 0)
 /*
@@ -9847,23 +9847,30 @@ static int scene_hoist_x(GfxDraw *d, int apply, const GfxLight *lights,
 	if (!apply)
 		return 1;
 	d->caster = 0;
-	scene_tally(c, 0);
+	scene_tally(c, times, 0);
 	if (other)
 		return 1;
 	if (after) {
-		if (!(g_cq_mut & 256u)) /* (the tests' CQM_LATE_OUT) */
-			g_scene.st_late++, g_scene.tr_late++;
+		if (!(g_cq_mut & 256u)) { /* CQM_LATE_OUT in tests */
+			g_scene.st_late += times;
+			g_scene.tr_late += times;
+		}
 		return 1;
 	}
-	g_scene.draws++;
 	d->caster = d->depth.zwrite &&
 		    (!d->pipe.blend ||
 		     (d->fs.alpha_func && d->fs.alpha_func != 8)) &&
 		    (d->vs.prog || d->fs.fog || d->vs.fog_vertex) &&
 		    !g_scene.world_done;
-	if (d->vs.nlights && d->depth.zwrite) {
-		const float *v = s->xf[2];
+	if (!d->vs.nlights || !d->depth.zwrite) {
+		g_scene.draws += times;
+		return 1;
+	}
+	const float *v = s->xf[2];
 
+	/* Vote in draw order. Two lights can compete for the same slot. */
+	for (uint32_t j = 0; j < times; ++j) {
+		g_scene.draws++;
 		for (int k = 0; k < d->vs.nlights; ++k) {
 			if (d->vs.light_type[k] != 3)
 				continue;
@@ -11518,8 +11525,11 @@ static void Buffer_Lock(Guest *g)
 		RET(D3D_OK, 5);
 	}
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
-	if (g_zgx_market && b->kind == O_VB && b->vb_locks != UINT8_MAX)
+	if (g_zgx_market && b->kind == O_VB && b->vb_locks != UINT8_MAX) {
+		if (!b->vb_locks)
+			++g_locked_vbs;
 		++b->vb_locks;
+	}
 #endif
 	if (!(ARG(4) & LOCK_READONLY)) {
 		b->gbuf_dirty = 1, b->serial = ++g_buf_serial;
@@ -11563,8 +11573,10 @@ static void Buffer_Unlock(Guest *g)
 	}
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 	/* drop any zone list an ordinary draw built during the lock */
-	if (b && b->vb_locks && b->vb_locks != UINT8_MAX && !--b->vb_locks)
+	if (b && b->vb_locks && b->vb_locks != UINT8_MAX && !--b->vb_locks) {
+		--g_locked_vbs;
 		buffer_changed(ARG(0), 0);
+	}
 #endif
 	RET(b ? D3D_OK : D3DERR_INVALIDCALL, 1);
 }
@@ -12877,7 +12889,7 @@ void d3d8_world_scene(const float view[16], const float proj[16],
 		    (uint64_t)g_dev.pp[0] * g_dev.pp[1] ||
 	    proj[11] == 0.0f)
 		return;
-	scene_tally(c, zone_items);
+	scene_tally(c, 1, zone_items);
 	if (g_scene.world && c != g_scene.world)
 		return;
 	if (c != g_scene.rt) {

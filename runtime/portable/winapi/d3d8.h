@@ -453,6 +453,7 @@ const struct D3d8NativeBackend *d3d8_native_backend_get(void);
 void d3d8_host_rs(uint32_t state, uint32_t value); /* SetRenderState */
 void d3d8_host_tss(uint32_t stage, uint32_t type,
 		   uint32_t value); /* SetTextureStageState */
+int d3d8_host_plain_cube(uint32_t iface);
 void d3d8_host_texture(uint32_t stage, uint32_t iface); /* SetTexture */
 void d3d8_host_light(
 	uint32_t index,

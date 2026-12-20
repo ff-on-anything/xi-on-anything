@@ -1297,6 +1297,7 @@ uint64_t d3d8_zone4_test_scene_sig(void)
 	for (int i = 0; i < 4; ++i) {
 		z4h_ptr(&h, g_scene.tally[i].t);
 		z4h_u32(&h, g_scene.tally[i].n);
+		z4h_u32(&h, g_scene.tally[i].zone);
 	}
 	z4h_put(&h, &g_sunv, sizeof(g_sunv));
 	return z4h_done(&h);
@@ -1379,9 +1380,8 @@ static uint64_t z4h_textures(const State *s, uint32_t nst, GfxDraw *hd)
  * runtime keys its loads by: the instance (another at every world-view made
  * again: z4h_wv's), the pass (another where the projection, the viewport, the
  * target or the switches' epoch is another than the last hit's: the device is
- * given them again at the segment's next entry), the lights' generation
- * (g_lval, VIEW's, lightcache's epoch: the light set's copy and key made again
- * where it moved). Its exit hook closes the segment at every entry of d3d8.c's
+ * given them again at the segment's next entry), and the light set.
+ * Its exit hook closes the segment at every entry of d3d8.c's
  * from elsewhere (the game's calls: thunk_register_pre; the whole path's
  * d3d8_host_draw), before anything else draws or reads. The gates, the way's
  * tag and its generations are the slice-1 front's, at every draw.
@@ -1420,7 +1420,7 @@ static struct {
 	 */
 	struct ZqLights {
 		int ok;
-		uint32_t lval, view, epoch, on;
+		uint32_t words, slots, view, epoch, on;
 		/* (zpktfast) another at every copy made again */
 		uint32_t serial;
 
@@ -1883,15 +1883,15 @@ static uint32_t zq_pass(void)
 	return g_zq.pass;
 }
 
-/*
- * fill_lights' lights for the partial packet, made again only where their
- * generations moved (the same numbers: copied). The copy's lights (896 bytes)
- * are not copied into a packet that holds them already: the copy's serial the
- * one this packet was given, and nothing else has written the packet's lights
- * since (fill_lights into it forgets it: z4h_values); the count and the kinds
- * are given at every hit (the record's head, copied in at every hit, holds its
- * own)
- */
+/* Enables, slot types and bulk state changes all advance g_lgen. */
+static int zq_lights_current(const struct ZqLights *c)
+{
+	return c && c->ok && c->words == g_light_words && c->slots == g_lgen &&
+	       c->view == g_lc_view_gen && c->epoch == g_lc_epoch &&
+	       c->on == (uint32_t)(g_lightcache | g_lightcache_dry << 1);
+}
+
+/* Each packet gets a fresh header. Its light data can survive the copy. */
 static void zq_lights(GfxDraw *hd, const State *s)
 {
 	struct ZqLights *c = g_zq.lc ? g_zq.lc :
@@ -1901,14 +1901,14 @@ static void zq_lights(GfxDraw *hd, const State *s)
 		fill_lights(hd, s);
 		return;
 	}
-	if (!(c->ok && c->lval == g_lval && c->view == g_lc_view_gen &&
-	      c->epoch == g_lc_epoch &&
-	      c->on == (uint32_t)(g_lightcache | g_lightcache_dry << 1))) {
+	if (!zq_lights_current(c)) {
 		fill_lights(hd, s);
 		c->n = hd->vs.nlights;
 		memcpy(c->types, hd->vs.light_type, sizeof(c->types));
-		memcpy(c->light, hd->u.light, sizeof(c->light));
-		c->lval = g_lval, c->view = g_lc_view_gen,
+		memcpy(c->light, hd->u.light, c->n * sizeof(*c->light));
+		c->words = g_light_words;
+		c->slots = g_lgen;
+		c->view = g_lc_view_gen;
 		c->epoch = g_lc_epoch;
 		c->on = (uint32_t)(g_lightcache | g_lightcache_dry << 1),
 		c->ok = 1;
@@ -1926,7 +1926,7 @@ static void zq_lights(GfxDraw *hd, const State *s)
 		g_zq.st.lights_kept++;
 		return;
 	}
-	memcpy(hd->u.light, c->light, sizeof(c->light));
+	memcpy(hd->u.light, c->light, c->n * sizeof(*c->light));
 	c->in_packet = hd;
 	c->in_serial = c->serial;
 }
@@ -2114,13 +2114,7 @@ static int z4h_scene_note(GfxDraw *d)
 		return 1;
 	GfxTex *c = g_zsp.c;
 
-	for (int i = 0; i < 4; ++i)
-		if (g_scene.tally[i].t == c || !g_scene.tally[i].t || i == 3) {
-			if (g_scene.tally[i].t != c)
-				g_scene.tally[i].t = c, g_scene.tally[i].n = 0;
-			g_scene.tally[i].n++;
-			break;
-		}
+	scene_tally(c, 1, 0);
 	if (g_zsp.other)
 		return 1;
 	g_scene.draws++;

@@ -33,6 +33,7 @@
 #include <time.h>
 
 #include "d3d8.h"
+#include "d3d8_zgx_light.h"
 #include "gfx.h"
 #include "gfx_z4hoist.h"
 #include "gthread.h"
@@ -195,6 +196,7 @@ enum {
 	D_Present = 15,
 	D_GetBackBuffer = 16,
 	D_CreateTexture = 20,
+	D_CreateCubeTexture = 22,
 	D_CreateDepthStencilSurface = 26,
 	D_CopyRects = 28,
 	D_SetRenderTarget = 31,
@@ -2530,6 +2532,39 @@ static void zone_watch(uint32_t iface, int released)
 	g_watch_released = released;
 }
 
+static void market_lock_checks(uint32_t vb, uint32_t dyn)
+{
+	enum {
+		D_CreateVertexBuffer = 23,
+		B_Release = 2,
+		B_Lock = 11,
+		B_Unlock = 12,
+	};
+	uint32_t tmp;
+
+	d3d8_zgx_market_enable(1);
+	CHECK(!d3d8_zgx_market_locked(vb), "A new buffer is unlocked");
+	call(vb, B_Lock, 4, 0, 0, g_out, 0x10);
+	call(vb, B_Lock, 4, 0, 0, g_out, 0);
+	call(dyn, B_Lock, 4, 0, 0, g_out, 0);
+	CHECK(d3d8_zgx_market_locked(vb) && d3d8_zgx_market_locked(dyn),
+	      "Two vertex buffers can be locked at once");
+	call(vb, B_Unlock, 0);
+	CHECK(d3d8_zgx_market_locked(vb), "The outer read lock remains");
+	call(vb, B_Unlock, 0);
+	CHECK(!d3d8_zgx_market_locked(vb) && d3d8_zgx_market_locked(dyn),
+	      "Only the dynamic buffer is locked");
+	call(g_dev, D_CreateVertexBuffer, 5, 6 * 36, 0x8, 0x152, 0, g_out);
+	tmp = rd32(g_out);
+	call(tmp, B_Lock, 4, 0, 0, g_out, 0x10);
+	call(tmp, B_Release, 0);
+	CHECK(d3d8_zgx_market_locked(dyn),
+	      "Releasing a locked buffer keeps other locks");
+	call(dyn, B_Unlock, 0);
+	CHECK(!d3d8_zgx_market_locked(dyn), "All buffers are unlocked");
+	d3d8_zgx_market_enable(0);
+}
+
 static void zone_checks(void)
 {
 	enum {
@@ -2563,6 +2598,7 @@ static void zone_checks(void)
 	d3d8_water_loading(0);
 	call(g_dev, D_CreateVertexBuffer, 5, 6 * 32, 0x8, 0x112, 0, g_out);
 	oth = rd32(g_out);
+	market_lock_checks(vb, dyn);
 	uint32_t mem = 0;
 	const uint32_t bufs[4] = { vb, dyn, wat, oth };
 
@@ -2894,11 +2930,10 @@ static void z2_checks(void)
 			else
 				d3d8_state_save(sbb);
 		}
-		/*
-		 * The uniforms' versions are counters: each run's sets take new
-		 * ones. What they stand for is compared.
-		 */
+		/* Each run gets fresh counters for the same draw state. */
 		memcpy(pa.u_ver, g_last_draw.u_ver, sizeof(pa.u_ver));
+		pa.u_gen = g_last_draw.u_gen;
+		pa.pipe_gen = g_last_draw.pipe_gen;
 		int same = !memcmp(&pa, &g_last_draw, sizeof(pa));
 
 		same_all &= same;
@@ -3031,6 +3066,75 @@ static int lc_same(const struct GfxDraw *a, const struct GfxDraw *b)
 	return 1;
 }
 
+static void cube_checks(void)
+{
+	uint32_t flat = new_texture(8, 8, NULL);
+
+	CHECK(flat && !d3d8_host_plain_cube(flat), "2D reflection texture");
+	if (flat)
+		call(flat, U_Release, 0);
+	call(g_dev, D_CreateCubeTexture, 6, 8, 1, 0, 21, 1, g_out);
+	uint32_t cube = rd32(g_out);
+
+	CHECK(cube && d3d8_host_plain_cube(cube), "clean reflection cube");
+	CHECK(!d3d8_host_plain_cube(0), "missing reflection texture");
+	if (!cube)
+		return;
+	call(cube, T_LockRect, 5, 0, 0, g_out, 0, 0);
+	call(cube, T_UnlockRect, 2, 0, 0);
+	CHECK(!d3d8_host_plain_cube(cube), "cube pending upload");
+	CHECK(d3d8_world_texture_any(cube) && d3d8_host_plain_cube(cube),
+	      "uploaded reflection cube");
+	call(cube, U_Release, 0);
+}
+
+static void sun_key_checks(void)
+{
+#ifdef FFXI_WII_SUN_CACHE
+	const int rounded = 1;
+#else
+	const int rounded = 0;
+#endif
+	uint32_t sun[26] = { 0 };
+
+	for (unsigned int type = 1; type <= 3; type++) {
+		sun[0] = type;
+		for (unsigned int k = 1; k < 26; k++) {
+			int channel = k <= 3 || (k >= 16 && k <= 18);
+			uint32_t base = fbits(k < 16 ? 1.5f : -0.5f);
+			uint32_t value = base + 1;
+			int reuse = rounded && type == 3 && channel;
+
+			sun[k] = value;
+			CHECK(zgx_light_word(sun, k) ==
+					      (reuse ? base : value) &&
+				      sun[k] == value,
+			      "terrain light type %u field %u", type, k);
+		}
+	}
+	sun[1] = fbits(4.0f) + 1;
+	CHECK(zgx_light_word(sun, 1) == sun[1], "bright sun stays exact");
+	sun[1] = 0x7fc00001u;
+	CHECK(zgx_light_word(sun, 1) == sun[1], "NaN stays exact");
+#if defined(FFXI_WII_SUN_CACHE) && FFXI_WII_SUN_CACHE == 2
+	GfxLight light = {
+		.diffuse = { 1.5001f, 0.5001f, 4.001f, 0.2501f },
+		.dir = { -0.5001f, 0.9999f, -4.001f, -0.2501f },
+		.pos = { 0.5001f, 1.5001f, 0.2501f, 0.1251f },
+		.specular = { 0.5001f, 1.5001f, 0.2501f, 0.1251f },
+	};
+	GfxLight key, expected = light, original = light;
+
+	expected.diffuse[0] = 1.5f;
+	expected.diffuse[1] = 0.5f;
+	expected.dir[0] = -0.5f;
+	expected.dir[1] = 1.0f;
+	cq_sun_key(&key, &light);
+	CHECK(!memcmp(&key, &expected, sizeof(key)), "character sun key");
+	CHECK(!memcmp(&light, &original, sizeof(light)), "source light");
+#endif
+}
+
 static void light_checks(void)
 {
 	enum {
@@ -3049,6 +3153,8 @@ static void light_checks(void)
 	};
 	uint32_t vb;
 
+	cube_checks();
+	sun_key_checks();
 	call(g_dev, D_CreateVertexBuffer, 5, 6 * 36, 0x8, 0x152, 0, g_out);
 	vb = rd32(g_out);
 	call(vb, B_Lock, 4, 0, 0, g_out, 0);
@@ -6142,7 +6248,9 @@ static void pkt_checks(void)
 		hz_draw();
 		l1 = g_hp_last.lgen;
 		uint32_t mw[17] = { 0 };
+		struct D3d8PktFront before, after;
 
+		d3d8_zone4_pkt_stats(&before);
 		mw[0] = fbits(0.5f);
 		d3d8_host_material(mw);
 		hz_draw();
@@ -6155,6 +6263,9 @@ static void pkt_checks(void)
 		hz_draw();
 		ok &= g_hp_last.lgen != l1;
 		okb |= (g_hp_last.lgen != l1) << 4;
+		d3d8_zone4_pkt_stats(&after);
+		CHECK(before.lights_made == after.lights_made,
+		      "Material and ambient changes reuse the light data");
 		if (!ok)
 			printf("  runtime: the lights' generation: %u %u %u (steps %x)\n",
 			       l0, l1, g_hp_last.lgen, (unsigned int)okb);
