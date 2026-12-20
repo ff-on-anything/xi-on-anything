@@ -207,6 +207,42 @@ static inline __m128 ssef_mat_row(const unsigned char *gb, uint32_t row_addr,
 #endif
 #endif
 
+#if defined(FFXI_WII)
+/*
+ * Read each guest float once. The game adds a row's products in a
+ * different order for each entry point. Keep the accumulator in double
+ * and honour the guest's precision control at each step.
+ */
+static void wii_guest_product(unsigned char *gb, unsigned int cw, uint32_t out,
+			      uint32_t l, uint32_t r, int kind)
+{
+	float right[16], m[16];
+
+	for (uint32_t i = 0; i < 16; ++i)
+		right[i] = rdf32_b(gb, r + 4u * i);
+	for (uint32_t i = 0; i < 4; ++i) {
+		double sum[4] = { 0 };
+
+		for (int k = 0; k < 4; ++k) {
+			uint32_t e = mat_order[kind][i][k];
+			double a = rdf32_b(gb, l + 16u * i + 4u * e);
+
+			for (uint32_t j = 0; j < 4; ++j) {
+				double p = fr_cw(cw, a * right[4u * e + j]);
+
+				sum[j] = k || kind == RT_MAT_STDCALL ?
+						 fr_cw(cw, sum[j] + p) :
+						 p;
+			}
+		}
+		for (uint32_t j = 0; j < 4; ++j)
+			m[4u * i + j] = (float)sum[j];
+	}
+	for (uint32_t i = 0; i < 16; ++i)
+		wrf32_b(gb, out + 4u * i, m[i]);
+}
+#endif
+
 void rt_mat_mul(unsigned char *gb, unsigned cw, uint32_t out, uint32_t l,
 		uint32_t r, int kind)
 {
@@ -333,7 +369,11 @@ void rt_mat_mul(unsigned char *gb, unsigned cw, uint32_t out, uint32_t l,
 	}
 #endif
 #endif
+#if defined(FFXI_WII)
+	wii_guest_product(gb, cw, out, l, r, kind);
+#else
 	rt_mat_mul_c(gb, cw, out, l, r, kind);
+#endif
 }
 
 #if !defined(RT_GUEST_WINDOW) || defined(FFXI_WII)
