@@ -79,9 +79,10 @@ result.json fields:
   stall     beats, silent_beats (beats with +0 frames), longest_silent_run,
             long_ios (calls of 2 s or more logged in a beat).
 
-A reconnection whose HELLO line names another run is refused
-(refused_reconnects). The name is compared as the game cleans it and with
-the first connection's HELLO. raw.bin is written unbuffered.
+After a disconnect, dial mode retries the Wii log port for up to 60 s
+or --idle, whichever is shorter. The new HELLO must name the same run.
+Listen mode also accepts the name as the game cleans it. raw.bin is
+written unbuffered.
 `--rebuild-result <run folder>` writes result.json (`rebuilt`: true) from
 log.txt and raw.bin for a folder that has none, or a provisional one
 unchanged for 60 s (--force-rebuild: any).
@@ -546,6 +547,38 @@ def wait_either(host, ports, seconds):
     return None
 
 
+def wait_receiver(host, port, seconds):
+    """Wait at most five minutes for the paired SD receiver."""
+    end = time.monotonic() + min(300, seconds)
+    while (left := end - time.monotonic()) > 0:
+        try:
+            with socket.create_connection((host, port),
+                                          timeout=min(2, left)) as sock:
+                deadline = min(end, time.monotonic() + 2)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                sock.settimeout(left)
+                sock.sendall(b'XI-RECEIVER-INFO')
+                reply = bytearray()
+                while len(reply) < 48 and b'\n' not in reply:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    sock.settimeout(left)
+                    part = sock.recv(48 - len(reply))
+                    if not part:
+                        break
+                    reply.extend(part)
+                match = re.fullmatch(rb'XI-READY ([0-9]+) 1\n', reply)
+                if match:
+                    return int(match[1])
+        except OSError:
+            pass
+        time.sleep(max(0, min(3, end - time.monotonic())))
+    return None
+
+
 def recv_line(sock):
     """One answer line of the loader's ("" when it closed)."""
     out = bytearray()
@@ -999,6 +1032,7 @@ class Run:
         self.files_dir = os.path.join(out_dir, 'files')
         self.fail_re = re.compile(args.fail) if args.fail else None
         self.end_re = re.compile(args.end) if args.end else None
+        self.end_after = re.compile(args.end_after) if args.end_after else None
         self.log_path = os.path.join(out_dir, 'log.txt')
         self.log_file = None
         self.raw_file = None
@@ -1040,8 +1074,11 @@ class Run:
                 self.fail_re.search(line)):
             state['fail_at'] = time.time()
             state['reason'] = 'failure pattern: ' + line[:160]
-        if (self.end_re is not None and not state['end'] and
-                self.end_re.search(line)):
+        if self.end_after is not None:
+            if self.end_after.search(line):
+                self.end_after = None
+        elif (self.end_re is not None and not state['end'] and
+              self.end_re.search(line)):
             state['end'] = True
             state['end_how'] = 'end-pattern'
             state['reason'] = 'end pattern: ' + line[:160]
@@ -1137,8 +1174,12 @@ class Run:
         else with this run's name as the game cleans it. True when taken.
         """
         name, first = read_hello(again, self.args.hello_wait)
-        if name is not None and name not in (self.state['hello'],
-                                             game_name(self.name)):
+        expected = self.state['hello'] or game_name(self.name)
+        if self.listener is None and (not name or b'\n' not in first):
+            again.close()
+            return False
+        if name is not None and name != expected and (
+                self.listener is None or name != game_name(self.name)):
             result = self.result
             result['refused_reconnects'] = result.get('refused_reconnects',
                                                       0) + 1
@@ -1206,18 +1247,23 @@ class Run:
         return None
 
     def wait_reconnect(self):
-        """After a close in listen mode, waits for the program to come back.
-
-        Not when the run has ended (END or the exit line) or QUIT went out.
-        True when it connected again.
-        """
-        if (self.listener is None or self.state['end'] or
-                self.state['quit_at'] is not None):
+        """Resume an unfinished run after the Wii reopens its log socket."""
+        if self.state['end'] or self.state['quit_at'] is not None:
             return False
-        waited = time.time()
-        while time.time() - waited < min(self.args.idle, 60):
+        deadline = time.monotonic() + min(self.args.idle, 60)
+        while time.monotonic() < deadline:
             self.refresh()
-            again = accept_now(self.listener, 1.0)
+            if self.listener is not None:
+                again = accept_now(self.listener, 1.0)
+            else:
+                try:
+                    again = socket.create_connection(
+                        (self.args.wii, self.args.port), timeout=1.0)
+                except OSError:
+                    time.sleep(0.5)
+                    continue
+                # A mismatched HELLO means another run owns this port.
+                return self.reconnect(again, False)
             if again is not None and self.reconnect(again, False):
                 return True
         return False
@@ -1625,6 +1671,9 @@ def parse_args(argv):
     add('--end',
         default='',
         help='regex of a log line that ends the run (besides END)')
+    add('--end-after',
+        default='',
+        help='only check --end on lines after this regex matches')
     add('--end-grace',
         type=float,
         default=10.0,
@@ -1662,6 +1711,10 @@ def parse_args(argv):
         default=90.0,
         help='seconds for the Homebrew Channel to be back')
     add('--no-wait-back', action='store_true')
+    add('--wait-receiver',
+        action='store_true',
+        help='only check the paired SD receiver for up to --back-timeout '
+        'seconds (maximum 300)')
     add('--echo', action='store_true', help='print the log as it comes')
     add('--loader',
         help="the resident loader's DOL (build/wii/xi-loader.dol): runs go "
@@ -1763,6 +1816,15 @@ def main(argv=None):
         return rebuild_all(args)
     if not args.wii:
         ap.error('--wii is required')
+    if args.wait_receiver:
+        if args.dol or args.runs or args.recover_log or args.recover_crash:
+            ap.error('use --wait-receiver on its own')
+        count = wait_receiver(args.wii, args.hbc_port, args.back_timeout)
+        if count is None:
+            print('The paired SD receiver did not answer')
+            return 1
+        print(f'The paired SD receiver is ready after {count} runs')
+        return 0
     if args.recover_crash:
         reason = recover_crash(args.wii, args.loader_port, args.recover_crash,
                                args.crash_wait)

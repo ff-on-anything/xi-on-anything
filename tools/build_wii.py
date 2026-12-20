@@ -47,6 +47,7 @@ import struct
 import subprocess
 import sys
 import threading
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -507,30 +508,58 @@ def plat_test(a):
 # the libdvm cache fix.
 LOADER = [
     f'{PLAT}/loader/loader.c', f'{PLAT}/loader/go.S',
-    f'{PLAT}/loader/return_stub.S', f'{PLAT}/dvm_cache_fix.c'
+    f'{PLAT}/loader/return_stub.S', f'{PLAT}/dvm_cache_fix.c',
+    f'{PLAT}/exit_wii.c'
 ]
 LOADER_ROOM = 0x60000 - 0x2000  # its copy in MEM2 (loader/return_area.h)
 
 
 def loader(a):
-    """build/wii/xi-loader.dol, linked with libogc's own rvl.ld."""
-    del a
+    """Link the resident loader or the standalone Wiiload receiver."""
     tc.require()
     OUT.mkdir(parents=True, exist_ok=True)
-    objs = compile_many(LOADER, 'loader', ['-Wall', '-Wextra'], opt='-Os')
-    elf, dol = OUT / 'xi-loader.elf', OUT / 'xi-loader.dol'
-    run([tc.tool('gcc'), '-g'] + MACHDEP +
-        ['-Wl,--gc-sections', '-Wl,-Map,' + str(OUT / 'xi-loader.map')] + objs +
-        [
-            '-L' + str(tc.PORTLIBS / 'lib'), '-L' +
-            str(tc.LIBOGC / 'lib/wii'), '-lfat', '-logc', '-lm', '-o', elf
-        ])
+    name = 'xi-' + a.target
+    sources = LOADER.copy()
+    extra = ['-Wall', '-Wextra']
+    libs = ['-lfat', '-logc', '-lm']
+    if a.target == 'receiver':
+        sources += [f'{PLAT}/loader/wiiload.c', f'{PLAT}/loader/receiver.c',
+                    f'{PLAT}/loader/peer.c',
+                    f'{PLAT}/launcher/launcher_core.c']
+        extra.append('-DXI_RECEIVER=1')
+        libs.insert(0, '-lz')
+    objs = compile_many(sources, a.target, extra, opt='-Os')
+    elf, dol = OUT / (name + '.elf'), OUT / (name + '.dol')
+    link = [tc.tool('gcc'), '-g'] + MACHDEP + ['-Wl,--gc-sections']
+    link += objs + ['-L' + str(tc.PORTLIBS / 'lib'),
+                    '-L' + str(tc.LIBOGC / 'lib/wii')] + libs
+    run(link + ['-Wl,-Map,' + str(OUT / (name + '.map')), '-o', elf])
     elf_to_dol(elf, dol)
     n = dol.stat().st_size
     if n > LOADER_ROOM:
         raise SystemExit(f'{dol}: {n} bytes, over the {LOADER_ROOM} its '
                          'copy in MEM2 has')
     print('built', dol, f'({n / 1024:.0f} of {LOADER_ROOM // 1024} KB)')
+    if a.target == 'receiver':
+        image = OUT / 'receiver-image.o'
+        start = OUT / 'xi-receiver-start.elf'
+        run([tc.tool('gcc')] + MACHDEP +
+            ['-DXI_RECEIVER_IMAGE="' + dol.as_posix() + '"', '-c',
+             f'{PLAT}/loader/image.S', '-o', image])
+        run(link + [image, '-o', start])
+        elf_to_dol(start, OUT / 'xi-receiver-start.dol')
+        probe = compile_many([f'{TESTS}/wii_return.c'], 'return', opt='-Os')
+        test_elf = OUT / 'xi-return-test.elf'
+        run([tc.tool('gcc')] + MACHDEP + ['-Wl,--gc-sections'] + probe +
+            ['-L' + str(tc.LIBOGC / 'lib/wii'), '-logc', '-lm', '-o',
+             test_elf])
+        elf_to_dol(test_elf, OUT / 'xi-return-test.dol')
+        archive = OUT / 'XI-Wiiload-Receiver.zip'
+        with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as package:
+            package.write(dol, 'apps/xi-receiver/boot.dol')
+            package.write(ROOT / PLAT / 'loader/meta.xml',
+                          'apps/xi-receiver/meta.xml')
+        print('built', archive)
     return dol
 
 
@@ -1161,6 +1190,15 @@ def launcher_test(a):
            [f'{TESTS}/wii_launcher_test.c', f'{PLAT}/launcher/launcher_core.c'],
            [f'{PLAT}/launcher'],
            be=a.be)
+
+
+def receiver_test(a):
+    """Check Wiiload transfers, DOL validation and launch options."""
+    del a
+    c_test('receiver-test', [f'{TESTS}/wii_receiver_test.c',
+                             f'{PLAT}/loader/peer.c',
+                             f'{PLAT}/loader/wiiload.c',
+                             f'{PLAT}/launcher/launcher_core.c'], libs=['-lz'])
 
 
 def net_ring_test(a):
@@ -3567,7 +3605,7 @@ XIWL_X86 = {
 # Targets that build with devkitPPC.
 DEVKITPPC = {
     'plat-test', 'host', 'launcher-app', 'loader', 'codesize', 'codesplit',
-    'rcut-check'
+    'rcut-check', 'receiver'
 }
 # Tests that need Linux: GNU ld's --wrap, which Apple's ld lacks, or guest
 # memory mapped low, below the 4 GB macOS keeps empty.
@@ -3643,6 +3681,7 @@ def programs(sub):
     add(
         sub, 'loader', loader, 'the resident loader, build/wii/xi-loader.dol: '
         'later network runs go straight to it')
+    add(sub, 'receiver', loader, 'standalone SD receiver for Wiiload uploads')
     p = add(sub, 'codesize', codesize, doc(codesize), jobs=True)
     p.add_argument('--opt', default='Os', choices=['Os', 'O2', 'O1'])
     p.add_argument('--by-kind',
@@ -3718,7 +3757,7 @@ def running(sub):
 SIMPLE_TESTS = (('slots-test', slots_test), ('reuse-test', reuse_test),
                 ('logbehind-test', logbehind_test), ('clean-test', clean_test),
                 ('datfree-test', datfree_test), ('ps2eng-test', ps2eng_test),
-                ('nettools-test',
+                ('receiver-test', receiver_test), ('nettools-test',
                  nettools_test), ('dvm-test', dvm_test), ('be-test', be_test))
 BE_TESTS = (('dispobj-test', dispobj_test), ('resfree-test', resfree_test),
             ('ticks-test', ticks_test), ('launcher-test', launcher_test),

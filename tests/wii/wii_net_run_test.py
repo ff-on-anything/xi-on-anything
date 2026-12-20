@@ -2,7 +2,7 @@
 
   python3 tests/wii/wii_net_run_test.py
 
-Synthetic game streams over loopback sockets, in listen mode with --no-load,
+Synthetic game streams over loopback sockets in both modes with --no-load,
 so nothing leaves this machine. Covers:
   * how the connection closed (fin, reset, replaced);
   * a reconnect: the same run's, the game's cleaned name, and another run's
@@ -159,6 +159,29 @@ class Harness(unittest.TestCase):
     def log(self):
         with open(os.path.join(self.run_dir, 'log.txt')) as f:
             return f.read()
+
+
+class Receiver(unittest.TestCase):
+    """An open wiiload port alone does not identify the paired receiver."""
+
+    @patch('socket.create_connection')
+    def test_paired(self, connect):
+        sock = connect.return_value.__enter__.return_value
+        sock.recv.side_effect = [b'XI-REA', b'DY 0 1\n']
+        self.assertEqual(wii_net_run.wait_receiver('wii', 4299, 2), 0)
+        sock.sendall.assert_called_once_with(b'XI-RECEIVER-INFO')
+
+    @patch('socket.create_connection')
+    def test_unpaired(self, connect):
+        sock = connect.return_value.__enter__.return_value
+        sock.recv.return_value = b'XI-READY 3 0\n'
+        self.assertIsNone(wii_net_run.wait_receiver('wii', 4299, 0.05))
+
+    @patch('socket.create_connection', side_effect=TimeoutError)
+    def test_limit(self, connect):
+        with patch('time.monotonic', side_effect=[0, 299.5, 300, 300]):
+            self.assertIsNone(wii_net_run.wait_receiver('wii', 4299, 600))
+        connect.assert_called_once_with(('wii', 4299), timeout=0.5)
 
 
 class CardLog(unittest.TestCase):
@@ -514,6 +537,34 @@ class Closing(Harness):
         self.assertEqual(r['status'], 'ok')
         self.assertEqual(r['close'], 'fin')
 
+    def test_repeated_lobby_before_markets(self):
+        g = self.start('markets', '--end-after', 'zone=235 ', '--end',
+                       'zone=210 ', '--end-grace', '0')
+        s = g.connect()
+        s.sendall(g.lines([
+            'visit=1 zone=210 receipt_ms=10',
+            'visit=2 zone=210 receipt_ms=20',
+            'visit=3 zone=210 receipt_ms=30',
+            'visit=4 zone=235 receipt_ms=40',
+            'visit=5 zone=210 receipt_ms=50',
+        ]))
+        r = self.result()
+        s.close()
+        self.assertEqual(r['status'], 'ok')
+        self.assertEqual(r['end'], 'end-pattern')
+        self.assertIn('visit=5 ', r['reason'])
+
+    def test_exit_before_end_after(self):
+        g = self.start('early', '--end-after', 'zone=235 ', '--end',
+                       'zone=210 ', '--exit-grace', '0.5')
+        s = g.connect()
+        s.sendall(g.lines(['visit=1 zone=210 receipt_ms=10', 'done: exit 3']))
+        r = self.result()
+        s.close()
+        self.assertEqual(r['status'], 'failed')
+        self.assertEqual(r['exit_code'], 3)
+        self.assertEqual(r['end'], 'exit-line')
+
     def test_end_pattern_on_the_exit_line_says_exit_line(self):
         g = self.start('ex7', '--end', '^done: exit', '--exit-grace', '0.5')
         s = g.connect()
@@ -547,6 +598,40 @@ class Closing(Harness):
 
 class Reconnect(Harness):
     """A run that connects again."""
+
+    def dial_twice(self, second_hello):
+        """Drop the game connection once and accept the PC's retry."""
+        with socket.socket() as server:
+            server.bind(('127.0.0.1', self.port))
+            server.listen()
+            server.settimeout(5)
+            game = self.start('dial', '--mode', 'dial')
+            first, _ = server.accept()
+            with first:
+                first.sendall(b'HELLO WLNET2 dial\n' + game.lines(['one']))
+            second, _ = server.accept()
+            with second:
+                second.sendall(second_hello + game.lines(
+                    ['two', 'done: exit 0']))
+        return self.result()
+
+    def test_dial_resumes_records(self):
+        result = self.dial_twice(b'HELLO WLNET2 dial\n')
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['reconnects'], 1)
+        self.assertIn('two', self.log())
+        self.assertEqual(result['records']['gaps'], 0)
+
+    def test_dial_refuses_another_run(self):
+        result = self.dial_twice(b'HELLO WLNET2 other\n')
+        self.assertEqual(result['status'], 'lost')
+        self.assertEqual(result['refused_names'], ['other'])
+        self.assertNotIn('two', self.log())
+
+    def test_dial_requires_hello(self):
+        result = self.dial_twice(b'')
+        self.assertEqual(result['status'], 'lost')
+        self.assertNotIn('two', self.log())
 
     def test_reconnect_same_run(self):
         g = self.start('rc1')

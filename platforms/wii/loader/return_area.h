@@ -54,7 +54,7 @@ struct XiReturnArea {
 	 * did not is sent again.
 	 */
 	uint32_t copy_crc;
-	uint32_t pad;
+	uint32_t peer_ip; /* PC approved for this receiver session */
 	uint8_t hbc_stub[XI_RETURN_STUB_BYTES]; /* at +0x20 */
 };
 

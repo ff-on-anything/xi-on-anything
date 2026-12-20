@@ -1,5 +1,8 @@
 /*
  * SPDX-License-Identifier: MIT
+ * The SD receiver builds this same loader with XI_RECEIVER. It takes
+ * Wiiload uploads and keeps its own SD image for the way back.
+ *
  * The resident loader. A small program, sent once through the Homebrew
  * Channel's wiiload with --program=net:<port>, that takes the game's DOL
  * over the network. It keeps a copy of itself in MEM2 (return_area.h) and
@@ -39,8 +42,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <ogc/lwp_watchdog.h>
+#include <sdcard/wiisd_io.h>
 
 /*
  * A DOL's header: seven text and eleven data sections (file offsets,
@@ -54,9 +59,15 @@ struct DolHeader {
 
 _Static_assert(sizeof(struct DolHeader) == 0x100, "a DOL header is 256 bytes");
 
+#include "peer.h"
+#include "wiiload.h"
+#ifndef XI_RECEIVER
+#define XI_RECEIVER 0
+#endif
 #include "return_area.h"
 #include "crash_record.h"
 #include "../card_log.h"
+#include "../exit_wii.h"
 #include "../net_ring.h"
 
 /* go.S, and return_stub.S: the stub, with go.S's code put right behind it. */
@@ -77,7 +88,7 @@ extern const uint8_t xi_go[], xi_go_end[], xi_ret[], xi_ret_end[];
 #define FAIL_NOTE APP "/loader-fail.txt"
 /* The program's argv[0]: its working folder is the app's, as from the card. */
 #define PROGRAM_PATH APP "/boot.dol"
-#define LOADER_PATH APP "/loader.dol"
+#define LOADER_PATH (XI_RECEIVER ? XI_RECEIVER_PATH : APP "/loader.dol")
 
 static void *g_xfb;
 /* The SD card is mounted. Only the network copy and the failure note use it. */
@@ -679,8 +690,12 @@ static s32 program_wait(s32 server, struct sockaddr_in *at, int port,
 	const s32 report = crash_socket(at);
 	const s32 log_server = card_log_socket(*at, port);
 	const int log_index = report >= 0 ? 2 : 1;
+	uint32_t peer = 0;
 	s32 c = -1;
 
+	/* Keep the receiver's pairing when it launches this loader. */
+	if (stub_is_ours() && xi_return_area_valid())
+		peer = xi_return_read(&xi_return_area()->peer_ip);
 	for (;;) {
 		struct pollsd p[3] = { { server, POLLIN, 0 },
 				       { report, POLLIN, 0 } };
@@ -705,6 +720,11 @@ static s32 program_wait(s32 server, struct sockaddr_in *at, int port,
 		c = net_accept(server, (struct sockaddr *)&from, &from_len);
 		if (c < 0)
 			continue;
+		if (peer && from.sin_addr.s_addr != peer) {
+			net_close(c);
+			c = -1;
+			continue;
+		}
 		recv_line(c, line, cap);
 		if (line[0])
 			break;
@@ -881,6 +901,7 @@ static void return_install(int port)
 			       XI_RETURN_STUB_BYTES);
 		a->hbc_saved = (uint32_t)hbc;
 		a->runs = 0;
+		a->peer_ip = 0;
 	}
 	a->port = (uint32_t)port;
 	/* A new program must never inherit the last one's crash report. */
@@ -903,6 +924,8 @@ static void return_install(int port)
 	memcpy((void *)(XI_RETURN_STUB + ret_n), xi_go, go_n);
 	DCFlushRange((void *)XI_RETURN_STUB, ret_n + go_n);
 	ICInvalidateRange((void *)XI_RETURN_STUB, ret_n + go_n);
+	if (XI_RECEIVER)
+		return;
 	printf("\n  An exit or a crash comes back to this loader (run %u; reset while it waits: the Homebrew Channel)",
 	       (unsigned int)a->runs);
 }
@@ -1059,6 +1082,104 @@ static void program_args(const struct DolHeader *h, uint8_t *buf, int first,
 		printf(" %u argument(s)", (unsigned int)count);
 }
 
+/* The network starter carries the same return image as the SD app. */
+static void keep_receiver(void)
+{
+	struct XiReturnArea *a = xi_return_area();
+	uint8_t *dol = (uint8_t *)XI_RETURN_DOL_AT;
+	FILE *file;
+	size_t size;
+	int ok;
+
+	if (stub_is_ours()) {
+		if (!area_bytes_ok())
+			back_to_hbc();
+		/* A starter can replace the resident image for this session. */
+		if (!xi_image)
+			return;
+	}
+	a->magic = 0;
+	if (xi_image) {
+		size = xi_image_end - xi_image;
+		if (size > XI_RETURN_DOL_ROOM)
+			fail("The receiver does not fit in memory.");
+		memcpy(dol, xi_image, size);
+	} else {
+		g_card = fatMountSimple("sd", &__io_wiisd);
+		file = g_card ? fopen(XI_RECEIVER_PATH, "rb") : NULL;
+		if (!file)
+			fail("Cannot open " XI_RECEIVER_PATH);
+		size = fread(dol, 1, XI_RETURN_DOL_ROOM, file);
+		ok = fgetc(file) == EOF && !ferror(file);
+		fclose(file);
+		if (!ok)
+			fail("Cannot read the receiver from SD.");
+	}
+	if (xi_check_build(dol, size))
+		fail("Invalid receiver DOL.");
+	a->dol_size = size;
+	a->dol_crc = crc32_of(dol, size);
+	a->magic = XI_RETURN_MAGIC;
+}
+
+static uint8_t *wait_for_build(uint32_t *size)
+{
+	struct XiReturnArea *a = xi_return_area();
+	uint32_t peer;
+	struct xi_upload upload = {
+		.args = g_args,
+		.capacity = sizeof(g_args),
+	};
+	int rc;
+
+	keep_receiver();
+	return_install(XI_WIILOAD_PORT);
+	if (!stub_is_ours() || !area_bytes_ok())
+		fail("Cannot prepare the return to the receiver.");
+	peer = a->peer_ip;
+	if (!peer) {
+		if (!g_card)
+			g_card = fatMountSimple("sd", &__io_wiisd);
+		if (g_card)
+			peer = xi_peer_load(XI_PEER_PATH);
+	}
+	if (peer)
+		card_off();
+	a->peer_ip = peer;
+	rc = xi_receiver_wait(&upload, &g_reset, &a->peer_ip);
+	if (!rc && !peer && a->peer_ip) {
+		if (g_card) {
+			mkdir("sd:/apps", 0777);
+			mkdir(XI_PEER_DIR, 0777);
+		}
+		if (g_card && xi_peer_save(XI_PEER_PATH, a->peer_ip))
+			puts("  Saved the PC address on SD.");
+		else
+			puts("  Could not save on SD. Trusted this session.");
+	}
+	card_off();
+	if (reset_pressed() || rc == -ECANCELED)
+		back_to_hbc();
+	if (rc == -ENETDOWN) {
+		/* The worker has stopped. The return stub reloads IOS. */
+		printf("  Restarting the receiver and reconnecting.\n");
+		exit(0);
+	}
+	if (rc == -ETIMEDOUT) {
+		printf("  Network stalled. Restarting the receiver.\n");
+		IOS_ReloadIOS(IOS_GetVersion());
+		exit(0);
+	}
+	if (rc == -EACCES)
+		exit(0);
+	if (rc || !upload.size)
+		fail("Could not start the network worker.");
+	DCFlushRange(a, 32);
+	*size = upload.size;
+	g_args_n = upload.args_size;
+	return upload.data;
+}
+
 int main(int argc, char **argv)
 {
 	const char *named = NULL;
@@ -1069,8 +1190,14 @@ int main(int argc, char **argv)
 	const char *why;
 	const struct DolHeader *h;
 
+	/* Both loaders need the command line and go.S until the jump. */
+	if ((uintptr_t)SYS_GetArena1Hi() > ARGS_AT)
+		SYS_SetArena1Hi((void *)ARGS_AT);
 	say_init();
-	printf("\n\n  XI on Anything's loader\n");
+	if (XI_RECEIVER)
+		printf("\n\n  XI Wiiload Receiver 1.3\n");
+	else
+		printf("\n\n  XI on Anything's loader\n");
 	SYS_SetResetCallback(on_reset);
 
 	/*
@@ -1088,7 +1215,7 @@ int main(int argc, char **argv)
 	}
 	if (named && strncmp(named, "net:", 4) == 0)
 		net_port = atoi(named + 4);
-	g_net_run = 1;
+	g_net_run = !XI_RECEIVER;
 	if (net_port <= 0 || net_port > 65535)
 		fail("--program=net:<port> wants a port.");
 	/* Keep MEM2's arena below the return area before anything takes it. */
@@ -1103,18 +1230,24 @@ int main(int argc, char **argv)
 		       (int)IOS_GetVersion());
 		IOS_ReloadIOS(IOS_GetVersion());
 	}
-	/* Before the buffer: net_init takes its heap from MEM2's arena. */
-	net_up_forever();
-	g_card = fatInitDefault();
-	if (!g_card)
-		printf("  (no SD card: the program comes over the network and is not kept)\n");
-	buf = (uint8_t *)(((uintptr_t)SYS_GetArena2Lo() + 31u) &
-			  ~(uintptr_t)31u);
-	room = (uint32_t)((uintptr_t)SYS_GetArena2Hi() - (uintptr_t)buf);
-	why = net_program(net_port, buf, room, &got);
-	if (why)
-		fail(why);
-	net_deinit();
+	if (XI_RECEIVER) {
+		buf = wait_for_build(&got);
+	} else {
+		/* net_init takes its heap from MEM2 before the upload. */
+		net_up_forever();
+		g_card = fatInitDefault();
+		if (!g_card)
+			printf("  (no SD card: the program comes over the network and is not kept)\n");
+		buf = (uint8_t *)(((uintptr_t)SYS_GetArena2Lo() + 31u) &
+				  ~(uintptr_t)31u);
+		room = (uintptr_t)SYS_GetArena2Hi() - (uintptr_t)buf;
+		why = net_program(net_port, buf, room, &got);
+		if (why)
+			fail(why);
+		puts("  Closing the network");
+		fflush(stdout);
+		net_deinit();
+	}
 
 	h = (const struct DolHeader *)buf;
 	check_sections(h, (uint32_t)(uintptr_t)buf, got);
@@ -1122,21 +1255,28 @@ int main(int argc, char **argv)
 	go_n = (uint32_t)(xi_go_end - xi_go);
 	if (go_n > GO_ROOM)
 		fail("The loader's own code does not fit.");
-	return_install(net_port);
+	if (!XI_RECEIVER)
+		return_install(net_port);
 
-	printf("\n");
-	VIDEO_SetBlack(true);
-	VIDEO_Flush();
-	VIDEO_WaitVSync();
-	VIDEO_WaitVSync();
+	if (g_card) {
+		puts("  Closing the SD card");
+		fflush(stdout);
+		card_off();
+	}
+	puts("  Starting the program");
+	fflush(stdout);
 	memcpy((void *)GO_AT, xi_go, go_n);
 	DCFlushRange((void *)GO_AT, go_n);
 	ICInvalidateRange((void *)GO_AT, go_n);
 	DCFlushRange(buf, got);
-	/* The card's copy written above needs its size and FAT on the card. */
-	card_off();
+	VIDEO_SetBlack(true);
+	VIDEO_Flush();
+	VIDEO_WaitVSync();
+	VIDEO_WaitVSync();
 	SYS_ResetSystem(SYS_SHUTDOWN, 0, 0);
 	(void)IRQ_Disable();
+	/* A late IOS reply must not reach the next program's IPC handler. */
+	xi_wii_ipc_drain(10000);
 	((void (*)(const struct DolHeader *, const uint8_t *))GO_AT)(h, buf);
 	return 0;
 }
