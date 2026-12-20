@@ -811,16 +811,14 @@ int gfx_init(void *sdl_window, int vsync)
 	 */
 	wl_d3d8_set_lampsgx(env_on("FFXI_GX_LAMPSGX"));
 	/*
-	 * FFXI_GX_POINTVTX=1|2: a point light the draw's box refuses (its sum 0
-	 * at the box's nearest distance) taken at the nearest vertex's; 2 the
-	 * dry check. FFXI_GX_PROLITLOG=1: the processor-lit draws counted by
-	 * reason (the [gx] prolit line)
+	 * A lamp can lie inside its mesh's box and still be clear of every
+	 * vertex. Check the nearest one before falling back to CPU lighting.
 	 */
 	{
 		const char *t = getenv("FFXI_GX_POINTVTX");
+		unsigned int mode = t && *t ? strtoul(t, NULL, 10) : 1u;
 
-		wl_d3d8_set_pointvtx(t ? (unsigned int)strtoul(t, NULL, 10) :
-					 0u);
+		wl_d3d8_set_pointvtx(mode);
 	}
 	wl_d3d8_set_prolitlog(env_on("FFXI_GX_PROLITLOG"));
 	{
@@ -7351,7 +7349,7 @@ static const struct {
 	{ "texverify", "FFXI_GX_TEXVERIFY", 0, GX_SW_NOW },
 	{ "tevregsync", "FFXI_GX_TEVREGSYNC", 1, GX_SW_NOW | GX_SW_NUM },
 	{ "lampsgx", "FFXI_GX_LAMPSGX", 0, GX_SW_NOW },
-	{ "pointvtx", "FFXI_GX_POINTVTX", 0, GX_SW_NOW | GX_SW_NUM },
+	{ "pointvtx", "FFXI_GX_POINTVTX", 1, GX_SW_NOW | GX_SW_NUM },
 	{ "prolitlog", "FFXI_GX_PROLITLOG", 0, GX_SW_NOW },
 	{ "drawkinds", "FFXI_GX_DRAWKINDS", 0, GX_SW_NOW },
 	{ "upwriter", "FFXI_GX_UPWRITER", 0, GX_SW_NOW },

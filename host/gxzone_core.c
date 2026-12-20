@@ -349,6 +349,18 @@ void gxz_words(const struct GxzEntry *e, uint32_t *out)
 	}
 }
 
+int gxz_positions(const struct GxzEntry *e, float *out, uint32_t capacity)
+{
+	uint32_t a = e->mem + e->first * GXZ_STRIDE;
+
+	if (!e->n || e->n > capacity)
+		return 0;
+	for (uint32_t i = 0; i < e->n; ++i, a += GXZ_STRIDE)
+		for (int k = 0; k < 3; ++k)
+			*out++ = rdf32(a + 4 * k);
+	return 1;
+}
+
 const uint32_t *gxz_nc(struct GxzCache *c, struct GxzEntry *e, int make)
 {
 	if (e->nc || !make)

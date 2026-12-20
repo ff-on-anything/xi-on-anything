@@ -717,6 +717,7 @@ static void range_of_inputs(const WlD3d8Device *dev, uint32_t m, bool pos, D3d8F
             r->p_hi[c] = pv[c] > r->p_hi[c] ? pv[c] : r->p_hi[c];
         }
     }
+    r->zone = NULL;
     r->p_known = pos;
     r->vpos = pos ? &dev->inputs[0][D3D8_VSDE_POSITION][0] : NULL; // (pointvtx: the vertices fetched)
     r->vstep = (uint32_t)(sizeof dev->inputs[0] / sizeof(float));
@@ -757,13 +758,20 @@ static bool vertex_dmin(const float *wv, const D3d8FfRange *r, const float p[3],
     float least = 3.0e38f;
     uint32_t i;
 
-    if (r->vpos == NULL || r->vcount == 0) {
+    const float *pos = r->vpos;
+    uint32_t count = r->vcount, step = r->vstep;
+
+    if (!pos && r->zone && r->zone->zone_positions) {
+        pos = r->zone->zone_positions(r->zone->zone_owner, &count);
+        step = 3;
+    }
+    if (!pos || !count) {
         return false;
     }
-    for (i = 0; i < r->vcount; i++) {
+    for (i = 0; i < count; i++) {
         float c[3], d0, d1, d2, d;
 
-        point(r->vpos + (size_t)i * r->vstep, wv, c);
+        point(pos + (size_t)i * step, wv, c);
         d0 = p[0] - c[0], d1 = p[1] - c[1], d2 = p[2] - c[2];
         d = d0 * d0 + d1 * d1 + d2 * d2;
         least = d < least ? d : least;
@@ -979,49 +987,55 @@ static bool vtx_bright_walk(const WlD3d8Device *dev, const D3d8Decl *decl, const
                             const WlD3d8VtxNc *nc, uint32_t m) {
     const WlD3d8Material *mat = &dev->material;
     const bool unit = dev->rs[WL_D3D8_RS_NORMALIZENORMALS] != 0;
-    float ga[4];
+    float ga[4], amb[3] = {0}, dif[3] = {0};
     uint32_t i, k, c;
 
     if (!has_reg(decl, D3D8_VSDE_NORMAL) || !has_reg(decl, D3D8_VSDE_DIFFUSE) || (nc == NULL && dev->inputs == NULL)) {
         return false;
     }
     argb_floats(dev->rs[WL_D3D8_RS_AMBIENT], ga);
-    for (i = 0; i < m; i++) {
-        float nrm[3], amb[3] = {0, 0, 0}, dif[3] = {0, 0, 0}, col[3];
+    for (k = 0; k < n; k++)
+        for (c = 0; c < 3; c++)
+            amb[c] += lamps[k].l->ambient[c];
+    for (c = 0; c < 3; c++)
+        amb[c] += ga[c];
 
-        if (nc != NULL) {
-            vec3(nc[i].n, dev->x.nwv, nrm);
-            col[0] = (float)(nc[i].rgba >> 24) * (1.0f / 255.0f); // (as the fetch makes a D3DCOLOR's: vertex.c)
+    for (i = 0; i < m; i++) {
+        float col[3];
+        const float *normal = nc ? nc[i].n : dev->inputs[i][D3D8_VSDE_NORMAL];
+
+        /* Directional light depends only on the normal within this draw. */
+        if (!nc || !i || memcmp(normal, nc[i - 1].n, sizeof(float) * 3)) {
+            float nrm[3];
+
+            vec3(normal, dev->x.nwv, nrm);
+            if (unit)
+                normalize3(nrm);
+            dif[0] = dif[1] = dif[2] = 0.0f;
+            for (k = 0; k < n; k++) {
+                const float *dir = lamps[k].dir;
+                const float ld[3] = {-dir[0], -dir[1], -dir[2]};
+                float ndl = dot3(nrm, ld);
+
+                if (!(ndl > 0.0f))
+                    continue;
+                for (c = 0; c < 3; c++)
+                    dif[c] += lamps[k].l->diffuse[c] * ndl;
+            }
+        } else if (nc[i].rgba == nc[i - 1].rgba) {
+            continue;
+        }
+        if (nc) {
+            col[0] = (float)(nc[i].rgba >> 24) * (1.0f / 255.0f);
             col[1] = (float)((nc[i].rgba >> 16) & 0xFFu) * (1.0f / 255.0f);
             col[2] = (float)((nc[i].rgba >> 8) & 0xFFu) * (1.0f / 255.0f);
         } else {
-            vec3(dev->inputs[i][D3D8_VSDE_NORMAL], dev->x.nwv, nrm);
             memcpy(col, dev->inputs[i][D3D8_VSDE_DIFFUSE], sizeof col);
         }
-        if (unit) {
-            normalize3(nrm);
-        }
-        for (k = 0; k < n; k++) {
-            const WlD3d8Light *l = lamps[k].l;
-            const float kk = 1.0f; // (light_vertex's att * spot: 1 for a directional light)
-            const float ld[3] = {-lamps[k].dir[0], -lamps[k].dir[1], -lamps[k].dir[2]};
-            float ndl;
-
-            for (c = 0; c < 3; c++) {
-                amb[c] += l->ambient[c] * kk;
-            }
-            ndl = dot3(nrm, ld);
-            if (!(ndl > 0.0f)) {
-                continue;
-            }
-            for (c = 0; c < 3; c++) {
-                dif[c] += l->diffuse[c] * ndl * kk;
-            }
-        }
         for (c = 0; c < 3; c++) {
-            const float out = mat->emissive[c] + col[c] * (ga[c] + amb[c]) + col[c] * dif[c];
+            const float out = mat->emissive[c] + col[c] * amb[c] + col[c] * dif[c];
 
-            if (!(out <= 1.0f) || (col[c] > 0.0f && !(ga[c] + amb[c] + dif[c] <= 2.0f))) {
+            if (!(out <= 1.0f) || (col[c] > 0.0f && !(amb[c] + dif[c] <= 2.0f))) {
                 return false;
             }
         }
@@ -2080,6 +2094,7 @@ bool d3d8_ff_lamp(WlD3d8Device *dev, const D3d8Decl *decl, const WlD3d8External 
         rg.p_hi[k] = x->box_hi[k];
     }
     rg.p_known = x->box_known;
+    rg.zone = x;
     rg.vpos = NULL, rg.vstep = rg.vcount = 0;
     dev->x.bv_vtx = vr && x->vtx != NULL && x->vtx_n != 0u ? x->vtx : NULL;
     dev->x.bv_n = dev->x.bv_vtx != NULL ? x->vtx_n : 0u;

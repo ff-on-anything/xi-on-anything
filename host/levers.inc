@@ -2018,7 +2018,7 @@ static void lv_registry(void)
 		  "the draw goes to GX's lights as any lamp draw (the pointlit tolerance still applies); 2 the dry check: "
 		  "decided as before, the draws the rule would take counted and their vertices' sums checked (pv_dry_bad stays 0); "
 		  "0 the box alone",
-		  LV_RUNTIME, "0 (FFXI_GX_POINTVTX)", 0, 0, 2, NULL, NULL,
+		  LV_RUNTIME, "1 (FFXI_GX_POINTVTX)", 1, 0, 2, NULL, NULL,
 		  lv_gx_set, lv_gx_get, 0, "pointvtx", LV_AB_OK, 1.0f, 0 },
 		{ "prolitlog", NULL,
 		  "1: the processor-lit draws counted by reason (log only, a `[gx] prolit` line with "

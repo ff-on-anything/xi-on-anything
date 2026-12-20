@@ -1988,6 +1988,7 @@ static bool ff_known_arrays(WlD3d8Device *dev, const D3d8Decl *decl, const D3d8V
     {
         const uint32_t *col = a->cols[D3D8_VSDE_POSITION];
 
+        r.zone = NULL;
         r.vpos = NULL;
         r.vstep = 0;
         r.vcount = 0;
@@ -3236,6 +3237,7 @@ bool wl_d3d8_external_begin(WlD3d8Device *dev, const WlD3d8External *x, unsigned
             rg.p_hi[k] = x->box_hi[k];
         }
         rg.p_known = x->box_known;
+        rg.zone = x->direct ? x : NULL;
         rg.vpos = NULL, rg.vstep = rg.vcount = 0; // (pointvtx: the vertices not in hand)
         g_z3.half_fast = !pt_pending && d3d8_ff_half_holds(rg.c_lo, rg.c_hi, g_z3.lh_b, g_z3.lh_a);
         // (xi brightvtx) the caller's vertices, for light.c should the bound refuse the half (theirs while it decides)

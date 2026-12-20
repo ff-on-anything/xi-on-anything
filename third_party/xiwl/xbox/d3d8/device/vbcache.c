@@ -2932,6 +2932,7 @@ int d3d8_vbcache_dynamic(WlD3d8Device *dev, const D3d8Decl *decl, uint32_t lo, u
         dyn_c0(dev, derived, m, fetched ? NULL : src[D3D8_VSDE_DIFFUSE], fetched ? 0u : stride[D3D8_VSDE_DIFFUSE],
                rg.c_lo, rg.c_hi);
         rg.p_known = false;
+        rg.zone = NULL;
         rg.vpos = NULL, rg.vstep = rg.vcount = 0; // (xi W7-1, pointvtx: the vertices not in hand)
         if (ff->pt_pending) {
             dyn_p0(dev, m, fetched ? NULL : src[0], fetched ? 0u : stride[0], &rg); // (xi crowdlit: pointlit's box)

@@ -40,7 +40,7 @@
  * FFXI_GX_ZONE_DRY=1: on any host, the entries made (no lists) and each zone
  * draw's vertices compared with what its entry was built from (a buffer written
  * without the lock the cache follows); the game draws as ever.
- * FFXI_GX_ZONE_LOG=1: a "[gxzone]" line every 2 s. FFXI_GX_ZONE_KB (2048): the
+ * FFXI_GX_ZONE_LOG=1: a "[gxzone]" line every 2 s. FFXI_GX_ZONE_KB (2688): the
  * cache's cap (its lists and entries); FFXI_GX_ZONE_BUILD_KB (256): a frame's
  * builds.
  */
@@ -61,6 +61,7 @@ static int g_dry; /* FFXI_GX_ZONE_DRY */
 static int g_log; /* FFXI_GX_ZONE_LOG */
 static int g_ready; /* the cache made, the hooks set */
 static int g_paused;
+static int g_point_positions;
 static struct GxzCache g_cache;
 static uint32_t g_frame;
 /*
@@ -179,6 +180,19 @@ static const uint32_t *vtx(void *owner, uint32_t *n, int make)
  * (nothing else writes g_nat)
  */
 static int g_nat_full;
+
+static const float *positions(void *owner, uint32_t *n)
+{
+	enum { CAPACITY = 1024 };
+	static float xyz[3 * CAPACITY];
+	const struct GxzEntry *e = owner;
+
+	if (!gxz_positions(e, xyz, CAPACITY))
+		return NULL;
+	*n = e->n;
+	return xyz;
+}
+
 static const struct GfxNative *fill_native(struct GxzEntry *e)
 {
 	g_nat_full = 1;
@@ -193,6 +207,7 @@ static const struct GfxNative *fill_native(struct GxzEntry *e)
 	g_nat.never = never;
 	g_nat.held = held;
 	g_nat.vtx = vtx;
+	g_nat.positions = g_point_positions ? positions : NULL;
 	g_nat.vtx_key = e->hash;
 	g_nat.owner = e;
 	return &g_nat;
@@ -298,8 +313,10 @@ void gxzone_setup(void)
 #if defined(FFXI_WII)
 	/* gxzone on by default on the Wii, as zone4's ground */
 	g_mode = env_int("FFXI_GX_ZONE", 1);
+	g_point_positions = env_int("FFXI_GX_ZONE_POSITIONS", 1);
 #else
 	g_mode = env_int("FFXI_GX_ZONE", 0);
+	g_point_positions = env_int("FFXI_GX_ZONE_POSITIONS", 0);
 #endif
 	g_dry = env_int("FFXI_GX_ZONE_DRY", 0);
 	g_log = env_int("FFXI_GX_ZONE_LOG", 0);
@@ -314,7 +331,8 @@ void gxzone_setup(void)
 		rt_log("[gxzone] FFXI_GX_ZONE_PACK=1: packed vertices are not made (the device records its own layout's floats)\n");
 	if (!g_mode && !g_dry)
 		return;
-	uint32_t kb = (uint32_t)env_int("FFXI_GX_ZONE_KB", 2048),
+	/* Bastok Mines can use 2550 KB of vertices in one frame. */
+	uint32_t kb = (uint32_t)env_int("FFXI_GX_ZONE_KB", 2688),
 		 build = (uint32_t)env_int("FFXI_GX_ZONE_BUILD_KB", 256);
 	gxz_init(&g_cache, kb << 10, build << 10, release_list);
 	if (!d3d8_add_buffer_watch(watch)) {

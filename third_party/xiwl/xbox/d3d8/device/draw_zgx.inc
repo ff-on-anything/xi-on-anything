@@ -85,6 +85,7 @@ unsigned wl_d3d8_zgx_make(WlD3d8Device *dev, const WlD3d8External *x, WlD3d8ZgxM
             rg.p_hi[k] = x->box_hi[k];
         }
         rg.p_known = x->box_known;
+        rg.zone = x;
         rg.vpos = NULL, rg.vstep = rg.vcount = 0;
         half_fast = !pt_pending && d3d8_ff_half_holds(rg.c_lo, rg.c_hi, m->lh_b, m->lh_a);
         dev->x.bv_vtx = vrange && x->vtx != NULL && x->vtx_n != 0u ? x->vtx : NULL;
@@ -320,6 +321,7 @@ unsigned wl_d3d8_zgx_lmake(WlD3d8Device *dev, const WlD3d8External *x, const flo
             rg.p_hi[k] = x->box_hi[k];
         }
         rg.p_known = x->box_known;
+        rg.zone = x;
         rg.vpos = NULL, rg.vstep = rg.vcount = 0;
         half_fast = !pt_pending && d3d8_ff_half_holds(rg.c_lo, rg.c_hi, lh_b, lh_a);
         dev->x.bv_vtx = vrange && x->vtx != NULL && x->vtx_n != 0u ? x->vtx : NULL;
@@ -343,6 +345,7 @@ unsigned wl_d3d8_zgx_lmake(WlD3d8Device *dev, const WlD3d8External *x, const flo
     if (ffd.vtx_material && !x->has_color) {
         return WL_D3D8_ZGX_COLORS;
     }
+    m->market_why = 0;
     m->lit = true;
     m->lighting = ffd.lighting;
     m->material = ffd.material;
@@ -389,8 +392,12 @@ void wl_d3d8_zgx_lights(const WlD3d8ZgxMat *m, const WlD3d8ZgxClass *c, bool eye
     WlGxDirectLighting l = m->lighting;
 
     d3d8_ff_normal_rows(c->nwv, eye && c->flip, l.normal_matrix);
-    if (!wl_gx_direct_lighting_normal(&l)) {
-        wl_gx_direct_lighting(&l);
+    wl_d3d8_zgx_send_lights(&l);
+}
+
+void wl_d3d8_zgx_send_lights(const WlGxDirectLighting *lighting) {
+    if (!wl_gx_direct_lighting_normal(lighting)) {
+        wl_gx_direct_lighting(lighting);
     }
 }
 

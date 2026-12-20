@@ -2504,7 +2504,9 @@ static uint64_t market_fixture(int point, float lamp_x, float range,
 			   (float)(i / 2) * 0.5f, (float)(i & 1));
 	memcpy(guest, rt_guest_base + MEM_B, bytes);
 	setenv("FFXI_GX_ZONE", "1", 1);
+	setenv("FFXI_GX_ZONE_POSITIONS", "1", 1);
 	gxzone_setup();
+	unsetenv("FFXI_GX_ZONE_POSITIONS");
 	gxzone_frame();
 	const struct GfxNative *x = g_zone(VB_B, MEM_B, bytes, 0, 5, n - 2);
 
@@ -2555,6 +2557,42 @@ static uint64_t market_fixture(int point, float lamp_x, float range,
 
 	check(off == (refusal == 2 ? WL_D3D8_ZGX_STATE : WL_D3D8_ZGX_CPULIT),
 	      "market off: ordinary derivation refuses");
+	if (point && !refusal && !mutation && range == 5.0f) {
+		WlD3d8ZgxMat full = { 0 }, lamps;
+
+		/* Isolate the distance test from the brightness limit. */
+		WlD3d8Light dim = light;
+
+		dim.attenuation2 = 8.0f;
+		wl_d3d8_set_light(dev, 0, &dim);
+		wl_d3d8_set_pointvtx(1);
+		check(!wl_d3d8_zgx_make(dev, &e, &full, false) &&
+			      !full.market_why && full.lighting.point == 1 &&
+			      full.lighting.attenuation[0][0] == 0.0f,
+		      "A lamp between vertices keeps its exact falloff");
+		memset(&lamps, 0xa5, sizeof(lamps));
+		check(!wl_d3d8_zgx_lmake(dev, &e, g_ident, &lamps) &&
+			      !lamps.market_why &&
+			      !memcmp(&lamps.lighting, &full.lighting,
+				      sizeof(full.lighting)),
+		      "Making the lights alone gives the same falloff");
+		unsigned int reason = 0;
+		int begin = wl_d3d8_external_begin(dev, &e, &reason);
+
+		check(begin, "The display list can use the same light");
+		if (begin)
+			wl_d3d8_external_end(dev);
+		dim.position[0] = 0.0f;
+		dim.position[1] = 1.0f;
+		dim.position[2] = z[1];
+		wl_d3d8_set_light(dev, 0, &dim);
+		check(wl_d3d8_zgx_make(dev, &e, &full, false) ==
+			      WL_D3D8_ZGX_CPULIT,
+		      "A lamp on a vertex still needs the fallback");
+		wl_d3d8_set_pointvtx(0);
+		wl_d3d8_set_light(dev, 0, &light);
+		dev->lit_half_last = true;
+	}
 	const unsigned int on = wl_d3d8_zgx_make(dev, &e, &m, true);
 	const bool refused = refusal == 1 || refusal == 2 || refusal == 4 ||
 			     (point && range < 2.0f);

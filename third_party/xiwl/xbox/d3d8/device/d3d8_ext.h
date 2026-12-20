@@ -278,6 +278,7 @@ typedef struct D3d8FfRange {
     // of them), for a point light's distance from the nearest vertex; NULL where they are not
     const float *vpos;
     uint32_t vstep, vcount;
+    const struct WlD3d8External *zone;
 } D3d8FfRange;
 // fixed-function XYZ vertices (dev->inputs[0..m)) blended, lit (GX's lights for `xf` when they can, else the
 // processor's into the colours), the camera space made for the texture-coordinate generation; m 0 (ffarrays: the

@@ -1245,6 +1245,9 @@ typedef struct WlD3d8External {
     // light among the lights refuses it too, WL_D3D8_EXT_LIGHT's reasons aside). The end forgets the matrices' beliefs
     // (wl_gx_direct_matrices_forget): the lists wrote GX's matrix memory.
     bool palette;
+    /* Borrow packed XYZ only when the box cannot bound attenuation. */
+    const float *(*zone_positions)(void *owner, uint32_t *count);
+    void *zone_owner;
 } WlD3d8External;
 // (xi brightvtx) a vertex's normal (three floats, the processor's own) and colour 0 (0xRRGGBBAA as the processor's
 // uint32_t, as WlD3d8External.color: the D3DCOLOR's bytes in GX's order)
@@ -1789,6 +1792,8 @@ unsigned wl_d3d8_zgx_lmake(WlD3d8Device *dev, const WlD3d8External *x, const flo
 // an instance's class for world-view wv (the device's world) and z bias: begin's position matrix, projection, fog planes, its eye form
 // where lit_eye; the device's world and world-view the instance's. false: a depth not of begin's kinds
 bool wl_d3d8_zgx_class(WlD3d8Device *dev, const float wv[16], uint32_t zbias, bool lit_eye, WlD3d8ZgxClass *c);
+/* The caller supplies the normal matrix for this instance. */
+void wl_d3d8_zgx_send_lights(const WlGxDirectLighting *lighting);
 // the material's lights sent with the class's normal matrix (the normal matrix alone where GX holds the rest)
 void wl_d3d8_zgx_lights(const WlD3d8ZgxMat *m, const WlD3d8ZgxClass *c, bool eye);
 // the fog fog_apply would send for the material, the class and the draw's values

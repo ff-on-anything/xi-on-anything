@@ -153,6 +153,8 @@ static void zone_external(const struct GfxNative *x, WlD3d8External *e)
 {
 	memset(e, 0, sizeof(*e));
 	e->direct = true;
+	e->zone_positions = x->positions;
+	e->zone_owner = x->owner;
 	e->has_color = true;
 	e->box_known = true;
 	memcpy(e->box_lo, x->box, 12);

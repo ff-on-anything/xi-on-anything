@@ -256,12 +256,15 @@ static int words_same(const struct GxzEntry *e, uint32_t (*ref)[9],
 		      uint32_t from)
 {
 	uint32_t *w = (uint32_t *)malloc((size_t)e->n * 36);
+	float *pos = malloc((size_t)e->n * 12);
+	int same = pos && !gxz_positions(e, pos, e->n - 1) &&
+		   gxz_positions(e, pos, e->n);
 
 	gxz_words(e, w);
-	int same = 1;
-
 	for (uint32_t v = 0; v < e->n && same; ++v)
-		same = !memcmp(w + 9 * v, ref[from + v], 36);
+		same = !memcmp(w + 9 * v, ref[from + v], 36) &&
+		       !memcmp(pos + 3 * v, ref[from + v], 12);
+	free(pos);
 	free(w);
 	return same;
 }

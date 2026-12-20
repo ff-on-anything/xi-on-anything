@@ -270,6 +270,8 @@ struct GfxNative {
 	void (*held)(void *owner, int32_t bytes);
 	/* normals and colour 0 as four words each; make: build them now */
 	const uint32_t *(*vtx)(void *owner, uint32_t *n, int make);
+	/* Borrow packed XYZ until the next call. */
+	const float *(*positions)(void *owner, uint32_t *n);
 	uint32_t vtx_key; /* a hash of the vertices; the device caches by it */
 	void *owner;
 	/*
