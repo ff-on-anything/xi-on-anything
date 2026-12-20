@@ -709,11 +709,19 @@ static void pb_xform_buf(uint8_t *dst, const uint8_t *src, uint32_t nv,
 		uint8_t *v = dst + (size_t)k * stride;
 		float p[3], o[3];
 
-		memcpy(p, v, 12);
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+		words_in(p, v, sizeof(p));
+#else
+		memcpy(p, v, sizeof(p));
+#endif
 		o[0] = p[0] * w0 + p[1] * w4 + p[2] * w8 + w12;
 		o[1] = p[0] * w1 + p[1] * w5 + p[2] * w9 + w13;
 		o[2] = p[0] * w2 + p[1] * w6 + p[2] * w10 + w14;
-		memcpy(v, o, 12);
+#if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
+		words_out(v, o, sizeof(o));
+#else
+		memcpy(v, o, sizeof(o));
+#endif
 	}
 }
 
@@ -977,8 +985,12 @@ static int pb_join(uint32_t prim, uint32_t count, uint32_t up_data,
 
 static void pb_present(void)
 {
-	if (g_pb_on <= 0 || ++g_pbc.frames % 600 || !ws_on())
+	if (g_pb_on <= 0 || ++g_pbc.frames % 600)
 		return;
+#ifndef FFXI_WII
+	if (!ws_on())
+		return;
+#endif
 	uint32_t dr = g_pbc.draws - g_pbc_logged.draws;
 	uint32_t ba = g_pbc.batches - g_pbc_logged.batches;
 	uint32_t jn = g_pbc.joined - g_pbc_logged.joined;

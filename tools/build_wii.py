@@ -1519,6 +1519,7 @@ def d3d8ui_test(a):
         if r.returncode:
             print(r.stdout[-6000:] + r.stderr[-3000:], file=sys.stderr)
             raise SystemExit(f'd3d8ui-test: {mode} failed')
+    show(p.go(exe, ['particles'], cwd=out), 'particle batching')
     print('d3d8ui-test: every mode passed')
 
 

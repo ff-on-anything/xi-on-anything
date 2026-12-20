@@ -8036,11 +8036,51 @@ static void shadow_checks(void)
 	(void)plain;
 }
 
-int main(void)
+static void particle_checks(void)
+{
+	uint32_t world = galloc(64);
+	uint32_t vb = galloc(48);
+	uint32_t want = galloc(96);
+
+	setenv("FFXI_PARTICLE_BATCH", "1", 1);
+	g_nrec = g_vused = 0;
+	rs(137, 0);
+	call(g_dev, D_SetVertexShader, 1, 0x42);
+	for (unsigned int i = 0; i < 16; ++i)
+		wr32(world + 4 * i, fbits(i % 5 ? 0 : 1));
+	for (unsigned int i = 0; i < 2; ++i) {
+		float x = i ? -4.0f : 2.5f;
+
+		wr32(world + 48, fbits(x));
+		call(g_dev, D_SetTransform, 2, 256, world);
+		for (unsigned int j = 0; j < 3; ++j) {
+			uint32_t v = vb + 16 * j;
+			uint32_t dst = want + 48 * i + 16 * j;
+
+			wr32(v, fbits(j + 0.5f));
+			wr32(v + 4, fbits(j * 0.25f));
+			wr32(v + 8, fbits(0.5f));
+			wr32(v + 12, 0xff123400 + i * 3 + j);
+			wr32(dst, fbits(j + 0.5f + x));
+			for (unsigned int k = 4; k < 16; k += 4)
+				wr32(dst + k, rd32(v + k));
+		}
+		call(g_dev, D_DrawPrimitiveUP, 4, 4, 1, vb, 16);
+	}
+	call(g_dev, D_Present, 4, 0, 0, 0, 0);
+	CHECK(g_nrec == 1 && g_rec[0].bytes == 96 &&
+		      !memcmp(g_vpool + g_rec[0].at, GUEST_PTR(want), 96),
+	      "Two particle draws keep their positions and colors in one batch");
+}
+
+int main(int argc, char **argv)
 {
 	int direct = env_int("FFXI_UI_DIRECT", 1),
 	    depth = env_int("FFXI_UI_DEPTH", 0),
 	    batched = env_int("FFXI_UI_BATCH", 1);
+
+	/* The test has no game build ID. Use the site in shadow_checks. */
+	setenv("FFXI_GX_SHADOWSITE", "10033741", 1);
 	if (!gwin_init()) {
 		printf("cannot reserve the guest window\n");
 		return 1;
@@ -8111,6 +8151,10 @@ int main(void)
 	      "the menus' target made at 640x480");
 	printf("wii_d3d8ui_test: FFXI_UI_DIRECT=%d FFXI_UI_DEPTH=%d FFXI_UI_BATCH=%d\n",
 	       direct, depth, batched);
+	if (argc == 2 && !strcmp(argv[1], "particles")) {
+		particle_checks();
+		return g_fails != 0;
+	}
 	ub_checks(batched);
 	ub_menus(batched, direct);
 	shadow_checks();
