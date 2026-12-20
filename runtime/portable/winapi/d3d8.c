@@ -45,6 +45,10 @@
 #include "../gwin.h"
 #include "../cachedir.h"
 #include "../plat.h"
+#if defined(FFXI_WII) && !defined(XI_WII_FP_EXACT)
+#include "mat4_wii.h"
+static int g_paired_matrix;
+#endif
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 #include "../gfx/gfx_gx.h"
 #include "../gfx/gfx_z4hoist.h"
@@ -7916,6 +7920,12 @@ static void IDirect3DDevice8_SetPixelShaderConstant(Guest *g)
 /* D3D's v * M with row-major matrices: r = a * b */
 static void mat_mul(float *r, const float *a, const float *b)
 {
+#if defined(FFXI_WII) && !defined(XI_WII_FP_EXACT)
+	if (g_paired_matrix) {
+		wii_mat_mul(r, a, b);
+		return;
+	}
+#endif
 	float t[16];
 	for (int y = 0; y < 4; ++y)
 		for (int x = 0; x < 4; ++x)
@@ -7925,6 +7935,29 @@ static void mat_mul(float *r, const float *a, const float *b)
 				       a[y * 4 + 3] * b[12 + x];
 	memcpy(r, t, sizeof t);
 }
+
+#if defined(FFXI_WII) && !defined(XI_WII_FP_EXACT)
+/* A different contraction order can move a vertex at a clip plane. */
+static int paired_matrix_matches(void)
+{
+	float a[16], b[16], ref[16], out[16];
+	uint32_t seed = 17;
+
+	for (int i = 0; i < 64; ++i) {
+		for (int j = 0; j < 16; ++j) {
+			seed = seed * 1664525u + 1013904223u;
+			a[j] = (int32_t)seed * 0x1p-29f;
+			seed = seed * 1664525u + 1013904223u;
+			b[j] = (int32_t)seed * 0x1p-29f;
+		}
+		mat_mul(ref, a, b);
+		wii_mat_mul(out, a, b);
+		if (memcmp(out, ref, sizeof(ref)))
+			return 0;
+	}
+	return 1;
+}
+#endif
 
 /* the normal matrix: the inverse transpose of m's upper 3x3 (D3D lights in camera space) */
 static void normal_matrix(float *r, const float *m)
@@ -12699,6 +12732,12 @@ static uint32_t make_vtbl(const char *iface, const char *const *names)
 
 void d3d8_init(void)
 {
+#if defined(FFXI_WII) && !defined(XI_WII_FP_EXACT)
+	g_paired_matrix = 0;
+	g_paired_matrix = paired_matrix_matches();
+	rt_log("[d3d8] 4x4 products use %s\n",
+	       g_paired_matrix ? "paired singles" : "scalar arithmetic");
+#endif
 	thunk_register(D3D8);
 	/* FFXI_D3D_WORKER=1: every d3d8 call the worker doesn't run waits for it first */
 	const char *w = getenv("FFXI_D3D_WORKER");
