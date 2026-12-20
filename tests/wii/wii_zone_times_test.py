@@ -67,6 +67,66 @@ class ZoneTimes(unittest.TestCase):
         self.assertEqual((a['reason'], b['outcome']),
                          ('new-zone-in', 'timeout'))
 
+    def test_frame_intervals(self):
+        first, second = parse([
+            event(1, 'receipt_ms=10'),
+            event(1, 'frame=1 first_zonegx_ms=500'),
+            '[zone-fps] visit=1 zone=235 frames=60 us=2000000 '
+            'max_us=40000 over50ms=0',
+            '[zone-fps] visit=1 zone=235 frames=40 us=3000000 '
+            'max_us=300000 over50ms=12',
+            event(2, 'receipt_ms=6000'),
+        ])
+        self.assertEqual(first['playback'],
+                         dict(frames=100, us=5000000, max_us=300000,
+                              over50ms=12, fps=20))
+        self.assertNotIn('playback', second)
+
+    def test_crowded_windows(self):
+        fast = ('[zone-fps] visit=1 zone=235 frames=60 us=2000000 '
+                'max_us=40000 over50ms=0')
+        slow = ('[zone-fps] visit=1 zone=235 frames=30 us=3000000 '
+                'max_us=200000 over50ms=25')
+        start = [event(1, 'receipt_ms=10'),
+                 event(1, 'frame=1 first_zonegx_ms=5'), fast, crowd(63)]
+        visit, = parse(start + [slow] + [fast, slow] * 6 + [fast])
+        self.assertEqual(visit['crowded'],
+                         dict(windows=12, frames=540, us=30000000,
+                              max_us=200000, over50ms=150, fps=18))
+        self.assertEqual(visit['playback']['frames'], 690)
+
+    def test_character_draws(self):
+        sample = ('[zone-fps] visit=1 zone=235 frames=60 us=2000000 '
+                  'max_us=40000 over50ms=0')
+        start = [event(1, 'receipt_ms=10'),
+                 event(1, 'frame=1 first_zonegx_ms=5'), crowd(3)]
+        slow = sample.replace('frames=60', 'frames=30')
+        windows = [sample + ' chars=9000', slow + ' chars=5400'] * 6
+        visit, = parse(start + [sample + ' chars=0'] + windows)
+        self.assertEqual(visit['crowded']['char_draws'], 86400)
+        self.assertEqual(visit['crowded']['char_draws_per_frame'], 160)
+        self.assertEqual(visit['playback']['char_draws_per_frame'], 144)
+        mixed, = parse(start + [sample] + windows)
+        self.assertNotIn('char_draws', mixed['playback'])
+        self.assertEqual(mixed['crowded'], visit['crowded'])
+
+    def test_short_crowd(self):
+        sample = ('[zone-fps] visit=1 zone=235 frames=60 us=2000000 '
+                  'max_us=40000 over50ms=0')
+        start = [event(1, 'receipt_ms=10'),
+                 event(1, 'frame=1 first_zonegx_ms=5'), crowd(3)]
+        partial = start + [sample] * 12
+        end = '[gx] crowd visit 1: ended at frame 723'
+        self.assertNotIn('crowded', parse(partial)[0])
+        self.assertNotIn('crowded', parse(partial + [end, sample])[0])
+        first, second = parse(partial + [
+            event(2, 'receipt_ms=30000'),
+            event(2, 'frame=800 first_zonegx_ms=50'),
+            sample.replace('visit=1', 'visit=2'),
+        ])
+        self.assertNotIn('crowded', first)
+        self.assertNotIn('crowded', second)
+
     def test_first_crowd_after_terrain_and_before_next_receipt(self):
         a, b = parse([
             crowd(1),
@@ -87,10 +147,26 @@ class ZoneTimes(unittest.TestCase):
                  threshold=160))
         self.assertNotIn('first_crowd', b)
 
+    def test_map_without_native_lists(self):
+        visit, = parse([
+            event(1, 'receipt_ms=100'),
+            event(1, 'frame=10 first_map_ms=700'),
+            crowd(12),
+            '[zone-fps] visit=1 zone=235 frames=20 us=2000000 '
+            'max_us=130000 over50ms=20',
+            event(1, 'cancelled=zone-out'),
+        ])
+        self.assertEqual(visit['outcome'], 'cancelled')
+        self.assertNotIn('first_zonegx_ms', visit)
+        self.assertEqual(visit['first_crowd']['frames_after_terrain'], 2)
+        self.assertEqual(visit['playback']['fps'], 10)
+
     def test_invalid_records(self):
         receipt = event(1, 'receipt_ms=100')
         cases = (
             [receipt, receipt],
+            [receipt, '[zone-fps] visit=1 zone=235 frames=60 us=2000000 '
+             'max_us=40000 over50ms=0'],
             [event(2, 'frame=5 first_zonegx_ms=200')],
             [receipt, beat(5, 0), '[beat] 10s: 40 frames; swap: incomplete'],
         )

@@ -8701,6 +8701,10 @@ void gfx_present(GfxTex *backbuffer)
 	g_st.frames++;
 	uint64_t now = gfx_now_ns();
 
+#if defined(__wii__)
+	if (xi_zone_time_on)
+		xi_zone_sample(now, g_crowd.chars);
+#endif
 	if (g_z3_armed > 0) {
 		/*
 		 * every 2 s: zone_draw's draws, runs and time a frame by the

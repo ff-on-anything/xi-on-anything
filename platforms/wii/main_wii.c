@@ -34,6 +34,7 @@
 #include "gthread.h"
 #include "heap_watch.h"
 #include "host_wii.h"
+#include "zone_time.h"
 #include "ios_trace.h"
 #include "loader/return_area.h"
 #include "mmu_wii.h"
@@ -935,6 +936,7 @@ static void heartbeat(u64 secs)
  */
 static struct {
 	long at, secs;
+	int zone;
 	uint32_t hz;
 	/* 0 not asked or done, 1 waiting, 2 running */
 	int state;
@@ -972,6 +974,7 @@ static int profile_ring(void)
 static void profile_init(void)
 {
 	const char *e = getenv("FFXI_WII_PROFILE");
+	const char *zone = getenv("FFXI_WII_PROFILE_ZONE");
 	long at = 0, secs = 20, hz = 500;
 
 	if (!e || !*e)
@@ -980,6 +983,7 @@ static void profile_init(void)
 	    hz <= 0 || hz > 5000)
 		return;
 	g_prof.at = at;
+	g_prof.zone = zone ? atoi(zone) : 0;
 	g_prof.secs = secs;
 	g_prof.hz = (uint32_t)hz;
 	g_prof.state = 1;
@@ -1037,6 +1041,12 @@ static void profile_tick(u64 secs)
 	if (g_prof.state == 1 && g_prof.lazy &&
 	    (xi_mmu_ready() || (long)secs >= g_prof.at) && !profile_ring())
 		return;
+	if (g_prof.state == 1 && g_prof.zone) {
+		if (xi_zone_visible() != g_prof.zone)
+			return;
+		g_prof.at += (long)secs;
+		g_prof.zone = 0;
+	}
 	if (g_prof.state == 1 && (long)secs >= g_prof.at) {
 		r = wl_profile_start(&g_prof.ring, g_prof.hz);
 		xi_logf("profile: %s at %us, %ld s at %u Hz",

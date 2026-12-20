@@ -52,9 +52,13 @@ static void packet_seen(const uint8_t *p, size_t len)
 void addons_init(const AddonsSetup *s)
 {
 	const char *e = getenv("FFXI_WII_ZONE_TIME");
+	const char *zone = getenv("FFXI_WII_PROFILE_ZONE");
+	const char *only = getenv("FFXI_WII_ZONE_ONLY");
 
 	(void)s;
-	xi_zone_time_on = e && !strcmp(e, "1");
+	xi_zone_sample_only = only ? atoi(only) : 0;
+	xi_zone_time_on = (e && !strcmp(e, "1")) || (zone && atoi(zone) > 0) ||
+			  xi_zone_sample_only > 0;
 	xi_packet_tap(packet_seen);
 }
 
