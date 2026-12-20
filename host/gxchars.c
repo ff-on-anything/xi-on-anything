@@ -293,15 +293,16 @@ static struct G1Acc g_g1w; /* this window */
 static struct G1Acc g_g1u;
 static uint64_t g_g1u_meshes, g_g1u_noprog, g_g1u_norest, g_g1u_envmesh,
 	g_g1u_pairs, g_g1u_envq;
-/* a frame's (actor, slot) hashes: the actor's palette entries */
-static uint64_t g_g1_set[1 << 16];
+/* Only the palette counter needs this 512 KB table of actor and slot pairs. */
+enum { G1_SLOTS = 1 << 16 };
+static uint64_t *g_g1_set;
 static uint32_t g_g1_set_n, g_g1_frame_draws;
 static uint64_t g_g1_since;
 
 static int g1_set_new(uint64_t h)
 {
 	h |= 1; /* (0 is empty) */
-	uint32_t cap = (uint32_t)(ARRAY_SIZE(g_g1_set));
+	uint32_t cap = G1_SLOTS;
 
 	if (g_g1_set_n * 2 > cap)
 		/*
@@ -673,7 +674,7 @@ static void g1_frame(uint64_t now)
 	g_g2_ws_meshes = g_g2_ws_kept = g_g2_ws_unlit = 0;
 	g_g1_frame_draws = 0;
 	if (g_g1_set_n) {
-		memset(g_g1_set, 0, sizeof(g_g1_set));
+		memset(g_g1_set, 0, G1_SLOTS * sizeof(*g_g1_set));
 		g_g1_set_n = 0;
 	}
 	if (!g_g1_since)
@@ -1206,6 +1207,13 @@ void gxchars_setup(int wrapped)
 	g_bdry = env_int("FFXI_GX_CHARS_BDRY", 0);
 	g_g1lvl = env_int("FFXI_GX_G1COUNT", 0);
 	g_g1 = g_g1lvl != 0;
+	if (g_g1 && !g_g1_set) {
+		g_g1_set = calloc(G1_SLOTS, sizeof(*g_g1_set));
+		if (!g_g1_set) {
+			rt_log("[g1count] No room for palette counters\n");
+			g_g1 = 0;
+		}
+	}
 	g_psk = env_int("FFXI_GX_PALSKIN_DRY", 0);
 	if (g_psk < 0)
 		g_psk = 0;
