@@ -79,7 +79,7 @@ static int g_bdry; /* FFXI_GX_CHARS_BDRY: stage B's dry check */
 /*
  * the charssil lever (FFXI_GX_CHARS_SIL): the silhouette pass in stage B
  */
-static int g_sil;
+static int g_sil, g_sil_batch;
 static int g_dry; /* FFXI_GX_CHARS_DRY */
 static int g_log; /* FFXI_GX_CHARS_LOG */
 /* FFXI_GX_CHARS_LOG=<frame> above 1: that frame's walk logged */
@@ -1236,6 +1236,7 @@ void gxchars_setup(int wrapped)
 #else
 	g_sil = env_int("FFXI_GX_CHARS_SIL", 0) != 0;
 #endif
+	g_sil_batch = env_int("FFXI_GX_SIL_BATCH", 0) != 0;
 #ifndef HAVE_SIL
 	if (g_sil)
 		rt_log("[gxchars] FFXI_GX_CHARS_SIL: this binary has no silhouette code (build %s: no stage B or no chars_b_sil_* addresses in its build.h); the lever does nothing\n",
@@ -1882,10 +1883,9 @@ static int b_order_shows(void)
  * streams and indices again, its DIP and the mirrored half's, End (everything
  * put back: the textures, the env mode's stage 1, TFACTOR). Its draws are
  * unlit, the same arrays and ranges the op's own draw gave. Here the ops of the
- * walk's segments are kept, and once the walk is over Begin runs once, each
- * segment's ops are one group (the segment's list slot: an unlit list beside
- * the lit one), End runs once: a mesh's silhouette is one target switch, not
- * one for each op. The silhouette's draws are all one colour, so their order
+ * walk's segments are kept. Begin and End run once per mesh. The segments
+ * use separate unlit lists unless the palette can draw them together.
+ * The silhouette's draws are all one colour, so their order
  * among themselves does not show unless the stencil is on (interleave then).
  * The game's Begin and End are called themselves (guest_thiscall), their
  * arguments the walk's: the texture records in the guest's own globals (the
@@ -1969,6 +1969,50 @@ static void b_sil_streams(uint32_t vsh, const uint32_t *vb, uint32_t ib)
 	d3d8_host_indices(ib, 0);
 }
 
+static const struct GfxPalSkin *pk_shadow(uint32_t mask);
+
+static int b_sil_batch(const struct GxcProg *pr, struct GfxNative *pass,
+		       int mirror, uint32_t count)
+{
+	struct GfxNative grp = pass[0];
+	uint32_t halves = mirror ? 2 : 1;
+	uint32_t mask = 0, ops = 0, idx = 0;
+	uint32_t lit = 1, blend = 1;
+
+	if (!grp.pal || count < 2 || pr->nsegs > 32)
+		return 0;
+	d3d8_get_render_state(137, &lit);
+	d3d8_get_render_state(27, &blend);
+	if (lit || (mirror && blend))
+		return 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		const struct SilSeg *sg = &g_sil_segs[i];
+
+		if (sg->seg >= pr->nsegs || sg->off != ops ||
+		    (i && sg->seg <= g_sil_segs[i - 1].seg))
+			return 0;
+		mask |= 1u << sg->seg;
+		ops += sg->nops;
+		idx += sg->idx;
+	}
+	grp.pal = pk_shadow(mask);
+	if (!grp.pal)
+		return 0;
+	grp.nops = ops;
+	grp.ops = g_sil_ops;
+	grp.idx = pr->idx;
+	grp.half = mirror ? &pass[1] : NULL;
+	grp.list = NULL;
+	grp.pal_seg = 0;
+	grp.interleave = 0;
+	grp.resend = 1;
+	if (!d3d8_native_group(&grp, ops * halves, idx * halves))
+		++g_b.refused;
+	++g_b.sil_groups;
+	g_b.sil_ops += ops;
+	return 1;
+}
+
 /*
  * the whole pass at the walk's end (rec 0: groups to the back end; 2, the dry
  * check's: each draw recorded, nothing drawn)
@@ -1985,6 +2029,8 @@ static void b_sil_run(const struct GxcProg *pr, uint32_t model, uint32_t vsh,
 	uint32_t st = 0;
 
 	d3d8_get_render_state(52, &st);
+	if (g_sil_batch && !rec && !st && b_sil_batch(pr, pass, mirror, nsegs))
+		goto done;
 	for (uint32_t k = 0; k < nsegs; ++k) {
 		const struct SilSeg *sg = &g_sil_segs[k];
 
@@ -2031,6 +2077,7 @@ static void b_sil_run(const struct GxcProg *pr, uint32_t model, uint32_t vsh,
 		++g_b.sil_groups;
 		g_b.sil_ops += sg->nops;
 	}
+done:
 	if (mirror) {
 		/* the game's silhouette leaves the mirrored half's */
 		d3d8_host_stream(0, vb[3], 12);
@@ -2870,7 +2917,13 @@ struct PkRest {
 	uint32_t sk2, hash, refs, used;
 	struct GxcPalRest *r;
 };
+struct PkShadow {
+	uint8_t *list;
+	uint32_t mask, shape, bytes, prims, refs;
+};
+
 struct PkMesh {
+	struct PkShadow shadow;
 	struct GxcMesh *m;
 	struct GxcPal *pal; /* NULL: a refused build (why, at refused) */
 	struct PkRest *rest;
@@ -3006,6 +3059,7 @@ static void pk_free(struct PkMesh *pm)
 {
 	if (pm->rest && pm->rest->refs)
 		--pm->rest->refs;
+	gxc_free32(pm->shadow.list);
 	gxc_pal_free(pm->pal);
 	free(pm);
 }
@@ -3211,6 +3265,95 @@ static int pk_why(Guest *g, struct GxcMesh *m, uint32_t model, int mirror)
 		return PKW_SKEL;
 	return -1;
 }
+
+#ifdef HAVE_SIL
+static const void *pk_shadow_list(void *owner, uint32_t seg, uint32_t shape,
+				  uint32_t *bytes, uint32_t *prims,
+				  uint32_t *refs)
+{
+	const struct PkMesh *pm = g_pd.pm;
+
+	(void)owner;
+	if (!pm || seg || pm->shadow.shape != shape || !pm->shadow.list)
+		return NULL;
+	const struct PkShadow *sh = &pm->shadow;
+
+	*bytes = sh->bytes;
+	*prims = sh->prims;
+	*refs = sh->refs;
+	return sh->list;
+}
+
+/*
+ * Each list starts with its own matrix loads and ends with GX padding.
+ * A complete run can share the mesh's arrays and one draw setup.
+ * Keep the bytes with the mesh until GX retires it.
+ */
+static int pk_join_shadow(struct PkMesh *pm, uint32_t mask)
+{
+	struct GxcPal *p = pm->pal;
+	struct PkShadow sh = { .mask = mask };
+	uint32_t first = (uint32_t)__builtin_ctz(mask);
+	uint32_t offset = 0;
+
+	/* The first draw builds a list for each segment. */
+	sh.shape = p->seg[first].list[GXC_PAL_SHAPE_UNLIT] ?
+			   GXC_PAL_SHAPE_UNLIT :
+			   GXC_PAL_SHAPE_POS;
+	for (uint32_t i = 0; i < p->nsegs; ++i) {
+		const struct GxcPalSeg *sg = &p->seg[i];
+		uint32_t n = sg->bytes[sh.shape];
+
+		if (!(mask & (1u << i)))
+			continue;
+		if (!sg->list[sh.shape] || !n || (n & 31) ||
+		    n > (128u << 10) - sh.bytes)
+			return 0;
+		sh.bytes += n;
+		sh.prims += sg->nprim;
+		sh.refs += sg->nref;
+	}
+	if (g_pk_held + sh.bytes > g_pk_cap || gxroom_low())
+		return 0;
+	sh.list = gxc_alloc32(sh.bytes + 32);
+	if (!sh.list)
+		return 0;
+	for (uint32_t i = 0; i < p->nsegs; ++i) {
+		const struct GxcPalSeg *sg = &p->seg[i];
+
+		if (!(mask & (1u << i)))
+			continue;
+		memcpy(sh.list + offset, sg->list[sh.shape],
+		       sg->bytes[sh.shape]);
+		offset += sg->bytes[sh.shape];
+	}
+	memset(sh.list + offset, 0, 32);
+	pk_written(sh.list, sh.bytes);
+	pm->shadow = sh;
+	p->bytes += sh.bytes;
+	g_pk_held += sh.bytes;
+	if (g_pk_held > g_pk_held_max)
+		g_pk_held_max = g_pk_held;
+	return 1;
+}
+
+static const struct GfxPalSkin *pk_shadow(uint32_t mask)
+{
+	static struct GfxPalSkin pass;
+	struct PkMesh *pm = g_pd.pm;
+
+	if (!pm || !pm->pal || !mask || pm->pal->nsegs > 32 ||
+	    (pm->pal->nsegs < 32 && (mask >> pm->pal->nsegs)))
+		return NULL;
+	if (!pm->shadow.list && !pk_join_shadow(pm, mask))
+		return NULL;
+	if (pm->shadow.mask != mask)
+		return NULL;
+	pass = pm->gp;
+	pass.list = pk_shadow_list;
+	return &pass;
+}
+#endif
 
 static const void *pk_list(void *owner, uint32_t seg, uint32_t shape,
 			   uint32_t *bytes, uint32_t *prims, uint32_t *refs)

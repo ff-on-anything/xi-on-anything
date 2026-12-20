@@ -5351,6 +5351,7 @@ static void test_palskin_draw(void)
  */
 /* (the groups given a point light: the palette leaves them) */
 static int g_pk_point;
+static uint32_t g_pk_batches;
 static uint32_t g_pk_groups, g_pk_pal_groups, g_pk_sil_groups;
 static int pk_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts)
 {
@@ -5360,6 +5361,7 @@ static int pk_group(const struct GfxNative *gr, uint32_t draws, uint32_t verts)
 	if (g_sil_in) {
 		/* the silhouette's draws: unlit, the factor alone */
 		++g_pk_sil_groups;
+		g_pk_batches += gr->pal && !gr->list;
 		pk_dev_shape(g_pk_dev, 2);
 	} else {
 		pk_dev_shape(g_pk_dev, 0);
@@ -5542,6 +5544,12 @@ static void pk_sil_pre(void)
 {
 	pk_pre();
 	sil_gate_open();
+}
+
+static void pk_sil_all(void)
+{
+	pk_sil_pre();
+	wr8(RES + 0x33, 0);
 }
 
 static void test_palskin_glue(void)
@@ -5760,6 +5768,9 @@ static void test_palskin_glue(void)
 	 */
 	setenv("FFXI_GX_CHARS_SIL", "1", 1);
 	gxchars_setup(1);
+	check(pk_glue_frames(3, ref, pk_sil_pre), "shadow reference");
+	setenv("FFXI_GX_SIL_BATCH", "1", 1);
+	gxchars_setup(1);
 	g_pk_groups = g_pk_pal_groups = g_pk_sil_groups = 0;
 	g_log[0] = 0;
 	check(pk_glue_frames(60, pic, pk_sil_pre),
@@ -5767,6 +5778,31 @@ static void test_palskin_glue(void)
 	check(g_pk_sil_groups > 0 && g_pk_pal_groups == g_pk_groups &&
 		      pk_log_num("unlit shapes ") == 1,
 	      "palskin glue: the silhouette's groups drawn by the palette too, its lists made once at their first ask");
+	check(g_pk_batches == 59 && g_pk_sil_groups == 65 &&
+		      !memcmp(pic, ref, g_bw * H * 4),
+	      "six shadow groups share one draw after the first frame");
+	g_pk_batches = 0;
+	check(pk_glue_frames(2, pic, pk_sil_all) && !g_pk_batches,
+	      "changing visible groups leaves the shadow on separate lists");
+	unsetenv("FFXI_GX_SIL_BATCH");
+	gxchars_setup(1);
+	check(pk_glue_frames(2, ref, pk_sil_all) &&
+		      !memcmp(pic, ref, g_bw * H * 4),
+	      "the newly visible material casts its shadow");
+	setenv("FFXI_GX_SIL_BATCH", "1", 1);
+	gxchars_setup(1);
+	g_pk_batches = 0;
+	check(pk_glue_frames(1, pic, pk_sil_all) && !g_pk_batches,
+	      "the first frame builds separate shadow lists");
+	gxc_alloc32_fail_above = 1;
+	check(pk_glue_frames(1, pic, pk_sil_all) && !g_pk_batches &&
+		      !memcmp(pic, ref, g_bw * H * 4),
+	      "an allocation failure keeps every shadow group visible");
+	gxc_alloc32_fail_above = 0;
+	check(pk_glue_frames(1, pic, pk_sil_all) && g_pk_batches == 1 &&
+		      !memcmp(pic, ref, g_bw * H * 4),
+	      "shadow groups join when memory is available again");
+	unsetenv("FFXI_GX_SIL_BATCH");
 	unsetenv("FFXI_GX_CHARS_SIL");
 	/*
 	 * no memory for a mesh draw's arrays: the CPU path's path leaves the
