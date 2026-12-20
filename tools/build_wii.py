@@ -140,7 +140,7 @@ def compiler_version(compiler):
     return v
 
 
-def stale(obj, key, deps):
+def stale(obj, key, deps, source):
     """Whether obj needs building: a new key, or a header it read changed."""
     stamp = obj.with_suffix('.stamp')
     if not obj.exists() or not stamp.exists() or not deps.exists():
@@ -149,7 +149,11 @@ def stale(obj, key, deps):
         return True
     text = deps.read_text().replace('\\\n', ' ').split(':', 1)[-1]
     built = obj.stat().st_mtime_ns
-    for dep in shlex.split(text):
+    # Identical sources in different folders can include different headers.
+    paths = shlex.split(text)
+    if not paths or ROOT / paths[0] != source:
+        return True
+    for dep in paths:
         p = Path(dep) if Path(dep).is_absolute() else ROOT / dep
         if not p.exists() or p.stat().st_mtime_ns > built:
             return True
@@ -198,7 +202,7 @@ def compile_one(job):
         [compiler, compiler_version(compiler),
          platform.machine(), f] + epoch).encode()).hexdigest()
     deps = obj.with_suffix('.d')
-    if stale(obj, key, deps):
+    if stale(obj, key, deps, s):
         cmd = [compiler
               ] + f + ['-MMD', '-MF',
                        str(deps), '-c',
