@@ -69,6 +69,10 @@ int gfx_tracing;
 uint32_t gfx_present_tag;
 uint64_t gfx_present_at_ns;
 int gfx_present_holds;
+int gfx_shadow_multi;
+int gfx_dump_every;
+uint64_t gfx_dump_written, gfx_dump_dropped;
+void (*gfx_dump_flush)(int ms);
 struct gfx_shown gfx_shown[GFX_SHOWN_RING];
 uint32_t gfx_shown_made;
 struct gfx_trace gfx_trace;
@@ -9639,6 +9643,11 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
 	(void)s;
 }
 void gfx_fx_set(const char *key, float v)
+{
+	(void)key;
+	(void)v;
+}
+void gfx_fx_default(const char *key, float v)
 {
 	(void)key;
 	(void)v;

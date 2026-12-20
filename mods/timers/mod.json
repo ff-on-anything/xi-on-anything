@@ -2,5 +2,7 @@
   "name": "timers",
   "title": "Timers",
   "version": "1.0",
-  "platforms": ["*"]
+  "platforms": [
+    "windows", "xbox", "macos", "ios", "linux", "android", "web", "switch"
+  ]
 }

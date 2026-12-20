@@ -301,6 +301,22 @@ void SDL_PumpEvents(void)
 {
 	poll_input();
 }
+
+bool SDL_HasEvent(Uint32 type)
+{
+	bool found = false;
+
+	lock(&g_qlock);
+	for (unsigned int i = g_qhead; i != g_qtail; i = (i + 1) % QUEUE) {
+		if (g_queue[i].type == type) {
+			found = true;
+			break;
+		}
+	}
+	unlock(&g_qlock);
+	return found;
+}
+
 bool SDL_PushEvent(SDL_Event *e)
 {
 	return push(e);
