@@ -89,6 +89,32 @@ then compiles in Docker if needed. Add `--no-translate` to keep the translation 
 (`platforms/wii/layout/crowd-c347.ld`). `--layout <file>` or `XI_WII_LAYOUT=<file>` picks another
 order, and `XI_WII_LAYOUT=none` links in the plain order.
 
+For the 2025-11-12 client, try the order from the 30-player Markets
+replay. The order depends on the translated functions in that build.
+
+```sh
+python3 tools/build_wii.py host --layout platforms/wii/layout/markets-2025-11-12.ld
+```
+
+For an experimental terrain lighting cache, set `XI_WII_SUN_CACHE=1`
+when building. This writes the usual DOL. Omit the variable and rebuild
+to restore full precision.
+
+```sh
+XI_WII_SUN_CACHE=1 python3 tools/build_wii.py host \
+    --layout platforms/wii/layout/markets-2025-11-12.ld
+```
+
+This build keeps 160 terrain light sets. It rounds directional light
+colour and direction to steps of 1/256 when looking up a set. A new set
+uses the original values. Reuse can change shading slightly. Compare
+sunrise, dusk and weather changes before enabling it by default.
+
+Set `XI_WII_SUN_CACHE=2` to also round directional light keys for
+character draws. This uses the same step in camera space. Point and
+spot lights keep full precision. Check moving characters and camera
+turns for changes in shading.
+
 Other targets:
 
 | Target | What |
@@ -152,7 +178,71 @@ next run. The installed version is read from `version.json` in or beside the gam
 update writes to the card, so it asks first. `FFXI_WII_UPDATE=check|apply` runs the updater with no
 menu.
 
-**Over the network, for development.** Send the resident loader once through the Homebrew Channel,
+### Repeated builds with Wiiload
+
+Run `python3 tools/build_wii.py receiver`. Extract
+`build/wii/XI-Wiiload-Receiver.zip` to the SD root. Open **XI Wiiload Receiver**
+from the original Homebrew Channel. It starts even if the channel is offline.
+Leave `apps/xi-receiver/boot.dol` in place.
+
+If the channel already has an IP, you can start the same receiver without the
+SD install. Set the Wii address and send the starter once.
+
+```bash
+export WIILOAD=tcp:192.168.1.50
+wiiload build/wii/xi-receiver-start.dol
+```
+
+Use the IP shown on the Wii. Once it says **Ready for Wiiload**, send the
+small return test. Check the sender address on the TV and tap the console's
+RESET button at the trust prompt within 45 seconds. The test shows a message
+for about three seconds and exits. Wait for **Ready** with your PC listed
+before sending XI.
+
+```bash
+wiiload build/wii/xi-return-test.dol
+wiiload build/wii/xi-on-anything.dol
+```
+
+Hold HOME in XI for a second to return to the receiver. Wait for the IP
+before sending another build. Press RESET while waiting to return to the
+Homebrew Channel.
+
+To wait for the paired SD receiver after a run, use the command below.
+It checks the receiver's reply and stops after five minutes.
+
+```sh
+python3 tools/wii_net_run.py --wii <wii-ip> --wait-receiver --back-timeout 300
+```
+
+The receiver gives Wi-Fi and address assignment 90 seconds in total.
+If startup keeps failing, it restarts from memory and reloads IOS.
+
+Receiver 1.3 also watches uploads of at least 1 MiB from the paired PC.
+It restarts if no bytes arrive for ten seconds or if two consecutive
+15-second windows predict that the upload will take over five minutes.
+It drops the partial build. Send it again when the receiver says **Ready**.
+The restart preserves the pairing and leaves running games alone.
+
+Send `xi-receiver-start.dol` to a waiting receiver to try the new version
+for this session. To keep it after a power cycle, extract the receiver
+ZIP to the SD root. The ZIP leaves `peer.bin` in place.
+
+The receiver saves the approved PC address in `sd:/apps/xi-receiver/peer.bin`.
+It remembers the address across restarts. To forget it, exit the receiver,
+delete that file and start the receiver again. Without a writable SD card,
+a new approval lasts until you exit. Missing or damaged records require
+another tap.
+
+Use only on a trusted LAN. Wiiload has no authentication. Any device that
+gets the saved IP can send builds. Reserve the PC address in the router.
+Keep TCP port 4299 off the public internet.
+Send XI builds that reserve the loader's memory. Other apps can overwrite it.
+The receiver only listens between runs. It keeps uploads in RAM.
+
+### Resident loader with a card cache
+
+Send the resident loader once through the Homebrew Channel,
 then send programs straight to it:
 
 ```bash
@@ -167,10 +257,185 @@ brings the network up with no limit on tries and waits on port 7779. It keeps th
 card, so sending the same DOL again sends no bytes. Reset while it waits returns to the Homebrew
 Channel. A power cycle clears it.
 
+To check startup and return without logging in, run this twice. The
+first run uploads a new build. The second can use the copy on the SD card.
+
+```bash
+python3 tools/wii_net_run.py --wii <wii-ip> --loader build/wii/xi-loader.dol \
+    --dol build/wii/xi-on-anything.dol --arg=FFXI_WII_BOOT_TEST=1
+```
+
+Look for `Startup test complete`, `done: exit 0` and the loader's IP.
+If startup stalls, note the last line on the TV. With a resident loader,
+XI allows 45 seconds for WiiConnect24, controllers and the initial SD
+mount together. The timer stops before XI writes to the card. It cannot
+recover a stall before video starts or while interrupts stay off.
+
 `tools/wii_net_run.py` does the same with more control: runs files, a listening or dialling log
 stream on port 7777, and `--card-log` to read a run's log back from the card when the live stream
 lost some of it. The game's log streams to the PC as checksummed records, and the run's files come
 back with it.
+
+### Measure Bastok Markets
+
+The Wii caps gameplay at 30 FPS. GM Home and Bastok Mines reached
+that target on hardware. Keep them off the benchmark list. The replay
+starts in GM Home and returns there when Markets finishes.
+
+Use the [replay server](../../tools/replay/README.md) on a trusted LAN.
+It accepts test sign-ins. Use the PC's LAN address for both IP arguments.
+
+```bash
+python3 tools/replay/replayserver.py --huffman "<folder with compress.dat>" \
+    --bind "$PC" --public-ip "$PC" --suite tools/replay/wii-busy.txt --autoplay markets
+```
+
+Pass these arguments to the game through the loader. Use the session
+printed by the replay server. Restart the server for each run.
+
+```text
+--server <PC-IP> --user replay --pass replay
+--authport 55231 --dataport 55230 --viewport 55001
+FFXI_LSB_SESSION=<session> FFXI_AUTO_LOBBY=1 FFXI_WII_ZONE_ONLY=235
+FFXI_GX_CROWD=100 FFXI_WII_TIMEOUT=300
+FFXI_GX_ZONE_BUILD_KB=512 FFXI_GX_ZONE_POSITIONS=1
+FFXI_GX_CLIP_CACHE=1 FFXI_GX_CLASS_ORDER=1
+```
+
+Run `python3 tools/wii_zone_times.py <run>/log.txt` and use zone 235.
+`FFXI_WII_ZONE_ONLY` records FPS for the selected zone. It still logs
+zone transitions. The game can enter the lobby several times on login.
+Pass these options to `tools/wii_net_run.py` to stop on the first return
+to the lobby after Markets.
+
+```bash
+--end-after 'zone-time.*zone=235 receipt_ms=' --end 'zone-time.*zone=210 receipt_ms='
+```
+
+If login times out, XI can keep sending heartbeats while it waits
+for input. For unattended runs, add the following option. It keeps
+the usual failure checks and asks XI to quit 15 seconds after a
+client timeout, even before Markets loads.
+
+```bash
+--fail 'freeze: no new frame|stall: no scheduling|GUEST CRASH|script stopped at line|\*\*\* CRASH|^client connection timeout$'
+```
+
+The timer waits for the loading screen and the first map model or native
+terrain list. It counts whole two-second windows until the zone changes.
+The report includes stalls and the longest frame. The crowd marker uses
+character draw calls. The replay supplies 30 players in Markets.
+
+Use `crowded.fps` for the first 12 full windows after the crowd marker.
+The parser skips the window containing the marker and includes stalls.
+If the crowd ends early, the report omits `crowded`. Use `playback.fps`
+for the whole visit.
+
+Compare `crowded.char_draws_per_frame` across runs. It counts character
+draws in those same windows. A player can take several draws. Older logs
+omit this count.
+
+For the PS2 settings used in the console tests, add
+`FFXI_PS2_ENGINE=1 FFXI_DISPOBJCAM=0`. This lets the game scale effects
+under load and keeps the player as the origin for sorting characters.
+Leave the character limit at 15 and use the same replay for comparisons.
+Add `FFXI_GX_ZONE_LOG=1` to check terrain cache use and evictions.
+Use `FFXI_LODLOG=1` to count terrain draws by model level. The count
+includes direct GX draws and packets. A model in all three slots
+counts under `one model`.
+
+For a comparison with terrain light rounding only, build with
+`XI_WII_SUN_CACHE=1` and the Markets layout. Add these options to
+the replay and PS2 settings above.
+
+```text
+FFXI_GX_CPKT_LIGHTS=1 FFXI_GX_PALSKIN_CUBE=1 FFXI_GX_WL=maps_fixed
+```
+
+This assigns each texture stage a fixed GX map. The Wii tries to
+keep the pose workspace in MEM1, leaving 128 KB for libogc.
+If the space is tight it uses the heap. To measure the same build
+with the workspace on the heap, add `FFXI_KZPOSE_MEM1=0`.
+
+Use `FFXI_GX_SIL_BATCH=1` to draw the player's shadow once per
+piece of equipment. The first draw builds the individual lists.
+The Wii can then join the visible groups that share the same setup.
+If the visible groups change or memory runs low, it uses the
+individual lists. The option is off by default.
+
+In the bridge view this cuts the player's shadow from 21 groups to
+5. Expect about 151 character draws per frame instead of 167 with
+the same actors. Keep the crowd threshold at 100 for both runs.
+
+To keep terrain clipping and transform tables in MEM1, add both
+`FFXI_WII_GX_MEM1=1` and `FFXI_WII_FRAMES_FIRST=1` to the same run.
+The first option asks the page table allocator to leave 448 KB free
+when it fits. The second puts the frame pool ahead of heap allocations
+that could otherwise consume that space. The terrain tables fall back
+to the heap when there is too little room. Look for
+`[zonegx] Terrain tables use 129 KB of MEM1` in the startup log.
+
+The optional `FFXI_GX_G1COUNT` palette counter needs 512 KB.
+The game allocates that table only when counting is enabled.
+
+To test early lighting setup, build with `XI_WII_SUN_CACHE=2` and pass
+`FFXI_GX_CPKT_LIGHTS=1` to the game. When a character draw needs a new
+set of directional lights, the renderer can prepare it before looking
+up the draw packet. Compare with the same DOL and the switch off.
+
+To try GX skinning for reflective equipment, pass
+`FFXI_GX_PALSKIN_CUBE=1`. The Wii skips cube textures in the
+reflection stage. Meshes with a 2D reflection or environment map
+still use CPU skinning. Use `FFXI_GX_PALSKIN_LOG=1` to count the
+meshes that reached GX.
+
+Native terrain reserves another 5 MB of MEM2 for the host. With the
+default texture budget and MMU tables in MEM2, the host keeps 33 MB.
+Screenshots or profiling raise that to 34 MB. `FFXI_WII_HOST_MB`
+overrides the total.
+
+When the PC dials the Wii, `tools/wii_net_run.py` retries a dropped
+log connection for up to `--idle` seconds, capped at 60. It checks the
+run name before appending records.
+
+For a CPU profile, add `FFXI_WII_PROFILE_ZONE=235 FFXI_WII_PROFILE=14,10,300`.
+This samples for ten seconds starting about 14 seconds after the first
+map frame in Markets. Remove the profiler for the timing run.
+
+For a folded profile of the 2025-11-12 client, pass
+`--build 2025-11-12` to `tools/wii_classify.py`. Give it the frame
+count during sampling and the same `--hz` used for the recording.
+
+### Native Wii functions from the PS2 reference
+
+When a profile points to a slow routine, consider implementing it in
+native Wii code using the PS2 decompilation as a guide. Check the PS2
+assembly where the recovered C is unclear. Keep the translated path
+available for comparison.
+
+For example, PS2 `DrawBGModel` (0x00124790) checks each group's bounds.
+Consecutive visible groups with the same setup index use a short command
+that continues the previous draw. On Wii, check which GX state can be
+reused in `host/zonegx.inc`. Preserve draw order and verify the picture,
+device state and frame times with the same replay.
+
+`KO_MapLocation::GetModelLOD` (0x0012ad50) uses the near model if
+the squared grid distance is below five or the far model is missing.
+Check the available models first. In the Markets bridge view, only
+3 of 445 GX draws had a different model in a farther slot.
+
+For characters, start with `XiSkeletonActor::CalcLightMatrix`
+(0x001cc4f0) and `SortLightMatrix` (0x001cc070). The PS2 compares three
+lights by the sum of squared RGB values and puts the strongest first.
+`KzOSM::LinkDisplayList` (0x001571f0) handles individual groups.
+Check which lighting inputs the Wii groups share before reusing them.
+
+Use `FFXI_GX_ZONEGX_DRY=127` to sample terrain draw state. For
+characters, use `FFXI_GX_CPKT_DRY=71 FFXI_GX_CPKT_LOG=1`. Remove
+these checks for the timing run. Any nonzero character check rate
+starts the GX recorder at boot. It decodes every FIFO command even
+between samples. The crowd can appear too late for a timing result.
+Use full precision when checking for exact light register matches.
 
 ## 5. Run in Dolphin
 
@@ -233,21 +498,25 @@ These are on by default. Each has a switch back, set as an argument (`FFXI_X=0`)
 | Zone draws on GX: display lists, the zone instance natively, draws as list calls | `FFXI_GX_ZONE`, `FFXI_GX_WORLD`, `FFXI_GX_ZONE4` |
 | The zone's packet runtime, and its fast path | `FFXI_GX_ZPKTX=0`, `FFXI_GX_ZPKT_FAST=0` |
 | Native GX zone draws, with a fallback per submesh | `FFXI_GX_ZONEGX=0` |
+| Terrain display lists use up to 2688 KB | `FFXI_GX_ZONE_KB=2048` |
 | Native GX lighting on terrain strips | `FFXI_GX_ZONEGX_MARKET_LIGHTS=0` |
 | Zone lists keyed without fog values | `FFXI_GX_ZONE4_FOGKEY=1` (the old key) |
 | Zone lamps lit by GX, the zone cull | `FFXI_GX_LAMPSGX`, `FFXI_GX_ZONECULL` |
+| Check the nearest vertex when a light falls inside a mesh's box | `FFXI_GX_POINTVTX=0` |
+| Use the same check for native terrain and display lists up to 1024 vertices | `FFXI_GX_ZONE_POSITIONS=0` |
 | Bright vertex-coloured strips lit by GX | `FFXI_GX_BRIGHTVTX=0` |
 | Characters drawn natively, vertices read by index | `FFXI_GX_CHARS`, `FFXI_GX_CHARS_NRM` |
 | Characters on the packet runtime | `FFXI_GX_CPKT=0` |
 | Skinning in paired singles, and by GX's matrix palette | `FFXI_GX_SKINPS=0`, `FFXI_GX_PALSKIN=0` |
 | The player's silhouette natively | `FFXI_GX_CHARS_SIL=0` |
 | Native posing in single precision | `FFXI_KZPOSE` |
+| Keep pose data in MEM1 when it fits | `FFXI_KZPOSE_MEM1=0` |
 | The ground shadow walked natively | `FFXI_GX_SHADOWRX=0` |
 | The native writer for DrawPrimitiveUP (interface, shadows, names) | `FFXI_GX_UPWRITER=0` |
 | Lights derived once per light and view | `FFXI_LIGHTCACHE` |
 | Matrix math, environment getters and `_ftol` natively | `FFXI_MATHFAST=0`, `FFXI_ENVGET=0`, `FFXI_FTOL` |
 | Fast exact `sqrt` and `sqrtf` | `FFXI_WII_FASTSQRT=0` |
-| The PS2's character cap of 15, nearest first | `FFXI_WII_CHARS_MAX=24`, `FFXI_NEARFIRST=0` |
+| The Wii uses the PS2's minimum of 15 characters, nearest first | `FFXI_WII_CHARS_MAX=24`, `FFXI_NEARFIRST=0` |
 | The PS2's object cap, and off-screen actors not posed | `FFXI_DISPOBJ=0`, `FFXI_PS2_POSE=0` |
 | A MEM2 floor for the zone lists | `FFXI_GX_MEM_FLOOR_KB=0` |
 | `GX_PixModeSync` before TEV register loads (fixes crowd colours) | `FFXI_GX_TEVREGSYNC` |
