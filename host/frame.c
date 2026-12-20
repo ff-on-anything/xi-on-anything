@@ -1781,6 +1781,11 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 			limit = 600;
 	}
 #endif
+#ifdef FFXI_WII
+	/* Login and FFXI_FPS_LIMIT can both request a higher rate. */
+	if (!limit || limit > 30)
+		limit = 30;
+#endif
 	if (limit != g_limit)
 		g_limit = limit, g_next = 0;
 #if HAVE_FRAME
@@ -1791,18 +1796,21 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 		g_net_due = 0,
 		g_net_ms =
 			0; /* (a tick held back then would give the next uncapped stretch its milliseconds) */
+#ifdef FFXI_WII
+		rt_log("[recomp] frame: Wii limit %u fps\n", g_limit);
+#else
 		rt_log("[recomp] frame: %s\n",
 		       !g_on ? "the game's own pacing" :
 		       frame_sim.fps && world ?
 			       "fixed simulation steps" :
 			       "uncapped, the world at the wall clock's speed");
+#endif
 	}
 #endif
 	uint64_t now = rt_monotonic_ns();
 	struct pace_present p = { 0 };
 	struct pace_stats stats;
 	int aimed = g_aimed;
-	double hz;
 
 	g_aimed = 0;
 #if HAVE_FRAME
@@ -1825,10 +1833,16 @@ void frame_present(int uncapped, int menus30, uint32_t limit, int unpaced,
 		pace_present(now, now, &p);
 		g_next = 0;
 	} else {
+#ifdef FFXI_WII
+		/* The cap also applies before the game clock is available. */
+		limit_frame(now);
+#else
 		/* vsync already holds a cap at or over the display's rate */
-		hz = g_pace_on ? pace_hz(now) : 0.0;
+		double hz = g_pace_on ? pace_hz(now) : 0.0;
+
 		if (g_on && g_limit && (!hz || g_limit < hz * 0.99))
 			limit_frame(now);
+#endif
 		if (g_pace_on)
 			pace_present(now, rt_monotonic_ns(), &p);
 	}

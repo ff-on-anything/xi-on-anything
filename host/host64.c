@@ -365,7 +365,7 @@ static uint32_t com_call(uint32_t obj, unsigned slot, unsigned nargs,
  * Android starts at 30, because a phone runs hot and on battery, until the
  * player picks another (modern.cfg).
  */
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(FFXI_WII)
 static uint32_t g_fps_divisor = 2, g_fps_global;
 #else
 static uint32_t g_fps_divisor = 1, g_fps_global;
@@ -2186,11 +2186,19 @@ static void present_hook(void)
 	 */
 	uint32_t limit = g_fps_addon < 0 ? g_fps_limit : 0;
 
+#ifdef FFXI_WII
+	/* Keep slow frames at wall-clock speed under the Wii's 30 fps cap. */
+	if (want <= 2) {
+		want = frame_supported() ? 0 : 2;
+		limit = 30;
+	}
+#else
 	if (g_fps_addon < 0 && want == 1 && frame_supported())
 		want = 0, limit = 60;
 	/* 30 too, where frame.c paces frames to the display's refreshes */
 	if (g_fps_addon < 0 && want == 2 && frame_display_able())
 		want = 0, limit = 30;
+#endif
 	/* uncapped behind another app: held lower, so it costs less */
 	if (bg_fps() && !user32_focused() && (!limit || limit > bg_fps()))
 		limit = bg_fps();
