@@ -1798,7 +1798,8 @@ static void lv_registry(void)
 		  1, 0, 1, NULL, NULL, lv_dispobj_set, lv_dispobj_get, 0, "",
 		  LV_AB_OK, 6.0f, 0 },
 		{ "dispobjcam", NULL,
-		  "1: the buckets' origin the camera's eye (the PS2's CameraPos), 0 the player's place (the game's)",
+		  "Group actors by distance from the player (0, PS2) "
+		  "or the camera (1)",
 		  LV_RUNTIME, "0 (FFXI_DISPOBJCAM)", 1, 0, 1, NULL, NULL,
 		  lv_dispobj_set, lv_dispobj_get, 1, "", LV_AB_OK, 6.0f, 0 },
 		{ "gxworld", NULL,

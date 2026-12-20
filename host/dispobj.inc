@@ -20,9 +20,9 @@
  *                        where their actors end up, and how many of the 15
  *                        nearest reach OnDraw's counter. No change in
  *                        behaviour. Off by default.
- *   FFXI_DISPOBJCAM=1    the bucket origin is the camera's eye (the PS2's
- *                        CameraPos), not the player's actor. Off by
- *                        default. The lever "dispobjcam".
+ *   FFXI_DISPOBJCAM=1    use the camera's eye for the buckets. Off by
+ *                        default. On PS2, AtelIdle copies the player's
+ *                        position into CameraPos. The lever "dispobjcam".
  */
 #if defined(FFXI_WRAP_DISPOBJ_CAP) && defined(FFXI_WRAP_DISPOBJ_PUT) &&     \
 	defined(FFXI_WRAP_DISPOBJ_NEW) && defined(FFXI_WRAP_DISPOBJ_DEL) && \
