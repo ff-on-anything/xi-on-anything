@@ -60,6 +60,12 @@ int res_file_relpath(uint32_t file_id, char *out, size_t n);
 /* A whole file. The caller frees it. NULL if missing. */
 uint8_t *res_file_read(uint32_t file_id, size_t *size);
 
+/*
+ * A zone map's image (xi_game_map's file) as w x h R, G, B, A bytes, rows
+ * top down, fully opaque. The caller frees it. NULL if it cannot.
+ */
+uint8_t *res_map_rgba(uint32_t file_id, int *w, int *h);
+
 /* --- text ----------------------------------------------------------------- */
 
 enum {

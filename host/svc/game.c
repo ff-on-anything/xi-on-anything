@@ -53,6 +53,13 @@
  * - SetTarget (Ashita, 4 hits, use 0): 0x1007A617. The call at +0x16 goes
  *   to 0x10157B40, thiscall on [0x1057876C] (target_t*) with
  *   (entity_t*, 1, 0).
+ * - zone maps (ours, read on 2026-11-02). The table: 0x101F8A40 +28 =
+ *   0x103832B8. The file id switch at 0x101F9C16 holds the blank map
+ *   (+15) and the group bases (+28, +41, +54). The key item switch at
+ *   0x101F8ABE holds its bases at +27, +36 and +45. The floor function is
+ *   at 0x101827A0. The code at 0x101F8CA2 reads the scene manager global
+ *   (+2) and the zone's offset in the character block (+34). The map
+ *   screen calls its key item check at 0x101FB338 +17.
  *
  * The function-shaped ones (job levels, known spells and abilities, master
  * flags) are decoded from their instruction bytes, which hold the offsets
@@ -226,6 +233,24 @@ static const pattern_def patterns[XI_P_COUNT] = {
 	[XI_P_SET_TARGET] = { "target.settarget",
 			      "8B0D????????83C40885C974??85C074??6A006A0150E8",
 			      0, 0, RD_MATCH },
+	[XI_P_MAP_TABLE] = { "map.table",
+			     "8A0D????????5333C05684C95774??8A5424188B7424148B7C2410B9????????84D274078A5903",
+			     28, 0, RD_U32 },
+	[XI_P_MAP_FILE] = { "map.file",
+			    "83E10F83E90074??4974??4974??B8????????C30FBF80????????05????????C30FBF80????????05????????C30FBF80????????05????????C3",
+			    0, 0, RD_MATCH },
+	[XI_P_MAP_KEY_ITEM] = { "map.keyitem",
+				"25F000000074??83F81074??83F82074??B8????????C30FBEC105????????C30FBEC105????????C30FBEC105????????C3",
+				0, 0, RD_MATCH },
+	[XI_P_MAP_FLOOR] = { "map.floor",
+			     "8B542408568D4424108BF18B4C2410508B44240C68000020415152508BCEE8????????84C0750633C05EC20C008D8E????????E8",
+			     0, 0, RD_MATCH },
+	[XI_P_MAP_POS] = { "map.pos",
+			   "8B0D????????565057E8????????568D4C240C578D542412515250A1????????8B88????????51E8",
+			   0, 0, RD_MATCH },
+	[XI_P_MAP_OWNED] = { "map.owned",
+			     "3D7F01000075??C686????000001EB??50??????????83C4048886",
+			     0, 0, RD_MATCH },
 };
 
 enum { ST_NEW, ST_OK, ST_MISSING };
@@ -1238,4 +1263,118 @@ int xi_game_login_status(void)
 	if (zoning || pi < 0 || xi_game_entity((uint32_t)pi) == 0)
 		return 1;
 	return 2;
+}
+
+/* --- zone maps ------------------------------------------------------------ */
+
+enum { MAP_ROW = 14, MAP_ROWS_MAX = 4096 };
+
+/*
+ * The key item that shows a row's map, or 0 for none. Row byte +6 is the
+ * item's index in its group. The game gates no map whose index is 0 or
+ * less, or whose group it does not know.
+ */
+static uint32_t map_key(const uint8_t *row)
+{
+	uint32_t sw = xi_game_ptr_value(XI_P_MAP_KEY_ITEM);
+	int8_t n = (int8_t)row[6];
+	uint8_t group = row[4] & 0xF0;
+
+	if (n <= 0 || !sw || group > 0x20)
+		return 0;
+	return xi_game_rd32(sw + (group == 0x20 ? 27 :
+				  group		? 36 :
+						  45)) +
+	       (uint32_t)n;
+}
+
+static uint32_t map_file(const uint8_t *row)
+{
+	uint32_t sw = xi_game_ptr_value(XI_P_MAP_FILE);
+	int16_t idx;
+	uint8_t group = row[4] & 0x0F;
+
+	if (!sw)
+		return 0;
+	if (group > 2)
+		return xi_game_rd32(sw + 15);
+	memcpy(&idx, row + 8, 2);
+	return xi_game_rd32(sw + 54 - 13 * group) + (uint32_t)idx;
+}
+
+static int map_row(uint32_t zone, int floor, struct xi_map *out)
+{
+	uint32_t t = xi_game_ptr_value(XI_P_MAP_TABLE);
+	uint8_t row[MAP_ROW];
+
+	for (int i = 0; t && i < MAP_ROWS_MAX; ++i) {
+		int16_t z;
+
+		if (!xi_game_rd(t + (uint32_t)i * MAP_ROW, row, MAP_ROW) ||
+		    row[5] == 0)
+			return 0;
+		memcpy(&z, row, 2);
+		if (z != (int16_t)zone || (int8_t)row[2] != floor)
+			continue;
+		out->zone = z;
+		out->floor = (int8_t)row[2];
+		out->scale = (uint8_t)abs((int8_t)row[5]);
+		out->file = map_file(row);
+		out->key_item = map_key(row);
+		out->has_pos = row[6] != 0;
+		out->blank =
+			xi_game_rd32(xi_game_ptr_value(XI_P_MAP_FILE) + 15);
+		memcpy(&out->ox, row + 10, 2);
+		memcpy(&out->oy, row + 12, 2);
+		return out->file != 0;
+	}
+	return 0;
+}
+
+int xi_game_map(uint32_t zone, int floor, struct xi_map *out)
+{
+	return map_row(zone, floor, out) || map_row(zone, 0, out);
+}
+
+/* An addon that shows every map writes mov eax, 1 over the call. */
+enum { MAP_OWNED_CALL = 17, OP_CALL = 0xE8 };
+
+int xi_game_map_shown(const struct xi_map *m)
+{
+	uint32_t site = xi_game_ptr_value(XI_P_MAP_OWNED);
+
+	if (!m->key_item || xi_game_key_item(m->key_item) == 1)
+		return 1;
+	return site && xi_game_rd8(site + MAP_OWNED_CALL) != OP_CALL;
+}
+
+int xi_game_floor(float x, float y, float z)
+{
+#ifdef XI_GAME_NO_GUEST_CALL
+	(void)x;
+	(void)y;
+	(void)z;
+	return -1;
+#else
+	uint32_t fn = xi_game_ptr_value(XI_P_MAP_FLOOR);
+	uint32_t pos = xi_game_ptr_value(XI_P_MAP_POS), mgr, args[3];
+
+	if (!fn || !pos)
+		return -1;
+	mgr = xi_game_rd32(xi_game_rd32(pos + 2));
+	if (!mgr)
+		return -1;
+	memcpy(&args[0], &x, 4);
+	memcpy(&args[1], &y, 4);
+	memcpy(&args[2], &z, 4);
+	return (int)guest_thiscall(fn, mgr, 3, args);
+#endif
+}
+
+uint32_t xi_game_map_zone(void)
+{
+	uint32_t pos = xi_game_ptr_value(XI_P_MAP_POS);
+	uint32_t c = pos ? xi_game_rd32(xi_game_rd32(pos + 28)) : 0;
+
+	return c ? xi_game_rd32(c + xi_game_rd32(pos + 34)) : 0;
 }

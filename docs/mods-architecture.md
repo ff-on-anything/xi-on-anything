@@ -142,6 +142,8 @@ mods/<name>/
 | `itemrows` | Changing the game's own lists |
 | `autotarget` | Input from the event bus |
 | `timers` | A native port of a Windower plugin |
+| `tparty` | Numbers drawn beside the game's own windows |
+| `minimap` | Zone maps, the mouse and a command |
 
 ## What each kind of work uses
 
