@@ -203,6 +203,16 @@ typedef enum xi_game_ptr {
 	XI_P_SET_TARGET,
 	/* Global holding the client's config object: +8 its text language. */
 	XI_P_LANGUAGE,
+	XI_P_MAP_TABLE, /* the zone map table, 14-byte rows */
+	/* The map image file id getter: match = its switch on the group. */
+	XI_P_MAP_FILE,
+	XI_P_MAP_KEY_ITEM, /* the map key item getter's switch */
+	/* int __thiscall (scene manager, float x, y, z): the floor there. */
+	XI_P_MAP_FLOOR,
+	/* Code that reads the scene manager global and the zone offset. */
+	XI_P_MAP_POS,
+	/* The map screen's key item check, a call an addon may patch out. */
+	XI_P_MAP_OWNED,
 	XI_P_COUNT
 } xi_game_ptr;
 
@@ -302,6 +312,33 @@ uint32_t xi_game_target_manager(void); /* target_t's owner, 0 if unknown */
  * 2: in game.
  */
 int xi_game_login_status(void);
+
+/* One row of the game's zone map table. */
+struct xi_map {
+	int16_t zone;
+	int8_t floor;
+	uint8_t scale; /* map pixels per yalm = scale * 0.2 */
+	uint32_t file; /* the image's file id */
+	uint32_t key_item; /* the key item that shows it; 0: none needed */
+	int has_pos; /* 0: a picture the player has no place on */
+	int16_t ox, oy; /* the world origin's offset on the image */
+	uint32_t blank; /* the image the game shows without the key item */
+};
+
+/*
+ * The map for a zone and floor, by the game's rule: that floor's, else
+ * floor 0's. Returns 0 when the zone has no map or the table is unknown.
+ */
+int xi_game_map(uint32_t zone, int floor, struct xi_map *out);
+/* 1 if the game shows the map: it needs no key item, or the player has it. */
+int xi_game_map_shown(const struct xi_map *m);
+/*
+ * The floor id under a world point, as the game's map finds it: a ray
+ * down through the collision mesh. Game thread only. -1: cannot tell.
+ */
+int xi_game_floor(float x, float y, float z);
+/* The zone the map code uses. 0 before login. */
+uint32_t xi_game_map_zone(void);
 
 #ifdef __cplusplus
 }

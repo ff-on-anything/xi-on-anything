@@ -2623,6 +2623,9 @@ static Page PAGES[] = {
 	{ "menu    modsw   ", "Mods",
 	  "Our own touch replacements for parts of the game's interface.",
 	  0x1c0201u, MODS_ROWS, SDL_arraysize(MODS_ROWS) },
+	/* filled by mods alone (add_mod_rows): not listed while empty */
+	{ "menu    hudpagew", "HUD", "What mods draw over the game.", 0x1c0201u,
+	  NULL, 0 },
 	{ "menu    gamepadw", "Gamepad",
 	  "Which button does what: the game's gamepad settings.", 0x1c0209u,
 	  GAMEPAD_ROWS, sizeof GAMEPAD_ROWS / sizeof GAMEPAD_ROWS[0] },
@@ -2662,6 +2665,8 @@ static const Spare SPARES[] = {
 };
 
 static int g_npages; /* all but Addons without mods or the addon host */
+/* The pages with rows, as the Advanced list shows them. */
+static int g_adv_page[NPAGES], g_nadv;
 static int g_spr_track,
 	g_spr_fill; /* a slider's hit area (nothing to see) and its fill */
 /*
@@ -2919,6 +2924,8 @@ static int build_sheet(void)
 	g_spr_blank = sprite_begin();
 	part(0, 0, 1, 1, 1, 1, 0, 0, 0x7f7f7f00u, M_ITEM, GAUGE);
 	for (int k = 0; k < NPAGES; ++k) {
+		if (!PAGES[k].nrows)
+			continue;
 		layout_items(&PAGES[k]);
 		page_sprites(&PAGES[k]);
 	}
@@ -3201,7 +3208,7 @@ static const char ADV_NAME[] = "menu    advancew";
 static uint8_t *adv_layout(size_t *out_size)
 {
 	static const uint8_t NONE[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-	int n = g_npages;
+	int n = g_nadv;
 	const Ref window[2] = { { 0, n - 1, "menu    comwin  " },
 				{ 6, 0, "anc     anc_s   " } };
 	uint8_t *dst = calloc(1, 0x20 + 96 + (size_t)(n + 1) * 64);
@@ -3217,9 +3224,10 @@ static uint8_t *adv_layout(size_t *out_size)
 			down = (uint8_t)((k + 1) % n + 1),
 			id = (uint8_t)(k + 1);
 		const uint8_t links[6] = { up, down, up, down, id, id };
-		Ref ref = { 0, PAGES[k].spr_config, SHEET_NAME };
+		Ref item = { 0, PAGES[g_adv_page[k]].spr_config, SHEET_NAME };
+
 		to += block(dst + to, 16, 6 + 16 * k, 88, 16, k + 1, links,
-			    &ref, 1, "-1", "-1", 0);
+			    &item, 1, "-1", "-1", 0);
 	}
 	Ref tab = { 0, g_spr_adv_title, SHEET_NAME };
 	size_t at = to;
@@ -4350,16 +4358,18 @@ static void page_input(Guest *g)
 static void adv_draw(Guest *g)
 {
 	uint32_t window = window_of(g->ecx);
-	for (int k = 0; k < g_npages; ++k)
-		help(window, k + 1, PAGES[k].str_config_help);
+
+	for (int k = 0; k < g_nadv; ++k)
+		help(window, k + 1, PAGES[g_adv_page[k]].str_config_help);
 	RET(0, 0);
 }
 
 static void adv_input(Guest *g)
 {
 	int ev = (int16_t)ARG(0), id = (int16_t)ARG(1);
-	if (ev == EV_SELECT && id >= 1 && id <= g_npages)
-		open_page(id - 1);
+
+	if (ev == EV_SELECT && id >= 1 && id <= g_nadv)
+		open_page(g_adv_page[id - 1]);
 	RET(0, 2);
 }
 
@@ -4937,7 +4947,7 @@ static void install(void)
 						layout = find_layout(name);
 				title(layout, PAGES[k].str_title);
 			}
-		} else {
+		} else if (PAGES[k].nrows) {
 			uint32_t layout = find_layout(PAGES[k].name);
 			if (!layout)
 				add(LAYOUT_ADD, MGR, PAGES[k].layout),
@@ -5030,7 +5040,9 @@ static void add_mod_rows(void)
 		Row *rows = g_page_rows[k];
 
 		if (p->rows != rows) {
-			memcpy(rows, p->rows, sizeof(Row) * (size_t)p->nrows);
+			if (p->nrows)
+				memcpy(rows, p->rows,
+				       sizeof(Row) * (size_t)p->nrows);
 			p->rows = rows;
 		}
 		for (h = 0; h < p->nrows; ++h)
@@ -5065,6 +5077,14 @@ static void add_mod_rows(void)
 	}
 }
 
+static void list_pages(void)
+{
+	g_nadv = 0;
+	for (int k = 0; k < g_npages; ++k)
+		if (PAGES[k].nrows)
+			g_adv_page[g_nadv++] = k;
+}
+
 static int setup(void)
 {
 	static const uint32_t CONFIG_KNOWN[7] = { FFXI_MODERN_CONFIG_SLOT0,
@@ -5084,6 +5104,7 @@ static int setup(void)
 			return 0;
 	g_npages = g_addons ? NPAGES : NPAGES - 1;
 	add_mod_rows();
+	list_pages();
 	for (size_t k = 0; k < sizeof SPARES / sizeof SPARES[0]; ++k)
 		if (!guest_is(SPARES[k].at, SPARES[k].was, 16) ||
 		    (SPARES[k].dup &&
@@ -5141,6 +5162,9 @@ static int setup(void)
 	for (int k = 0; k < g_npages; ++k) {
 		Page *p = &PAGES[k];
 		size_t n;
+
+		if (!p->nrows)
+			continue;
 		if (k == PAGE_ADDONS)
 			for (int r = 1; r <= ADDON_VIS; ++r) {
 				char name[17];

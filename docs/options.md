@@ -1,8 +1,9 @@
 # Options catalog
 
 Every setting the client has, grouped by what it changes rather than where it lives. In game, the
-player-facing ones are under **Config › Advanced** (`host/modern.c`), in nine pages: Display,
-Graphics, Shadows, Lighting, Atmosphere, Water, Interface, Gamepad and Addons. The tree is at the end.
+player-facing ones are under **Config › Advanced** (`host/modern.c`), in ten pages: Display,
+Graphics, Shadows, Lighting, Atmosphere, Water, Interface, HUD, Gamepad and Addons. HUD is there only
+with a mod that fills it. The tree is at the end.
 
 Sources, as the tables abbreviate them:
 
@@ -196,6 +197,15 @@ when its texture is mostly green. `FFXI_GRASS_LOG=1` logs each ground texture an
 | Addon scale | Interface › [Addons] Addon Scale | | | 1 (0.5–3), apart from UI Scale; modern.cfg `addon_scale`. Addons draw, place and get the mouse in their own pixels, the back buffer's over this (Windower's UI resolution, Ashita's screen size); the overlay scales them up, ImGui's text made at that size |
 | Command key (macOS, iOS) | Interface › [Keyboard] Command Key | | | Command / Ctrl; modern.cfg `cmd_ctrl`. Ctrl: Command is the game's Ctrl on its side (DirectInput and window messages), and a Ctrl bind of an addon fires with it; the overlay's own text fields keep Command. On macOS the menu bar's Command shortcuts (Hide, Close, Minimize, Settings) are off while it is on, all but Quit (Command-Q) |
 
+### HUD
+
+What mods draw over the game. The page is listed only while a mod with rows on it is on.
+
+| Rows | Default |
+|---|---|
+| [Minimap] Minimap, Direction, Markers, Standing Still | On / North Up / All / Show; the `minimap` mod, mods.cfg `[minimap] shown`, `turn`, `dots`, `fade`. The wheel zooms the map, Shift+drag moves it, Shift+wheel sizes it. Chat: `/minimap`, and `/minimap zoom\|size\|opacity [n]`, `reset` |
+| [TParty] Party TP, Target HP % | On / On; the `tparty` mod, mods.cfg `[tparty]` |
+
 ### Gamepad
 
 The game's own button map, registry `padsin000`, which on Windows only `FFXiPadConfig.exe` sets. The
@@ -371,6 +381,9 @@ Config
     │   ├── [Keyboard] ...... Command Key (macOS, iOS)
     │   ├── [Menus: Item Lists] Rows (the itemrows mod)
     │   └── [Auto-target] ... Auto-target, Health, Claim, Swipe (the autotarget mod)
+    ├── HUD (with a mod that fills it)
+    │   ├── [Minimap] ....... Minimap, Direction, Markers, Standing Still (the minimap mod)
+    │   └── [TParty] ........ Party TP, Target HP % (the tparty mod)
     ├── Gamepad (also the game's Gamepad buttons)
     │   ├── [Buttons] ....... Select / Confirm, Cancel, Active Window, Main Menu, Autorun,
     │   │                     Macro Palette (Ctrl), Macro Palette (Alt), Heal / Lock Target,
