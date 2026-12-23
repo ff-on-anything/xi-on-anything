@@ -10,6 +10,9 @@ they do.
 - **Sqwt**: files in `host/sqwt` (branch `feat/sqwt`) that do.
 - "No code reference" means nothing in the client opens it.
 
+When a mod lands, add its files to the Touch column and run
+`python3 tools/ui_progress.py` to update [progress.md](progress.md).
+
 The names are every `"menu    xxxxxxxx"` string in the DLL plus every layout
 name in the DAT. Redo both lists for a new client. The menu rows, help lines
 and openers are in [menu-tree.md](menu-tree.md).
@@ -331,11 +334,11 @@ Palettes on the HUD and the editors under Macros.
 | `prty8` | Distribution: Lottery, Quartermaster | both | `partypage.cpp` |  |
 | `prtyjoin` | Invite: Yes, No | both | `blocks.c`, `helpio.c`, `partypage.cpp` | `ask.c`, `overlay.c` |
 | `ptw1` | Old party frame. No code reference | both |  |  |
-| `ptw2` | old frame | both |  |  |
-| `ptw3` | old frame | both |  |  |
-| `ptw4` | old frame | both |  |  |
-| `ptw5` | old frame | both |  |  |
-| `ptw6` | old frame | both |  |  |
+| `ptw2` | old frame. No code reference | both |  |  |
+| `ptw3` | old frame. No code reference | both |  |  |
+| `ptw4` | old frame. No code reference | both |  |  |
+| `ptw5` | old frame. No code reference | both |  |  |
+| `ptw6` | old frame. No code reference | both |  |  |
 
 <a id="social"></a>
 

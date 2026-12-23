@@ -7,6 +7,7 @@ interface (`host/sqwt`, branch `feat/sqwt`) both work from it.
 | Page | What it holds |
 |---|---|
 | [windows.md](windows.md) | All 560 window names, by area, with what replaces each one today |
+| [progress.md](progress.md) | How many windows have a replacement, by area, and what is left |
 | [menu-tree.md](menu-tree.md) | The main menu down to its leaves: rows, row ids, help lines, openers, Config settings, search and friends |
 
 Addresses are for build 2026-12-03 unless a page says otherwise. Labels
