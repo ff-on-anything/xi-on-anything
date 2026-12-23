@@ -220,7 +220,13 @@ static void wrap_macro_update(Guest *g)
 #endif
 
 /* entries of hide_test()'s list, then the ones hidden by other rules */
-enum { WIN_PARTY = 4, WIN_TARGET = 7, WIN_RESULTS = 8, WIN_INVITE = 9 };
+enum {
+	WIN_PARTY = 4,
+	WIN_TARGET = 7,
+	WIN_RESULTS = 8,
+	WIN_INVITE = 9,
+	WIN_BUFFS = 10,
+};
 
 static int g_search_hide, g_trade_hide, g_ls_hide, g_shop_hide, g_char_hide,
 	g_auction_hide;
@@ -291,6 +297,9 @@ static int hidden_window(const char *name)
 	     !strcmp(name, "titlewin") || !strcmp(name, "helpwind")) &&
 	    strcmp(name, "merityn"))
 		return WIN_RESULTS;
+	/* the party rail shows the player's own status icons */
+	if (mods_blocks(MOD_BLOCK_PARTY_LIST) && !strcmp(name, "buff"))
+		return WIN_BUFFS;
 #if defined(INVITE)
 	/* the party mod asks in its own card; this window still takes keys */
 	if (mods_blocks(MOD_BLOCK_PARTY_LIST) && !strcmp(name, "prtyjoin"))

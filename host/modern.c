@@ -5417,6 +5417,11 @@ float modern_addon_scale(void)
 	return g_addon_px < 0.5f ? 0.5f : g_addon_px > 4.0f ? 4.0f : g_addon_px;
 }
 
+void modern_menu_size(int *w, int *h)
+{
+	*w = g_menu_w, *h = g_menu_h;
+}
+
 void modern_window_size(int w, int h, int menu_w, int menu_h)
 {
 	w &= ~1, h &= ~1;

@@ -347,16 +347,48 @@ static void draw_wrap(Guest *g)
 }
 
 #if defined(FFXI_WRAP_COMPASS_DRAW)
-/* The compass and its clock are one draw (thiscall, no arguments). */
+static int g_compass_x = -1, g_compass_y;
+
+/*
+ * The compass and its clock are one draw (thiscall, no arguments). The
+ * game sets the anchor at +0x28 and +0x2a when the log moves, so a new
+ * place holds for this draw only.
+ */
 static void compass_wrap(Guest *g)
 {
-	if (decide("compass", 0) != GAMEUI_SHOW)
+	const uint32_t o = g->ecx;
+	uint16_t x, y;
+
+	if (decide("compass", 0) != GAMEUI_SHOW) {
 		rt_return(g, g->eax, 0);
-	else
+		return;
+	}
+	if (g_compass_x < 0) {
 		RT_NEXT(compass_draw, compass_wrap, g);
+		return;
+	}
+	x = rd16(o + 0x28), y = rd16(o + 0x2a);
+	wr16(o + 0x28, (uint16_t)g_compass_x);
+	wr16(o + 0x2a, (uint16_t)g_compass_y);
+	RT_NEXT(compass_draw, compass_wrap, g);
+	wr16(o + 0x28, x);
+	wr16(o + 0x2a, y);
 }
 #endif
 #endif
+
+void gameui_compass_at(int x, int y)
+{
+#if defined(FFXI_WRAP_COMPASS_DRAW)
+	if (x >= 0)
+		install();
+	g_compass_x = x;
+	g_compass_y = y;
+#else
+	(void)x;
+	(void)y;
+#endif
+}
 
 int gameui_ready(void)
 {

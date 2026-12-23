@@ -52,6 +52,7 @@
 #include "modern.h"
 #include "addons/host.h"
 #include "mods/mods.h"
+#include "svc/gameui.h"
 #include "svc/events.h"
 
 void touch_init(void);
@@ -518,6 +519,7 @@ static void layout(SDL_Window *win, int controls)
 	float ty = sy + (bar ? BAR_TOP : TOGGLE_MARGIN) + TOGGLE * 0.5f;
 	add(C_TOGGLE, 0, GFX_TOUCH_BUTTON, GFX_SYM_PAD, NULL, tx, ty,
 	    TOGGLE * 0.5f, TOGGLE * 0.5f);
+	gameui_compass_at(-1, 0);
 	if (!controls)
 		return;
 	/* The lock goes under it in a phone's bar, right of it on an iPad. */
@@ -564,7 +566,8 @@ static void layout(SDL_Window *win, int controls)
 	}
 	/* Hidden while a mod replaces them. */
 	int palettes = !mods_blocks(MOD_BLOCK_MACROS),
-	    face = !mods_blocks(MOD_BLOCK_FACE_BUTTONS);
+	    face = !mods_blocks(MOD_BLOCK_FACE_BUTTONS),
+	    menu = !mods_blocks(MOD_BLOCK_MAIN_MENU);
 	g_group = G_LEFT;
 	if (palettes)
 		add(C_TRIGGER, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, GFX_TOUCH_PILL, 0,
@@ -575,13 +578,24 @@ static void layout(SDL_Window *win, int controls)
 	if (palettes)
 		add(C_TRIGGER, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, GFX_TOUCH_PILL,
 		    0, "R2", r2x, ry, PILL_W, PILL_H);
+	/*
+	 * On a phone the party rail holds the top right corner. R1 moves
+	 * past START, or beside L1 when SELECT and START are gone, which
+	 * leaves the top middle to the target card.
+	 */
+	if (mods_blocks(MOD_BLOCK_PARTY_LIST) && sh <= 600)
+		r1x = menu ? sx + sw * 0.5f + 88 + PILL_W :
+			     l1x + 2 * PILL_W + 12;
 	add(C_BUTTON, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, GFX_TOUCH_PILL, 0,
 	    "R1", r1x, ry, PILL_W, PILL_H);
+	/* the main menu mod has Hide Menus and Log Out */
 	g_group = G_MENU;
-	add(C_BUTTON, SDL_GAMEPAD_BUTTON_BACK, GFX_TOUCH_PILL, 0, "SELECT",
-	    sx + sw * 0.5f - 44, sel_y, 36, PILL_H);
-	add(C_BUTTON, SDL_GAMEPAD_BUTTON_START, GFX_TOUCH_PILL, 0, "START",
-	    sx + sw * 0.5f + 44, sel_y, 36, PILL_H);
+	if (menu) {
+		add(C_BUTTON, SDL_GAMEPAD_BUTTON_BACK, GFX_TOUCH_PILL, 0,
+		    "SELECT", sx + sw * 0.5f - 44, sel_y, 36, PILL_H);
+		add(C_BUTTON, SDL_GAMEPAD_BUTTON_START, GFX_TOUCH_PILL, 0,
+		    "START", sx + sw * 0.5f + 44, sel_y, 36, PILL_H);
+	}
 	/* the face buttons, Target above them */
 	g_group = G_FACE;
 	if (face) {
@@ -620,6 +634,18 @@ static void layout(SDL_Window *win, int controls)
 			      (float)w - STICK);
 	g_stick_y = SDL_clamp(g_stick_y + g_off[G_STICK][1] * sh, (float)STICK,
 			      (float)h - STICK);
+	/*
+	 * The compass sits over the log's top, which is the stick's corner on
+	 * a phone. With the log hidden, it moves to the bottom past the stick.
+	 */
+	int mw, mh;
+
+	modern_menu_size(&mw, &mh);
+	if (sh <= 600 && mw > 0 && mods_blocks(MOD_BLOCK_CHAT_LOG)) {
+		float past = g_stick_x + STICK + 8 - sx;
+
+		gameui_compass_at((int)(past * (float)mw / sw) + 68, mh - 40);
+	}
 	if (g_editing) /* Reset and Done, in the middle */
 	{
 		g_group = G_NONE;

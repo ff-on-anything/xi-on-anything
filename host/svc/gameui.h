@@ -44,6 +44,12 @@ void gameui_watch(const char *name);
 /* 1 if a watched window drew in the last quarter second, else 0. */
 int gameui_window_up(const char *name);
 /*
+ * Draws the compass with its anchor at x, y in interface pixels. The
+ * compass sits about 68 left of x and 60 above y, the clock 26 below y.
+ * x below 0 gives the game back its own place.
+ */
+void gameui_compass_at(int x, int y);
+/*
  * Gets the text a muted lobby window draws: its name, the line's number in
  * this draw, and the guest address of the Shift-JIS text.
  */

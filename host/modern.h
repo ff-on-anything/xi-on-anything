@@ -67,6 +67,8 @@ int xi_config_want(int id);
  * scale. Applied between frames, as when Config > Display picks a size.
  */
 void modern_window_size(int w, int h, int menu_w, int menu_h);
+/* The interface's size, in its own pixels. */
+void modern_menu_size(int *w, int *h);
 /* The UI Scale the player picked, from data_dir's modern.cfg. 0 if none. */
 float modern_saved_ui_scale(const char *data_dir);
 
