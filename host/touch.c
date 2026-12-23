@@ -52,6 +52,7 @@
 #include "modern.h"
 #include "addons/host.h"
 #include "mods/mods.h"
+#include "svc/game.h"
 #include "svc/gameui.h"
 #include "svc/events.h"
 
@@ -205,6 +206,8 @@ static void escape(SDL_WindowID window, const char *why)
  * screens with no game frames (sign-in) would hold it down forever.
  */
 static SDL_AtomicInt g_frames;
+/* No character yet: the sign-in screens, where no mod stands in for a key. */
+static SDL_AtomicInt g_lobby;
 enum {
 	SEEN_FRAMES = 2,
 	RECHECK_MS = 16, /* how often a waiting release checks again */
@@ -491,6 +494,15 @@ static void save_layout(void)
 	fclose(f);
 }
 
+/* 1 if any touch mod is on: each replaces part of the game's interface. */
+static int touch_mods_on(void)
+{
+	for (int i = 0; i < MOD_BLOCK_COUNT; ++i)
+		if (mods_blocks(i))
+			return 1;
+	return 0;
+}
+
 /* Lays out the controls for the window. Outside the game, only Back. */
 static void layout(SDL_Window *win, int controls)
 {
@@ -522,15 +534,24 @@ static void layout(SDL_Window *win, int controls)
 	gameui_compass_at(-1, 0);
 	if (!controls)
 		return;
+	int lobby = SDL_GetAtomicInt(&g_lobby);
+	/*
+	 * In the world the touch mods' own keys stand in for the pad, so only
+	 * the stick stays. The sign-in screens keep the whole pad.
+	 */
+	int stick_only = !lobby && touch_mods_on() && !g_editing;
 	/* The lock goes under it in a phone's bar, right of it on an iPad. */
-	add(C_LOCK, 0, GFX_TOUCH_BUTTON,
-	    g_editing ? GFX_SYM_UNLOCK : GFX_SYM_LOCK, NULL,
-	    bar ? tx : tx + TOGGLE + 10, bar ? ty + TOGGLE + 10 : ty,
-	    TOGGLE * 0.5f, TOGGLE * 0.5f);
+	if (!stick_only)
+		add(C_LOCK, 0, GFX_TOUCH_BUTTON,
+		    g_editing ? GFX_SYM_UNLOCK : GFX_SYM_LOCK, NULL,
+		    bar ? tx : tx + TOGGLE + 10, bar ? ty + TOGGLE + 10 : ty,
+		    TOGGLE * 0.5f, TOGGLE * 0.5f);
 	/* Config > Gamepad past the lock, hidden with the rest. */
-	add(C_PADCFG, 0, GFX_TOUCH_BUTTON, GFX_SYM_NONE, "Pad",
-	    bar ? tx : tx + 2 * (TOGGLE + 10),
-	    bar ? ty + 2 * (TOGGLE + 10) : ty, TOGGLE * 0.5f, TOGGLE * 0.5f);
+	if (!stick_only)
+		add(C_PADCFG, 0, GFX_TOUCH_BUTTON, GFX_SYM_NONE, "Pad",
+		    bar ? tx : tx + 2 * (TOGGLE + 10),
+		    bar ? ty + 2 * (TOGGLE + 10) : ty, TOGGLE * 0.5f,
+		    TOGGLE * 0.5f);
 	/*
 	 * Group positions. On a phone: the top row along the top, the D-pad
 	 * upper left, the stick and face buttons in the lower corners. On a
@@ -564,9 +585,11 @@ static void layout(SDL_Window *win, int controls)
 		l2x = left + 16 + PILL_W, l1x = left + 28 + 3 * PILL_W;
 		r2x = sx + sw - 16 - PILL_W, r1x = sx + sw - 28 - 3 * PILL_W;
 	}
+	if (stick_only)
+		goto placed;
 	/* Hidden while a mod replaces them. */
 	int palettes = !mods_blocks(MOD_BLOCK_MACROS),
-	    face = !mods_blocks(MOD_BLOCK_FACE_BUTTONS),
+	    face = !mods_blocks(MOD_BLOCK_FACE_BUTTONS) || lobby,
 	    menu = !mods_blocks(MOD_BLOCK_MAIN_MENU);
 	g_group = G_LEFT;
 	if (palettes)
@@ -620,6 +643,7 @@ static void layout(SDL_Window *win, int controls)
 	    GFX_SYM_LEFT, NULL, dx - DPAD_GAP, dy, DPAD, DPAD);
 	add(C_BUTTON, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, GFX_TOUCH_BUTTON,
 	    GFX_SYM_RIGHT, NULL, dx + DPAD_GAP, dy, DPAD, DPAD);
+placed:
 	/* Apply the player's moves, kept on screen. */
 	for (int i = 0; i < g_nctl; ++i) {
 		Control *c = &g_ctl[i];
@@ -1214,6 +1238,7 @@ void touch_frame(int in_game)
 	int swipe;
 	(void)in_game;
 	SDL_AddAtomicInt(&g_frames, 1);
+	SDL_SetAtomicInt(&g_lobby, xi_game_login_status() == 0);
 	if (!g_lock)
 		return;
 	SDL_LockMutex(g_lock);
