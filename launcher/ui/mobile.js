@@ -454,7 +454,8 @@ listen("game-state", ({ payload: p }) => {
   if (p.state === "signing-in" || p.state === "running") busy(p.message, "");
   else if (p.state === "playing") idle(); // iOS: the game made, and on screen
   // an install's own update shows on the Game tab, which has its progress
-  else if (p.state === "updating") gameJob || busy("Updating FINAL FANTASY XI", p.message);
+  // (and a last report after an update ended shows nowhere)
+  else if (p.state === "updating") gameJob || $("#busy").hidden || busy("Updating FINAL FANTASY XI", p.message);
   else if (p.state === "exited") {
     idle();
     $("#play-line").textContent = p.message || "";
@@ -470,7 +471,7 @@ listen("update-progress", ({ payload: p }) => {
   if (gameJob) {
     gameJob.progress = { step: 0, steps: 0, label: "Updating the game", fraction: f, detail: line };
     if (tab === "game" || tab === "play") render();
-  } else busyUpdate(p, f, line);
+  } else if (!$("#busy").hidden) busyUpdate(p, f, line);
 });
 
 // A game folder as a player reads it: this app's own storage, or the card or phone storage it is on
@@ -1004,6 +1005,38 @@ async function ensureInstalls() {
   for (const i of cfg.installs) if (!installs[i.path]) refreshInstall(i.path).then(() => tab === "game" && render());
 }
 
+// The account an install is updated for (game-update.js), or null when it can't be: nobody plays it,
+// or it is some server's own client
+function updaterOf(inst) {
+  const users = usersOf(inst);
+  if (job || gameJob || !installs[inst.path]?.found || inst.source === "horizon" || inst.source === "cexi") return null;
+  if (!users.every(canUpdateGame)) return null;
+  return users.find((a) => a.id === selected) ?? users.find(isProv) ?? users[0] ?? null;
+}
+
+async function updateGame(inst) {
+  const a = updaterOf(inst);
+  if (!a) return;
+  busy("Checking for updates", "Asking PlayOnline for the newest version");
+  try {
+    const c = await invoke("game_update_check", { accountId: a.id });
+    idle();
+    if (c.current) {
+      toast(`The game files are up to date (${c.installed}).`, { kind: "ok" });
+    } else if (await ask(updateQuestion(a, c, usersOf(inst).filter((x) => x !== a)), "Update", false)) {
+      busy("Updating FINAL FANTASY XI", "");
+      const version = await invoke("game_update", { accountId: a.id });
+      toast(`The game files are up to date (${version}).`, { kind: "ok" });
+    }
+  } catch (err) {
+    if (err === "Stopped.") toast("The update stopped before it was done. Update again before you play.");
+    else oops(String(err));
+  }
+  idle();
+  await refreshInstall(inst.path);
+  render();
+}
+
 function renderGame() {
   const box = $("#game-body");
   const se = seInstall();
@@ -1029,6 +1062,7 @@ function renderGame() {
            <div class="actions">
              ${unfinished && ["mirror", "horizon", "cexi"].includes(inst.source) ? '<button class="primary" data-act="resume">Continue</button>' : ""}
              ${!unfinished && (inst.source === "horizon" || inst.source === "cexi") ? '<button class="secondary" data-act="resume">Check for updates</button>' : ""}
+             ${updaterOf(inst) ? '<button class="secondary" data-act="update">Update game</button>' : ""}
              ${unfinished && inst.source === "device" ? '<button class="primary" data-act="resume">Pick the folder again</button>' : ""}
              <button class="secondary" data-act="rename">Rename</button>
              <button class="secondary danger" data-act="remove">${inst.owned ? "Delete" : "Forget"}</button>
@@ -1056,7 +1090,7 @@ function renderGame() {
     ${cfg.installs.length ? cfg.installs.map(card).join("") : gameJob || seStopped ? "" : `<div class="card"><div class="title">No game on this phone yet</div><div class="sub">This app plays FINAL FANTASY XI from your own copy of the Windows game: download it from Square Enix, get a private server's client from its mirror, or copy one in from an SD card, a USB drive or the phone's storage.</div></div>`}
     <div class="actions"><button class="primary" data-act="add" ${job || gameJob ? "disabled" : ""}>Add an install</button></div>
     ${free != null ? `<p class="note">${gb(free)} free on this phone.</p>` : ""}
-    ${se && !gameJob ? '<p class="note">Square Enix\'s install is kept up to date when you sign in. Others are never changed: a private server\'s client stays the build it is.</p>' : ""}`;
+    ${se && !gameJob ? '<p class="note">Square Enix\'s install is kept up to date when you sign in. Others change only when you update them here.</p>' : ""}`;
   $('[data-act="add"]', box).addEventListener("click", () => openAddInstall());
   $('[data-act="se-continue"]', box)?.addEventListener("click", askDownload);
   $('[data-act="se-discard"]', box)?.addEventListener("click", () => removeInstall({ id: "squareenix", name: "the download", source: "squareenix", owned: true, path: gameDefs.game }, true));
@@ -1064,6 +1098,7 @@ function renderGame() {
     const inst = cfg.installs.find((i) => i.id === el.dataset.inst);
     $('[data-act="stop"]', el)?.addEventListener("click", () => invoke("install_cancel", { id: inst.id }));
     $('[data-act="resume"]', el)?.addEventListener("click", () => runInstall(inst, false));
+    $('[data-act="update"]', el)?.addEventListener("click", () => updateGame(inst));
     $('[data-act="rename"]', el)?.addEventListener("click", async () => {
       const name = prompt("Name of this install", inst.name);
       if (!name?.trim()) return;

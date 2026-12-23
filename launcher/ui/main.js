@@ -230,6 +230,8 @@ function render() {
   // title row
   $("#settings-pill").hidden = !a;
   $("#look-tools").hidden = !a;
+  $("#game-update-pill").hidden = !canUpdateGame(a);
+  $("#game-update-pill").disabled = phase === "busy";
   notify("render", a, signed);
 
   // the picker
@@ -483,7 +485,7 @@ function allowCancel(on) {
 }
 $("#busy-cancel").addEventListener("click", () => {
   $("#busy-cancel").disabled = true;
-  $("#busy-line").textContent = "Stopping and removing the files…";
+  $("#busy-line").textContent = updatingGame ? "Stopping…" : "Stopping and removing the files…";
   invoke("install_cancel", { id: null });
 });
 
@@ -504,6 +506,36 @@ function showUpdate(p) {
   $("#update-bar").style.width = (p.to_download ? pct(p.downloaded, p.to_download) : pct(p.updated, p.to_update)) + "%";
   $("#busy-right").textContent = updating && p.to_download ? Math.floor(pct(p.downloaded, p.to_download)) + "%" : "";
 }
+
+// "Update game": the selected account's install, brought up to date from PlayOnline (game-update.js)
+let updatingGame = false;
+$("#game-update-pill").addEventListener("click", async () => {
+  const a = account();
+  if (!canUpdateGame(a) || phase === "busy") return;
+  const back = phase;
+  setError("");
+  setShown($("#sheet"), false);
+  busy("Checking for updates", "Asking PlayOnline for the newest version");
+  try {
+    const c = await invoke("game_update_check", { accountId: a.id });
+    const others = cfg.accounts.filter((x) => x !== a && x.game_path === a.game_path);
+    if (c.current) {
+      toast(`The game files are up to date (${c.installed}).`, { kind: "ok" });
+    } else if (await dialog.ask(updateQuestion(a, c, others), { title: "Update game", kind: "info", okLabel: "Update", cancelLabel: "Cancel" })) {
+      updatingGame = true;
+      busy("Updating FINAL FANTASY XI", "");
+      const version = await invoke("game_update", { accountId: a.id });
+      toast(`The game files are up to date (${version}).`, { kind: "ok" });
+    }
+  } catch (err) {
+    if (err === "Stopped.") toast("The update stopped before it was done. Update again before you play.");
+    else setError(String(err));
+  }
+  updatingGame = false;
+  phase = back;
+  render();
+  refreshInstall(a);
+});
 
 // the passwords to send: typed on the home screen, else typed in the form this run, else "" (the
 // keychain's, on the Rust side)
@@ -611,8 +643,10 @@ listen("game-state", ({ payload }) => {
   const a = account();
   if (!a) return;
   if (payload.state === "updating") {
+    if (phase !== "busy") return; // a last report after the update ended
     // an update in progress keeps its bars; only the line under them changes
-    if (phase === "busy" && !$("#busy-update").hidden) $("#busy-line").textContent = payload.message;
+    if (updatingGame && $("#busy-cancel").disabled) return; // stopping
+    if (!$("#busy-update").hidden) $("#busy-line").textContent = payload.message;
     else busy("Updating FINAL FANTASY XI", payload.message);
   } else if (payload.state === "signing-in") {
     busy(payload.message, "");
@@ -642,7 +676,9 @@ listen("game-state", ({ payload }) => {
 
 listen("update-progress", ({ payload }) => {
   if (phase !== "busy") return;
-  allowCancel(false);
+  if (updatingGame && $("#busy-cancel").disabled) return; // stopping
+  // the provider can stop between files, once it is downloading them
+  allowCancel(updatingGame && payload.updated < payload.to_update);
   $("#busy-title").textContent = "Updating FINAL FANTASY XI";
   $("#busy-line").textContent = payload.message;
   barLabels("Checking files", "Updating files");

@@ -32,6 +32,11 @@ impl Profile {
         matches!(self, Profile::Phoenix | Profile::Cexi)
     }
 
+    /// The server ships its own game files, which PlayOnline's updates would break.
+    pub fn own_client(self) -> bool {
+        self != Profile::None
+    }
+
     /// The server's name, for messages.
     pub fn name(self) -> &'static str {
         match self {

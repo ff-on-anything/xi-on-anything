@@ -403,7 +403,7 @@ button:active:not(:disabled) { transform: scale(.97); }
   background: rgba(0, 0, 0, 0.55); animation: fade .15s ease-out; }
 .ask-card { width: min(420px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 18px;
   max-height: 100%; overflow-y: auto; }
-.ask-card p { margin: 0 0 16px; color: var(--text); line-height: 1.45; }
+.ask-card p { margin: 0 0 16px; white-space: pre-line; color: var(--text); line-height: 1.45; }
 .ask-actions { display: flex; gap: 10px; }
 .ask-actions button { flex: 1; height: 46px; border-radius: 12px; font-weight: 600; }
 .ask-actions .danger { background: rgba(255, 107, 107, 0.16); color: var(--red); }

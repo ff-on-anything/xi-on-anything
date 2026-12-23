@@ -21,6 +21,7 @@ mod installer;
 mod ios_game;
 mod installs;
 mod lsb;
+mod gameupdate;
 mod gamever;
 mod phone;
 mod provider;
@@ -890,6 +891,25 @@ async fn install_game(app: AppHandle, from: Option<String>) -> Result<GameInstal
     result?
 }
 
+/// Whether PlayOnline has a newer game version than the account's install (gameupdate.rs).
+#[tauri::command]
+async fn game_update_check(app: AppHandle, account_id: String) -> Result<gameupdate::Check, String> {
+    let cfg = config::load(&config_dir(&app)?);
+    let account = find_account(&cfg, &account_id)?;
+    tauri::async_runtime::spawn_blocking(move || gameupdate::check(&cfg, &account)).await.map_err(|e| e.to_string())?
+}
+
+/// Updates the account's install from PlayOnline and returns its version. install_cancel stops it.
+#[tauri::command]
+async fn game_update(app: AppHandle, running: State<'_, Arc<Running>>, account_id: String) -> Result<String, String> {
+    if game::is_running(&running) {
+        return Err("Quit FINAL FANTASY XI before updating it.".into());
+    }
+    let cfg = config::load(&config_dir(&app)?);
+    let account = find_account(&cfg, &account_id)?;
+    tauri::async_runtime::spawn_blocking(move || gameupdate::update(&cfg, &account)).await.map_err(|e| e.to_string())?
+}
+
 /// A call from the window to the account provider (docs/provider.md). The provider's own window
 /// code is the one that makes it.
 #[tauri::command]
@@ -1331,6 +1351,8 @@ pub fn run() {
             client_status,
             game_files_defaults,
             install_game,
+            game_update_check,
+            game_update,
             install_remove,
             install_locate,
             install_from_url,
