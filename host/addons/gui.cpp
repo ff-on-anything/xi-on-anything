@@ -44,6 +44,7 @@ extern "C" {
 #include "../svc/overlay.h"
 #include "plat.h"
 }
+#include "cjk.h"
 
 #include <SDL3/SDL.h>
 
@@ -523,9 +524,9 @@ static ImFont *g_default_font;
  */
 static std::unordered_map<ImFont *, float> g_font_em;
 
-static float em_factor(const std::string &path)
+float xi_font_em_factor(const char *path)
 {
-	FILE *fp = fopen(path.c_str(), "rb");
+	FILE *fp = fopen(path, "rb");
 	if (!fp)
 		return 1.0f;
 	unsigned char b[4096];
@@ -811,7 +812,7 @@ static ImFont *font_for(const std::string &family, int bold, int italic)
 		f = ImGui::GetIO().Fonts->AddFontFromFileTTF(path.c_str(),
 							     16.0f, &cfg);
 		if (f)
-			g_font_em[f] = em_factor(path);
+			g_font_em[f] = xi_font_em_factor(path.c_str());
 	}
 	if (!f) {
 		xi_log_once(
@@ -822,6 +823,7 @@ static ImFont *font_for(const std::string &family, int bold, int italic)
 		f = g_default_font;
 	}
 	g_fonts[key] = f;
+	xi_cjk_attach(ImGui::GetIO().Fonts);
 	return f;
 }
 
@@ -1510,6 +1512,7 @@ static void begin_imgui_frame(uint32_t w, uint32_t h)
 	last = now;
 	io.ConfigFlags &=
 		~ImGuiConfigFlags_NavEnableKeyboard; /* even an addon's */
+	xi_cjk_attach(io.Fonts); /* the fonts addons loaded */
 	ImGui::NewFrame();
 	if (g_close_popups) /* Escape (xi_gui_key) */
 		ImGui::ClosePopupsExceptModals(), g_close_popups = 0;
