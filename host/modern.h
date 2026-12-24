@@ -34,6 +34,11 @@ typedef struct ModernSetup {
 /* Reads modern.cfg. The command line wins over it. */
 void modern_init(const ModernSetup *setup);
 /*
+ * Config > Interface > Font Textures, as modern.cfg in data_dir (NULL: the
+ * default folder) has it. The sign-in screen needs it before modern_init.
+ */
+int modern_font_textures(const char *data_dir);
+/*
  * Called from the Present hook on the game's thread. Adds the items and pages
  * to the game's menus once its menu data is loaded, and again if it reloads.
  */

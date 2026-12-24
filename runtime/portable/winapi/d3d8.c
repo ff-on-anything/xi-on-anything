@@ -1291,6 +1291,8 @@ typedef struct PackEntry {
 		 */
 		rh;
 #endif
+	/* from XI on Anything's own pack (d3d8_texture_pack_own) */
+	uint8_t own;
 } PackEntry;
 
 static PackEntry *g_pack;
@@ -1344,6 +1346,8 @@ static int pack_name(const char *name, unsigned long long *hash, uint32_t *w,
 	return ok && !strcmp(ext, "dds") && strlen(name) >= 16;
 }
 
+static int g_pack_own; /* the pack being read is XI on Anything's own */
+
 void d3d8_texture_pack(const char *dir)
 {
 	PlatDir *d = plat_dir_open(dir);
@@ -1387,12 +1391,20 @@ void d3d8_texture_pack(const char *dir)
 			fclose(gf);
 		e.sdf = (uint8_t)sdf;
 		e.hires = (uint8_t)(sdf || hr);
+		e.own = (uint8_t)g_pack_own;
 		g_pack[g_npack++] = e;
 		added++;
 	}
 	plat_dir_close(d);
 	rt_log("[recomp] textures: %u replacement%s from %s\n", added,
 	       added == 1 ? "" : "s", dir);
+}
+
+void d3d8_texture_pack_own(const char *dir)
+{
+	g_pack_own = 1;
+	d3d8_texture_pack(dir);
+	g_pack_own = 0;
 }
 
 /* A DDS file's texture: DXT1/3/5 only, every level in the file. NULL if it is not one. */
@@ -1563,6 +1575,11 @@ static GfxTex *source_texture(uint8_t *px, uint32_t n)
  */
 static int g_hires_glyphs = -1;
 static uint32_t g_pack_gen = 1;
+/*
+ * Font Textures and Vector Status Icons (Interface, modern.cfg font_textures
+ * and vector_icons). Off, the game's own images are drawn.
+ */
+static int g_font_textures = 1, g_vector_icons = 1;
 
 void d3d8_set_hires_glyphs(int on)
 {
@@ -1582,6 +1599,52 @@ int d3d8_hires_glyphs(void)
 	return g_hires_glyphs;
 }
 
+void d3d8_set_font_textures(int on)
+{
+	on = on != 0;
+	if (on != g_font_textures) {
+		UI_FLUSH(D3D8_UB_STATE);
+		PB_FLUSH();
+		g_font_textures = on, ++g_pack_gen;
+	}
+}
+
+int d3d8_font_textures(void)
+{
+	return g_font_textures;
+}
+
+int d3d8_vector_icons(void)
+{
+	return g_vector_icons;
+}
+
+void d3d8_set_vector_icons(int on)
+{
+	on = on != 0;
+	if (on == g_vector_icons)
+		return;
+	d3dw_sync_at("d3d8_set_vector_icons");
+	UI_FLUSH(D3D8_UB_STATE);
+	PB_FLUSH();
+	g_vector_icons = on, ++g_pack_gen;
+	/*
+	 * The source's replacements are picked as a texture goes up, so the
+	 * small ones go up again at their next draw.
+	 */
+	for (uint32_t i = 1; i < g_nobjs; ++i) {
+		Obj *t = OBJ_AT(i);
+		Obj *s;
+
+		if (t->kind != O_TEXTURE || !t->gpu || !t->nsubs ||
+		    t->width > SOURCE_MAX || t->height > SOURCE_MAX)
+			continue;
+		s = obj(t->subs[0]);
+		if (s && s->mem && !gpu_owned(s))
+			s->dirty = 1, t->dirty = 1;
+	}
+}
+
 /*
  * The pack's entry for a w x h texture of this hash, loaded: a distance-field
  * one first, where the back end draws them, then the others; High Res Glyphs
@@ -1599,7 +1662,8 @@ static PackEntry *pack_pick(uint64_t hash, uint32_t w, uint32_t h)
 		PackEntry *e = &g_pack[n % g_npack];
 
 		if ((n < g_npack) != (e->sdf != 0) || (e->sdf && !sdf_ok) ||
-		    (e->hires && !hires))
+		    (e->hires && !hires) ||
+		    (e->own && !e->hires && !g_font_textures))
 			continue;
 		if (e->hash != hash || e->w != w || e->h != h)
 			continue;
@@ -1638,7 +1702,7 @@ static GfxTex *texture_replacement(Obj *t, const Obj *level0, uint32_t *pad,
 	if (g_texlog < 0)
 		g_texlog = getenv("FFXI_TEXLOG") &&
 			   getenv("FFXI_TEXLOG")[0] == '1';
-	int sourced = g_source && t->width <= SOURCE_MAX &&
+	int sourced = g_source && g_vector_icons && t->width <= SOURCE_MAX &&
 		      t->height <= SOURCE_MAX;
 	if (t->kind != O_TEXTURE || (!g_npack && !g_texlog && !sourced))
 		return NULL;
