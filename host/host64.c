@@ -150,6 +150,7 @@
 #include "svc/packets.h"
 #include "svc/svc.h"
 #include "addons/host.h"
+#include "mods/mods.h"
 #if defined(_WIN32) || defined(__SWITCH__) || defined(XI_SAMPLER_POSIX)
 #include "sampler.h"
 #endif
@@ -1821,8 +1822,13 @@ static SDL_AtomicInt g_chat_taps;
 static bool SDLCALL chat_tap(void *unused, SDL_Event *e)
 {
 	(void)unused;
-	if (e->type ==
-	    SDL_EVENT_FINGER_UP) /* the keyboard's own keys are not the game's fingers */
+	/*
+	 * The keyboard's own keys are not the game's fingers, and a finger a
+	 * mod holds (the chat mod's card) is the mod's. Touch's own watch runs
+	 * first, so a mod has taken the finger by its down.
+	 */
+	if (e->type == SDL_EVENT_FINGER_DOWN &&
+	    !mods_pointer_held((int)(e->tfinger.fingerID & 0x7FFFFFFF)))
 		SDL_AddAtomicInt(&g_chat_taps, 1);
 	return true;
 }
@@ -1859,12 +1865,16 @@ static void chat_keyboard(void)
 		/*
 		 * The chat line, at the foot of the game, is the text input
 		 * area. While the keyboard is up, SDL slides the view up just
-		 * enough to keep it above the keyboard, plus 12 points.
+		 * enough to keep it above the keyboard, plus 12 points. The
+		 * chat mod shows what is typed in a card in the top half, so
+		 * there the area is the top and nothing slides.
 		 */
 		SDL_Rect safe, line;
 		if (SDL_GetWindowSafeArea(win, &safe)) {
 			line = (SDL_Rect){ safe.x, safe.y + safe.h - 32, safe.w,
 					   32 + 12 };
+			if (mods_blocks(MOD_BLOCK_CHAT_LOG))
+				line.y = safe.y, line.h = 32;
 			SDL_SetTextInputArea(win, &line, 0);
 		}
 		SDL_PropertiesID p = SDL_CreateProperties();

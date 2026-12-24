@@ -21,6 +21,11 @@
  * spell, weapon skills, two mounts and pet commands with a Blood Pact
  * list. Add tpN to set TP (XI_MODS_FAKE_ACTS=tp500). The commands still go
  * out as they are.
+ *
+ * In Monstrosity the Abilities screen holds the monster's lists, the rows
+ * of the game's "mp_mnabi". Monster Skills run /monsterskill, as the
+ * game's list does (0x10226600). XI_MODS_FAKE_MONSTER=abil shows them
+ * from our Abilities rows, with sample rows when the game has none.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +39,7 @@
 #include "../svc/game.h"
 #include "menulist.hpp"
 #include "mods.h"
+#include "monio.h"
 #include "../svc/res.h"
 #include "ui.hpp"
 #include "../svc/xi.h"
@@ -78,6 +84,20 @@ const ListDef MAGIC[] = {
 	{ "Trust", "Display a list of Trust magic.", L_TRUST, 8, true },
 };
 
+/*
+ * Monstrosity's lists: the rows of "mp_mnabi" (their names are the rows'
+ * pictures) and their help lines (table 0xe, 704 to 706).
+ */
+const ListDef MONSTER[] = {
+	{ "Monster Traits",
+	  "View all attributes achieved so far for this monster.", L_ABILITIES,
+	  4, false },
+	{ "Monster Skills", "Use TP to activate Monster Skills.", L_ABILITIES,
+	  0x14, false },
+	{ "Monster Abilities", "Activate special abilities of current monster.",
+	  L_ABILITIES, 1, false },
+};
+
 /* In the order of hub.cpp's ABILITY_ROWS. */
 const ListDef ABILITIES[] = {
 	{ "Job Traits", "View bonuses and other traits of current jobs.",
@@ -102,6 +122,7 @@ enum {
 	MOUNTS = 64,
 	TRAITS = 4,
 	WEAPON_SKILLS = 3,
+	MONSTER_SKILLS = 0x14,
 	PET_COMMANDS = 2,
 	BLUE_MAGE = 16,
 	SPELL_BLUE = 6,
@@ -152,14 +173,14 @@ struct Row {
 struct St {
 	int screen = ACT_MAGIC;
 	int list = 0;
-	int last[2] = { -1, -1 }; /* the list shown last, by screen */
+	int last[ACT_SCREENS] = { -1, -1, -1 }; /* shown last, by screen */
 	int folder = 0; /* an ability row's list shown, 0 none */
 	char folder_name[48];
 	int sel = -1; /* the picked row's id */
-	int sel_of[2][NLISTS];
+	int sel_of[ACT_SCREENS][NLISTS];
 	Row rows[MAX_ROWS];
 	int nrows = 0;
-	int counts[2][NLISTS];
+	int counts[ACT_SCREENS][NLISTS];
 	char tags[NLISTS][16];
 	const char *side[NLISTS], *side_tags[NLISTS];
 	bool ask = false; /* Auto-sort's question */
@@ -190,6 +211,10 @@ const ListDef *defs(int screen, int *n)
 	if (screen == ACT_MAGIC) {
 		*n = (int)SDL_arraysize(MAGIC);
 		return MAGIC;
+	}
+	if (screen == ACT_MONSTER) {
+		*n = (int)SDL_arraysize(MONSTER);
+		return MONSTER;
 	}
 	*n = (int)SDL_arraysize(ABILITIES);
 	return ABILITIES;
@@ -257,6 +282,12 @@ bool fake(void)
 	return F.on;
 }
 
+/* The monster lists' fake, XI_MODS_FAKE_MONSTER=abil. */
+bool monster_fake(void)
+{
+	return S.screen == ACT_MONSTER && mon_abilities_fake();
+}
+
 void fake_player(void)
 {
 	if (!fake())
@@ -298,6 +329,8 @@ int fake_ids(int kind, int type, uint16_t *out, int cap)
 		}
 		return n;
 	}
+	if (kind == L_ABILITIES && monster_fake())
+		return fake_abilities(type, 0, 7, false, out, cap);
 	if (kind != L_ABILITIES || type == TRAITS || type == 1)
 		return 0;
 	if (type == PET_COMMANDS) {
@@ -347,7 +380,7 @@ void fake_rows(void)
 {
 	int kind = def()->kind, type = list_type(), most = 0;
 
-	if (!fake())
+	if (!fake() && !monster_fake())
 		return;
 	if (kind == L_SPELLS || (kind == L_ABILITIES && type == 1))
 		fake_start(kind, type);
@@ -368,9 +401,12 @@ void fake_rows(void)
 			r->check = NO_MP;
 		else if (kind == L_MOUNTS)
 			r->check = 0;
-		else if (kind == L_ABILITIES && type == WEAPON_SKILLS)
+		else if (kind == L_ABILITIES &&
+			 (type == WEAPON_SKILLS || type == MONSTER_SKILLS))
 			r->check = S.tp < 1000 ? 4 : 0;
 		else if (kind == L_ABILITIES && type != 1 && type != TRAITS)
+			r->check = 0;
+		else if (monster_fake())
 			r->check = 0;
 	}
 }
@@ -459,7 +495,7 @@ int list_ids(int kind, int type, uint16_t *out, int cap)
 #undef IN
 	if (no < 0 && kind == L_SPELLS)
 		qsort(out, (size_t)n, sizeof(out[0]), by_default_order);
-	if (!n && fake())
+	if (!n && (fake() || monster_fake()))
 		n = fake_ids(kind, type, out, cap);
 	return n;
 }
@@ -597,7 +633,9 @@ bool refused(const Row *r)
 		return true;
 	if (def()->kind == L_SPELLS)
 		return r->cost > S.mp;
-	return list_type() == WEAPON_SKILLS && S.tp < 1000;
+	return (list_type() == WEAPON_SKILLS ||
+		list_type() == MONSTER_SKILLS) &&
+	       S.tp < 1000;
 }
 
 /* --- the card's words ------------------------------------------------------ */
@@ -718,8 +756,9 @@ int run(const Row *r)
 		snprintf(line, sizeof(line), "/mount \"%s\"", name);
 	else
 		snprintf(line, sizeof(line), "/%s \"%s\" %s",
-			 list_type() == WEAPON_SKILLS ? "weaponskill" :
-							"jobability",
+			 list_type() == WEAPON_SKILLS  ? "weaponskill" :
+			 list_type() == MONSTER_SKILLS ? "monsterskill" :
+							 "jobability",
 			 name, sub_target(res_ability(r->id)->targets));
 	xi_chat_queue(1, line);
 	return ACT_CLOSE;
@@ -1081,7 +1120,7 @@ void act_open(int screen, int i)
 	const ListDef *d = defs(screen, &n);
 
 	if (first) {
-		for (int s = 0; s < 2; ++s)
+		for (int s = 0; s < ACT_SCREENS; ++s)
 			for (int k = 0; k < NLISTS; ++k)
 				S.sel_of[s][k] = -1;
 		first = false;

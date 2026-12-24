@@ -9,7 +9,8 @@
 
 #include "imgui.h"
 
-enum ActScreen { ACT_MAGIC, ACT_ABILITIES };
+/* ACT_MONSTER: Monstrosity's ability lists, in place of its "mp_mnabi" */
+enum ActScreen { ACT_MAGIC, ACT_ABILITIES, ACT_MONSTER, ACT_SCREENS };
 
 /* What a tap asks of the hub. */
 enum ActTap {

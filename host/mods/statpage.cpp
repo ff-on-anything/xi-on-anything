@@ -32,6 +32,7 @@
 #include "journalio.h"
 #include "menulist.hpp"
 #include "mods.h"
+#include "monio.h"
 #include "../svc/packets.h"
 #include "../svc/res.h"
 #include "statpage.hpp"
@@ -211,6 +212,9 @@ struct Now {
 	/* the profile's lower part, shown once Monstrosity is open */
 	bool monster;
 	struct mod_monstrosity mon;
+	/* in Monstrosity: the monster's rank and points, as mp_stat shows */
+	char tier[8];
+	int tier_points;
 	int merits, merits_max, limit, limit_mode;
 	JobPoints jp[JOBS + 1];
 	bool unity; /* accolades are in */
@@ -346,6 +350,10 @@ void read_profile(Now *n, uint32_t p)
 	}
 	n->home_id = home;
 	n->monster = mods_monstrosity(&n->mon) != 0;
+	n->tier[0] = 0;
+	if (mon_active())
+		mods_monster_tier(mon_menu_fake() ? 0 : -1, n->tier,
+				  (int)sizeof(n->tier), &n->tier_points);
 }
 
 /*
@@ -648,6 +656,10 @@ void page_profile(ImDrawList *dl, Flow *f)
 	line(dl, f, "Rank", v, WHITE, -1);
 	snprintf(v, sizeof(v), "%d", n->rank_points);
 	line(dl, f, "Rank Points", v, WHITE, -1);
+	if (n->tier[0]) {
+		snprintf(v, sizeof(v), "%d", n->tier_points);
+		line(dl, f, n->tier, v, WHITE, -1);
+	}
 	if (!n->monster)
 		return;
 	snprintf(v, sizeof(v), "%d", n->mon.mastery);

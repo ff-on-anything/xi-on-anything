@@ -67,6 +67,7 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "blocks.h"
@@ -78,6 +79,8 @@
 #include "gwin.h"
 #include "host.h"
 #include "mods.h"
+#include "monio.h"
+#include "yesnoio.h"
 
 #if defined(FFXI_MODS_SEARCH_HOLDER) && defined(FFXI_MODS_SEARCH_STORE) &&    \
 	defined(FFXI_MODS_SEARCH_STATE) && defined(FFXI_MODS_SEARCH_SHOWN) && \
@@ -122,10 +125,21 @@ static int monstrosity(void)
 #endif
 }
 
-/* Monstrosity has its own menu rows, so it keeps the game's menu. */
+/*
+ * Monstrosity has its own menu rows, which the main menu mod follows.
+ * XI_MODS_GAME_MONSTER=1 keeps the game's menu there.
+ */
+static int game_monster(void)
+{
+	const char *v = getenv("XI_MODS_GAME_MONSTER");
+
+	return v && v[0] && strcmp(v, "0") && monstrosity();
+}
+
 static void wrap_main_menu_open(Guest *g)
 {
-	if (!mods_blocks(MOD_BLOCK_MAIN_MENU) || g_main_pass || monstrosity()) {
+	if (!mods_blocks(MOD_BLOCK_MAIN_MENU) || g_main_pass ||
+	    game_monster()) {
 		g_main_pass = 0;
 		RT_NEXT(main_menu_open, wrap_main_menu_open, g);
 		return;
@@ -155,6 +169,12 @@ static void wrap_menu_open(Guest *g)
 	if (mods_blocks(MOD_BLOCK_COMMAND_MENU) &&
 	    (name_is(name, "menu    playermo") ||
 	     name_is(name, "menu    mp_pmode"))) {
+		rt_return(g, 0, 0xc);
+		return;
+	}
+	/* Monstrosity's Abilities row: the main menu mod's lists instead */
+	if (mods_blocks(MOD_BLOCK_MAIN_MENU) &&
+	    name_is(name, "menu    mp_mnabi") && mon_abilities_ask()) {
 		rt_return(g, 0, 0xc);
 		return;
 	}
@@ -252,6 +272,20 @@ static int hidden_window(const char *name)
 		if (mods_blocks(wins[i].block) && !strcmp(name, wins[i].name))
 			return (int)i;
 	/*
+	 * The prompt mod asks the window's question in its own card. The
+	 * window is only hidden: it still takes the answer.
+	 */
+	if (mods_blocks(MOD_BLOCK_PROMPTS)) {
+		char full[17];
+
+		snprintf(full, sizeof(full), "menu    %-8s", name);
+		if (yn_prompt_name(full))
+			return WIN_BUFFS;
+	}
+	/* the typing line: the chat mod's sheet shows what is typed */
+	if (mods_blocks(MOD_BLOCK_CHAT_LOG) && !strcmp(name, "inline"))
+		return WIN_RESULTS;
+	/*
 	 * The Search screen draws the results in their place. Opening them
 	 * also titles the screen and its help line at the top (2026-12-03
 	 * 0x1020d6a0, 0x1020c0e0).
@@ -299,6 +333,13 @@ static int hidden_window(const char *name)
 		return WIN_RESULTS;
 	/* the party rail shows the player's own status icons */
 	if (mods_blocks(MOD_BLOCK_PARTY_LIST) && !strcmp(name, "buff"))
+		return WIN_BUFFS;
+	/*
+	 * The network status sits where the party card goes, and the party
+	 * card shows the player's HP, MP and TP that the gauge shows.
+	 */
+	if (mods_blocks(MOD_BLOCK_PARTY_LIST) &&
+	    (!strcmp(name, "netstat") || !strcmp(name, "gaugewin")))
 		return WIN_BUFFS;
 #if defined(INVITE)
 	/* the party mod asks in its own card; this window still takes keys */
@@ -1025,11 +1066,7 @@ int mods_target_member(uint32_t index, int row)
 
 double mods_game_seconds(void)
 {
-#if defined(FFXI_MODS_GAME_CLOCK)
-	return (double)guest_call(FFXI_MODS_GAME_CLOCK, 0, NULL);
-#else
-	return -1;
-#endif
+	return xi_game_vana_seconds();
 }
 
 /* --- equipment ----------------------------------------------------------- */
@@ -2244,6 +2281,33 @@ int mods_monstrosity(struct mod_monstrosity *out)
 	return 1;
 #else
 	(void)out;
+	return 0;
+#endif
+}
+
+/* As mp_stat reads it (0x10145d20). */
+int mods_monster_tier(int rank, char *name, int cap, int *points)
+{
+#if defined(FFXI_MODS_MONSTER_RANK) && defined(FFXI_MODS_MONSTER_TIERS) && \
+	defined(FFXI_MODS_MONSTER_TIER_POINTS)
+	uint32_t s = 0;
+	int i = 0;
+
+	if (rank < 0)
+		rank = (int)(rd32(FFXI_MODS_MONSTER_RANK) & 3);
+	/* the table has three names; outside Monstrosity the rank is junk */
+	if (rank < 3)
+		s = rd32(FFXI_MODS_MONSTER_TIERS + 4 * (uint32_t)rank);
+	for (; s && i + 1 < cap && rd8(s + (uint32_t)i); ++i)
+		name[i] = (char)rd8(s + (uint32_t)i);
+	if (cap)
+		name[i] = 0;
+	*points = rd16(FFXI_MODS_MONSTER_TIER_POINTS);
+	return i > 0;
+#else
+	if (cap)
+		name[0] = 0;
+	*points = 0;
 	return 0;
 #endif
 }

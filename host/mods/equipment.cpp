@@ -1,14 +1,15 @@
 /*
  * Equipment: your gear and the game's equip sets, for touch.
  *
- *  - An Equip key on the left edge opens a sheet. On its left are the 16
- *    slots in the game's 4x4 order and your stats. In the middle is what
- *    fits the slot you tapped, from your inventory and wardrobes, with
- *    the change against what you wear. On the right are the game's equip
- *    sets.
+ *  - An Equip key above the macro launchers opens a sheet. On its left are
+ *    the 16 slots in the game's 4x4 order, each naming its item. In the
+ *    middle is what fits the slot you tapped, from your inventory and
+ *    wardrobes, with the change against what you wear. On the right are
+ *    the game's equip sets as chips, then your stats.
  *  - Tap an item to wear it, or Remove to empty the slot. Both go through
  *    the game's own Equip, so its checks and messages stay (blocks.c).
  *  - Tap a set to wear it. Save puts what you wear into the selected set.
+ *  - Close, or a swipe right, closes it.
  *
  * Opening the game's Equipment window opens the sheet instead. Set
  * editing, Check, the automaton's gear, Monstrosity and Blue Magic stay
@@ -208,13 +209,12 @@ enum Kind {
 	K_SLOT,
 	K_REMOVE,
 	K_ITEM,
-	K_INFO,
 	K_SET,
 	K_SAVE,
 	K_JOB,
 };
 
-enum Area { A_NONE, A_LIST, A_DETAIL, A_SETS };
+enum Area { A_NONE, A_LIST, A_SETS };
 
 struct Spot {
 	Kind kind;
@@ -223,9 +223,16 @@ struct Spot {
 };
 
 /* points */
-const float MARGIN = 8, KEY = 44, HEAD_H = 32, GUTTER = 54, CELL_W = 64,
-	    CELL_H = 56, GAP = 4, ROW_H = 44, SETS_W = 140, SET_H = 32,
-	    DRAG = 8;
+const float MARGIN = 16, KEY = 44, HEAD_H = 34, GUTTER = 54, GAP = 6,
+	    ROW_H = 70, CHIP_H = 34, STAT_H = 25, DRAG = 8, SWIPE = 60;
+
+const ImU32 SHEET_BG = IM_COL32(17, 17, 17, 255),
+	    EDGE = IM_COL32(52, 52, 52, 255), RULE = IM_COL32(42, 42, 42, 255),
+	    LABEL = IM_COL32(138, 138, 138, 255),
+	    SOFT = IM_COL32(154, 154, 154, 255),
+	    WHITE = IM_COL32(255, 255, 255, 255),
+	    BLACK = IM_COL32(0, 0, 0, 255), SEL_BG = IM_COL32(42, 42, 42, 255),
+	    DOWN_BG = IM_COL32(34, 34, 34, 255);
 
 /* seconds */
 const double PENDING = 1.5, REBUILD = 0.5, SET_WAIT = 1, LIST_POLL = 0.25,
@@ -247,9 +254,6 @@ struct St {
 	Cand cand[MAX_CANDS];
 	int ncand = 0, cand_slot = -1;
 	double next_rebuild = 0;
-	/* the item whose text the detail shows: bag and index, -1 none */
-	int info_bag = -1, info_index = -1;
-	char info_desc[1024], worn_desc[1024];
 	/* sets */
 	EqSet sets[NSETS];
 	bool sets_read = false, sets_stale = true, list_open = false;
@@ -263,13 +267,13 @@ struct St {
 	Spot press = {};
 	Area area = A_NONE;
 	bool dragging = false;
-	float y0 = 0, scroll0 = 0;
-	float list_scroll = 0, detail_scroll = 0, set_scroll = 0;
-	float detail_h = 0; /* the detail's content height, last drawn */
+	float x0 = 0, y0 = 0, scroll0 = 0;
+	bool sideways = false; /* the drag is a swipe across, not a scroll */
+	float list_scroll = 0, set_scroll = 0;
 	/* this frame's layout */
 	Spot spots[MAX_SPOTS];
 	int nspots = 0;
-	ImVec2 list_a, list_b, detail_a, detail_b, sets_a, sets_b;
+	ImVec2 list_a, list_b, sets_a, sets_b;
 	float pt = 1;
 	double now = 0;
 } S;
@@ -290,6 +294,13 @@ int lang(void)
 	return xi_game_language() == 0 ? 1 : 0;
 }
 
+const char *job_abbr(int id)
+{
+	const ResJob *j = id ? res_job((uint32_t)id) : NULL;
+
+	return j && j->abbr[lang()] ? j->abbr[lang()] : "";
+}
+
 void item_name(const ResItem *r, char *out, size_t n)
 {
 	int l = lang();
@@ -298,17 +309,6 @@ void item_name(const ResItem *r, char *out, size_t n)
 	if (r)
 		res_utf8(r->name[l][0] ? r->name[l] : r->name[!l], (size_t)-1,
 			 out, n, 0);
-}
-
-void item_desc(const ResItem *r, char *out, size_t n)
-{
-	int l = lang();
-
-	out[0] = 0;
-	if (r)
-		res_utf8(r->description[l][0] ? r->description[l] :
-						r->description[!l],
-			 (size_t)-1, out, n, 0);
 }
 
 /* --- the stats in item text ---------------------------------------------- */
@@ -560,7 +560,12 @@ bool wearable(const ResItem *r, int bag, char *why, size_t n)
 int by_use(const void *pa, const void *pb)
 {
 	const Cand *a = (const Cand *)pa, *b = (const Cand *)pb;
+	const Worn *w = &S.worn[S.slot];
+	bool aw = a->bag == w->bag && a->index == w->index;
+	bool bw = b->bag == w->bag && b->index == w->index;
 
+	if (aw != bw)
+		return aw ? -1 : 1;
 	if (a->can != b->can)
 		return a->can ? -1 : 1;
 	if (a->r->item_level != b->r->item_level)
@@ -613,16 +618,6 @@ void build_cands(void)
 		}
 	}
 	qsort(S.cand, (size_t)S.ncand, sizeof(S.cand[0]), by_use);
-	item_desc(wr, S.worn_desc, sizeof(S.worn_desc));
-}
-
-const Cand *info_cand(void)
-{
-	for (int i = 0; i < S.ncand; ++i)
-		if (S.cand[i].bag == S.info_bag &&
-		    S.cand[i].index == S.info_index)
-			return &S.cand[i];
-	return NULL;
 }
 
 void read_sets(void)
@@ -714,8 +709,6 @@ void snapshot(void)
 		build_cands();
 		S.next_rebuild = S.now + REBUILD;
 	}
-	if (!info_cand())
-		S.info_bag = S.info_index = -1;
 }
 
 /* --- drawing ------------------------------------------------------------- */
@@ -763,16 +756,82 @@ void text_fit(ImDrawList *dl, bool bold, float size, ImVec2 at, float w,
 	dl->AddText(f, size, at, col, t, NULL, 0, &clip);
 }
 
-/* Wrapped text; returns its height. */
-float text_wrap(ImDrawList *dl, bool bold, float size, ImVec2 at, float w,
-		ImU32 col, const char *t)
+/* Bold uppercase, standing in for the condensed face of the design. */
+void caps(const char *in, char *out, size_t n)
 {
-	ImFont *f = mod_font(bold);
+	size_t i = 0;
 
-	dl->AddText(f, size, at, col, t, NULL, w);
-	return f->CalcTextSizeA(size, FLT_MAX, w, t).y;
+	for (; in[i] && i + 1 < n; ++i)
+		out[i] = (char)toupper((unsigned char)in[i]);
+	out[i] = 0;
 }
 
+float text_w(bool bold, float size, const char *t)
+{
+	return mod_font(bold)->CalcTextSizeA(size, FLT_MAX, 0, t).x;
+}
+
+/* A header label; returns its width. */
+float label(ImDrawList *dl, float size, ImVec2 at, ImU32 col, const char *t)
+{
+	char buf[96];
+
+	caps(t, buf, sizeof(buf));
+	dl->AddText(mod_font(1), size, at, col, buf);
+	return text_w(true, size, buf);
+}
+
+/* A header key: an uppercase label that takes taps. */
+void head_key(ImDrawList *dl, Kind k, float right, float y, const char *t,
+	      bool x_mark)
+{
+	char buf[32];
+	float size = P(15), mw = x_mark ? P(18) : 0;
+	float w = text_w(true, size, (caps(t, buf, sizeof(buf)), buf));
+	ImVec2 a(right - w - mw - P(6), y - P(6)), b(right + P(4), y + P(22));
+	ImU32 col = pressed(k, 0) ? WHITE : LABEL;
+
+	dl->AddText(mod_font(1), size, ImVec2(a.x + P(6), y), col, buf);
+	if (x_mark) {
+		float c = P(6.5f), cx = right - c, cy = y + size / 2;
+
+		dl->AddLine(ImVec2(cx - c, cy - c), ImVec2(cx + c, cy + c), col,
+			    P(1.6f));
+		dl->AddLine(ImVec2(cx - c, cy + c), ImVec2(cx + c, cy - c), col,
+			    P(1.6f));
+	}
+	spot(k, 0, a, b);
+}
+
+/* An outlined chip, or a filled one when lit. */
+void chip(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
+	  bool lit, bool dim)
+{
+	char buf[64];
+	float size = P(14);
+
+	caps(t, buf, sizeof(buf));
+	dl->AddRectFilled(a, b, lit ? WHITE : pressed(k, i) ? DOWN_BG : 0);
+	dl->AddRect(a, b, lit ? WHITE : dim ? EDGE : SOFT, 0, 0, P(1.5f));
+	text_fit(dl, true, size,
+		 ImVec2(a.x + P(10), a.y + (b.y - a.y - size) / 2),
+		 b.x - a.x - P(20),
+		 lit ? BLACK :
+		 dim ? LABEL :
+		       WHITE,
+		 buf, true);
+	spot(k, i, a, b);
+}
+
+float chip_w(const char *t)
+{
+	char buf[64];
+
+	caps(t, buf, sizeof(buf));
+	return text_w(true, P(14), buf) + P(28);
+}
+
+/* A plain outlined key, for the job's own screen. */
 void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
 	 bool lit = false, bool dim = false, float size = 13)
 {
@@ -794,29 +853,11 @@ void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
 	spot(k, i, a, b);
 }
 
-void icon(ImDrawList *dl, uint16_t id, ImVec2 a, float size, bool dim)
+/* The change against what is worn, in one line. */
+void draw_terms(ImDrawList *dl, ImVec2 at, float w, const Diff *d, float size)
 {
-	ImTextureID t = id ? mod_item_icon(id) : 0;
-
-	if (t)
-		dl->AddImage(ImTextureRef(t), a, ImVec2(a.x + size, a.y + size),
-			     ImVec2(0, 0), ImVec2(1, 1),
-			     dim ? IM_COL32(255, 255, 255, 90) :
-				   IM_COL32_WHITE);
-	else
-		dl->AddRect(a, ImVec2(a.x + size, a.y + size), MOD_KEY_EDGE, 0,
-			    0, P(1));
-}
-
-/*
- * Terms in a line, or wrapped over lines when wrap is set. Returns the
- * height used.
- */
-float draw_terms(ImDrawList *dl, ImVec2 at, float w, const Diff *d, float size,
-		 bool wrap)
-{
-	ImFont *f = mod_font(1);
-	float x = at.x, y = at.y, lh = size * 1.3f;
+	ImFont *f = mod_font(0);
+	float x = at.x;
 	char buf[32];
 
 	for (int i = 0; i < d->n; ++i) {
@@ -824,310 +865,241 @@ float draw_terms(ImDrawList *dl, ImVec2 at, float w, const Diff *d, float size,
 
 		term_text(&d->t[i], buf, sizeof(buf));
 		tw = f->CalcTextSizeA(size, FLT_MAX, 0, buf).x;
-		if (x + tw > at.x + w && x > at.x) {
-			if (!wrap)
-				break;
-			x = at.x;
-			y += lh;
-		}
-		dl->AddText(f, size, ImVec2(x, y), term_col(&d->t[i]), buf);
-		x += tw + P(8);
+		if (x + tw > at.x + w && x > at.x)
+			break;
+		dl->AddText(f, size, ImVec2(x, at.y), term_col(&d->t[i]), buf);
+		x += tw + P(10);
 	}
-	return d->n ? y + lh - at.y : 0;
 }
 
-void draw_slots(ImDrawList *dl, ImVec2 a)
+/* The 4x4 grid: slot name at the top, the item at the bottom of each. */
+void draw_slots(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
+	float gap = P(GAP), cw = (b.x - a.x - 3 * gap) / 4;
+	float ch = SDL_min(cw * 0.88f, (b.y - a.y - 3 * gap) / 4);
+	float pad = P(10), name = P(15);
+
 	for (int g = 0; g < NSLOTS; ++g) {
 		int s = GRID[g];
 		const Worn *w = &S.worn[s];
-		ImVec2 ca(a.x + (g % 4) * P(CELL_W + GAP),
-			  a.y + (float)(g / 4) * P(CELL_H + GAP));
-		ImVec2 cb(ca.x + P(CELL_W), ca.y + P(CELL_H));
+		ImVec2 ca(a.x + (g % 4) * (cw + gap),
+			  a.y + (float)(g / 4) * (ch + gap));
+		ImVec2 cb(ca.x + cw, ca.y + ch);
 		bool sel = s == S.slot, blocked = S.block >> s & 1;
-		float pad = P(4), is = P(26);
+		const char *t = w->index ? w->name : "\xe2\x80\x94";
+		ImFont *f = mod_font(0);
+		float tw = cw - 2 * pad;
+		float th = f->CalcTextSizeA(name, FLT_MAX, tw, t).y;
+		char buf[16];
 
 		dl->AddRectFilled(ca, cb,
-				  pressed(K_SLOT, s) ? MOD_KEY_BG_DOWN :
-						       MOD_KEY_BG);
-		dl->AddRect(ca, cb, sel ? MOD_KEY_LIT : MOD_KEY_EDGE, 0, 0,
-			    P(sel ? 2 : 1));
-		text_fit(dl, false, P(9), ImVec2(ca.x + pad, ca.y + P(2)),
-			 P(CELL_W) - 2 * pad, MOD_TEXT_DIM,
-			 S.pending[s] ? "..." : SLOT_NAMES[s]);
-		icon(dl, w->index ? w->id : 0,
-		     ImVec2(ca.x + (P(CELL_W) - is) / 2, ca.y + P(13)), is,
-		     blocked || S.pending[s]);
-		text_fit(dl, false, P(9), ImVec2(ca.x + pad, cb.y - P(14)),
-			 P(CELL_W) - 2 * pad, blocked ? MOD_TEXT_DIM : MOD_TEXT,
-			 w->index ? w->name : "", true);
+				  sel		     ? SEL_BG :
+				  pressed(K_SLOT, s) ? DOWN_BG :
+						       0);
+		dl->AddRect(ca, cb, sel ? WHITE : EDGE, 0, 0,
+			    P(sel ? 2 : 1.2f));
+		caps(S.pending[s] ? "..." : SLOT_NAMES[s], buf, sizeof(buf));
+		/* "EAR 1": the design names both ears and rings alike */
+		if (!S.pending[s] && buf[strlen(buf) - 1] >= '1' &&
+		    buf[strlen(buf) - 1] <= '2')
+			buf[strlen(buf) - 2] = 0;
+		dl->AddText(mod_font(1), P(12), ImVec2(ca.x + pad, ca.y + pad),
+			    LABEL, buf);
+		th = SDL_min(th, name * 2.6f);
+		ImVec4 clip(ca.x, ca.y + pad + P(16), cb.x, cb.y - P(4));
+		dl->AddText(f, name, ImVec2(ca.x + pad, cb.y - pad - th),
+			    blocked || !w->index ? LABEL : WHITE, t, NULL, tw,
+			    &clip);
 		spot(K_SLOT, s, ca, cb);
 	}
 }
 
-/* One label and value cell of the stats panel. */
-void stat_cell(ImDrawList *dl, ImVec2 at, float w, const char *label, int v,
-	       int bonus)
-{
-	ImFont *f = mod_font(1);
-	char buf[24];
-	float x;
-
-	text_fit(dl, false, P(10), at, w, MOD_TEXT_DIM, label);
-	x = at.x + w * 0.42f;
-	/* below 0: no value, shown as the game does */
-	if (v < 0)
-		snprintf(buf, sizeof(buf), "---");
-	else
-		snprintf(buf, sizeof(buf), "%d", v);
-	dl->AddText(f, P(11), ImVec2(x, at.y), MOD_TEXT, buf);
-	if (bonus) {
-		x += f->CalcTextSizeA(P(11), FLT_MAX, 0, buf).x;
-		snprintf(buf, sizeof(buf), "%+d", bonus);
-		dl->AddText(f, P(10), ImVec2(x, at.y + P(1)),
-			    bonus > 0 ? IM_COL32(120, 220, 130, 255) :
-					IM_COL32(240, 110, 100, 255),
-			    buf);
-	}
-}
-
-void draw_stats(ImDrawList *dl, ImVec2 a, ImVec2 b)
-{
-	static const char *const stats[7] = { "STR", "DEX", "VIT", "AGI",
-					      "INT", "MND", "CHR" };
-	static const char *const res[8] = { "Fire",  "Ice",   "Wind",  "Earth",
-					    "Ltng.", "Water", "Light", "Dark" };
-	const Stats *st = &S.st;
-	float cw = (b.x - a.x) / 4, lh = P(16);
-	ImVec2 p(a.x, a.y);
-
-	if (!st->on)
-		return;
-	dl->PushClipRect(a, b, true);
-	stat_cell(dl, p, cw, "HP", st->hp, 0);
-	stat_cell(dl, ImVec2(p.x + cw, p.y), cw, "MP", st->mp, 0);
-	stat_cell(dl, ImVec2(p.x + 2 * cw, p.y), cw, "Att.", st->attack, 0);
-	stat_cell(dl, ImVec2(p.x + 3 * cw, p.y), cw, "Def.", st->defense, 0);
-	for (int i = 0; i < 8; ++i) {
-		ImVec2 c(p.x + (i % 4) * cw, p.y + lh * (1 + i / 4));
-
-		if (i < 7)
-			stat_cell(dl, c, cw, stats[i], st->base[i],
-				  st->bonus[i]);
-		else
-			stat_cell(dl, c, cw, "IL", st->ilvl ? st->ilvl : -1, 0);
-	}
-	for (int i = 0; i < 8; ++i)
-		stat_cell(dl,
-			  ImVec2(p.x + (i % 4) * cw, p.y + lh * (3 + i / 4)),
-			  cw, res[i], st->resist[i], 0);
-	dl->PopClipRect();
-}
-
 void draw_list(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
-	float w = b.x - a.x, rh = P(ROW_H), content, pad = P(6), is = P(30);
-	float ik = P(34);
+	float w = b.x - a.x, rh = P(ROW_H), gap = P(10), pad = P(16), content;
 
 	S.list_a = a, S.list_b = b;
-	content = (float)S.ncand * (rh + P(GAP));
+	content = (float)S.ncand * (rh + gap);
 	S.list_scroll = SDL_clamp(S.list_scroll, 0.0f,
 				  SDL_max(0.0f, content - (b.y - a.y)));
 	if (!S.ncand) {
-		text_fit(dl, false, P(12), ImVec2(a.x, a.y + P(8)), w,
-			 MOD_TEXT_DIM, "Nothing you have fits this slot.");
+		text_fit(dl, false, P(14), ImVec2(a.x, a.y + P(8)), w, LABEL,
+			 "Nothing you have fits this slot.");
 		return;
 	}
 	dl->PushClipRect(a, b, true);
 	for (int i = 0; i < S.ncand; ++i) {
 		const Cand *c = &S.cand[i];
-		ImVec2 ra(a.x, a.y - S.list_scroll + i * (rh + P(GAP)));
-		ImVec2 rb(b.x, ra.y + rh), ka(rb.x - ik, ra.y);
+		ImVec2 ra(a.x, a.y - S.list_scroll + i * (rh + gap));
+		ImVec2 rb(b.x, ra.y + rh);
 		bool on = S.worn[S.slot].index == c->index &&
 			  S.worn[S.slot].bag == c->bag;
-		bool info = c->bag == S.info_bag && c->index == S.info_index;
-		float tx = ra.x + pad + is + P(6), tw = ka.x - tx - pad;
-		char buf[64];
+		char bag[32];
+		float bw;
 
 		if (rb.y < a.y || ra.y > b.y)
 			continue;
-		dl->AddRectFilled(ra, rb,
-				  pressed(K_ITEM, i) ? MOD_KEY_BG_DOWN :
-						       MOD_KEY_BG);
-		dl->AddRect(ra, rb, on ? MOD_KEY_LIT : MOD_KEY_EDGE, 0, 0,
-			    P(on ? 2 : 1));
-		icon(dl, c->id, ImVec2(ra.x + pad, ra.y + (rh - is) / 2), is,
-		     !c->can);
-		text_fit(dl, true, P(12), ImVec2(tx, ra.y + P(5)), tw,
-			 c->can ? MOD_TEXT : MOD_TEXT_DIM, c->name);
-		if (!c->can) {
-			snprintf(buf, sizeof(buf), "%s  \xc2\xb7  %s",
-				 bag_name(c->bag), c->why);
-			text_fit(dl, false, P(10), ImVec2(tx, ra.y + P(24)), tw,
-				 MOD_TEXT_DIM, buf);
-		} else if (on) {
-			snprintf(buf, sizeof(buf), "%s  \xc2\xb7  worn",
-				 bag_name(c->bag));
-			text_fit(dl, false, P(10), ImVec2(tx, ra.y + P(24)), tw,
-				 MOD_TEXT_DIM, buf);
-		} else {
-			draw_terms(dl, ImVec2(tx, ra.y + P(24)), tw, &c->diff,
-				   P(10), false);
-		}
-		spot_in(K_ITEM, i, ra, ImVec2(ka.x, rb.y), a, b);
-		dl->AddRectFilled(ka, rb,
-				  info		     ? MOD_KEY_LIT :
-				  pressed(K_INFO, i) ? MOD_KEY_BG_DOWN :
-						       MOD_KEY_BG);
-		dl->AddRect(ka, rb, MOD_KEY_EDGE, 0, 0, P(1));
-		text_fit(dl, true, P(13), ImVec2(ka.x, ra.y + rh / 2 - P(8)),
-			 ik, info ? MOD_TEXT_DARK : MOD_TEXT, "i", true);
-		spot_in(K_INFO, i, ka, rb, a, b);
+		caps(on ? "Worn" : bag_name(c->bag), bag, sizeof(bag));
+		bw = text_w(true, P(13), bag);
+		dl->AddRectFilled(ra, rb, pressed(K_ITEM, i) ? DOWN_BG : 0);
+		dl->AddRect(ra, rb, on ? WHITE : EDGE, 0, 0, P(on ? 2 : 1.2f));
+		text_fit(dl, false, P(17), ImVec2(ra.x + pad, ra.y + P(13)),
+			 w - 3 * pad - bw, c->can ? WHITE : LABEL, c->name);
+		dl->AddText(mod_font(1), P(13),
+			    ImVec2(rb.x - pad - bw, ra.y + P(15)), LABEL, bag);
+		if (!c->can)
+			text_fit(dl, false, P(14),
+				 ImVec2(ra.x + pad, ra.y + P(41)), w - 2 * pad,
+				 LABEL, c->why);
+		else if (!on)
+			draw_terms(dl, ImVec2(ra.x + pad, ra.y + P(41)),
+				   w - 2 * pad, &c->diff, P(14));
+		spot_in(K_ITEM, i, ra, rb, a, b);
 	}
 	dl->PopClipRect();
 }
 
-void draw_detail(ImDrawList *dl, ImVec2 a, ImVec2 b)
-{
-	const Cand *c = info_cand();
-	const Worn *w = &S.worn[S.slot];
-	float pad = P(6), x = a.x + pad, tw = b.x - a.x - 2 * pad, y;
-
-	S.detail_a = a, S.detail_b = b;
-	dl->AddRectFilled(a, b, IM_COL32(22, 25, 31, 220));
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	S.detail_scroll = SDL_clamp(S.detail_scroll, 0.0f,
-				    SDL_max(0.0f, S.detail_h - (b.y - a.y)));
-	dl->PushClipRect(a, b, true);
-	y = a.y + pad - S.detail_scroll;
-	if (c) {
-		y += text_wrap(dl, true, P(12), ImVec2(x, y), tw, MOD_TEXT,
-			       c->name) +
-		     P(3);
-		if (c->diff.n)
-			y += draw_terms(dl, ImVec2(x, y), tw, &c->diff, P(11),
-					true);
-		else
-			y += text_wrap(dl, false, P(10), ImVec2(x, y), tw,
-				       MOD_TEXT_DIM,
-				       "No change in the stats it lists.");
-		y += text_wrap(dl, false, P(9), ImVec2(x, y), tw, MOD_TEXT_DIM,
-			       "From the item text. Augments and set bonuses "
-			       "are not counted.") +
-		     P(4);
-		y += text_wrap(dl, false, P(10), ImVec2(x, y), tw, MOD_TEXT,
-			       S.info_desc) +
-		     P(8);
-	}
-	if (w->index) {
-		char head[64];
-
-		snprintf(head, sizeof(head), "Worn: %s", w->name);
-		y += text_wrap(dl, true, P(11), ImVec2(x, y), tw,
-			       c ? MOD_TEXT_DIM : MOD_TEXT, head) +
-		     P(3);
-		y += text_wrap(dl, false, P(10), ImVec2(x, y), tw,
-			       c ? MOD_TEXT_DIM : MOD_TEXT, S.worn_desc);
-	} else if (!c) {
-		y += text_wrap(dl, false, P(10), ImVec2(x, y), tw, MOD_TEXT_DIM,
-			       "Nothing worn here. Tap i on an item for its "
-			       "text.");
-	}
-	S.detail_h = y + S.detail_scroll + pad - a.y;
-	dl->PopClipRect();
-}
-
+/* The middle column: the slot, how many fit, and what fits. */
 void draw_middle(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
 	const Worn *w = &S.worn[S.slot];
 	bool blocked = S.block >> S.slot & 1;
-	float kw = P(84), y = a.y, dh;
-	char buf[80];
+	char buf[64];
+	int fit = 0;
 
-	text_fit(dl, true, P(15), ImVec2(a.x, y), b.x - a.x - kw - P(6),
-		 MOD_TEXT, SLOT_NAMES[S.slot]);
-	snprintf(buf, sizeof(buf), "%s",
-		 blocked  ? "This slot can't change now" :
-		 w->index ? w->name :
-			    "Nothing worn");
-	text_fit(dl, false, P(10), ImVec2(a.x, y + P(18)),
-		 b.x - a.x - kw - P(6), MOD_TEXT_DIM, buf);
-	key(dl, K_REMOVE, 0, ImVec2(b.x - kw, y), ImVec2(b.x, y + P(30)),
-	    "Remove", false, !w->index || blocked, 12);
-	y += P(36);
-	dh = SDL_max(P(110), (b.y - y) * 0.4f);
-	draw_list(dl, ImVec2(a.x, y), ImVec2(b.x, b.y - dh - P(6)));
-	draw_detail(dl, ImVec2(a.x, b.y - dh), b);
+	for (int i = 0; i < S.ncand; ++i)
+		fit += S.cand[i].can;
+	snprintf(buf, sizeof(buf), "%s \xc2\xb7 %d fit", SLOT_NAMES[S.slot],
+		 fit);
+	label(dl, P(15), a, WHITE, buf);
+	if (w->index && !blocked)
+		head_key(dl, K_REMOVE, b.x, a.y, "Remove", false);
+	else
+		label(dl, P(15),
+		      ImVec2(b.x - text_w(true, P(15),
+					  blocked ? "LOCKED" : "ALL BAGS"),
+			     a.y),
+		      LABEL, blocked ? "Locked" : "All bags");
+	draw_list(dl, ImVec2(a.x, a.y + P(HEAD_H)), b);
 }
 
-void draw_sets(ImDrawList *dl, ImVec2 a, ImVec2 b)
+/* Set chips, flowed into rows. Returns their bottom. */
+float draw_sets(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
 	bool locked = S.list_open || S.now < S.set_wait;
-	float y = a.y, content, sh = P(SET_H);
-	char buf[64];
-	int n = 0;
+	float ch = P(CHIP_H), gap = P(10), x, y, top = a.y + P(HEAD_H);
+	float max_h = (b.y - top) * 0.42f, content;
+	const char *save = S.confirm ? "Sure?" : "+ Save";
 
-	text_fit(dl, true, P(13), ImVec2(a.x, y), b.x - a.x, MOD_TEXT,
-		 "Equip sets");
-	y += P(20);
-	if (S.confirm)
-		snprintf(buf, sizeof(buf), "Sure?");
-	else if (S.set_sel >= 0)
-		snprintf(buf, sizeof(buf), "Save to %s",
-			 S.sets[S.set_sel].name);
-	else
-		snprintf(buf, sizeof(buf), "Save");
-	key(dl, K_SAVE, 0, ImVec2(a.x, y), ImVec2(b.x, y + P(30)), buf, false,
-	    S.set_sel < 0 || S.list_open, 11);
-	y += P(36);
-	if (S.list_open) {
-		y += text_wrap(dl, false, P(10), ImVec2(a.x, y), b.x - a.x,
-			       MOD_TEXT_DIM,
-			       "Close the game's Equip Set list first.") +
-		     P(6);
-	}
+	label(dl, P(15), a, WHITE, "Sets");
 	if (!S.sets_read) {
-		text_wrap(dl, false, P(10), ImVec2(a.x, y), b.x - a.x,
-			  MOD_TEXT_DIM, "No equip sets found.");
-		return;
+		text_fit(dl, false, P(13), ImVec2(a.x, top), b.x - a.x, LABEL,
+			 "No equip sets found.");
+		return top + P(24);
 	}
-	a.y = y;
-	S.sets_a = a, S.sets_b = b;
-	for (int i = 0; i < NSETS; ++i)
-		n += S.sets[i].used || i == S.set_new;
-	content = (float)n * (sh + P(GAP));
-	S.set_scroll = SDL_clamp(S.set_scroll, 0.0f,
-				 SDL_max(0.0f, content - (b.y - a.y)));
-	dl->PushClipRect(a, b, true);
-	y = a.y - S.set_scroll;
-	for (int i = 0; i < NSETS; ++i) {
-		const EqSet *s = &S.sets[i];
-		ImVec2 ra(a.x, y), rb(b.x, y + sh);
-		bool sel = i == S.set_sel;
+	/* lay out once to know the height, then draw scrolled */
+	x = a.x, y = 0;
+	for (int i = 0; i <= NSETS; ++i) {
+		float cw;
 
-		if (!s->used && i != S.set_new)
+		if (i < NSETS && !S.sets[i].used && i != S.set_new)
 			continue;
-		y += sh + P(GAP);
-		if (rb.y < a.y || ra.y > b.y)
-			continue;
-		dl->AddRectFilled(ra, rb,
-				  sel		    ? MOD_KEY_LIT :
-				  pressed(K_SET, i) ? MOD_KEY_BG_DOWN :
-						      MOD_KEY_BG);
-		dl->AddRect(ra, rb, MOD_KEY_EDGE, 0, 0, P(1));
-		if (s->used)
-			snprintf(buf, sizeof(buf), "%s", s->name);
-		else
-			snprintf(buf, sizeof(buf), "+ %s (empty)", s->name);
-		text_fit(dl, true, P(11),
-			 ImVec2(ra.x + P(6), ra.y + sh / 2 - P(7)),
-			 rb.x - ra.x - P(12),
-			 sel	? MOD_TEXT_DARK :
-			 locked ? MOD_TEXT_DIM :
-				  MOD_TEXT,
-			 buf);
-		spot_in(K_SET, i, ra, rb, a, b);
+		cw = SDL_min(chip_w(i < NSETS ? S.sets[i].name : save),
+			     b.x - a.x);
+		if (x + cw > b.x && x > a.x)
+			x = a.x, y += ch + gap;
+		x += cw + gap;
 	}
+	content = y + ch;
+	S.sets_a = ImVec2(a.x, top);
+	S.sets_b = ImVec2(b.x, top + SDL_min(content, max_h));
+	S.set_scroll =
+		SDL_clamp(S.set_scroll, 0.0f, SDL_max(0.0f, content - max_h));
+	dl->PushClipRect(S.sets_a, ImVec2(b.x + P(2), S.sets_b.y + P(2)), true);
+	x = a.x, y = top - S.set_scroll;
+	for (int i = 0; i <= NSETS; ++i) {
+		const char *t = i < NSETS ? S.sets[i].name : save;
+		bool is_save = i == NSETS;
+		float cw;
+		char buf[56];
+
+		if (!is_save && !S.sets[i].used && i != S.set_new)
+			continue;
+		if (!is_save && !S.sets[i].used) {
+			snprintf(buf, sizeof(buf), "+ %s", t);
+			t = buf;
+		}
+		cw = SDL_min(chip_w(t), b.x - a.x);
+		if (x + cw > b.x && x > a.x)
+			x = a.x, y += ch + gap;
+		ImVec2 ca(x, y), cb(x + cw, y + ch);
+		if (is_save)
+			chip(dl, K_SAVE, 0, ca, cb, t, false,
+			     S.set_sel < 0 || S.list_open);
+		else
+			chip(dl, K_SET, i, ca, cb, t, i == S.set_sel,
+			     locked || !S.sets[i].used);
+		x += cw + gap;
+	}
+	dl->PopClipRect();
+	/* only what shows takes taps */
+	for (int i = 0; i < S.nspots; ++i) {
+		Spot *sp = &S.spots[i];
+
+		if ((sp->kind == K_SET || sp->kind == K_SAVE) &&
+		    (sp->b.y <= S.sets_a.y || sp->a.y >= S.sets_b.y))
+			sp->kind = K_NONE;
+	}
+	return S.sets_b.y;
+}
+
+void stat_row(ImDrawList *dl, ImVec2 a, float w, const char *name, int v,
+	      int bonus)
+{
+	ImFont *f = mod_font(0);
+	float size = P(15), x = a.x + w;
+	char buf[24];
+
+	dl->AddText(f, size, a, LABEL, name);
+	/* below 0: no value, shown as the game does */
+	if (v < 0)
+		snprintf(buf, sizeof(buf), "---");
+	else
+		snprintf(buf, sizeof(buf), "%d", v);
+	x -= f->CalcTextSizeA(size, FLT_MAX, 0, buf).x;
+	dl->AddText(f, size, ImVec2(x, a.y), WHITE, buf);
+	if (bonus) {
+		snprintf(buf, sizeof(buf), "%+d", bonus);
+		x -= f->CalcTextSizeA(P(13), FLT_MAX, 0, buf).x + P(6);
+		dl->AddText(f, P(13), ImVec2(x, a.y + P(1.5f)),
+			    bonus > 0 ? IM_COL32(120, 220, 130, 255) :
+					IM_COL32(240, 110, 100, 255),
+			    buf);
+	}
+	dl->AddLine(ImVec2(a.x, a.y + P(STAT_H) - P(4)),
+		    ImVec2(a.x + w, a.y + P(STAT_H) - P(4)), RULE, P(1));
+}
+
+void draw_stats(ImDrawList *dl, ImVec2 a, ImVec2 b)
+{
+	static const char *const names[7] = { "STR", "DEX", "VIT", "AGI",
+					      "INT", "MND", "CHR" };
+	const Stats *st = &S.st;
+	float w = b.x - a.x, y = a.y + P(HEAD_H), rh = P(STAT_H);
+
+	if (!st->on)
+		return;
+	label(dl, P(15), a, WHITE, "Stats");
+	dl->PushClipRect(a, b, true);
+	stat_row(dl, ImVec2(a.x, y), w, "HP", st->hp, 0);
+	stat_row(dl, ImVec2(a.x, y += rh), w, "MP", st->mp, 0);
+	stat_row(dl, ImVec2(a.x, y += rh), w, "ATT", st->attack, 0);
+	stat_row(dl, ImVec2(a.x, y += rh), w, "DEF", st->defense, 0);
+	for (int i = 0; i < 7; ++i)
+		stat_row(dl, ImVec2(a.x, y += rh), w, names[i], st->base[i],
+			 st->bonus[i]);
+	stat_row(dl, ImVec2(a.x, y += rh), w, "Item level",
+		 st->ilvl ? st->ilvl : -1, 0);
 	dl->PopClipRect();
 }
 
@@ -1136,45 +1108,40 @@ float sheet_x(void)
 	return P(GUTTER);
 }
 
+/*
+ * Three columns, as in the design: the grid, what fits the slot, then
+ * sets over stats.
+ */
 void draw_sheet(ImDrawList *dl, float w, float h)
 {
-	float x0 = sheet_x(), m = P(MARGIN), y, lw, rx, mx, foot;
-	ImVec2 sa(x0, 0), sb(w, h);
-	char buf[48];
+	float x0 = sheet_x(), m = P(MARGIN), top = m + P(6);
+	float inner = w - x0 - 2 * m, gap = inner * 0.03f;
+	float gw = inner * 0.39f, lw = inner * 0.32f;
+	float gx = x0 + m, lx = gx + gw + gap, rx = lx + lw + gap, foot = h - m;
+	float sets_end;
+	char buf[64];
 
-	dl->AddRectFilled(sa, sb, IM_COL32(10, 12, 16, 230));
-	dl->AddLine(ImVec2(x0, 0), ImVec2(x0, h), MOD_KEY_EDGE, P(1));
-	spot(K_SHEET, 0, sa, sb);
+	dl->AddRectFilled(ImVec2(x0, 0), ImVec2(w, h), SHEET_BG);
+	spot(K_SHEET, 0, ImVec2(x0, 0), ImVec2(w, h));
 
-	dl->AddText(mod_font(1), P(16), ImVec2(x0 + m, m + P(7)), MOD_TEXT,
-		    "Equipment");
-	if (S.st.on) {
-		snprintf(buf, sizeof(buf), "Item level %d", S.st.ilvl);
-		text_fit(dl, false, P(11), ImVec2(x0 + m + P(100), m + P(10)),
-			 P(110), MOD_TEXT_DIM, buf);
-	}
+	snprintf(buf, sizeof(buf), "Wearing \xc2\xb7 %s %d", job_abbr(S.job),
+		 S.level);
+	label(dl, P(15), ImVec2(gx, top), WHITE, buf);
+	head_key(dl, K_CLOSE, gx + gw, top, "Close", true);
 	if (S.msg[0] && S.now < S.msg_until)
-		text_fit(dl, true, P(11), ImVec2(x0 + m + P(220), m + P(10)),
-			 w - x0 - m - P(220) - P(80) - m, MOD_TEXT, S.msg);
-	key(dl, K_CLOSE, 0, ImVec2(w - m - P(72), m),
-	    ImVec2(w - m, m + P(HEAD_H)), "Close");
-	y = m + P(HEAD_H) + P(6);
-
-	lw = 4 * P(CELL_W) + 3 * P(GAP);
-	draw_slots(dl, ImVec2(x0 + m, y));
-	foot = h - m;
+		text_fit(dl, false, P(13),
+			 ImVec2(gx + text_w(true, P(15), buf) + P(16),
+				top + P(1)),
+			 gw - text_w(true, P(15), buf) - P(110), SOFT, S.msg);
 	if (S.job_key) {
-		foot -= P(36);
-		key(dl, K_JOB, 0, ImVec2(x0 + m, foot + P(6)),
-		    ImVec2(x0 + m + lw, h - m), S.job_label, false, false, 12);
+		foot -= P(42);
+		key(dl, K_JOB, 0, ImVec2(gx, foot + P(8)),
+		    ImVec2(gx + gw, h - m), S.job_label, false, false, 13);
 	}
-	draw_stats(dl, ImVec2(x0 + m, y + 4 * P(CELL_H + GAP) + P(4)),
-		   ImVec2(x0 + m + lw, foot));
-
-	rx = w - m - P(SETS_W);
-	mx = x0 + m + lw + P(10);
-	draw_middle(dl, ImVec2(mx, y), ImVec2(rx - P(10), h - m));
-	draw_sets(dl, ImVec2(rx, y), ImVec2(w - m, h - m));
+	draw_slots(dl, ImVec2(gx, top + P(HEAD_H)), ImVec2(gx + gw, foot));
+	draw_middle(dl, ImVec2(lx, top), ImVec2(lx + lw, h - m));
+	sets_end = draw_sets(dl, ImVec2(rx, top), ImVec2(w - m, h - m));
+	draw_stats(dl, ImVec2(rx, sets_end + P(18)), ImVec2(w - m, h - m));
 }
 
 void draw(float w, float h)
@@ -1195,12 +1162,15 @@ void draw(float w, float h)
 		draw_sheet(dl, w, h);
 		hits[n++] = mod_rect{ sheet_x(), 0, w - sheet_x(), h };
 	}
-	/* under the Trusts mod's key, on the same edge */
-	kx = P(4);
-	ky = (h - P(KEY)) / 2 + P(KEY) + P(6);
-	key(dl, K_KEY, 0, ImVec2(kx, ky), ImVec2(kx + P(KEY), ky + P(KEY)),
-	    "Equip", S.open, false, 11);
-	hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+	/* the sheet has its own Close; another mod's sheet covers the key */
+	if (!mods_sheet_up()) {
+		kx = mod_side_key(w, h, MOD_SIDE_EQUIP).x;
+		ky = mod_side_key(w, h, MOD_SIDE_EQUIP).y;
+		key(dl, K_KEY, 0, ImVec2(kx, ky),
+		    ImVec2(kx + P(KEY), ky + P(KEY)), "Equip", false, false,
+		    11);
+		hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+	}
 	mods_set_hits(&MOD_EQUIP, hits, n);
 }
 
@@ -1229,18 +1199,6 @@ void open_sheet(void)
 	mods_sheet_claim(&MOD_EQUIP);
 	S.sets_stale = true;
 	S.next_rebuild = 0;
-}
-
-void set_info(const Cand *c)
-{
-	if (c->bag == S.info_bag && c->index == S.info_index) {
-		S.info_bag = S.info_index = -1;
-		return;
-	}
-	S.info_bag = c->bag;
-	S.info_index = c->index;
-	S.detail_scroll = 0;
-	item_desc(c->r, S.info_desc, sizeof(S.info_desc));
 }
 
 void put_on(const Cand *c)
@@ -1325,7 +1283,6 @@ void tap(const Spot *s)
 		if (S.slot != s->i) {
 			S.slot = s->i;
 			S.list_scroll = 0;
-			S.info_bag = S.info_index = -1;
 			build_cands();
 			S.next_rebuild = now_s() + REBUILD;
 		}
@@ -1336,10 +1293,6 @@ void tap(const Spot *s)
 	case K_ITEM:
 		if (s->i < S.ncand)
 			put_on(&S.cand[s->i]);
-		break;
-	case K_INFO:
-		if (s->i < S.ncand)
-			set_info(&S.cand[s->i]);
 		break;
 	case K_SET:
 		pick_set(s->i);
@@ -1363,10 +1316,9 @@ void tap(const Spot *s)
 
 float *scroll_of(Area a)
 {
-	return a == A_LIST   ? &S.list_scroll :
-	       a == A_DETAIL ? &S.detail_scroll :
-	       a == A_SETS   ? &S.set_scroll :
-			       NULL;
+	return a == A_LIST ? &S.list_scroll :
+	       a == A_SETS ? &S.set_scroll :
+			     NULL;
 }
 
 void pointer(int id, int phase, float x, float y)
@@ -1380,11 +1332,12 @@ void pointer(int id, int phase, float x, float y)
 		S.held = id;
 		S.press = s ? *s : Spot{};
 		S.dragging = false;
+		S.sideways = false;
+		S.x0 = x;
 		S.y0 = y;
-		S.area = inside(S.list_a, S.list_b, x, y)     ? A_LIST :
-			 inside(S.detail_a, S.detail_b, x, y) ? A_DETAIL :
-			 inside(S.sets_a, S.sets_b, x, y)     ? A_SETS :
-								A_NONE;
+		S.area = inside(S.list_a, S.list_b, x, y) ? A_LIST :
+			 inside(S.sets_a, S.sets_b, x, y) ? A_SETS :
+							    A_NONE;
 		sc = scroll_of(S.area);
 		S.scroll0 = sc ? *sc : 0;
 		return;
@@ -1394,16 +1347,30 @@ void pointer(int id, int phase, float x, float y)
 	if (phase == MOD_MOVE) {
 		float *sc = scroll_of(S.area);
 
-		if (!sc || !S.open)
+		if (!S.open)
 			return;
-		if (!S.dragging && fabsf(y - S.y0) >= P(DRAG))
+		float dx = fabsf(x - S.x0), dy = fabsf(y - S.y0);
+
+		if (!S.dragging && SDL_max(dx, dy) >= P(DRAG)) {
 			S.dragging = true;
-		if (S.dragging)
+			S.sideways = dx > dy;
+		}
+		if (S.dragging && !S.sideways && sc)
 			*sc = S.scroll0 - (y - S.y0);
 		return;
 	}
 	Spot p = S.press;
 	bool dragged = S.dragging;
+
+	/* a swipe right closes the sheet */
+	if (phase == MOD_UP && dragged && S.sideways && S.open &&
+	    x - S.x0 > P(SWIPE)) {
+		S.held = -1;
+		S.press = Spot{};
+		S.dragging = false;
+		S.open = false;
+		return;
+	}
 
 	S.held = -1;
 	S.press = Spot{};

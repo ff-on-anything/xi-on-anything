@@ -11,6 +11,14 @@ ImFont *mod_font(int bold);
 /* The addons' pixels per point of the window, for an overlay w wide. */
 float mod_points(float w);
 /*
+ * The side keys that open the mods' sheets, in one column on the right
+ * edge just above the macro launchers (actions.cpp). Slot 0 is the top.
+ * Returns the key's top-left corner; the key is 44 points square.
+ */
+enum { MOD_SIDE_MENU, MOD_SIDE_TRUST, MOD_SIDE_EQUIP, MOD_SIDE_COUNT };
+ImVec2 mod_side_key(float w, float h, int slot);
+
+/*
  * Text at `at`, shrunk to fit w (to 3/4 of size at most), then clipped to
  * it. centre puts it in the middle of w.
  */

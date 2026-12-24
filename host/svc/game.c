@@ -99,6 +99,7 @@
 #include "xi.h"
 
 #ifndef XI_GAME_NO_GUEST_CALL
+#include "build.h"
 #include "gthread.h"
 #endif
 
@@ -1461,4 +1462,34 @@ uint32_t xi_game_map_zone(void)
 	uint32_t c = pos ? xi_game_rd32(xi_game_rd32(pos + 28)) : 0;
 
 	return c ? xi_game_rd32(c + xi_game_rd32(pos + 34)) : 0;
+}
+
+double xi_game_vana_seconds(void)
+{
+#if !defined(XI_GAME_NO_GUEST_CALL) && defined(FFXI_MODS_GAME_CLOCK)
+	return (double)guest_call(FFXI_MODS_GAME_CLOCK, 0, NULL);
+#else
+	return -1;
+#endif
+}
+
+int xi_game_map_grid(char *out, int cap)
+{
+	int k = 0;
+
+	if (cap <= 0)
+		return 0;
+#if !defined(XI_GAME_NO_GUEST_CALL) && defined(FFXI_MODS_MAP_GRID)
+	if (xi_game_char()) {
+		uint32_t s =
+			guest_call(FFXI_MODS_MAP_GRID, 1, (uint32_t[]){ 0 });
+		uint8_t c;
+
+		while (s && k < cap - 1 && xi_game_rd(s + (uint32_t)k, &c, 1) &&
+		       c)
+			out[k++] = (char)c;
+	}
+#endif
+	out[k] = 0;
+	return k > 0;
 }

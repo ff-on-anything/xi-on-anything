@@ -339,6 +339,17 @@ int xi_game_map_shown(const struct xi_map *m);
 int xi_game_floor(float x, float y, float z);
 /* The zone the map code uses. 0 before login. */
 uint32_t xi_game_map_zone(void);
+/*
+ * The game's "(G-6)" for where you stand, as its compass shows it, or ""
+ * when it has none. Returns 1 if there is one. Game thread only.
+ */
+int xi_game_map_grid(char *out, int cap);
+/*
+ * Vana'diel seconds from the game's clock, as its clock and /clock read it.
+ * A day is 3456 seconds, a week 8 days from Firesday. -1 when unknown.
+ * Game thread only.
+ */
+double xi_game_vana_seconds(void);
 
 #ifdef __cplusplus
 }

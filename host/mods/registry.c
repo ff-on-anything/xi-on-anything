@@ -10,9 +10,9 @@
 
 /* The main menu is last: its sheet takes taps over every other mod's keys. */
 static const struct mod *const MODS[] = {
-	&MOD_ACTIONS, &MOD_CHAT,  &MOD_PARTY, &MOD_TARGET, &MOD_TRUSTS,
-	&MOD_EQUIP,   &MOD_BLU,	  &MOD_PUP,   &MOD_YESNO,  &MOD_ROWS,
-	&MOD_LISTS,   &MOD_RACES, &MOD_HUB,
+	&MOD_ACTIONS, &MOD_CHAT, &MOD_PARTY, &MOD_TARGET,  &MOD_TRUSTS,
+	&MOD_EQUIP,   &MOD_BLU,	 &MOD_PUP,   &MOD_MONSTER, &MOD_ASCEND,
+	&MOD_YESNO,   &MOD_ROWS, &MOD_LISTS, &MOD_RACES,   &MOD_HUB,
 };
 enum {
 	NMODS = SDL_arraysize(MODS),
@@ -128,7 +128,7 @@ static void key_event(int scancode, int down)
 
 static int index_of(const struct mod *m);
 static const struct mod *g_sheet;
-/* g_sheet_up mirrors g_sheet for Escape, which comes on the event thread */
+/* g_sheet_up mirrors g_sheet for the event thread: Escape, the stick */
 static SDL_AtomicInt g_sheet_up, g_escape;
 /* 1 + the index of the mod whose prompt is up, 0 when none */
 static SDL_AtomicInt g_modal;
@@ -223,6 +223,11 @@ void mods_sheet_release(const struct mod *m)
 }
 
 static SDL_AtomicInt g_modal_escape;
+
+int mods_sheet_up(void)
+{
+	return SDL_GetAtomicInt(&g_sheet_up);
+}
 
 int mods_escape(void)
 {
@@ -401,6 +406,18 @@ static int slot_of(int id, int mod)
 			return k;
 		}
 	return -1;
+}
+
+int mods_pointer_held(int id)
+{
+	int held;
+
+	if (!g_lock)
+		return 0;
+	SDL_LockMutex(g_lock);
+	held = slot_of(id, -1) >= 0;
+	SDL_UnlockMutex(g_lock);
+	return held;
 }
 
 int mods_pointer(int id, int phase, float x, float y)

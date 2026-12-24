@@ -1,8 +1,8 @@
 /*
  * Main menu: the game's main menu as one touch sheet.
  *
- *  - The menu key, or the Menu key on the left edge, opens a grid of the
- *    rows of both pages of the game's menu, in place of that menu
+ *  - The menu key, or the Menu key above the macro launchers, opens a grid
+ *    of the rows of both pages of the game's menu, in place of that menu
  *    (blocks.c). A tile runs the game's own row, so its checks, sounds and
  *    messages stay. Equipment and Trusts open those mods when they are on.
  *  - Status, Magic, Abilities, Missions, Macros, Communication and Config
@@ -45,8 +45,11 @@
  *  - Game menu opens the game's own menu.
  *
  * Its key in mods.cfg stays "hub", so the saved on or off carries over.
- * Monstrosity keeps the game's menu. Game data is read in frame() on the
- * game thread. draw() uses only that.
+ * In Monstrosity the sheet stands in for its menu: Equipment is the
+ * game's Customization, Abilities the monster lists, and Party and
+ * Synthesis are grey, as the game's rows are. Its Abilities row opens our
+ * monster lists too. Game data is read in frame() on the game thread.
+ * draw() uses only that.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -79,6 +82,7 @@
 #include "macropage.hpp"
 #include "timepage.hpp"
 #include "mods.h"
+#include "monio.h"
 #include "partypage.hpp"
 #include "postpage.hpp"
 #include "sendio.h"
@@ -414,6 +418,7 @@ struct St {
 	/* read in frame() */
 	TileNow tiles[NTILES] = {};
 	bool mog = false, trust_mod = false, advanced = false;
+	bool monster = false; /* Monstrosity's menu, monio.c */
 	bool mog_list = false; /* Map opens the Mog House list */
 	bool mog_open = false; /* your Mog House is open to the party */
 	RecentNow recent[RECENT] = {};
@@ -453,6 +458,12 @@ int act_sub(void)
 	return act_screen() == ACT_MAGIC ? MOD_SUB_MAGIC : MOD_SUB_ABILITIES;
 }
 
+/* Monstrosity's lists: its menu is the game's, so they close to it. */
+bool act_monster(void)
+{
+	return S.level == LEVEL_ACT && act_screen() == ACT_MONSTER;
+}
+
 int lang(void)
 {
 	return xi_game_language() == 0 ? 1 : 0;
@@ -477,6 +488,9 @@ bool mog_fake(void)
 
 const char *tile_name(int t)
 {
+	/* Monstrosity's Equipment row: its picture and title (0xd, 165) */
+	if (t == T_EQUIP && S.monster)
+		return "Customization";
 	return t == T_MAP && (S.mog || S.mog_list) ? "Mog House" :
 						     TILES[t].name;
 }
@@ -594,6 +608,13 @@ void refresh(void)
 	set_sub(T_CONFIG, "%d pages", sub_rows(MOD_SUB_CONFIG));
 	S.mog = mods_mog_house(&own) != 0;
 	S.tiles[T_MAP].grey = S.mog && !own;
+	/* the rows Monstrosity's menu greys */
+	S.monster = mon_active() != 0;
+	S.tiles[T_SYNTHESIS].grey = S.monster;
+	if (S.monster) {
+		S.tiles[T_PARTY].grey = true;
+		S.tiles[T_EQUIP].sub[0] = 0;
+	}
 	S.mog_list = mog_fake() ||
 		     (S.mog && own && mods_sub_menu_driven(MOD_SUB_MOGHOUSE));
 	S.mog_open = mods_mog_house_open() != 0;
@@ -634,7 +655,7 @@ void act_recent(void)
 	int sub = act_sub(), i = act_list();
 	char text[48];
 
-	if (i < 0 || i >= sub_rows(sub))
+	if (act_screen() == ACT_MONSTER || i < 0 || i >= sub_rows(sub))
 		return;
 	snprintf(text, sizeof(text), "%s / %s", TILES[SUBS[sub].tile].name,
 		 SUBS[sub].rows[i].label);
@@ -744,6 +765,10 @@ void open_party(void);
 /* Back one level: a screen goes where it came from, a list to the grid. */
 void go_back(void)
 {
+	if (act_monster()) {
+		close_sheet();
+		return;
+	}
 	int to = social() >= 0 || S.level == LEVEL_MACRO ||
 				 S.level == LEVEL_EMOTE ||
 				 S.level == LEVEL_HOUSE ||
@@ -805,7 +830,21 @@ void open_act(int sub, int i)
 	leave_screen();
 	S.level = LEVEL_ACT;
 	S.parent = -1;
-	act_open(sub == MOD_SUB_MAGIC ? ACT_MAGIC : ACT_ABILITIES, i);
+	if (sub == MOD_SUB_ABILITIES && (S.monster || mon_abilities_fake()))
+		act_open(ACT_MONSTER, -1);
+	else
+		act_open(sub == MOD_SUB_MAGIC ? ACT_MAGIC : ACT_ABILITIES, i);
+}
+
+/* Monstrosity's Abilities row, which the game asked for (monio.c). */
+void open_monster(void)
+{
+	if (!S.open)
+		open_sheet();
+	leave_screen();
+	S.level = LEVEL_ACT;
+	S.parent = -1;
+	act_open(ACT_MONSTER, -1);
 }
 
 /* Status drawn by statpage.cpp, on a page (-1: the last one shown). */
@@ -1198,7 +1237,11 @@ void run_tile(int t)
 	mods_recent_add(MOD_RECENT_TILE, t, tile_name(t));
 	switch (t) {
 	case T_EQUIP:
-		if (!mods_blocks(MOD_BLOCK_EQUIP_WINDOW))
+		/* Customization, whose lists the Monstrosity mod draws over */
+		if (S.monster) {
+			if (!mon_customize_fake())
+				main_row(0, 2);
+		} else if (!mods_blocks(MOD_BLOCK_EQUIP_WINDOW))
 			main_row(0, 2);
 		else if (!mods_equip_open())
 			mods_request_open(MOD_BLOCK_EQUIP_WINDOW);
@@ -1583,14 +1626,16 @@ void draw(float w, float h)
 		draw_sheet(dl, w, h);
 		hits[n++] = mod_rect{ 0, 0, w, h };
 	}
-	/* over the Trusts mod's key, on the same edge */
-	kx = P(4);
-	ky = (h - P(KEY)) / 2 - P(KEY) - P(6);
-	key(dl, K_KEY, 0, ImVec2(kx, ky), ImVec2(kx + P(KEY), ky + P(KEY)),
-	    "Menu", S.open, 11);
-	if (S.tells > 0 && !S.open)
-		badge(dl, kx + P(KEY) + P(4), ky - P(4), S.tells);
-	hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+	/* another mod's sheet covers the key */
+	if (S.open || !mods_sheet_up()) {
+		kx = mod_side_key(w, h, MOD_SIDE_MENU).x;
+		ky = mod_side_key(w, h, MOD_SIDE_MENU).y;
+		key(dl, K_KEY, 0, ImVec2(kx, ky),
+		    ImVec2(kx + P(KEY), ky + P(KEY)), "Menu", S.open, 11);
+		if (S.tells > 0 && !S.open)
+			badge(dl, kx - P(4), ky - P(4), S.tells);
+		hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+	}
 	mods_set_hits(&MOD_HUB, hits, n);
 }
 
@@ -2373,6 +2418,8 @@ void frame(void)
 		else if (mods_main_menu_ok())
 			open_sheet();
 	}
+	if (mon_take_abilities() && act_ready())
+		open_monster();
 	if (mods_take_friends() && mods_main_menu_ok())
 		run_social(SOCIAL_FRIENDS, friends_parent());
 	if (mods_take_search(name, sizeof(name))) {

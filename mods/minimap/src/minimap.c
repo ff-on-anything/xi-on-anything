@@ -3,6 +3,11 @@
  * are the arrow in its middle, over a cone that shows where the camera looks.
  * Dots mark who the game draws nearby.
  *
+ * It stands in for the game's compass, which it hides. Under it are what
+ * the compass showed and more: the weekday, the Vana'diel time, the weather
+ * and where you are on the map's grid. Weekdays and weathers show as their
+ * element's colour. On a phone it takes the compass's place past the stick.
+ *
  * The game keeps one map image per zone and floor, and a table that says
  * where each sits in the world (xi_game_map). East is +X and north is +Z:
  *
@@ -32,6 +37,16 @@
 #define DOT_SEGMENTS 10
 #define RANGE 75.0f /* yalms from you to the edge, at zoom 1 */
 #define CHAT_MODE 207 /* the chat mode of the host's own lines */
+#define TOUCH_ACROSS 104 /* points across, in the compass's place */
+#define VANA_DAY 3456 /* Vana'diel seconds */
+#define VANA_HOUR 144
+#define INFO_NS 250000000ull
+#define INFO_ROW 18 /* points: the line under the disc */
+/* weather: zone-in (0x00A) at +0x68, a change (0x057) at +0x08 */
+#define PKT_ZONE_IN 0x00a
+#define PKT_WEATHER 0x057
+#define ZONE_IN_WEATHER 0x68
+#define CHANGE_WEATHER 0x08
 
 /* entity_t */
 #define E_POS 0x04 /* x, height, z */
@@ -72,6 +87,31 @@
 #define DIK_LSHIFT 0x2a
 #define DIK_RSHIFT 0x36
 
+/* The elements in weekday order, Firesday first, with a colour each. */
+enum element {
+	EL_FIRE,
+	EL_EARTH,
+	EL_WATER,
+	EL_WIND,
+	EL_ICE,
+	EL_THUNDER,
+	EL_LIGHT,
+	EL_DARK,
+	EL_COUNT
+};
+
+static const uint32_t ELEMENT_RGB[EL_COUNT] = {
+	0xff5a46, 0xd8b25a, 0x4a90ff, 0x5ad070,
+	0x9ad8ff, 0xc080ff, 0xf4f4f4, 0x8a6aa8,
+};
+/* weathers 4 to 19 come in pairs, the weak one first */
+static const enum element WEATHER_EL[8] = {
+	EL_FIRE, EL_WATER,   EL_EARTH, EL_WIND,
+	EL_ICE,	 EL_THUNDER, EL_LIGHT, EL_DARK,
+};
+/* clear, sunny, cloudy, fog */
+static const uint32_t SKY_RGB[4] = { 0x9ad8ff, 0xffd84a, 0xb0b4bc, 0x80848c };
+
 enum dot_kind { DOT_NPC, DOT_PC, DOT_ENEMY, DOT_CLAIMED, DOT_PARTY, DOT_KINDS };
 enum dots_shown { DOTS_OFF, DOTS_PARTY, DOTS_ALL };
 
@@ -103,8 +143,12 @@ static struct {
 	/* the picture loaded */
 	uint32_t file, image;
 	int iw, ih;
-	/* the disc as last drawn, for the mouse */
-	float w, h, cx, cy, r;
+	/* what the compass showed: the weekday is Firesday 0 to Darksday 7 */
+	int hour, minute, weekday, weather;
+	char grid[16];
+	uint64_t info_ns;
+	/* the disc as last drawn, for the mouse; strip: the facts' height */
+	float w, h, cx, cy, r, strip;
 	int dragging;
 	float grab_x, grab_y;
 } g_mm;
@@ -230,11 +274,60 @@ static void fade(uint64_t now)
 
 /*
  * The game takes its compass away under menus that open over it and in
- * events. The minimap goes with it.
+ * events. The minimap goes with it. Its small prompts leave the compass
+ * up, so the minimap also steps aside for them: a phone's minimap covers
+ * their keys.
  */
+static const char *const PROMPTS[] = { "yesno", "comyn",   "confyn",
+				       "aucyn", "merityn", "sortyn",
+				       "ok",	"dead",	   "evitem01" };
+
 static int compass_up(void)
 {
-	return !gameui_ready() || gameui_window_up("compass");
+	if (!gameui_ready())
+		return 1;
+	for (size_t i = 0; i < sizeof(PROMPTS) / sizeof(*PROMPTS); ++i)
+		if (gameui_window_up(PROMPTS[i]))
+			return 0;
+	return gameui_window_up("compass");
+}
+
+/* The newer of the zone-in's weather and the last change's; -1: unknown. */
+static int read_weather(void)
+{
+	uint8_t b[0x80];
+	uint64_t zoned = 0, changed = 0;
+	size_t nz = xi_packet_last(0, PKT_ZONE_IN, b, sizeof(b), &zoned);
+	int w = nz > ZONE_IN_WEATHER + 1 ?
+			b[ZONE_IN_WEATHER] | b[ZONE_IN_WEATHER + 1] << 8 :
+			-1;
+	size_t nc = xi_packet_last(0, PKT_WEATHER, b, sizeof(b), &changed);
+
+	if (nc > CHANGE_WEATHER && (!nz || changed >= zoned))
+		w = b[CHANGE_WEATHER];
+	return w >= 0 && w < 20 ? w : -1;
+}
+
+static void read_info(uint64_t now)
+{
+	double s;
+
+	if (now - g_mm.info_ns < INFO_NS)
+		return;
+	g_mm.info_ns = now;
+	s = xi_game_vana_seconds();
+	if (s >= 0) {
+		uint32_t t = (uint32_t)s;
+
+		g_mm.hour = (int)(t % VANA_DAY / VANA_HOUR);
+		g_mm.minute = (int)(t % VANA_HOUR * 60 / VANA_HOUR);
+		g_mm.weekday = (int)(t / VANA_DAY % 8);
+	} else {
+		g_mm.hour = -1;
+	}
+	g_mm.weather = read_weather();
+	if (!xi_game_map_grid(g_mm.grid, sizeof(g_mm.grid)))
+		snprintf(g_mm.grid, sizeof(g_mm.grid), "(?-?)");
 }
 
 static void step(void)
@@ -267,6 +360,7 @@ static void step(void)
 	}
 	fade(now);
 	read_dots(me);
+	read_info(now);
 }
 
 /* --- drawing -------------------------------------------------------------- */
@@ -274,6 +368,13 @@ static void step(void)
 static uint32_t argb(uint32_t rgb, float alpha)
 {
 	alpha *= g_mm.opacity * g_mm.alpha;
+	return (uint32_t)lrintf(255 * clampf(alpha, 0, 1)) << 24 | rgb;
+}
+
+/* The same, without the fade: the compass's facts stay in view. */
+static uint32_t argb_info(uint32_t rgb, float alpha)
+{
+	alpha *= g_mm.opacity;
 	return (uint32_t)lrintf(255 * clampf(alpha, 0, 1)) << 24 | rgb;
 }
 
@@ -461,18 +562,111 @@ static void draw_frame(float up, float unit)
 		  argb(0xffffff, 1), "N");
 }
 
+static void diamond(float x, float y, float r, uint32_t colour)
+{
+	struct draw_vert v[6] = {
+		{ x, y - r, 0, 0, colour }, { x + r, y, 0, 0, colour },
+		{ x, y + r, 0, 0, colour }, { x, y - r, 0, 0, colour },
+		{ x, y + r, 0, 0, colour }, { x - r, y, 0, 0, colour },
+	};
+
+	draw_triangles(0, v, 6);
+}
+
+/* Its element's diamond, two for a strong one; the sky's dot otherwise. */
+static void weather_icon(float x, float y, float r, float a)
+{
+	int w = g_mm.weather;
+
+	if (w < 0)
+		return;
+	if (w < 4) {
+		disc(x, y, r * 0.8f, argb_info(SKY_RGB[w], a));
+		return;
+	}
+	if (w % 2) {
+		diamond(x - r * 0.45f, y, r * 0.8f,
+			argb_info(ELEMENT_RGB[WEATHER_EL[(w - 4) / 2]], a));
+		diamond(x + r * 0.45f, y, r * 0.8f,
+			argb_info(ELEMENT_RGB[WEATHER_EL[(w - 4) / 2]], a));
+	} else {
+		diamond(x, y, r,
+			argb_info(ELEMENT_RGB[WEATHER_EL[(w - 4) / 2]], a));
+	}
+}
+
+/* Text with a dark copy under it, so it reads over any ground. */
+static float shadowed(float x, float y, float size, const char *text)
+{
+	float s = size / 13;
+
+	draw_text(x + s, y + s, size, argb_info(0x000000, 0.8f), text);
+	return draw_text(x, y, size, argb_info(0xffffff, 1), text);
+}
+
+/*
+ * One line under the disc, on the ground itself: the weekday and the
+ * time, then the weather and the grid. It stays when the map fades.
+ */
+static void draw_info(float unit)
+{
+	float size = 13 * unit, icon = 5 * unit, gap = 5 * unit;
+	float y = g_mm.cy + g_mm.r + 4 * unit, mid = y + INFO_ROW * unit / 2;
+	float ty = mid - size / 2, w = 0, x;
+	char clock[8] = "";
+
+	if (g_mm.hour >= 0)
+		snprintf(clock, sizeof(clock), "%02d:%02d", g_mm.hour,
+			 g_mm.minute);
+	if (clock[0])
+		w += 2 * icon + gap + draw_text_width(size, clock) + 3 * gap;
+	if (g_mm.weather >= 0)
+		w += 2 * icon + gap;
+	w += draw_text_width(size, g_mm.grid);
+	x = g_mm.cx - w / 2;
+	if (clock[0]) {
+		diamond(x + icon, mid, icon,
+			argb_info(ELEMENT_RGB[g_mm.weekday], 1));
+		x += 2 * icon + gap;
+		x += shadowed(x, ty, size, clock) + 3 * gap;
+	}
+	if (g_mm.weather >= 0) {
+		weather_icon(x + icon, mid, icon, 1);
+		x += 2 * icon + gap;
+	}
+	shadowed(x, ty, size, g_mm.grid);
+}
+
+/* Where it goes: the compass's place on a phone, else the player's. */
+static void place(float w, float h, float unit)
+{
+	float left, bottom;
+
+	g_mm.w = w;
+	g_mm.h = h;
+	g_mm.strip = (INFO_ROW + 6) * unit;
+	if (gameui_compass_spot(&left, &bottom)) {
+		g_mm.r = TOUCH_ACROSS * unit / 2;
+		g_mm.cx = left * w + g_mm.r;
+		g_mm.cy = bottom * h - g_mm.strip - g_mm.r;
+		return;
+	}
+	g_mm.r = g_mm.size * h / 2;
+	g_mm.cx = g_mm.r + (w - 2 * g_mm.r) * g_mm.x;
+	g_mm.cy = g_mm.r + (h - 2 * g_mm.r - g_mm.strip) * g_mm.y;
+}
+
 static void draw(uint32_t w, uint32_t h)
 {
-	float unit = (float)h / 1080, up, px;
+	float unit = fmaxf((float)h / 1080, draw_points(w)), up, px;
 	uint32_t file;
 
-	if (!g_mm.live || g_mm.alpha <= 0)
+	if (!g_mm.live)
 		return;
-	g_mm.w = (float)w;
-	g_mm.h = (float)h;
-	g_mm.r = g_mm.size * (float)h / 2;
-	g_mm.cx = g_mm.r + ((float)w - 2 * g_mm.r) * g_mm.x;
-	g_mm.cy = g_mm.r + ((float)h - 2 * g_mm.r) * g_mm.y;
+	place((float)w, (float)h, unit);
+	draw_info(unit);
+	if (g_mm.alpha <= 0)
+		return;
 	file = g_mm.known ? g_mm.map.file : g_mm.map.blank;
 	if (g_mm.has_map && file != g_mm.file)
 		load(file);
@@ -490,7 +684,7 @@ static void draw(uint32_t w, uint32_t h)
 
 static void set_place(float cx, float cy)
 {
-	float fw = g_mm.w - 2 * g_mm.r, fh = g_mm.h - 2 * g_mm.r;
+	float fw = g_mm.w - 2 * g_mm.r, fh = g_mm.h - 2 * g_mm.r - g_mm.strip;
 
 	if (fw > 0)
 		g_mm.x = clampf((cx - g_mm.r) / fw, 0, 1);
@@ -564,6 +758,10 @@ static const struct xi_events_client EVENTS = { raise_event, listens, active };
 static void set_shown(float v)
 {
 	g_mm.shown = v != 0;
+	if (g_mm.shown)
+		gameui_hide("compass");
+	else
+		gameui_show("compass");
 }
 
 static void set_turn(float v)
@@ -697,6 +895,8 @@ int mod_minimap(void)
 		config_row_add(r);
 	}
 	gameui_watch("compass");
+	for (size_t i = 0; i < sizeof(PROMPTS) / sizeof(*PROMPTS); ++i)
+		gameui_watch(PROMPTS[i]);
 	life_add(LIFE_FRAME, LIFE_ORDER_NORMAL, "minimap", step);
 	draw_add("minimap", DRAW_UNDER, draw);
 	xi_events_add(&EVENTS);

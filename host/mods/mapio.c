@@ -610,20 +610,7 @@ int mio_marker(int i, char *name, int cap)
 /* 0x101f8d10(0) writes "(G-6)" for where you stand, "(?-?)" off the map. */
 int mio_grid(char *out, int cap)
 {
-#if defined(MAP) && defined(FFXI_MODS_MAP_GRID)
-	uint32_t s;
-
-	if (cap > 0)
-		out[0] = 0;
-	if (!xi_game_char())
-		return 0;
-	s = guest_call(FFXI_MODS_MAP_GRID, 1, (uint32_t[]){ 0 });
-	return s ? copy_text(s, out, cap) > 0 : 0;
-#else
-	if (cap > 0)
-		out[0] = 0;
-	return 0;
-#endif
+	return xi_game_map_grid(out, cap);
 }
 
 int mio_pins(struct mio_pin *out, int cap)

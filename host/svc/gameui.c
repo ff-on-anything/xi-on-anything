@@ -398,6 +398,25 @@ void gameui_compass_at(int x, int y)
 #endif
 }
 
+static float g_spot_left = -1, g_spot_bottom;
+
+void gameui_compass_spot_set(float left, float bottom)
+{
+	g_spot_left = left;
+	g_spot_bottom = bottom;
+}
+
+int gameui_compass_spot(float *left, float *bottom)
+{
+	float l = g_spot_left, b = g_spot_bottom;
+
+	if (l < 0)
+		return 0;
+	*left = l;
+	*bottom = b;
+	return 1;
+}
+
 int gameui_ready(void)
 {
 #if defined(HAVE_HIDE)

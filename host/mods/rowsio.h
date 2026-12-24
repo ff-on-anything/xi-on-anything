@@ -2,15 +2,17 @@
  * The game's small row menus (rowsio.c), for the Menus card (rows.cpp):
  * the treasure pool and its Lot or Pass, the mount list, the event item
  * picker, the count window when a trade to an NPC opens it, an event's
- * choice of options, the Mog House door and its style list. Game
- * thread.
+ * choice of options, the Mog House door and its style list, the Friend
+ * List's online status, the equipment's storage picker and Level Sync's
+ * party list. Game thread.
  *
  * The game's windows still open and run. rowsio reads their rows and
  * hands them the inputs their keys would.
  *
- * XI_MODS_FAKE_ROWS=loot, mount, evitem, count, event, door or room shows
- * that menu with sample rows, logs each pick and sends nothing. A pick or
- * cancel that closes the game's menu closes the fake too, for 5 s.
+ * XI_MODS_FAKE_ROWS=loot, mount, evitem, count, event, door, room, online,
+ * bag or sync shows that menu with sample rows, logs each pick and sends
+ * nothing. A pick or cancel that closes the game's menu closes the fake
+ * too, for 5 s.
  */
 #ifndef MOD_ROWSIO_H
 #define MOD_ROWSIO_H
@@ -28,6 +30,9 @@ enum rows_kind {
 	ROWS_EVENT,
 	ROWS_DOOR,
 	ROWS_ROOM,
+	ROWS_ONLINE,
+	ROWS_BAG,
+	ROWS_SYNC,
 };
 
 enum { ROWS_MAX = 64, ROWS_TEXT = 160, ROWS_NAME = 16, ROWS_PROMPT = 512 };
@@ -53,7 +58,7 @@ struct rows {
 	/* evitem: 1 the kinds, 2 the items of one; door: 1, 2 the areas */
 	int sub;
 	int count, most; /* count */
-	/* event: the question; door: the title. Game text. */
+	/* event: the question; the others: the title. Game text. */
 	char prompt[ROWS_PROMPT];
 	int no_cancel; /* event: the game refuses a cancel */
 	int busy; /* event: the window still moves and takes no input */

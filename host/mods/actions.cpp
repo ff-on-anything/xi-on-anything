@@ -5,16 +5,24 @@
  *
  * One block of square keys in the lower right, on one grid:
  *
+ *                                    [Tab   ] [Menu ]
+ *                                    [NPC   ] [Trust]
+ *                                    [Cancel] [Equip]
  *   [ macro grid, 5 x 2 ] [Ctrl]
  *   [ macro grid        ] [Alt ]
  *   [ the target's actions, across ]
  *
+ *  - Tab, NPC and Cancel never change: the game's Tab (next target), F8
+ *    (nearest NPC) and Escape, in a column beside the side keys. A mod's
+ *    sheet hides them, as it does the side keys.
  *  - The bottom row is what the game's command menu would offer for the
  *    current target: Attack and Check on a monster, Switch Target and
  *    Disengage while engaged, Invite and Check on a player, and so on. The
  *    last one, in the corner, is the main one. Talk, Open and Harvest are
  *    the game's confirm key. Magic, Abilities, Trust and Items never change,
- *    so they are left out.
+ *    so they are left out. Your Adventuring Fellow has the game's Talk,
+ *    Trade and Disband rows; Disband asks the game's yes or no.
+ *    XI_MODS_FAKE_FELLOW=1 takes any NPC for the fellow and only logs.
  *  - Ctrl and Alt open the player's own macros of the current set (the
  *    game's macro files, macros.c) as a 5 x 2 grid above. Opening one closes
  *    the other, and pressing it again closes it. The grid is hidden until
@@ -50,6 +58,7 @@ enum : uint32_t {
 	ENT_NAME = 0x7C,
 	ENT_STATUS = 0x170,
 	ENT_SPAWN_FLAGS = 0x1D0,
+	ENT_FELLOW = 0x2A0, /* the player's fellow's index, 0 none */
 	TARGET_INDEX = 0x0,
 	TARGET_ENTITY = 0x8,
 };
@@ -72,6 +81,7 @@ enum Ctx {
 	CTX_CHOCOBO,
 	CTX_MOUNT,
 	CTX_TRUST,
+	CTX_FELLOW,
 	CTX_COUNT,
 };
 
@@ -107,16 +117,18 @@ enum {
 	CMD_SWITCH = 18,
 	CMD_TRADE = 19,
 	CMD_RELEASE = 26,
+	/* the fellow's rows of the command menu (playermo) */
+	CMD_FELLOW_TALK = 6,
+	CMD_FELLOW_DISBAND = 17,
+	CMD_FELLOW_TRADE = 20,
 };
 
 const int ENTER = SDL_SCANCODE_RETURN;
 
 /* In enum Ctx's order. The last entry is the main one, in the corner. */
 const Row ROWS[CTX_COUNT] = {
-	/* nothing targeted: the game's Chat, and Target for a phone */
-	{ { { "Chat", CMD_CHAT, NULL, SDL_SCANCODE_SPACE },
-	    { "Target", 0, NULL, SDL_SCANCODE_F8 } },
-	  2 },
+	/* nothing targeted: the game's Chat */
+	{ { { "Chat", CMD_CHAT, NULL, SDL_SCANCODE_SPACE } }, 1 },
 	/* yourself: Check is Fish where you can fish */
 	{ { { "Chat", CMD_CHAT, NULL, SDL_SCANCODE_SPACE },
 	    { "Fish", CMD_FISH, "/fish", 0 } },
@@ -142,7 +154,19 @@ const Row ROWS[CTX_COUNT] = {
 	  2 },
 	{ { { "Dismount", CMD_DISMOUNT, "/dismount", 0 } }, 1 },
 	{ { { "Release", CMD_RELEASE, "/refa <t>", 0 } }, 1 },
+	{ { { "Disband", CMD_FELLOW_DISBAND, NULL, 0 },
+	    { "Trade", CMD_FELLOW_TRADE, NULL, 0 },
+	    { "Talk", CMD_FELLOW_TALK, NULL, ENTER } },
+	  3 },
 };
+
+/* The keys beside the side keys, the same for any target. */
+const Entry FIXED[] = {
+	{ "Tab", 0, NULL, SDL_SCANCODE_TAB },
+	{ "NPC", 0, NULL, SDL_SCANCODE_F8 },
+	{ "Cancel", 0, NULL, SDL_SCANCODE_ESCAPE },
+};
+enum { NFIXED = SDL_arraysize(FIXED) };
 
 /* points */
 const float KEY_W = 64, KEY_H = 44, GAP = 4, MARGIN_X = 12, MARGIN_Y = 14,
@@ -152,7 +176,7 @@ enum { COLS = 6, ROWS_N = 3 };
 enum Palette { NONE = -1, CTRL = 0, ALT = 1 };
 
 /* What a key on screen is. */
-enum Kind { K_NONE, K_LAUNCH, K_MACRO, K_ACTION };
+enum Kind { K_NONE, K_LAUNCH, K_MACRO, K_ACTION, K_FIXED };
 struct Key {
 	Kind kind;
 	int i; /* palette, macro 0-9, or entry */
@@ -174,7 +198,7 @@ struct State {
 	uint64_t last_ns = 0;
 	char cfg[1100] = "";
 	/* this frame's layout */
-	Key keys[COLS * ROWS_N];
+	Key keys[COLS * ROWS_N + NFIXED];
 	int nkeys = 0;
 	float grid_x = 0, grid_y = 0, grid_w = 0, grid_h = 0, pt = 1;
 } S;
@@ -210,6 +234,18 @@ int name_has(const char *name, const char *word)
 	return strstr(name, word) != NULL;
 }
 
+bool fake_fellow(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *v = getenv("XI_MODS_FAKE_FELLOW");
+
+		on = v && v[0] && strcmp(v, "0") != 0;
+	}
+	return on;
+}
+
 Ctx read_ctx(void)
 {
 	S.target_name[0] = 0;
@@ -240,6 +276,9 @@ Ctx read_ctx(void)
 		return CTX_PLAYER;
 	if (xi_game_own_trust(ent))
 		return CTX_TRUST;
+	if ((index && xi_game_rd16(self + ENT_FELLOW) == index) ||
+	    fake_fellow())
+		return CTX_FELLOW;
 	const char *n = S.target_name;
 	if (name_has(n, "Door") || name_has(n, "Gate"))
 		return CTX_DOOR;
@@ -252,6 +291,11 @@ Ctx read_ctx(void)
 
 void run_entry(const Entry *e)
 {
+	if (S.ctx == CTX_FELLOW && fake_fellow()) {
+		fprintf(stderr, "[actions] fake fellow: %s, nothing run\n",
+			e->label);
+		return;
+	}
 	if (e->id && mods_game_hooks())
 		mods_cmd_action(e->id);
 	else if (e->line)
@@ -300,8 +344,15 @@ void layout(float w, float h)
 	      ay = top + 2 * (kh + gap);
 	for (int i = 0; i < row->n; ++i)
 		add(K_ACTION, i, left + i * (aw + gap), ay, aw, kh);
+	if (!mods_sheet_up())
+		for (int i = 0; i < NFIXED; ++i) {
+			/* the side keys are as tall as these keys */
+			ImVec2 sk = mod_side_key(w, h, i);
 
-	struct mod_rect hits[COLS * ROWS_N + 1];
+			add(K_FIXED, i, sk.x - gap - kh, sk.y, kh, kh);
+		}
+
+	struct mod_rect hits[COLS * ROWS_N + NFIXED + 1];
 	int n = 0;
 	for (int i = 0; i < S.nkeys; ++i)
 		if (S.keys[i].kind != K_MACRO)
@@ -393,6 +444,10 @@ void draw(float w, float h)
 			draw_key(dl, k, is_pressed(k), 0, k->i == row->n - 1,
 				 row->e[k->i].label, 0);
 			break;
+		case K_FIXED:
+			draw_key(dl, k, is_pressed(k), 0, 0, FIXED[k->i].label,
+				 0);
+			break;
 		default:
 			break;
 		}
@@ -456,6 +511,9 @@ void pointer(int id, int phase, float x, float y)
 	}
 	case K_ACTION:
 		run_entry(&ROWS[S.ctx].e[k.i]);
+		break;
+	case K_FIXED:
+		mods_press_key(FIXED[k.i].key);
 		break;
 	default:
 		break;

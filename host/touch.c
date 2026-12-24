@@ -532,6 +532,7 @@ static void layout(SDL_Window *win, int controls)
 	add(C_TOGGLE, 0, GFX_TOUCH_BUTTON, GFX_SYM_PAD, NULL, tx, ty,
 	    TOGGLE * 0.5f, TOGGLE * 0.5f);
 	gameui_compass_at(-1, 0);
+	gameui_compass_spot_set(-1, 0);
 	if (!controls)
 		return;
 	int lobby = SDL_GetAtomicInt(&g_lobby);
@@ -670,6 +671,10 @@ placed:
 
 		gameui_compass_at((int)(past * (float)mw / sw) + 68, mh - 40);
 	}
+	/* past the stick too, as parts of the safe area the game fills */
+	if (sh <= 600)
+		gameui_compass_spot_set((g_stick_x + STICK + 8 - sx) / sw,
+					(sh - 6) / sh);
 	if (g_editing) /* Reset and Done, in the middle */
 	{
 		g_group = G_NONE;
@@ -1156,7 +1161,8 @@ static void draw(void)
 		if (c->label)
 			snprintf(t->label, sizeof t->label, "%s", c->label);
 	}
-	if (g_shown) {
+	/* a mod's sheet covers the stick's corner and takes its presses */
+	if (g_shown && !(touch_mods_on() && mods_sheet_up())) {
 		/* Stick: at the thumb while held, else at rest, fainter. */
 		float bx = stick ? stick->x0 : g_stick_x,
 		      by = stick ? stick->y0 : g_stick_y, kx = bx, ky = by;

@@ -193,6 +193,17 @@ int mods_pointer(int id, int phase, float x, float y)
 	return 0;
 }
 
+int mods_pointer_held(int id)
+{
+	(void)id;
+	return 0;
+}
+
+int mods_sheet_up(void)
+{
+	return 0;
+}
+
 int mods_escape(void)
 {
 	return 0;

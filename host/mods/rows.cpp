@@ -9,8 +9,10 @@
  * the key shows its help line (table 0xe, 922). The mount list, the event
  * item picker and an event's options are rows, the options under the
  * event's question. The Mog House door's rows and its areas sit under its
- * title, and its style list is rows too. A trade to an NPC that asks how
- * many gets - and +.
+ * title, and its style list is rows too. The Friend List's online status,
+ * the equipment's storage picker and Level Sync's party list are rows
+ * under their titles; Level Sync then asks on the game's yes or no. A
+ * trade to an NPC that asks how many gets - and +.
  *
  * The card holds the mods' prompt (mods_modal) while it is up. Escape,
  * read from the keyboard ring, goes back one step as the game's cancel
@@ -18,11 +20,12 @@
  *
  * The game's text: item names, mount names and help lines, the item
  * picker's names, an event's question and options, the door's title, rows
- * and area names, "%d :" before the highest lot's holder, the mount list's
- * empty line (table 9, 0x4f) and "Cancel." (table 0xe, 379). The mount
- * list and the item picker show no title of their own, so the card shows
- * none. "Lot" and "Pass" are pictures in the game's window, so their words
- * are written out here; "OK", "-" and "+" are ours.
+ * and area names, the other windows' titles and rows, the job
+ * abbreviations under Level Sync's names, "%d :" before the highest lot's
+ * holder, the mount list's empty line (table 9, 0x4f) and "Cancel." (table
+ * 0xe, 379). The mount list and the item picker show no title of their
+ * own, so the card shows none. "Lot" and "Pass" are pictures in the game's
+ * window, so their words are written out here; "OK", "-" and "+" are ours.
  */
 #include <float.h>
 #include <stdio.h>
@@ -356,7 +359,7 @@ void draw(float w, float h)
 	else
 		body = SDL_min((float)S.r.n * P(ROW_H), h * 0.6f);
 	rows_h = body;
-	if ((S.r.kind == ROWS_EVENT || S.r.kind == ROWS_DOOR) && S.prompt[0])
+	if (S.r.kind != ROWS_LOOT && S.prompt[0])
 		ph = mod_font(0)
 			     ->CalcTextSizeA(P(TEXT), FLT_MAX, tw, S.prompt)
 			     .y +

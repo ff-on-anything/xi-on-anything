@@ -1,8 +1,8 @@
 /*
  * Trusts: sets of up to five trusts, called with one tap.
  *
- *  - A Trust key on the left edge opens a sheet over the left of the
- *    screen. The sets are on its left, the selected set's five slots at
+ *  - A Trust key above the macro launchers opens a sheet over the right of
+ *    the screen. Close, or a swipe right, closes it. The sets are on its left, the selected set's five slots at
  *    the top, and below them the trusts you know, filtered by role.
  *  - Tap a trust to add it to the set, or a slot to take it out. Call set
  *    casts them one after another with /ma, as the game's own Trust list
@@ -70,7 +70,7 @@ const double START_WAIT = 3, LAND_WAIT = 8, SETTLE = 3;
 /* points */
 const float MARGIN = 8, KEY = 44, HEAD_H = 32, SETS_W = 132, SET_H = 40,
 	    CARD_H = 78, BAR_H = 36, CHIP_H = 28, TILE_H = 34, TILE_W = 150,
-	    GAP = 4, DRAG = 8;
+	    GAP = 4, DRAG = 8, SWIPE = 60;
 
 struct Trust {
 	uint16_t spell, order;
@@ -162,7 +162,8 @@ struct St {
 	Spot press = {};
 	Area area = A_NONE;
 	bool dragging = false;
-	float y0 = 0, scroll0 = 0;
+	bool sideways = false; /* the drag is a swipe across, not a scroll */
+	float x0 = 0, y0 = 0, scroll0 = 0;
 	/* this frame's layout */
 	Spot spots[MAX_SPOTS];
 	int nspots = 0;
@@ -883,34 +884,39 @@ void draw_roster(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	dl->PopClipRect();
 }
 
+float sheet_w(float w)
+{
+	return SDL_min(SDL_max(w * 0.7f, P(420)), w);
+}
+
+/* The sheet hangs from the right edge, over the side keys it replaces. */
 void draw_sheet(ImDrawList *dl, float w, float h)
 {
-	float sw = SDL_max(w * 0.7f, P(420)), m = P(MARGIN), y, mx, mw, cw;
+	float sw = sheet_w(w), sx = w - sw, m = P(MARGIN), y, mx, mw, cw;
 	const char *bar[4] = { "Call set", "Stop", "Release all",
 			       S.confirm ? "Sure?" : "Delete set" };
 	const Kind bar_kind[4] = { K_CALL, K_STOP, K_RELEASE_ALL, K_DELETE };
 	bool idle[4] = { S.run.on, !S.run.on, S.nours == 0, !editable() };
 
-	sw = SDL_min(sw, w);
-	dl->AddRectFilled(ImVec2(0, 0), ImVec2(sw, h),
+	dl->AddRectFilled(ImVec2(sx, 0), ImVec2(w, h),
 			  IM_COL32(10, 12, 16, 225));
-	dl->AddLine(ImVec2(sw, 0), ImVec2(sw, h), MOD_KEY_EDGE, P(1));
-	spot(K_SHEET, 0, ImVec2(0, 0), ImVec2(sw, h));
+	dl->AddLine(ImVec2(sx, 0), ImVec2(sx, h), MOD_KEY_EDGE, P(1));
+	spot(K_SHEET, 0, ImVec2(sx, 0), ImVec2(w, h));
 
 	/* the header */
-	dl->AddText(mod_font(1), P(16), ImVec2(m, m + P(7)), MOD_TEXT,
+	dl->AddText(mod_font(1), P(16), ImVec2(sx + m, m + P(7)), MOD_TEXT,
 		    "Trusts");
-	key(dl, K_CLOSE, 0, ImVec2(sw - m - P(72), m),
-	    ImVec2(sw - m, m + P(HEAD_H)), "Close");
+	key(dl, K_CLOSE, 0, ImVec2(w - m - P(72), m),
+	    ImVec2(w - m, m + P(HEAD_H)), "Close");
 	/* the game's own list: the only place to set the trust order */
-	key(dl, K_ARRANGE, 0, ImVec2(sw - m - P(72) - P(6) - P(88), m),
-	    ImVec2(sw - m - P(72) - P(6), m + P(HEAD_H)), "Arrange");
+	key(dl, K_ARRANGE, 0, ImVec2(w - m - P(72) - P(6) - P(88), m),
+	    ImVec2(w - m - P(72) - P(6), m + P(HEAD_H)), "Arrange");
 	y = m + P(HEAD_H) + P(6);
 
-	draw_sets(dl, ImVec2(m, y), ImVec2(m + P(SETS_W), h - m));
+	draw_sets(dl, ImVec2(sx + m, y), ImVec2(sx + m + P(SETS_W), h - m));
 
-	mx = m + P(SETS_W) + P(8);
-	mw = sw - mx - m;
+	mx = sx + m + P(SETS_W) + P(8);
+	mw = w - mx - m;
 	draw_slots(dl, ImVec2(mx, y), mw);
 	y += P(CARD_H) + P(6);
 
@@ -947,16 +953,20 @@ void draw(float w, float h)
 		mods_set_hits(&MOD_TRUSTS, NULL, 0);
 		return;
 	}
-	sw = SDL_min(SDL_max(w * 0.7f, P(420)), w);
+	sw = sheet_w(w);
 	if (S.open) {
 		draw_sheet(dl, w, h);
-		hits[n++] = mod_rect{ 0, 0, sw, h };
+		hits[n++] = mod_rect{ w - sw, 0, sw, h };
 	}
-	kx = S.open ? sw + P(6) : P(4);
-	ky = (h - P(KEY)) / 2;
-	key(dl, K_KEY, 0, ImVec2(kx, ky), ImVec2(kx + P(KEY), ky + P(KEY)),
-	    "Trust", S.open, false, 11);
-	hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+	/* the sheet covers the key and has its own Close; so does another's */
+	if (!mods_sheet_up()) {
+		kx = mod_side_key(w, h, MOD_SIDE_TRUST).x;
+		ky = mod_side_key(w, h, MOD_SIDE_TRUST).y;
+		key(dl, K_KEY, 0, ImVec2(kx, ky),
+		    ImVec2(kx + P(KEY), ky + P(KEY)), "Trust", false, false,
+		    11);
+		hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+	}
 	mods_set_hits(&MOD_TRUSTS, hits, n);
 }
 
@@ -1049,6 +1059,8 @@ void pointer(int id, int phase, float x, float y)
 		S.held = id;
 		S.press = s ? *s : Spot{};
 		S.dragging = false;
+		S.sideways = false;
+		S.x0 = x;
 		S.y0 = y;
 		S.area = inside(S.sets_a, S.sets_b, x, y)     ? A_SETS :
 			 inside(S.roster_a, S.roster_b, x, y) ? A_ROSTER :
@@ -1059,11 +1071,15 @@ void pointer(int id, int phase, float x, float y)
 	if (id != S.held)
 		return;
 	if (phase == MOD_MOVE) {
-		if (S.area == A_NONE || !S.open)
+		float dx = fabsf(x - S.x0), dy = fabsf(y - S.y0);
+
+		if (!S.open)
 			return;
-		if (!S.dragging && fabsf(y - S.y0) >= P(DRAG))
+		if (!S.dragging && SDL_max(dx, dy) >= P(DRAG)) {
 			S.dragging = true;
-		if (S.dragging) {
+			S.sideways = dx > dy;
+		}
+		if (S.dragging && !S.sideways && S.area != A_NONE) {
 			float v = S.scroll0 - (y - S.y0);
 
 			if (S.area == A_SETS)
@@ -1079,6 +1095,12 @@ void pointer(int id, int phase, float x, float y)
 	S.held = -1;
 	S.press = Spot{};
 	S.dragging = false;
+	/* a swipe right closes the sheet */
+	if (phase == MOD_UP && dragged && S.sideways && S.open &&
+	    x - S.x0 > P(SWIPE)) {
+		S.open = false;
+		return;
+	}
 	if (phase == MOD_CANCEL || dragged || p.kind == K_NONE)
 		return;
 	const Spot *over = spot_at(x, y);

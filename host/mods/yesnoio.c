@@ -298,6 +298,13 @@ static void send(const struct yn *y, int event, int row)
 		h = rd32(y->menu + WIN_HANDLER);
 		fprintf(stderr, "[yesno] %s %s row %d\n", y->name,
 			event == EV_CANCEL ? "cancel" : "answer", row);
+		/*
+		 * A prompt asked with no key order (ask's last argument 0, as
+		 * Shut Down's) answers by its cursor, not the row
+		 * (0x10212a80), so the cursor goes to the row first.
+		 */
+		if (event == EV_CONFIRM && row > 0)
+			wr16(y->menu + WIN_CURSOR, (uint16_t)row);
 #if defined(FFXI_MODS_EVITEM_ASK_VTABLE) && defined(FFXI_MODS_LIST_SELECT)
 		if (rd32(h) == FFXI_MODS_EVITEM_ASK_VTABLE) {
 			uint32_t yes = 0;

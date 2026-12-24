@@ -262,7 +262,7 @@ extern "C" const struct mod MOD_YESNO = {
 	"yesno",
 	"Prompts",
 	"Big Yes and No keys over the game's questions, from any screen.",
-	0,
+	1u << MOD_BLOCK_PROMPTS,
 	on,
 	frame,
 	draw,

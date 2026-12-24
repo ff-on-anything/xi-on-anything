@@ -32,6 +32,7 @@ enum ModBlock {
 	MOD_BLOCK_TRUST_LIST, /* the game's Trust list */
 	MOD_BLOCK_EQUIP_WINDOW, /* the game's equipment window */
 	MOD_BLOCK_MAIN_MENU, /* the game's main menu */
+	MOD_BLOCK_PROMPTS, /* the game's yes/no and notice windows */
 	MOD_BLOCK_COUNT,
 };
 
@@ -70,13 +71,14 @@ int mods_blocks(int block);
  * The mods, one file each: actions.cpp, chatlog.cpp, party.cpp,
  * target.cpp, trusts.cpp, equipment.cpp, blucard.cpp (Blue Mage set
  * spells), pupcard.cpp (automaton parts), yesno.cpp (the game's prompts),
- * rows.cpp (the game's small row menus), listcard.cpp (the game's
- * lists with no menu, the log out countdown), chococard.cpp (chocobo race
+ * moncard.cpp (Monstrosity's windows), ascendcard.cpp (Trust Ascension),
+ * rows.cpp (the game's small row menus), listcard.cpp (the game's lists
+ * with no menu, the log out countdown), chococard.cpp (chocobo race
  * panels), hub.cpp (the main menu).
  */
 extern const struct mod MOD_ACTIONS, MOD_CHAT, MOD_PARTY, MOD_TARGET,
-	MOD_TRUSTS, MOD_EQUIP, MOD_BLU, MOD_PUP, MOD_YESNO, MOD_ROWS, MOD_LISTS,
-	MOD_RACES, MOD_HUB;
+	MOD_TRUSTS, MOD_EQUIP, MOD_BLU, MOD_PUP, MOD_MONSTER, MOD_ASCEND,
+	MOD_YESNO, MOD_ROWS, MOD_LISTS, MOD_RACES, MOD_HUB;
 
 /* Host side: modern.c, gui.cpp, touch.c, svc/keys.c. */
 void mods_init(void);
@@ -88,6 +90,8 @@ void mods_draw(float w, float h);
  * it (down) or holds it (move, up).
  */
 int mods_pointer(int id, int phase, float x, float y);
+/* 1 while a mod holds pointer id. */
+int mods_pointer_held(int id);
 
 /*
  * The game's side (blocks.c), game thread only. mods_game_hooks: this build
@@ -343,6 +347,12 @@ struct mod_monstrosity {
 	char rank[8];
 };
 int mods_monstrosity(struct mod_monstrosity *out);
+/*
+ * The monster's rank as Monstrosity's status window shows it: the game's
+ * short name ("Mon", "NM" or "HNM") and its points. rank 0 to 2 picks a
+ * name, -1 the monster's own. 0 when the build lacks it.
+ */
+int mods_monster_tier(int rank, char *name, int cap, int *points);
 
 /*
  * The Party menu, as the game's own rows run it (2026-12-03 0x10202df0 on).
@@ -535,6 +545,8 @@ void mods_sheet_claim(const struct mod *m);
 int mods_sheet_held(const struct mod *m);
 /* A mod whose sheet is closed lets it go. */
 void mods_sheet_release(const struct mod *m);
+/* Whether any mod's sheet is open. Any thread. */
+int mods_sheet_up(void);
 /*
  * Escape, from the event thread: returns 1 and closes the open sheet on
  * the next frame, or 0 when no sheet is open.

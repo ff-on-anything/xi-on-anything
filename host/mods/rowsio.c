@@ -52,6 +52,24 @@
  *
  * The count window answers to its callback, so the one a trade to an NPC
  * opens (0x1013aca0) is told from the shop's and the Delivery Box's.
+ *
+ * The Friend List's online status "olstat" [0x10664848] (input
+ * 0x101ed3e0) has the title 0xd/81 and rows 0xe/362, 363 and 365. The
+ * current one, from 0, is at +0x14. Its input sets the status on a
+ * confirm but closes on neither event, so it is closed by name.
+ *
+ * The equipment's storage picker "mnstorag" [0x10579358] (input
+ * 0x101361f0) has the title 0xd/169 and nine rows: the inventory and the
+ * eight wardrobes, bags 0, 8 and 10 to 16. A wardrobe's row is dim while
+ * its byte at [0x104e0f48] + 0x19891 + bag is 0. Both events close it.
+ *
+ * Level Sync "levelsyn" [0x1066556c] (title 0xd/149) is the item list's
+ * class: rows at [+0x38], 0x54 apart, how many at word +0x20, the first
+ * shown at word +0x1e, the cursor at word [[+8]+0x4c]. A row's +0x48 is
+ * a person of the search results (name +8, job byte +0x21, level byte
+ * +0x26, flags +0x34). A row is dim below level 10 or with flag 0x4000.
+ * A confirm on the cursor's row asks 0xa/0x71 (sync) or 0xa/0x72 (end
+ * it) on the game's yes or no. vtable +0x74 closes it.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -68,6 +86,8 @@
 #include "mods.h"
 #include "rowsio.h"
 #include "yesnoio.h"
+#include "../svc/res.h"
+#include "../svc/xi.h"
 
 #if defined(FFXI_MODS_MENU_IS_OPEN) && defined(FFXI_MODS_MENU_MGR) && \
 	defined(FFXI_MODS_LOOT) && defined(FFXI_MODS_LOOT_CHOICE) &&  \
@@ -92,6 +112,18 @@
 
 #if defined(FFXI_MODS_MENU_IS_OPEN) && defined(FFXI_MODS_REMODEL_LIST)
 #define ROOM 1
+#endif
+
+#if defined(FFXI_MODS_MENU_IS_OPEN) && defined(FFXI_MODS_ONLINE_STATUS) && \
+	defined(FFXI_MODS_MENU_MGR) && defined(FFXI_MODS_MENU_CLOSE)
+#define ONLINE 1
+#endif
+#if defined(FFXI_MODS_MENU_IS_OPEN) && defined(FFXI_MODS_BAG_MENU) && \
+	defined(FFXI_MODS_ZONE_INFO)
+#define BAG 1
+#endif
+#if defined(FFXI_MODS_MENU_IS_OPEN) && defined(FFXI_MODS_LEVEL_SYNC)
+#define SYNC 1
 #endif
 
 #if defined(FFXI_MODS_MENU_IS_OPEN) && defined(FFXI_MODS_QUERY) && \
@@ -137,6 +169,9 @@ enum {
 	LINK_ITEM = 0x10,
 	WIN_MENU = 0x8,
 	CAT_LABEL = 9,
+	CAT_HELP = 0xe,
+	CAT_TITLE = 0xd,
+	CAT_QUESTION = 0xa,
 	CAT_AREA = 0x14,
 	D_TITLE = 0x45,
 	D_ROW1 = 0xb8,
@@ -163,9 +198,35 @@ enum {
 	WIN_CURSOR = 0x4c,
 	OPT_TEXT = 0x4,
 	OPT_TEXT_MAX = 0x80,
+	ON_TITLE = 81,
+	ON_NOW = 0x14,
+	BAG_TITLE = 169,
+	BAG_OWNED = 0x19891,
+	BAG_ROWS = 9,
+	SYNC_TITLE = 149,
+	SYNC_CLOSE = 0x74,
+	SL_ROWS = 0x38,
+	SL_COUNT = 0x20,
+	SL_TOP = 0x1e,
+	SL_ROW_SIZE = 0x54,
+	SL_ENTRY = 0x48,
+	SP_NAME = 0x8,
+	SP_JOB = 0x21,
+	SP_LEVEL = 0x26,
+	SP_FLAGS = 0x34,
+	SP_NO_SYNC = 0x4000,
+	SYNC_LOWEST = 10,
+	SYNC_ASK = 0x71,
 	/* ms before a closed fake shows again */
 	FAKE_AGAIN = 5000,
 };
+
+/* olstat's rows (help 0xe) */
+static const int ONLINE_ROWS[] = { 362, 363, 365 };
+/* mnstorag's rows (help 0xe) and their bags */
+static const int BAG_TEXT[BAG_ROWS] = { 803,  804,  993,  994, 995,
+					1062, 1063, 1064, 1065 };
+static const int BAG_OF[BAG_ROWS] = { 0, 8, 10, 11, 12, 13, 14, 15, 16 };
 
 static struct {
 	int read, kind, choose, sub, count, most;
@@ -194,6 +255,9 @@ static int fake_on(void)
 			    !strcmp(v, "event")	 ? ROWS_EVENT :
 			    !strcmp(v, "door")	 ? ROWS_DOOR :
 			    !strcmp(v, "room")	 ? ROWS_ROOM :
+			    !strcmp(v, "online") ? ROWS_ONLINE :
+			    !strcmp(v, "bag")	 ? ROWS_BAG :
+			    !strcmp(v, "sync")	 ? ROWS_SYNC :
 						   ROWS_NONE;
 	}
 	return fake.kind != ROWS_NONE;
@@ -206,6 +270,46 @@ static void fake_close(void)
 	fake.choose = -1;
 	fake.sub = EV_KINDS;
 	fprintf(stderr, "[rows] fake closed\n");
+}
+
+static void online_rows(struct rows *out, int now)
+{
+	mods_game_string(CAT_TITLE, ON_TITLE, out->prompt, sizeof(out->prompt));
+	for (int i = 0; i < (int)ARRAY_SIZE(ONLINE_ROWS); ++i)
+		mods_game_string(CAT_HELP, ONLINE_ROWS[i],
+				 out->row[out->n++].text, ROWS_TEXT);
+	out->cursor = now;
+}
+
+/*
+ * owned: the zone object's bag bytes. NULL is the fake, whose last three
+ * wardrobes are locked.
+ */
+static void bag_rows(struct rows *out, const uint32_t *owned)
+{
+	mods_game_string(CAT_TITLE, BAG_TITLE, out->prompt,
+			 sizeof(out->prompt));
+	for (int i = 0; i < BAG_ROWS; ++i) {
+		struct rows_row *r = &out->row[out->n++];
+
+		mods_game_string(CAT_HELP, BAG_TEXT[i], r->text, ROWS_TEXT);
+		r->id = (unsigned int)BAG_OF[i];
+		r->dim = 0;
+		if (!owned)
+			r->dim = i >= BAG_ROWS - 3;
+		else if (i >= 2)
+			r->dim = !rd8(*owned + BAG_OWNED + (uint32_t)BAG_OF[i]);
+	}
+}
+
+/* A person's job, as the game abbreviates it, and level. */
+static void sync_help(struct rows_row *r, int job, int level)
+{
+	const ResJob *j = res_job((uint32_t)job);
+
+	snprintf(r->help, sizeof(r->help), "%s %d",
+		 j && j->abbr[0] ? j->abbr[0] : "", level);
+	r->dim = level < SYNC_LOWEST;
 }
 
 static void fake_rows(struct rows *out)
@@ -283,6 +387,22 @@ static void fake_rows(struct rows *out)
 	case ROWS_COUNT:
 		out->count = fake.count;
 		out->most = fake.most;
+		break;
+	case ROWS_ONLINE:
+		online_rows(out, 0);
+		break;
+	case ROWS_BAG:
+		bag_rows(out, NULL);
+		break;
+	case ROWS_SYNC:
+		mods_game_string(CAT_TITLE, SYNC_TITLE, out->prompt,
+				 sizeof(out->prompt));
+		for (int i = 0; i < 4; ++i) {
+			struct rows_row *r = &out->row[out->n++];
+
+			snprintf(r->text, sizeof(r->text), "Fakename%d", i + 1);
+			sync_help(r, i + 1, 75 - 30 * i);
+		}
 		break;
 	case ROWS_EVENT:
 		snprintf(out->prompt, sizeof(out->prompt),
@@ -547,6 +667,89 @@ static void room_event(int event, int row)
 }
 #endif
 
+#if defined(ONLINE)
+static uint32_t held_online;
+
+static int read_online(struct rows *out)
+{
+	uint32_t h = rd32(FFXI_MODS_ONLINE_STATUS);
+
+	if (!h || !gamewin_menu_open("menu    olstat  ", &held_online))
+		return 0;
+	out->kind = ROWS_ONLINE;
+	online_rows(out, rd8(h + ON_NOW));
+	return 1;
+}
+#endif
+
+#if defined(BAG)
+static uint32_t held_bag;
+
+static int read_bag(struct rows *out)
+{
+	uint32_t h = rd32(FFXI_MODS_BAG_MENU), z = rd32(FFXI_MODS_ZONE_INFO);
+
+	if (!h || !z || !gamewin_menu_open("menu    mnstorag", &held_bag))
+		return 0;
+	out->kind = ROWS_BAG;
+	bag_rows(out, &z);
+	return 1;
+}
+#endif
+
+#if defined(SYNC)
+static uint32_t held_sync;
+
+static int read_sync(struct rows *out)
+{
+	uint32_t h = rd32(FFXI_MODS_LEVEL_SYNC), rows;
+	int n;
+
+	if (!h || !rd32(h + WIN_MENU) ||
+	    !gamewin_menu_open("menu    levelsyn", &held_sync))
+		return 0;
+	out->kind = ROWS_SYNC;
+	mods_game_string(CAT_TITLE, SYNC_TITLE, out->prompt,
+			 sizeof(out->prompt));
+	rows = rd32(h + SL_ROWS);
+	n = (int16_t)rd16(h + SL_COUNT);
+	for (int i = 0; rows && i < n && out->n < ROWS_MAX; ++i) {
+		uint32_t e = rd32(rows + (uint32_t)i * SL_ROW_SIZE + SL_ENTRY);
+		struct rows_row *r;
+
+		if (!e || !xi_mapped(e, SP_FLAGS + 4))
+			continue;
+		r = &out->row[out->n++];
+		r->id = (unsigned int)i;
+		guest_text(e + SP_NAME, r->text, 17);
+		sync_help(r, rd8(e + SP_JOB), rd8(e + SP_LEVEL));
+		if (rd32(e + SP_FLAGS) & SP_NO_SYNC)
+			r->dim = 1;
+	}
+	return 1;
+}
+
+/* The list's confirm takes the cursor's row: put it on row i. */
+static void sync_pick(int i)
+{
+	uint32_t h = rd32(FFXI_MODS_LEVEL_SYNC), w;
+	int top;
+
+	if (!h)
+		return;
+	w = rd32(h + WIN_MENU);
+	if (!w)
+		return;
+	top = (int16_t)rd16(h + SL_TOP);
+	if (i < top) {
+		wr16(h + SL_TOP, (uint16_t)i);
+		top = i;
+	}
+	wr16(w + WIN_CURSOR, (uint16_t)(i - top + 1));
+	input(h, EV_CONFIRM, 0);
+}
+#endif
+
 #if defined(FFXI_MODS_HANDOVER_COUNT)
 static int read_count(struct rows *out)
 {
@@ -599,6 +802,18 @@ int rows_read(struct rows *out)
 		if (!out->kind)
 			read_count(out);
 #endif
+#if defined(ONLINE)
+		if (!out->kind)
+			read_online(out);
+#endif
+#if defined(BAG)
+		if (!out->kind)
+			read_bag(out);
+#endif
+#if defined(SYNC)
+		if (!out->kind)
+			read_sync(out);
+#endif
 	}
 	if (out->kind != last_kind) {
 		last_kind = out->kind;
@@ -632,6 +847,18 @@ static uint32_t handler_of(int kind)
 	case ROWS_DOOR:
 		return rd32(FFXI_MODS_DOOR);
 #endif
+#if defined(ONLINE)
+	case ROWS_ONLINE:
+		return rd32(FFXI_MODS_ONLINE_STATUS);
+#endif
+#if defined(BAG)
+	case ROWS_BAG:
+		return rd32(FFXI_MODS_BAG_MENU);
+#endif
+#if defined(SYNC)
+	case ROWS_SYNC:
+		return rd32(FFXI_MODS_LEVEL_SYNC);
+#endif
 	default:
 		return 0;
 	}
@@ -645,6 +872,7 @@ void rows_pick(const struct rows *r, int i)
 		return;
 	fprintf(stderr, "[rows] pick row %d\n", i);
 	if (fake_on()) {
+		fprintf(stderr, "[rows] fake pick: %s\n", r->row[i].text);
 		if (fake.kind == ROWS_LOOT)
 			fake.choose = i;
 		else if (fake.kind == ROWS_DOOR && fake.sub == D_TOP &&
@@ -660,13 +888,31 @@ void rows_pick(const struct rows *r, int i)
 				r->row[i].text);
 			yn_fake_ask(CAT_ASK, R_ASK, NULL);
 		}
+		/* Level Sync asks before it syncs */
+		if (fake.kind == ROWS_SYNC)
+			yn_fake_ask(CAT_QUESTION, SYNC_ASK, NULL);
 		return;
 	}
 	h = handler_of(r->kind);
-	if (r->kind == ROWS_LOOT || r->kind == ROWS_DOOR) {
+	if (r->kind == ROWS_LOOT || r->kind == ROWS_DOOR ||
+	    r->kind == ROWS_BAG) {
 		input(h, EV_CONFIRM, i + 1);
 		return;
 	}
+#if defined(ONLINE)
+	if (r->kind == ROWS_ONLINE) {
+		input(h, EV_CONFIRM, i + 1);
+		guest_thiscall(FFXI_MODS_MENU_CLOSE, FFXI_MODS_MENU_MGR, 1,
+			       &held_online);
+		return;
+	}
+#endif
+#if defined(SYNC)
+	if (r->kind == ROWS_SYNC) {
+		sync_pick((int)r->row[i].id);
+		return;
+	}
+#endif
 #if defined(ROOM)
 	if (r->kind == ROWS_ROOM) {
 		room_event(EV_CONFIRM, i);
@@ -765,6 +1011,21 @@ void rows_back(const struct rows *r)
 	case ROWS_COUNT:
 		gamewin_count_pick(0);
 		return;
+#if defined(ONLINE)
+	case ROWS_ONLINE:
+		guest_thiscall(FFXI_MODS_MENU_CLOSE, FFXI_MODS_MENU_MGR, 1,
+			       &held_online);
+		return;
+#endif
+#if defined(SYNC)
+	case ROWS_SYNC: {
+		uint32_t h = handler_of(r->kind);
+
+		if (h)
+			guest_thiscall(rd32(rd32(h) + SYNC_CLOSE), h, 0, NULL);
+		return;
+	}
+#endif
 	case ROWS_LOOT:
 #if defined(LOOT)
 		/* lootope ignores a cancel: close it alone, by name */

@@ -6,6 +6,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "../svc/draw.h"
 #include "../svc/game.h"
 #include "host.h"
 #include "mods.h"
@@ -31,18 +32,26 @@ ImFont *mod_font(int bold)
 	return *f;
 }
 
+/* The launchers' place, as actions.cpp lays them out, in points. */
+static const float LAUNCH_MARGIN_X = 12, LAUNCH_MARGIN_Y = 14, LAUNCH_H = 44,
+		   LAUNCH_GAP = 4, SIDE_KEY = 44, SIDE_GAP = 6;
+enum { LAUNCH_ROWS = 3 };
+
+ImVec2 mod_side_key(float w, float h, int slot)
+{
+	float pt = mod_points(w);
+	float right = w - LAUNCH_MARGIN_X * pt;
+	float top = h - LAUNCH_MARGIN_Y * pt - LAUNCH_ROWS * LAUNCH_H * pt -
+		    (LAUNCH_ROWS - 1) * LAUNCH_GAP * pt;
+	int below = MOD_SIDE_COUNT - slot;
+
+	return ImVec2(right - SIDE_KEY * pt,
+		      top - below * (SIDE_KEY + SIDE_GAP) * pt);
+}
+
 float mod_points(float w)
 {
-	SDL_Window *win = SDL_GetKeyboardFocus();
-	int pw = 0;
-	float ds;
-
-	if (!win || !SDL_GetWindowSizeInPixels(win, &pw, NULL) || pw <= 0)
-		return 1;
-	ds = SDL_GetWindowDisplayScale(win);
-	if (ds <= 0)
-		ds = 1;
-	return w / ((float)pw / ds);
+	return draw_points((uint32_t)w);
 }
 
 void mod_text(ImDrawList *dl, bool bold, float size, ImVec2 at, float w,
