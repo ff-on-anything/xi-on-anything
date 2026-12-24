@@ -38,6 +38,12 @@ struct draw_vert {
 };
 /* n vertices, three a triangle, with an image or plain (0). */
 void draw_triangles(uint32_t image, const struct draw_vert *v, uint32_t n);
+/*
+ * Pixels per point of the window, for drawing w pixels wide: 1 on a
+ * desktop at 100%, 2 or 3 on a phone. Sizes in points read the same
+ * everywhere.
+ */
+float draw_points(uint32_t w);
 /* Text at size pixels. Returns its width. */
 float draw_text(float x, float y, float size, uint32_t argb, const char *utf8);
 float draw_text_width(float size, const char *utf8);

@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <SDL3/SDL.h>
+
 #include "../addons/d3d_ffi.h"
 #include "draw.h"
 
@@ -205,4 +207,18 @@ void draw_image(uint32_t image, float x0, float y0, float x1, float y1,
 {
 	if (image)
 		quad(image, x0, y0, x1, y1, argb);
+}
+
+float draw_points(uint32_t w)
+{
+	SDL_Window *win = SDL_GetKeyboardFocus();
+	int pw = 0;
+	float ds;
+
+	if (!win || !SDL_GetWindowSizeInPixels(win, &pw, NULL) || pw <= 0)
+		return 1;
+	ds = SDL_GetWindowDisplayScale(win);
+	if (ds <= 0)
+		ds = 1;
+	return (float)w / ((float)pw / ds);
 }

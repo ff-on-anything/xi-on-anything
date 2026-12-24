@@ -352,23 +352,70 @@ static void draw_wrap(Guest *g)
 }
 
 #if defined(FFXI_WRAP_COMPASS_DRAW)
+static int g_compass_x = -1, g_compass_y;
 enum { COMPASS_SHOWN = 0xd }; /* u8, 0 while a menu or an event covers it */
 
 /*
  * The compass and its clock are one draw (thiscall, no arguments). The game
- * calls it even when the compass is not on screen.
+ * calls it even when the compass is not on screen. It sets the anchor at
+ * +0x28 and +0x2a when the log moves, so a new place holds for this draw only.
  */
 static void compass_wrap(Guest *g)
 {
-	if (*(const uint8_t *)GUEST_PTR(g->ecx + COMPASS_SHOWN))
+	const uint32_t o = g->ecx;
+	uint16_t x, y;
+
+	if (*(const uint8_t *)GUEST_PTR(o + COMPASS_SHOWN))
 		note_up("compass");
-	if (decide("compass", 0) != GAMEUI_SHOW)
+	if (decide("compass", 0) != GAMEUI_SHOW) {
 		rt_return(g, g->eax, 0);
-	else
+		return;
+	}
+	if (g_compass_x < 0) {
 		RT_NEXT(compass_draw, compass_wrap, g);
+		return;
+	}
+	x = rd16(o + 0x28), y = rd16(o + 0x2a);
+	wr16(o + 0x28, (uint16_t)g_compass_x);
+	wr16(o + 0x2a, (uint16_t)g_compass_y);
+	RT_NEXT(compass_draw, compass_wrap, g);
+	wr16(o + 0x28, x);
+	wr16(o + 0x2a, y);
 }
 #endif
 #endif
+
+void gameui_compass_at(int x, int y)
+{
+#if defined(FFXI_WRAP_COMPASS_DRAW)
+	if (x >= 0)
+		install();
+	g_compass_x = x;
+	g_compass_y = y;
+#else
+	(void)x;
+	(void)y;
+#endif
+}
+
+static float g_spot_left = -1, g_spot_bottom;
+
+void gameui_compass_spot_set(float left, float bottom)
+{
+	g_spot_left = left;
+	g_spot_bottom = bottom;
+}
+
+int gameui_compass_spot(float *left, float *bottom)
+{
+	float l = g_spot_left, b = g_spot_bottom;
+
+	if (l < 0)
+		return 0;
+	*left = l;
+	*bottom = b;
+	return 1;
+}
 
 int gameui_ready(void)
 {

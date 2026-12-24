@@ -64,6 +64,7 @@
 #include "../runtime/portable/winapi/k32.h"
 #include "modern.h"
 #include "addons/host.h"
+#include "mods/mods.h"
 #include "svc/config.h"
 #ifdef FFXI_MOBILE
 #include "display_fit.h"
@@ -726,6 +727,8 @@ static float get(const Row *r)
 		return (float)user32_cmd_as_ctrl();
 	if (!strcmp(r->key, "@hires_glyphs"))
 		return (float)d3d8_hires_glyphs();
+	if (!strncmp(r->key, "@mods", 5))
+		return (float)mods_on(atoi(r->key + 5));
 	if (!strcmp(r->key, "@addon"))
 		return g_addons && g_addon_top + (r - ADDON_ROWS) < g_addon_n ?
 			       (float)g_addons->get(g_addon_top +
@@ -834,6 +837,8 @@ static void set(const Row *r, float v)
 	} else if (!strcmp(r->key, "@hires_glyphs")) {
 		d3d8_set_hires_glyphs(v != 0.0f);
 		g_host_touched = 1;
+	} else if (!strncmp(r->key, "@mods", 5)) {
+		mods_set_on(atoi(r->key + 5), v != 0.0f);
 	} else if (!strcmp(r->key, "@addon")) {
 		int i = g_addon_top + (int)(r - ADDON_ROWS);
 		if (g_addons && i < g_addon_n)
@@ -1607,6 +1612,74 @@ static const Row GAMEPAD_ROWS[] = {
 	PAD_ROW("Down", 22, "Down in menus."),
 	PAD_ROW("Left", 23, "Left in menus."),
 	PAD_ROW("Right", 24, "Right in menus."),
+};
+
+/* Our own replacements for parts of the game's interface (host/mods). */
+static const Row MODS_ROWS[] = {
+	HEADER_ROW("Touch"),
+	{ "Actions & Macros",
+	  "@mods0",
+	  TOGGLE,
+	  2,
+	  { "Off", "On" },
+	  { 0, 1 },
+	  0,
+	  0,
+	  "Touch keys for the target's actions and your macros, in place of the command menu and macro palettes." },
+	{ "Chat",
+	  "@mods1",
+	  TOGGLE,
+	  2,
+	  { "Off", "On" },
+	  { 0, 1 },
+	  0,
+	  0,
+	  "A touch chat log with tabs, phrase replies and tell cards, in place of the game's log windows." },
+	{ "Party",
+	  "@mods2",
+	  TOGGLE,
+	  2,
+	  { "Off", "On" },
+	  { 0, 1 },
+	  0,
+	  0,
+	  "A touch party list with buffs and debuffs, in place of the game's party and alliance lists." },
+	{ "Target",
+	  "@mods3",
+	  TOGGLE,
+	  2,
+	  { "Off", "On" },
+	  { 0, 1 },
+	  0,
+	  0,
+	  "A touch target card at the top of the screen, in place of the game's target window." },
+	{ "Trusts",
+	  "@mods4",
+	  TOGGLE,
+	  2,
+	  { "Off", "On" },
+	  { 0, 1 },
+	  0,
+	  0,
+	  "Trust sets you call with one tap, in place of the game's Trust list." },
+	{ "Equipment",
+	  "@mods5",
+	  TOGGLE,
+	  2,
+	  { "Off", "On" },
+	  { 0, 1 },
+	  0,
+	  0,
+	  "Your gear and equip sets, for touch. Replaces the game's Equipment window." },
+	{ "Main menu",
+	  "@mods6",
+	  TOGGLE,
+	  2,
+	  { "Off", "On" },
+	  { 0, 1 },
+	  0,
+	  0,
+	  "The game's main menu as one touch screen, with its sub-menus as lists. Replaces the game's main menu." },
 };
 
 static const Row INTERFACE_ROWS[] = {
@@ -2547,6 +2620,9 @@ static Page PAGES[] = {
 	  0x1c0201u,
 #endif
 	  INTERFACE_ROWS, sizeof INTERFACE_ROWS / sizeof INTERFACE_ROWS[0] },
+	{ "menu    modsw   ", "Mods",
+	  "Our own touch replacements for parts of the game's interface.",
+	  0x1c0201u, MODS_ROWS, SDL_arraysize(MODS_ROWS) },
 	/* filled by mods alone (add_mod_rows): not listed while empty */
 	{ "menu    hudpagew", "HUD", "What mods draw over the game.", 0x1c0201u,
 	  NULL, 0 },
@@ -5365,6 +5441,11 @@ float modern_addon_scale(void)
 	return g_addon_px < 0.5f ? 0.5f : g_addon_px > 4.0f ? 4.0f : g_addon_px;
 }
 
+void modern_menu_size(int *w, int *h)
+{
+	*w = g_menu_w, *h = g_menu_h;
+}
+
 void modern_window_size(int w, int h, int menu_w, int menu_h)
 {
 	w &= ~1, h &= ~1;
@@ -5489,6 +5570,31 @@ static void game_shadows_follow(void)
 		g_own_shadows = own, g_host_touched = 1;
 		save();
 	}
+}
+
+int modern_shadows(void)
+{
+	if (!FFXI_MODERN)
+		return -1;
+	if (g_own_shadows >= 0)
+		return g_own_shadows;
+	return (int)guest_call(CONFIG_GET, 1, (uint32_t[]){ 58 });
+}
+
+/* While held, the value waits here for game_shadows_follow to put back. */
+void modern_set_shadows(int v)
+{
+	if (!FFXI_MODERN || v < 0 || v > 2)
+		return;
+	if (g_own_shadows >= 0) {
+		if (v != g_own_shadows) {
+			g_own_shadows = v;
+			g_host_touched = 1;
+			save();
+		}
+		return;
+	}
+	guest_call(CONFIG_SET, 2, (uint32_t[]){ 58, (uint32_t)v });
 }
 
 /*

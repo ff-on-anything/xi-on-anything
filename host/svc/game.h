@@ -201,6 +201,8 @@ typedef enum xi_game_ptr {
 	XI_P_PET_BLOCK,
 	/* A call site of target_t::SetTarget(actor, 1, 0), a thiscall. */
 	XI_P_SET_TARGET,
+	/* Global holding the client's config object: +8 its text language. */
+	XI_P_LANGUAGE,
 	XI_P_MAP_TABLE, /* the zone map table, 14-byte rows */
 	/* The map image file id getter: match = its switch on the group. */
 	XI_P_MAP_FILE,
@@ -242,7 +244,20 @@ uint32_t xi_game_char(void); /* the character block, 0 before login */
 uint32_t xi_game_inventory(void); /* inventory_t */
 uint32_t xi_game_container_item(uint32_t container, uint32_t slot); /* item_t */
 uint32_t xi_game_autofollow(void); /* autofollow_t */
-uint32_t xi_game_castbar(void); /* castbar_t*, 0 when no bar is up */
+/*
+ * castbar_t*. The object lives for the whole session, so it is not 0 when
+ * no bar is up: see xi_game_casting.
+ */
+uint32_t xi_game_castbar(void);
+/*
+ * 1 while the cast bar is up for a spell, with *done its progress 0..1.
+ * Not for items or ranged attacks.
+ */
+int xi_game_casting(float *done);
+/* The client's text language: 0 Japanese, 1 English (or no holder). */
+int xi_game_language(void);
+/* 1 if entity `entity` (entity_t*) is a trust the player called. */
+int xi_game_own_trust(uint32_t entity);
 
 /*
  * Status icon ids of party member `member` (0..4). 32 entries, each the
@@ -282,6 +297,13 @@ int xi_game_pet(uint32_t *mpp, uint32_t *tp,
  * available in XI_GAME_NO_GUEST_CALL builds.
  */
 int xi_game_set_target(uint32_t index);
+/*
+ * SetTarget(actor, keep, 0). keep 0 is what F1-F6 do: during a <st> pick
+ * it moves the pick cursor. Returns SetTarget's result, or -1 when the
+ * entity has no actor.
+ */
+int xi_game_set_target_as(uint32_t index, int keep);
+uint32_t xi_game_target_manager(void); /* target_t's owner, 0 if unknown */
 
 /*
  * Ashita's GetLoginStatus. A heuristic, see game.c.
@@ -317,6 +339,17 @@ int xi_game_map_shown(const struct xi_map *m);
 int xi_game_floor(float x, float y, float z);
 /* The zone the map code uses. 0 before login. */
 uint32_t xi_game_map_zone(void);
+/*
+ * The game's "(G-6)" for where you stand, as its compass shows it, or ""
+ * when it has none. Returns 1 if there is one. Game thread only.
+ */
+int xi_game_map_grid(char *out, int cap);
+/*
+ * Vana'diel seconds from the game's clock, as its clock and /clock read it.
+ * A day is 3456 seconds, a week 8 days from Firesday. -1 when unknown.
+ * Game thread only.
+ */
+double xi_game_vana_seconds(void);
 
 #ifdef __cplusplus
 }

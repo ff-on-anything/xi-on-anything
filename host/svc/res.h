@@ -277,7 +277,7 @@ typedef struct ResSpell {
 	uint8_t cast_time; /* quarter seconds */
 	uint8_t recast_delay; /* quarter seconds */
 	int16_t levels[24]; /* by job id; -1 can't learn; see job_point_mask */
-	uint16_t id; /* recast id */
+	uint16_t id; /* default order in the game's magic lists (0x1022d780) */
 	uint16_t icon_nq, icon_hq;
 	uint8_t requirements;
 	int8_t range;
