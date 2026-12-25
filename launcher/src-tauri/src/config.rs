@@ -276,6 +276,8 @@ pub struct LauncherConfig {
     pub base_registry: String,
     /// The graphics back end host64 draws with (gfx.rs, --gfx); empty: the client's own pick.
     pub gfx: String,
+    /// The game's text and the launcher's own (ui/i18n.js): "en" or "ja"; empty: English.
+    pub language: String,
     pub accounts: Vec<Account>,
     /// The game's copies on this device (the phone's Game tab); the desktop keeps none
     #[serde(skip_serializing_if = "Vec::is_empty")]
