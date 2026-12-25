@@ -162,7 +162,7 @@ function renderPlay() {
     li.innerHTML = `
       <div class="swipe-l"><button data-mv="-1" aria-label="Move up"${i === 0 ? " disabled" : ""}><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 15l7-7 7 7"/></svg></button><button data-mv="1" aria-label="Move down"${i === cfg.accounts.length - 1 ? " disabled" : ""}><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l7 7 7-7"/></svg></button></div>
       <div class="swipe-r"><button data-edit>Edit</button><button class="danger" data-del>Delete</button></div>
-      <button class="grow row"><span class="portrait" data-face="${esc(x.id)}"></span><span class="grow"><span class="title">${esc(label(x))}</span><span class="sub">${esc(kindName(x))}</span></span></button>`;
+      <button class="grow row"><span class="portrait" data-face="${esc(x.id)}"></span><span class="grow"><span class="title" translate="no">${esc(label(x))}</span><span class="sub">${esc(kindName(x))}</span></span></button>`;
     paintPortrait($(".portrait", li), x);
     const row = $(".row", li);
     row.addEventListener("click", () => (swipeOpen ? closeSwipe() : playAccount(x.id)));
@@ -277,7 +277,7 @@ async function pickAccount(id) {
 // to the provider too (portraitChanged), as there.
 function openLook(a, which = "portrait") {
   const body = openSheet(`
-    <div class="sheet-head"><h1>${esc(label(a))}</h1><button class="chip" data-act="done">Done</button></div>
+    <div class="sheet-head"><h1 translate="no">${esc(label(a))}</h1><button class="chip" data-act="done">Done</button></div>
     <div class="segmented"><button data-look="portrait">Portrait</button><button data-look="wallpaper">Wallpaper</button></div>
     <div id="look-body"></div>`);
   $('[data-act="done"]', body).addEventListener("click", closeSheet);
@@ -308,7 +308,7 @@ function openLook(a, which = "portrait") {
     grid.className = "picks faces";
     let shown = portraitGroups.find((g) => g.faces.some((f) => f.file === a.portrait))?.title ?? "Initials";
     const fill = () => {
-      chips.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.textContent === shown));
+      chips.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.dataset.group === shown));
       grid.innerHTML = "";
       if (shown === "Initials")
         for (const c of COLORS)
@@ -323,6 +323,7 @@ function openLook(a, which = "portrait") {
       const c = document.createElement("button");
       c.className = "chip";
       c.textContent = g.title;
+      c.dataset.group = g.title;
       c.addEventListener("click", () => ((shown = g.title), fill()));
       chips.append(c);
     }
@@ -543,7 +544,7 @@ function openSwitcher() {
       .map(
         (a) => `<li class="${a.id === selected ? "cur" : ""}"><button class="grow" data-pick="${esc(a.id)}" style="display:flex;gap:12px;align-items:center">
           <span class="portrait" data-face="${esc(a.id)}" style="width:36px;height:54px;font-size:22px"></span>
-          <span class="grow"><span class="title">${esc(label(a))}</span><span class="sub">${esc(kindName(a))} · ${esc(sub(a))}</span></span>
+          <span class="grow"><span class="title" translate="no">${esc(label(a))}</span><span class="sub">${esc(kindName(a))} · ${esc(sub(a))}</span></span>
           </button></li>`
       )
       .join("")}</ul>
@@ -806,6 +807,8 @@ function openEditor(id) {
     body.querySelectorAll("[data-switch]").forEach((s) => s.addEventListener("click", () => s.classList.toggle("on", (d[s.dataset.switch] = !d[s.dataset.switch]))));
 
     if (name === "server") {
+      // the first start: before any account there is only this sheet
+      if (!cfg.accounts.length) $(".wz-body", body).append(languageSelect(() => (keep(), render(), draw())));
       body.querySelectorAll("[data-where]").forEach((b) =>
         b.addEventListener("click", () => {
           keep();
@@ -1049,7 +1052,7 @@ function renderGame() {
     const p = mine ? job.progress : null;
     const unfinished = info && !info.found;
     return `<div class="card install" data-inst="${esc(inst.id)}">
-      <div class="title">${esc(inst.name)}</div>
+      <div class="title" translate="no">${esc(inst.name)}</div>
       <div class="sub">${esc(SOURCE_NAMES[inst.source] || "")}${inst.source === "mirror" && inst.origin ? ` · ${esc(inst.origin.replace(/^https?:\/\//, ""))}` : inst.source === "device" && inst.origin ? ` · ${esc(inst.origin)}` : ""}</div>
       ${mine
         ? `<div class="sub">${esc(p?.label || "Starting")}</div>
@@ -1100,7 +1103,7 @@ function renderGame() {
     $('[data-act="resume"]', el)?.addEventListener("click", () => runInstall(inst, false));
     $('[data-act="update"]', el)?.addEventListener("click", () => updateGame(inst));
     $('[data-act="rename"]', el)?.addEventListener("click", async () => {
-      const name = prompt("Name of this install", inst.name);
+      const name = prompt(t("Name of this install"), inst.name);
       if (!name?.trim()) return;
       inst.name = name.trim();
       await save();
@@ -1693,7 +1696,7 @@ listen("addons-progress", ({ payload }) => {
 // the Mac's Command key and the PC's paths; and fx.txt's rows, the modern renderer's, which the
 // phone's renderer does not have (its effects are off). The same stores as the desktop's.
 const PHONE_SKIP = new Set(["window_mode", "window_width", "hardware_mouse", "gpu_probe", "cmd_ctrl", "gfx"]);
-const phoneRow = (r) => r.head || (r.src !== "fx" && !rowKeys(r).some((k) => PHONE_SKIP.has(k)));
+const phoneRow = (r) => r.head || r.type === "language" || (r.src !== "fx" && !rowKeys(r).some((k) => PHONE_SKIP.has(k)));
 function phoneSections() {
   return SECTIONS.map((s) => {
     const rows = s.rows.filter(phoneRow);
@@ -1710,7 +1713,7 @@ function renderSettings() {
   box.innerHTML = `
     <h2>Game</h2>
     <ul class="rows">${sections
-      .map((s) => `<li><button class="grow" data-section="${s.id}"><span class="title">${esc(s.title)}${changed(s) ? ' <span class="changed-dot"></span>' : ""}</span><span class="sub">${esc(s.rows.filter((r) => !r.head).map((r) => r.label).join(", "))}</span></button><svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></li>`)
+      .map((s) => `<li><button class="grow" data-section="${s.id}"><span class="title">${esc(s.title)}${changed(s) ? ' <span class="changed-dot"></span>' : ""}</span><span class="sub">${esc(s.rows.filter((r) => !r.head).map((r) => t(r.label)).join(", "))}</span></button><svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></li>`)
       .join("")}</ul>
     ${sections.some(changed) ? '<button class="secondary" data-act="reset-all" style="margin-top:12px">Reset all game settings</button>' : ""}
     <h2>About</h2>
@@ -1788,7 +1791,7 @@ function phoneSettingRow(r, redraw) {
   row.className = "set-row" + (rowChanged(r) ? " changed" : "");
   row.innerHTML = `<div class="set-top"><span class="set-label"></span><span class="set-ctl"></span><button class="set-reset" aria-label="Back to the default">↺</button></div><p class="set-hint"></p>`;
   $(".set-label", row).textContent = r.label;
-  $(".set-hint", row).textContent = (r.hint ? r.hint + " " : "") + `Default: ${defaultText(r)}.`;
+  $(".set-hint", row).textContent = r.type === "language" ? r.hint : (r.hint ? r.hint + " " : "") + `Default: ${defaultText(r)}.`;
   $(".set-reset", row).addEventListener("click", async () => (await resetRow(r), redraw()));
   const ctl = $(".set-ctl", row);
   const v = r.src ? fileValue(r) : cfg.game[r.key];
@@ -1797,6 +1800,8 @@ function phoneSettingRow(r, redraw) {
     const on = r.type === "hidebit" ? !v : !!v; // a menu item's switch: on is shown
     ctl.innerHTML = `<button class="switch ${on ? "on" : ""}" aria-label="${esc(r.label)}"></button>`;
     $(".switch", ctl).addEventListener("click", () => apply(r.type === "hidebit" ? (on ? 1 : 0) : r.src ? (on ? 0 : 1) : !on));
+  } else if (r.type === "language") {
+    ctl.append(languageSelect(() => (render(), redraw())));
   } else if (r.type === "select" || r.type === "fps") {
     const sel = document.createElement("select");
     sel.setAttribute("aria-label", r.label);
@@ -1853,6 +1858,7 @@ function phoneSettingRow(r, redraw) {
 // --- start ----------------------------------------------------------------------------------------------
 async function start() {
   cfg = await invoke("get_config");
+  i18n.set(cfg.language);
   invoke("list_art", { folder: "wallpapers" }).then((files) => {
     walls = [DEFAULT_WALL, ...files.filter((f) => f !== DEFAULT_WALL)].map(wallInfo).sort((x, y) => x.order - y.order);
   }).catch(() => {});

@@ -12,5 +12,5 @@ function updateQuestion(a, c, others) {
   if (others.length) text.push(`This also updates the game for ${others.map(label).join(", ")}.`);
   if ([a, ...others].some((x) => !isProv(x))) text.push("A private server may need the version you have now. An update can't be undone.");
   if (!c.known) text.push(`This launcher does not know version ${c.newest} yet. The game may not start until the launcher is updated.`);
-  return text.join("\n\n");
+  return text.map(t).join("\n\n");
 }

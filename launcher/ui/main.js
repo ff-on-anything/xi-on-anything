@@ -83,6 +83,13 @@ function paintPortrait(el, a) {
 }
 const kindName = (a) => (isProv(a) ? hook("kindName", a, PROV.label) : preset(a.profile)?.name ?? "Private");
 const sub = (a) => (isProv(a) ? hook("sub", a, a.login || "") : `${a.login || "?"} @ ${a.server || "?"}`);
+// "name · server" in `el`, where only the name stays as the player wrote it
+function nameAndKind(el, a, between) {
+  el.replaceChildren();
+  if (!a) return;
+  const name = Object.assign(document.createElement("span"), { textContent: label(a), translate: false });
+  el.append(name, between, kindName(a));
+}
 // the provider's second password, when its account has one: { label } or null
 const secondPassword = (a) => (isProv(a) ? hook("secondPassword", a, null) : null);
 
@@ -253,6 +260,7 @@ function render() {
     b.dataset.id = x.id;
     paintPortrait(b, x);
     b.title = label(x);
+    b.translate = false; // a player's own name
     b.addEventListener("click", () => picking && pick(x.id));
     b.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -285,13 +293,16 @@ function render() {
   }
   moveCards(row, was);
   renderList(a);
-  $("#acct-label").textContent = a ? label(a) : "Welcome";
+  $("#acct-label").textContent = a ? label(a) : t("Welcome");
   $("#acct-edit").hidden = !a || phase === "busy";
   $("#acct-kind").textContent = a ? kindName(a) : "";
   $("#acct-sub").textContent = a ? sub(a) : "Add an account to sign in";
 
   // an install for the first account shows its progress before any account exists
   $("#no-accounts").hidden = !!a || phase === "busy";
+  // the Settings page needs an account, so the first start has its own language picker
+  $("#welcome-language").hidden = !!a;
+  if (!a) $("#welcome-language .pick").replaceChildren(languageSelect(render));
   setShown($("#phase-select"), !!(a && phase === "select"));
   setShown($("#phase-otp"), !!(a && phase === "otp"));
   setShown($("#phase-busy"), phase === "busy");
@@ -332,6 +343,7 @@ function renderList(a) {
       disc.classList.add("face");
     }
     r.querySelector("b").textContent = label(x);
+    r.querySelector("b").translate = false;
     r.querySelector("small").textContent = kindName(x) || sub(x);
     r.addEventListener("click", () => {
       if (phase !== "select") return;
@@ -370,9 +382,9 @@ function renderList(a) {
   $("#acct-add").hidden = false;
   $("#acct-signin").hidden = !a || phase !== "select";
   $("#acct-edit-btn").hidden = !a || phase !== "select";
-  $("#dlg-sub").textContent = a ? `${label(a)} · ${kindName(a)}` : "";
-  $("#otp-sub").textContent = a ? `${label(a)} · ${kindName(a)}` : "";
-  $("#ready-who").textContent = a ? `${label(a)} on ${kindName(a)}` : "";
+  nameAndKind($("#dlg-sub"), a, " · ");
+  nameAndKind($("#otp-sub"), a, " · ");
+  nameAndKind($("#ready-who"), a, " on ");
 }
 
 function renderSelect(a) {
@@ -521,7 +533,7 @@ $("#game-update-pill").addEventListener("click", async () => {
     const others = cfg.accounts.filter((x) => x !== a && x.game_path === a.game_path);
     if (c.current) {
       toast(`The game files are up to date (${c.installed}).`, { kind: "ok" });
-    } else if (await dialog.ask(updateQuestion(a, c, others), { title: "Update game", kind: "info", okLabel: "Update", cancelLabel: "Cancel" })) {
+    } else if (await dialog.ask(updateQuestion(a, c, others), { title: t("Update game"), kind: "info", okLabel: t("Update"), cancelLabel: t("Cancel") })) {
       updatingGame = true;
       busy("Updating FINAL FANTASY XI", "");
       const version = await invoke("game_update", { accountId: a.id });
@@ -741,7 +753,7 @@ document.addEventListener("keydown", (e) => {
 async function deleteAccount(id) {
   const a = cfg.accounts.find((x) => x.id === id);
   if (!a) return;
-  const sure = await dialog.ask(`Delete ${label(a)}? Its stored passwords go too.`, { title: "Delete account", kind: "warning", okLabel: "Delete", cancelLabel: "Cancel" });
+  const sure = await dialog.ask(t(`Delete ${label(a)}? Its stored passwords go too.`), { title: t("Delete account"), kind: "warning", okLabel: t("Delete"), cancelLabel: t("Cancel") });
   if (!sure) return;
   cfg.accounts = cfg.accounts.filter((x) => x.id !== id);
   delete pending[id];
@@ -831,6 +843,7 @@ async function openSettings() {
 // the Settings panel has two levels, as in the design: the list of sections, then one section's rows
 let settingsLevel = "list";
 const SECTION_HINTS = {
+  language: "The game's text and this launcher",
   display: "Window, resolution, frame rate",
   quality: "Renderer, anti-aliasing, draw distance",
   upscaling: "Render at fewer pixels, then fill in",
@@ -942,7 +955,8 @@ function settingRow(r) {
   row.innerHTML = '<div class="set-text"><span class="set-label"></span><span class="set-hint"></span></div><div class="set-ctl"></div><button type="button" class="set-reset" title="Back to the default">↺</button>';
   row.querySelector(".set-label").textContent = r.label;
   row.querySelector(".set-hint").textContent =
-    (r.hint ? r.hint + " " : "") + (r.type === "quality" ? "Custom when the settings are none of these." : `Default: ${defaultText(r)}.`);
+    r.type === "language" ? r.hint
+      : (r.hint ? r.hint + " " : "") + (r.type === "quality" ? "Custom when the settings are none of these." : `Default: ${defaultText(r)}.`);
   row.querySelector(".set-reset").addEventListener("click", () => resetRow(r));
   const ctl = row.querySelector(".set-ctl");
   const v = r.src ? fileValue(r) : cfg.game[r.key];
@@ -952,6 +966,8 @@ function settingRow(r) {
     c.checked = r.type === "hidebit" ? !v : !!v; // a menu item's switch: on is shown
     c.setAttribute("aria-label", r.label);
     c.addEventListener("change", () => (r.type === "hidebit" ? setRow(r, c.checked ? 0 : 1) : r.src ? setRow(r, c.checked ? 1 : 0) : setGame({ [r.key]: c.checked })));
+  } else if (r.type === "language") {
+    ctl.append(languageSelect(() => (render(), renderSettings())));
   } else if (r.type === "gfx") {
     // Automatic, then every back end this platform has; those the client lacks shown but not picked
     const sel = document.createElement("select");
@@ -1068,7 +1084,7 @@ $("#section-defaults").addEventListener("click", async () => {
   else renderSettings();
 });
 $("#game-defaults").addEventListener("click", async () => {
-  if (!confirm("Put every setting back to its default? This includes the game's Config > Advanced settings.")) return;
+  if (!confirm(t("Put every setting back to its default? This includes the game's Config > Advanced settings."))) return;
   for (const r of SECTIONS.flatMap((s) => s.rows).filter(rowChanged).filter((r) => r.src)) await resetRow(r);
   setGame({ ...gameDefaults });
 });
@@ -1177,7 +1193,7 @@ let addonBusy = ""; // what is under way, said in the footer
 let addonArmed = ""; // a Remove clicked once: "kind/name"
 let addonSaid = ""; // what the last file install did, until the next action
 
-const dayOf = (secs) => new Date(secs * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const dayOf = (secs) => new Date(secs * 1000).toLocaleDateString(i18n.locale, { month: "short", day: "numeric" });
 const ago = (secs) => {
   if (!secs) return "";
   const m = Math.round((Date.now() / 1000 - secs) / 60);
@@ -1480,7 +1496,7 @@ $("#addons-update-all").addEventListener("click", async () => {
   for (const [i, x] of todo.entries()) await addonDo("addons_install", { kind: x.kind, name: x.name }, `Updating ${x.title} (${i + 1} of ${todo.length})…`);
 });
 $("#addons-file").addEventListener("click", async () => {
-  const picked = await dialog.open({ multiple: true, directory: false, filters: [{ name: "Addon", extensions: ["zip"] }] });
+  const picked = await dialog.open({ multiple: true, directory: false, filters: [{ name: t("Addon"), extensions: ["zip"] }] });
   if (picked) addonInstallFiles([].concat(picked));
 });
 // Files dropped on the window go to the Addons sheet while it is open (the webview gets no DOM drop
@@ -1495,6 +1511,7 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(({ payload }) => {
 // --- start ------------------------------------------------------------------------------------------
 (async () => {
   cfg = await invoke("get_config");
+  i18n.set(cfg.language);
   paths = await invoke("get_defaults");
   gameDefaults = await invoke("game_defaults");
   const files = await invoke("list_art", { folder: "wallpapers" });
@@ -1758,7 +1775,7 @@ async function phoneRun(what, args, start) {
     b.textContent = "✓ " + done;
     const when = document.createElement("span");
     when.className = "when";
-    when.textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    when.textContent = new Date().toLocaleTimeString(i18n.locale, { hour: "numeric", minute: "2-digit" });
     b.appendChild(when);
     phoneNote("");
   }
