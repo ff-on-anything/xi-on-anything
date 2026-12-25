@@ -181,6 +181,7 @@ when its texture is mostly green. `FFXI_GRASS_LOG=1` logs each ground texture an
 
 | Setting | Menu | CLI | App | Default / range |
 |---|---|---|---|---|
+| Language of the game's text | | `--language en\|ja` | `FFXILanguage` | English / Japanese; next start |
 | Nameplate shape | Interface › [Nameplates] Shape | `--nameplates fix\|off` | `FFXINameplates` | Fixed (4:3) / Stretched; modern.cfg `nameplates` |
 | Nameplate size | Interface › [Nameplates] Size | `--nameplate-scale s\|sxXsy` | `FFXINameplateScale` | 1 (0.5–2 menu, 0.25–4 CLI); modern.cfg `nameplate_scale` |
 | Hide Trust | Interface › [Menus: Content] Trust | | | Show |
