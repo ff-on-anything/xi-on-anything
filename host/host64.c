@@ -81,10 +81,12 @@
  * gear model ids up to 4095. full: those, plus spell and job-ability ids up
  * to 0xFFF. They need the server's DATs in a --dats overlay.
  *
+ * --language en|ja: the language of the game's text, English by default.
+ *
  * An app bundle's keys set the defaults for --ui-aspect (FFXIUIAspect),
  * --nameplates and --nameplate-scale (FFXINameplates, FFXINameplateScale),
- * --draw-distance (FFXIDrawDistance), --lod (FFXILod) and --cexi
- * (FFXICexi).
+ * --draw-distance (FFXIDrawDistance), --lod (FFXILod), --cexi
+ * (FFXICexi) and --language (FFXILanguage).
  *
  * There are two ways to sign in:
  *  - --session: a session value V the lobby checks. It comes from a launcher
@@ -148,6 +150,7 @@
 #include "addons/addons.h"
 #include "svc/game.h"
 #include "svc/packets.h"
+#include "svc/res.h"
 #include "svc/svc.h"
 #include "addons/host.h"
 #include "mods/mods.h"
@@ -2258,6 +2261,18 @@ static int bundled_path(const char *argv0, const char *name, char *out,
 	return 0;
 }
 
+/* "en" or "ja" (--language, FFXILanguage). Returns 0 for anything else. */
+static int set_language(const char *name)
+{
+	if (!strcmp(name, "en"))
+		gamecore_set_language(GAMECORE_ENGLISH);
+	else if (!strcmp(name, "ja"))
+		gamecore_set_language(GAMECORE_JAPANESE);
+	else
+		return 0;
+	return 1;
+}
+
 static void report_overlay(const char *name, unsigned files)
 {
 	rt_log("[recomp] dats: %s, %u files\n", name, files);
@@ -2614,7 +2629,7 @@ int main(int argc, char **argv)
                                      * session, a private PlayOnline server the game's hosts go to */
 	int nameplates_given = 0, nameplate_scale_given = 0,
 	    ui_aspect_given = 0, draw_given = 0, fps_given = 0, lod_given = 0;
-	int cexi = CEXI_OFF, cexi_given = 0;
+	int cexi = CEXI_OFF, cexi_given = 0, language_given = 0;
 	float ui_aspect = 0.0f;
 	for (int i = 1; i + 1 < argc; i += 2) {
 		if (!strcmp(argv[i], "--game"))
@@ -2857,6 +2872,13 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			cexi_given = 1;
+		} else if (!strcmp(argv[i], "--language")) {
+			if (!set_language(argv[i + 1])) {
+				fprintf(stderr,
+					"--language: en (English) or ja (Japanese)\n");
+				return 2;
+			}
+			language_given = 1;
 		} else if (!strcmp(argv[i], "--authport") ||
 			   !strcmp(argv[i], "--dataport") ||
 			   !strcmp(argv[i], "--viewport")) {
@@ -2899,11 +2921,15 @@ int main(int argc, char **argv)
 	if (!cexi_given && app_default("FFXICexi", app_val, sizeof app_val) &&
 	    (cexi = cexi_parse(app_val)) < 0)
 		cexi = CEXI_OFF;
+	if (!language_given &&
+	    app_default("FFXILanguage", app_val, sizeof(app_val)))
+		set_language(app_val);
 	if (!game) {
 		fprintf(stderr,
 			"usage: host64 --game <FINAL FANTASY XI folder> [--reg f.reg]... [--reg-overlay f.reg] [--reg-final f.reg]... [--data-dir folder] "
 			"[--server name] [--session V [--auth block] | --user name [--pass p] [--otp code] [--authport n] "
 			"[--dataport n] [--viewport n] [--trust on|off]] [--loader-version a.b.c] [--dats folder]... [--nameplates fix|off] [--nameplate-scale s] [--draw-distance k] [--lod near|game] [--cexi off|items|full]\n");
+		fprintf(stderr, "       [--language en|ja]\n");
 		return 2;
 	}
 	if (!lsb.password)
@@ -3441,6 +3467,8 @@ int main(int argc, char **argv)
 		const char *off = getenv("FFXI_ADDONS");
 
 		svc_init(&ss);
+		if (gamecore_language() == GAMECORE_JAPANESE)
+			res_set_default_lang(RES_LANG_JA);
 		if (!off || strcmp(off, "0")) {
 			AddonsSetup as = { fps_field, fps_request };
 

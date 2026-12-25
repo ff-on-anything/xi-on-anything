@@ -47,6 +47,7 @@ void res_init(const char *game_dir, const char *const *overlays,
 void res_shutdown(void);
 /* Which language RES_LANG_DEFAULT means (RES_LANG_JA or RES_LANG_EN). */
 void res_set_default_lang(int lang);
+int res_default_lang(void);
 
 /* --- files ---------------------------------------------------------------- */
 

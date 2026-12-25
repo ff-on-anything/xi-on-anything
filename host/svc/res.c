@@ -2144,3 +2144,8 @@ void res_set_default_lang(int lang)
 {
 	g_default_lang = lang == RES_LANG_JA ? RES_LANG_JA : RES_LANG_EN;
 }
+
+int res_default_lang(void)
+{
+	return g_default_lang;
+}

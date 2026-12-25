@@ -87,6 +87,7 @@ build/host64 --game ~/SquareEnix/"FINAL FANTASY XI" \
 | `--draw-distance <k>` | How far the world is drawn: a factor from 0.5 to 20 (1 as the game draws), or world x characters (`3x1.5`). |
 | `--lod near\|game` | `near`, the default, draws the world's most detailed models at every distance; `game` lets the game pick. |
 | `--cexi off\|items\|full` | A CatsEyeXI-style server's custom item and gear ids (`items`), and its spells and abilities too (`full`). Off by default. |
+| `--language en\|ja` | The language of the game's text: English (the default) or Japanese. Every install has the files for both. |
 | `--addon-harness <script>` | Developers: run addons with this script, without the game (`host/addons/harness.c`). |
 
 The game writes its `USER` folder in the install unless `--user-dir` moves it. If host64 can't
