@@ -341,6 +341,8 @@ struct InstallInfo {
     /// Android: the install's build when the app plays it, else the newest it knows, so the
     /// window can say which an unsupported install should be
     plays: String,
+    /// the launcher's own install stopped while unpacking (then found is false)
+    unpacking: bool,
 }
 
 /// The overlays in a folder of overlays (XIPivot's DATs folder), empty for a single overlay.
@@ -359,8 +361,10 @@ async fn install_info(game_path: String) -> Result<InstallInfo, String> {
 
 fn install_info_now(game_path: String) -> InstallInfo {
     let game = std::path::Path::new(&game_path);
-    if game_path.is_empty() || !game.join("FFXiMain.dll").exists() {
-        return InstallInfo { found: false, version: String::new(), supported: false, build: String::new(), plays: String::new() };
+    // an unpack that stopped leaves FFXiMain.dll without the rest: unfinished, not an unknown build
+    let unpacking = !game_path.is_empty() && gamefiles::unfinished(game);
+    if game_path.is_empty() || unpacking || !game.join("FFXiMain.dll").exists() {
+        return InstallInfo { found: false, version: String::new(), supported: false, build: String::new(), plays: String::new(), unpacking };
     }
     let sha = gamever::ffximain_sha256(game).unwrap_or_default();
     // a build host64 knows: the game is downloaded for it (installer.rs)
@@ -374,6 +378,7 @@ fn install_info_now(game_path: String) -> InstallInfo {
         supported,
         build: sha.get(..12).unwrap_or_default().to_string(),
         plays,
+        unpacking: false,
     }
 }
 

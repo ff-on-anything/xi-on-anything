@@ -257,6 +257,7 @@ async function playAccount(id) {
   const a = account();
   const info = installs[gamePath(a)];
   if (gameJob) return oops("The game is still installing. See the Game tab.");
+  if (info?.unpacking) return oops("The game's install stopped while unpacking. Go to the Game tab to continue it.");
   if (!info?.found) return oops(`${label(a)} has no game install. Go to the Game tab to add one.`);
   if (!info.supported) return oops(`${label(a)}'s install is ${info.version || "an unknown version"}, which this app can't play. Go to the Game tab to change it.`);
   play(a);
@@ -983,6 +984,7 @@ const usersOf = (inst) => cfg.accounts.filter((a) => samePath(gamePath(a), inst.
 const seInstall = () => cfg.installs.find((i) => i.source === "squareenix") ?? null;
 function versionLine(info) {
   if (!info) return "Checking…";
+  if (info.unpacking) return "Not finished: the install stopped while unpacking";
   if (!info.found) return "Not finished: no FFXiMain.dll yet";
   return `${info.version ? "Version " + info.version : "Installed"} · ${info.supported ? `build ${info.plays} · this app plays it` : `this app plays builds up to ${info.plays || "?"}, not this one`}`;
 }
@@ -1044,7 +1046,8 @@ function renderGame() {
   const box = $("#game-body");
   const se = seInstall();
   const part = gameDefs?.partial || { downloaded: 0, unpacking: false };
-  const seStopped = !se && !gameJob && (part.downloaded > 0 || part.unpacking);
+  // an unpack that stopped leaves FFXiMain.dll, so its install may be listed already
+  const seStopped = !gameJob && (part.unpacking || (!se && part.downloaded > 0));
   const card = (inst) => {
     const info = installs[inst.path];
     const users = usersOf(inst);
@@ -1088,9 +1091,11 @@ function renderGame() {
         <div class="actions"><button class="primary" data-act="se-continue">Continue install</button><button class="secondary danger" data-act="se-discard">Discard what's downloaded</button></div></div>`;
   }
   const free = gameDefs?.free_bytes;
+  // a stopped Square Enix install shows as the Continue card, not as a card of its own
+  const shown = cfg.installs.filter((i) => !(seStopped && i === se));
   box.innerHTML = `
     ${seCard}
-    ${cfg.installs.length ? cfg.installs.map(card).join("") : gameJob || seStopped ? "" : `<div class="card"><div class="title">No game on this phone yet</div><div class="sub">This app plays FINAL FANTASY XI from your own copy of the Windows game: download it from Square Enix, get a private server's client from its mirror, or copy one in from an SD card, a USB drive or the phone's storage.</div></div>`}
+    ${shown.length ? shown.map(card).join("") : gameJob || seStopped ? "" : `<div class="card"><div class="title">No game on this phone yet</div><div class="sub">This app plays FINAL FANTASY XI from your own copy of the Windows game: download it from Square Enix, get a private server's client from its mirror, or copy one in from an SD card, a USB drive or the phone's storage.</div></div>`}
     <div class="actions"><button class="primary" data-act="add" ${job || gameJob ? "disabled" : ""}>Add an install</button></div>
     ${free != null ? `<p class="note">${gb(free)} free on this phone.</p>` : ""}
     ${se && !gameJob ? '<p class="note">Square Enix\'s install is kept up to date when you sign in. Others change only when you update them here.</p>' : ""}`;

@@ -72,6 +72,12 @@ pub fn game_dir(root: &Path) -> PathBuf {
     root.join("SquareEnix").join("FINAL FANTASY XI")
 }
 
+/// Whether the install of `game` (a game_dir) stopped while unpacking. Its FFXiMain.dll may be
+/// there without the rest, until install() runs over it again.
+pub fn unfinished(game: &Path) -> bool {
+    game.parent().and_then(Path::parent).is_some_and(|root| root.join(MARK).exists())
+}
+
 /// Where the launcher keeps a downloaded set: beside the install root.
 pub fn default_download_dir(root: &Path) -> PathBuf {
     root.parent().unwrap_or(root).join("FFXI installer")
@@ -564,6 +570,20 @@ mod tests {
         .unwrap();
         println!("installed {} in {:.0} s", game.display(), started.elapsed().as_secs_f64());
         assert!(game.join("FFXiMain.dll").is_file());
+    }
+
+    #[test]
+    fn a_stopped_unpack_is_unfinished_until_its_mark_goes() {
+        let root = std::env::temp_dir().join(format!("gf-unfinished-{}", std::process::id())).join("PlayOnline");
+        let game = game_dir(&root);
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("FFXiMain.dll"), [0u8; 10]).unwrap();
+        std::fs::write(root.join(MARK), b"").unwrap();
+        assert!(unfinished(&game));
+        std::fs::remove_file(root.join(MARK)).unwrap();
+        assert!(!unfinished(&game));
+        assert!(!unfinished(Path::new("")), "no folder is not an install");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
     #[test]

@@ -204,6 +204,7 @@ const say = (el, dot, text) => {
 };
 function installLine(info) {
   if (!info) return ["dot", "Checking…"];
+  if (info.unpacking) return ["dot-bad", "Not finished: the install stopped while unpacking"];
   if (!info.found) return ["dot-bad", "No game here (FFXiMain.dll is missing)"];
   if (info.supported) return ["dot-ok", `Version ${info.version} · ready to play`];
   return ["dot-warn", `Version ${info.version} · not playable with the launcher yet`];
