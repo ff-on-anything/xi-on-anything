@@ -308,7 +308,11 @@ def pol(rust_target=None, out=None, env=None):
     print('>', ' '.join(cmd), flush=True)
     subprocess.check_call(cmd, env=dict(os.environ, **(env or {})))
     archive = os.path.join(target_dir, *([rust_target] if rust_target else []), 'release', m['lib'])
-    return sources, ['-DFFXI_POL', '-I', folder, '-I', os.path.join(root, 'host')], [archive]
+    host = os.path.join(root, 'host')
+    # its sign-in source includes signin_pol.h by name
+    flags = ['-DFFXI_POL', '-I', folder, '-I', host,
+             '-I', os.path.join(host, 'signin')]
+    return sources, flags, [archive]
 
 
 # Keep the PlayOnline client out of what a build exports. Hosts export their
