@@ -1,13 +1,13 @@
 /*
  * Target: a touch replacement for the game's target window, at the top
- * centre of the screen, away from the party rail and the keys.
+ * centre of the screen, away from the party list and the keys.
  *
- *  - The target's name, what it is, its HP as a bar and a number, the
- *    distance, and a lock mark when locked on.
- *  - A party member's buffs and debuffs, as the party rail shows them.
+ *  - The target's name over its HP, as the game's window has them. The
+ *    name's colour says who has claimed it.
+ *  - Red heads at both ends, and "Locked", while locked on.
  *  - While the game asks for a sub-target (<st>, <stpc> and the like) a
- *    second line shows who the line will go to.
- *  - Swipe the card left or right for the next target, as Tab does.
+ *    second window shows who the line will go to.
+ *  - Swipe the window left or right for the next target, as Tab does.
  */
 #include <math.h>
 #include <stdio.h>
@@ -27,12 +27,10 @@ namespace
 
 /* entity_t and target_t (host/addons/game_fields.inc) */
 enum : uint32_t {
-	ENT_SERVER_ID = 0x78,
 	ENT_NAME = 0x7c,
-	ENT_DISTANCE = 0xd8, /* squared, in yalms */
 	ENT_HPP = 0xec,
+	ENT_CLAIM = 0x188, /* the claimer's server id, or 0 */
 	ENT_SPAWN_FLAGS = 0x1d0,
-	ENT_TRUST_OWNER = 0x2a4,
 	/*
 	 * Targets[2]. During a sub-target pick slot 0 is the pick and slot
 	 * 1 the target saved when it began; otherwise slot 0 is the target.
@@ -44,21 +42,14 @@ enum : uint32_t {
 	TGT_PICKING = 0xc4,
 };
 
-enum { NBUFFS = 32 };
-
 /* in points */
-const float CARD_W = 300, MARGIN = 10, SWIPE = 32;
+const float TOP = 14, GAP = 12, SWIPE = 32;
 
 struct Seen {
 	bool on;
-	uint32_t index;
 	char name[25];
-	const char *kind;
+	ImU32 ink;
 	int hpp;
-	float yalms;
-	int16_t buffs[NBUFFS];
-	int secs[NBUFFS];
-	int nbuffs;
 };
 
 struct St {
@@ -72,33 +63,26 @@ struct St {
 
 /* --- reading the game ---------------------------------------------------- */
 
-const char *kind_of(uint32_t ent, uint32_t index)
+/* A name's colour, as the game has it over their heads. */
+ImU32 name_ink(uint32_t ent)
 {
 	uint32_t flags = xi_game_rd32(ent + ENT_SPAWN_FLAGS);
-	int32_t me = xi_game_player_index();
+	uint32_t claim = xi_game_rd32(ent + ENT_CLAIM);
 
-	if ((int32_t)index == me)
-		return "You";
-	if (me >= 0 && xi_game_rd16(ent + ENT_TRUST_OWNER) == (uint32_t)me)
-		return "Trust";
-	if (flags & 0x10)
-		return "Monster";
-	if (flags & 0x01)
-		return "Player";
-	return "NPC";
-}
-
-/* Whether entity `index` is in party 1, and as which row (0 is you). */
-int party_row(uint32_t index)
-{
-	for (uint32_t i = 0; i < 6; ++i) {
+	if (flags & 0x01) /* a player */
+		return MOD_TEXT;
+	if (!(flags & 0x10)) /* not a monster */
+		return MOD_TEXT_GOOD;
+	if (!claim)
+		return IM_COL32(254, 254, 192, 255);
+	for (uint32_t i = 0; i < 18; ++i) {
 		uint32_t p = xi_game_party_member(i);
 
 		if (p && xi_game_rd8(p + 0x7a) &&
-		    xi_game_rd32(p + 0x1c) == index)
-			return (int)i;
+		    xi_game_rd32(p + 0x18) == claim)
+			return MOD_TEXT_BAD;
 	}
-	return -1;
+	return IM_COL32(254, 128, 254, 255);
 }
 
 void read_entry(Seen *s, uint32_t t, int slot)
@@ -106,27 +90,15 @@ void read_entry(Seen *s, uint32_t t, int slot)
 	uint32_t index =
 		xi_game_rd32(t + (uint32_t)slot * TGT_ENTRY + TGT_INDEX);
 	uint32_t ent = index ? xi_game_entity(index) : 0;
-	int row;
 
 	memset(s, 0, sizeof(*s));
 	if (!ent)
 		return;
 	s->on = true;
-	s->index = index;
 	xi_game_rd(ent + ENT_NAME, s->name, 24);
 	s->name[24] = 0;
-	s->kind = kind_of(ent, index);
+	s->ink = name_ink(ent);
 	s->hpp = xi_game_rd8(ent + ENT_HPP);
-	uint32_t d = xi_game_rd32(ent + ENT_DISTANCE);
-	float d2;
-
-	memcpy(&d2, &d, 4);
-	s->yalms = sqrtf(SDL_max(0.0f, d2));
-	row = party_row(index);
-	if (row >= 0)
-		s->nbuffs = mod_buffs(row == 0,
-				      xi_game_rd32(ent + ENT_SERVER_ID),
-				      s->buffs, s->secs);
 }
 
 /* --- drawing ------------------------------------------------------------- */
@@ -136,83 +108,65 @@ float P(float points)
 	return points * S.pt;
 }
 
-ImU32 hp_color(int hpp)
+/* One red head of a locked target's window, x0 to x1. */
+void lock_head(ImDrawList *dl, float x0, float x1, float y0, float y1)
 {
-	if (hpp <= 25)
-		return IM_COL32(240, 90, 80, 255);
-	if (hpp <= 50)
-		return IM_COL32(240, 200, 90, 255);
-	return IM_COL32(120, 220, 130, 255);
+	static const struct {
+		float at;
+		ImU32 col;
+	} RED[] = {
+		{ 0, IM_COL32(168, 30, 18, 255) },
+		{ 0.3f, IM_COL32(238, 90, 44, 255) },
+		{ 0.5f, IM_COL32(138, 36, 20, 255) },
+		{ 0.68f, IM_COL32(216, 52, 30, 255) },
+		{ 1, IM_COL32(168, 30, 18, 255) },
+	};
+
+	for (int i = 0; i < 4; ++i) {
+		ImU32 t = RED[i].col, f = RED[i + 1].col;
+
+		dl->AddRectFilledMultiColor(
+			ImVec2(x0, y0 + (y1 - y0) * RED[i].at),
+			ImVec2(x1, y0 + (y1 - y0) * RED[i + 1].at), t, t, f, f);
+	}
+	dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), IM_COL32(26, 5, 3, 255), 0,
+		    0, P(1));
 }
 
-/* The target's card: name, kind, distance, lock, HP and buffs. */
-float draw_main(ImDrawList *dl, float x, float y, float cw)
+void draw_lock(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
-	ImFont *bold = mod_font(1), *reg = mod_font(0);
-	char buf[64];
-	float tw;
+	float hw = P(mod_phone() ? 9 : 11), size = P(10), t = P(4);
+	float cx = (a.x + b.x) / 2, tw = mod_label_w(size, "Locked");
 
-	/* name and what it is; the distance and lock on the right */
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + cw, y + P(48)), MOD_KEY_BG);
-	dl->AddText(bold, P(15), ImVec2(x + P(8), y + P(5)), MOD_TEXT,
-		    S.main.name);
-	snprintf(buf, sizeof(buf), "%s%.1f'", S.locked ? "LOCK  " : "",
-		 S.main.yalms);
-	tw = reg->CalcTextSizeA(P(11), FLT_MAX, 0, buf).x;
-	dl->AddText(reg, P(11), ImVec2(x + cw - P(8) - tw, y + P(8)),
-		    S.locked ? MOD_KEY_LIT : MOD_TEXT_DIM, buf);
-	dl->AddText(reg, P(11),
-		    ImVec2(x + P(8) +
-				   bold->CalcTextSizeA(P(15), FLT_MAX, 0,
-						       S.main.name)
-					   .x +
-				   P(8),
-			   y + P(8)),
-		    MOD_TEXT_DIM, S.main.kind);
+	lock_head(dl, a.x - hw, a.x, a.y, b.y);
+	lock_head(dl, b.x, b.x + hw, a.y, b.y);
+	mod_label(dl, size, ImVec2(cx - tw / 2, b.y - size / 2), MOD_RED,
+		  "Locked");
+	for (float side = -1; side <= 1; side += 2) {
+		float x = cx + side * (tw / 2 + P(6));
 
-	/* HP */
-	float by = y + P(28), bw = cw - P(16) - P(44);
-	dl->AddRectFilled(ImVec2(x + P(8), by),
-			  ImVec2(x + P(8) + bw, by + P(8)),
-			  IM_COL32(255, 255, 255, 30));
-	dl->AddRectFilled(ImVec2(x + P(8), by),
-			  ImVec2(x + P(8) + bw * S.main.hpp / 100.0f,
-				 by + P(8)),
-			  hp_color(S.main.hpp));
-	snprintf(buf, sizeof(buf), "%d%%", S.main.hpp);
-	tw = bold->CalcTextSizeA(P(13), FLT_MAX, 0, buf).x;
-	dl->AddText(bold, P(13), ImVec2(x + cw - P(8) - tw, by - P(4)),
-		    MOD_TEXT, buf);
-	y += P(48);
-
-	/* a party member's buffs and debuffs */
-	if (S.main.nbuffs) {
-		float is = P(16), ix = x + P(8);
-
-		dl->AddRectFilled(ImVec2(x, y), ImVec2(x + cw, y + P(22)),
-				  MOD_KEY_BG);
-		for (int i = 0; i < S.main.nbuffs; ++i) {
-			ImTextureID t = mod_status_icon(S.main.buffs[i]);
-
-			if (ix + is > x + cw - P(8))
-				break;
-			if (t)
-				dl->AddImage(ImTextureRef(t),
-					     ImVec2(ix, y + P(3)),
-					     ImVec2(ix + is, y + P(3) + is));
-			ix += is + P(2);
-		}
-		y += P(22);
+		dl->AddTriangleFilled(ImVec2(x, b.y - t), ImVec2(x, b.y + t),
+				      ImVec2(x + side * 2 * t, b.y), MOD_RED);
 	}
-	return y;
+}
+
+/* A target's window, as the game lays it out: the name, then its HP. */
+void draw_seen(ImDrawList *dl, const Seen *s, ImVec2 a, ImVec2 b, float u)
+{
+	float w = b.x - a.x;
+
+	mod_window(dl, a, b);
+	mod_gauge(dl, ImVec2(a.x + w * 0.27f, a.y + 17.5f * u),
+		  ImVec2(a.x + w * 0.95f, a.y + 22.5f * u), (float)s->hpp / 100,
+		  MOD_GAUGE_HP);
+	mod_label(dl, 8.9f * u, ImVec2(a.x + 4 * u, a.y + 5 * u), s->ink,
+		  s->name, w - 8 * u);
 }
 
 void draw(float w, float h)
 {
 	ImDrawList *dl = ImGui::GetForegroundDrawList();
-	ImFont *bold = mod_font(1);
-	char buf[64];
-	float x, y, cw;
+	float u, cw, ch, y;
 
 	(void)h;
 	S.pt = mod_points(w);
@@ -220,26 +174,25 @@ void draw(float w, float h)
 		mods_set_hits(&MOD_TARGET, NULL, 0);
 		return;
 	}
-	cw = P(CARD_W);
-	x = (w - cw) / 2;
-	y = P(MARGIN);
-	S.a = ImVec2(x, y);
-
-	if (S.main.on)
-		y = draw_main(dl, x, y, cw);
-
-	/* the sub-target the game is asking for */
-	if (S.sub.on) {
-		snprintf(buf, sizeof(buf), "\xe2\x86\x92 %s  %d%%", S.sub.name,
-			 S.sub.hpp);
-		dl->AddRectFilled(ImVec2(x, y), ImVec2(x + cw, y + P(24)),
-				  MOD_KEY_BG_DOWN);
-		dl->AddText(bold, P(13), ImVec2(x + P(8), y + P(5)),
-			    MOD_KEY_LIT, buf);
-		y += P(24);
+	cw = P(mod_phone() ? 150 : 180);
+	u = cw / 112;
+	ch = 29 * u;
+	y = P(TOP);
+	S.a = ImVec2((w - cw) / 2, y);
+	S.b = ImVec2(S.a.x + cw, y + ch);
+	if (S.main.on) {
+		draw_seen(dl, &S.main, S.a, S.b, u);
+		if (S.locked)
+			draw_lock(dl, S.a, S.b);
+		y += ch + P(GAP);
 	}
-	S.b = ImVec2(x + cw, y);
-	dl->AddRect(S.a, S.b, MOD_KEY_EDGE, 0, 0, P(1));
+	if (S.sub.on) {
+		ImVec2 a(S.a.x, y);
+
+		S.b.y = y + ch;
+		draw_seen(dl, &S.sub, a, S.b, u);
+		mod_arrow(dl, ImVec2(a.x - P(2), y + ch / 2));
+	}
 
 	struct mod_rect hit = { S.a.x, S.a.y, S.b.x - S.a.x, S.b.y - S.a.y };
 	mods_set_hits(&MOD_TARGET, &hit, 1);
@@ -288,7 +241,7 @@ void party_pick(Seen *s)
 		return;
 	memset(s, 0, sizeof(*s));
 	s->on = true;
-	s->index = xi_game_rd32(p + 0x1c);
+	s->ink = MOD_TEXT;
 	xi_game_rd(p + 0x06, s->name, 18);
 	s->name[18] = 0;
 	s->hpp = xi_game_rd8(p + 0x30);

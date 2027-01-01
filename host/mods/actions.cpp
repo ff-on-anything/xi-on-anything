@@ -3,24 +3,16 @@
  * macro palettes. While it is on, the game's own menu and palettes are off
  * (mods_blocks), and so are the on-screen pad's face buttons and L2 / R2.
  *
- * One block of square keys in the lower right, on one grid:
- *
- *                                    [Tab   ] [Menu ]
- *                                    [NPC   ] [Trust]
- *                                    [Cancel] [Equip]
- *   [ macro grid, 5 x 2 ] [Ctrl]
- *   [ macro grid        ] [Alt ]
- *   [ the target's actions, across ]
+ * The keys are where mod_side_key and mod_command_block (ui.hpp) put them:
  *
  *  - Tab, NPC and Cancel never change: the game's Tab (next target), F8
- *    (nearest NPC) and Escape, in a column beside the side keys. A mod's
- *    sheet hides them, as it does the side keys.
+ *    (nearest NPC) and Escape. They stand with the keys that open the
+ *    sheets, and a mod's sheet hides them all.
  *  - The bottom row is what the game's command menu would offer for the
  *    current target: Attack and Check on a monster, Switch Target and
- *    Disengage while engaged, Invite and Check on a player, and so on. The
- *    last one, in the corner, is the main one. Talk, Open and Harvest are
- *    the game's confirm key. Magic, Abilities, Trust and Items never change,
- *    so they are left out. Your Adventuring Fellow has the game's Talk,
+ *    Disengage while engaged, Invite and Check on a player, and so on.
+ *    Talk, Open and Harvest are the game's confirm key. Magic, Abilities,
+ *    Trust and Items never change, so they are left out. Your Adventuring Fellow has the game's Talk,
  *    Trade and Disband rows; Disband asks the game's yes or no.
  *    XI_MODS_FAKE_FELLOW=1 takes any NPC for the fellow and only logs.
  *  - Ctrl and Alt open the player's own macros of the current set (the
@@ -126,7 +118,7 @@ enum {
 
 const int ENTER = SDL_SCANCODE_RETURN;
 
-/* In enum Ctx's order. The last entry is the main one, in the corner. */
+/* In enum Ctx's order. */
 const Row ROWS[CTX_COUNT] = {
 	/* nothing targeted: the game's Chat */
 	{ { { "Chat", CMD_CHAT, NULL, SDL_SCANCODE_SPACE } }, 1 },
@@ -163,18 +155,18 @@ const Row ROWS[CTX_COUNT] = {
 	{ { { "Next", 0, NULL, ENTER } }, 1 },
 };
 
-/* The keys beside the side keys, the same for any target. */
+/* The same for any target. */
 const Entry FIXED[] = {
 	{ "Tab", 0, NULL, SDL_SCANCODE_TAB },
 	{ "NPC", 0, NULL, SDL_SCANCODE_F8 },
 	{ "Cancel", 0, NULL, SDL_SCANCODE_ESCAPE },
 };
+const int FIXED_SLOT[] = { MOD_SIDE_TAB, MOD_SIDE_NPC, MOD_SIDE_CANCEL };
 enum { NFIXED = SDL_arraysize(FIXED) };
 
 /* points */
-const float KEY_W = 64, KEY_H = 44, GAP = 4, MARGIN_X = 12, MARGIN_Y = 14,
-	    SWIPE = 24;
-enum { COLS = 6, ROWS_N = 3 };
+const float TAP = 44, TILE_GAP = 4, KEY_GAP = 5, SWIPE = 24;
+enum { MAX_KEYS = 2 + 10 + 4 + NFIXED };
 
 enum Palette { NONE = -1, CTRL = 0, ALT = 1 };
 
@@ -183,7 +175,7 @@ enum Kind { K_NONE, K_LAUNCH, K_MACRO, K_ACTION, K_FIXED };
 struct Key {
 	Kind kind;
 	int i; /* palette, macro 0-9, or entry */
-	float x, y, w, h; /* addon pixels */
+	ImVec2 a, b; /* addon pixels */
 };
 
 struct State {
@@ -201,9 +193,10 @@ struct State {
 	uint64_t last_ns = 0;
 	char cfg[1100] = "";
 	/* this frame's layout */
-	Key keys[COLS * ROWS_N + NFIXED];
+	Key keys[MAX_KEYS];
 	int nkeys = 0;
-	float grid_x = 0, grid_y = 0, grid_w = 0, grid_h = 0, pt = 1;
+	ImVec2 grid_a, grid_b;
+	float pt = 1;
 } S;
 
 void load_cfg(void)
@@ -323,48 +316,83 @@ void change_set(int dbook, int dset)
 
 /* --- layout -------------------------------------------------------------- */
 
+struct mod_rect rect_of(ImVec2 a, ImVec2 b)
+{
+	return mod_rect{ a.x, a.y, b.x - a.x, b.y - a.y };
+}
+
+void add(Kind k, int i, ImVec2 a, ImVec2 b)
+{
+	S.keys[S.nkeys++] = Key{ k, i, a, b };
+}
+
+/*
+ * The target's commands, from the right, each as wide as its words need.
+ * They share out what is left of room.
+ */
+void layout_commands(float right, float cy, float least, float most)
+{
+	const Row *row = &ROWS[S.ctx];
+	float gap = KEY_GAP * S.pt, all = gap * (float)(row->n - 1), want, x, k;
+	float tap = TAP * S.pt / 2;
+
+	for (int i = 0; i < row->n; ++i)
+		all += mod_key_w(row->e[i].label);
+	want = SDL_clamp(all, least, most);
+	k = (want - gap * (float)(row->n - 1)) /
+	    (all - gap * (float)(row->n - 1));
+	x = right - want;
+	for (int i = 0; i < row->n; ++i) {
+		float kw = mod_key_w(row->e[i].label) * k;
+
+		add(K_ACTION, i, ImVec2(x, cy - tap), ImVec2(x + kw, cy + tap));
+		x += kw + gap;
+	}
+}
+
 void layout(float w, float h)
 {
-	float pt = S.pt = mod_points(w);
-	float kw = KEY_W * pt, kh = KEY_H * pt, gap = GAP * pt;
-	float block_w = COLS * kw + (COLS - 1) * gap;
-	float left = w - MARGIN_X * pt - block_w;
-	float top = h - MARGIN_Y * pt - ROWS_N * kh - (ROWS_N - 1) * gap;
-	S.nkeys = 0;
-	auto add = [&](Kind k, int i, float x, float y, float kw_, float kh_) {
-		S.keys[S.nkeys++] = Key{ k, i, x, y, kw_, kh_ };
-	};
-	float col5 = left + 5 * (kw + gap);
-	add(K_LAUNCH, CTRL, col5, top, kw, kh);
-	add(K_LAUNCH, ALT, col5, top + kh + gap, kw, kh);
-	S.grid_x = left, S.grid_y = top;
-	S.grid_w = 5 * kw + 4 * gap, S.grid_h = 2 * kh + gap;
-	if (S.palette != NONE)
-		for (int r = 0; r < 2; ++r)
-			for (int c = 0; c < 5; ++c)
-				add(K_MACRO, r * 5 + c, left + c * (kw + gap),
-				    top + r * (kh + gap), kw, kh);
-	const Row *row = &ROWS[S.ctx];
-	float aw = (block_w - (row->n - 1) * gap) / row->n,
-	      ay = top + 2 * (kh + gap);
-	for (int i = 0; i < row->n; ++i)
-		add(K_ACTION, i, left + i * (aw + gap), ay, aw, kh);
-	if (!mods_sheet_up())
-		for (int i = 0; i < NFIXED; ++i) {
-			/* the side keys are as tall as these keys */
-			ImVec2 sk = mod_side_key(w, h, i);
-
-			add(K_FIXED, i, sk.x - gap - kh, sk.y, kh, kh);
-		}
-
-	struct mod_rect hits[COLS * ROWS_N + NFIXED + 1];
+	float pt = S.pt = mod_points(w), gap = TILE_GAP * pt;
+	ModBox block = mod_command_block(w, h);
+	float cy = block.b.y - mod_key_h() / 2;
+	ModBox side = mod_side_key(w, h, MOD_SIDE_MENU);
+	float sw = mod_phone() ? side.b.x - side.a.x : 62 * pt;
+	float tw = (mod_phone() ? 48 : 60) * pt,
+	      th = (mod_phone() ? 42 : 53) * pt;
+	float col = block.b.x - sw, most = block.b.x - block.a.x;
+	struct mod_rect hits[MAX_KEYS + 1];
 	int n = 0;
+
+	S.nkeys = 0;
+	for (int p = CTRL; p <= ALT; ++p) {
+		float y = block.a.y + (float)p * (th + gap);
+
+		add(K_LAUNCH, p, ImVec2(col, y), ImVec2(block.b.x, y + th));
+	}
+	S.grid_a = block.a;
+	S.grid_b =
+		ImVec2(block.a.x + 5 * tw + 4 * gap, block.a.y + 2 * th + gap);
+	for (int i = 0; i < 10 && S.palette != NONE; ++i) {
+		ImVec2 a(block.a.x + (float)(i % 5) * (tw + gap),
+			 block.a.y + (float)(i / 5) * (th + gap));
+
+		add(K_MACRO, i, a, ImVec2(a.x + tw, a.y + th));
+	}
+	layout_commands(block.b.x, cy,
+			S.palette == NONE ? (mod_phone() ? 150 : 180) * pt :
+					    most,
+			most);
+	for (int i = 0; i < NFIXED && !mods_sheet_up(); ++i) {
+		ModBox k = mod_side_key(w, h, FIXED_SLOT[i]);
+
+		add(K_FIXED, i, k.a, k.b);
+	}
+
 	for (int i = 0; i < S.nkeys; ++i)
 		if (S.keys[i].kind != K_MACRO)
-			hits[n++] = mod_rect{ S.keys[i].x, S.keys[i].y,
-					      S.keys[i].w, S.keys[i].h };
+			hits[n++] = rect_of(S.keys[i].a, S.keys[i].b);
 	if (S.palette != NONE) /* the whole grid, gaps too: swipes */
-		hits[n++] = mod_rect{ S.grid_x, S.grid_y, S.grid_w, S.grid_h };
+		hits[n++] = rect_of(S.grid_a, S.grid_b);
 	mods_set_hits(&MOD_ACTIONS, hits, n);
 }
 
@@ -372,8 +400,7 @@ const Key *key_at(float x, float y)
 {
 	for (int i = 0; i < S.nkeys; ++i) {
 		const Key *k = &S.keys[i];
-		if (x >= k->x && x < k->x + k->w && y >= k->y &&
-		    y < k->y + k->h)
+		if (x >= k->a.x && x < k->b.x && y >= k->a.y && y < k->b.y)
 			return k;
 	}
 	return NULL;
@@ -381,40 +408,38 @@ const Key *key_at(float x, float y)
 
 /* --- drawing ------------------------------------------------------------- */
 
-/* Text centred in a box, shrunk to fit its width. */
-void label(ImDrawList *dl, const Key *k, const char *text, ImU32 col,
-	   float size)
+/* A tile with its words in the middle, or along the foot as a macro's. */
+void draw_tile(ImDrawList *dl, const Key *k, const char *text, int flags,
+	       bool foot)
 {
-	ImFont *f = mod_font(1);
-	ImVec2 sz = f->CalcTextSizeA(size, FLT_MAX, 0, text);
-	float room = k->w - 8 * S.pt;
-	if (sz.x > room && sz.x > 0) {
-		size *= room / sz.x;
-		sz = f->CalcTextSizeA(size, FLT_MAX, 0, text);
-	}
-	ImVec2 at(k->x + (k->w - sz.x) * 0.5f, k->y + (k->h - sz.y) * 0.5f);
-	dl->AddText(f, size, at, col, text);
-}
+	float size = (foot ? 10.0f : 12.0f) * (mod_phone() ? 1 : 1.2f) * S.pt;
+	float pad = 2 * S.pt;
 
-void draw_key(ImDrawList *dl, const Key *k, int pressed, int lit, int main,
-	      const char *text, int dim)
-{
-	ImU32 bg = lit ? MOD_KEY_LIT : pressed ? MOD_KEY_BG_DOWN : MOD_KEY_BG;
-	ImVec2 a(k->x, k->y), b(k->x + k->w, k->y + k->h);
-	dl->AddRectFilled(a, b, bg);
-	dl->AddRect(a, b, main ? MOD_KEY_MAIN : MOD_KEY_EDGE, 0, 0,
-		    (main ? 1.5f : 1.0f) * S.pt);
-	label(dl, k, text,
-	      lit ? MOD_TEXT_DARK :
-	      dim ? MOD_TEXT_DIM :
-		    MOD_TEXT,
-	      13.0f * S.pt);
+	mod_tile(dl, k->a, k->b, flags);
+	mod_text(dl, MOD_FONT_BUTTON, size,
+		 ImVec2(k->a.x + pad, foot ? k->b.y - size - 3 * S.pt :
+					     (k->a.y + k->b.y - size) / 2),
+		 k->b.x - k->a.x - 2 * pad, mod_key_ink(flags), text, true);
 }
 
 int is_pressed(const Key *k)
 {
 	return S.held >= 0 && S.press.kind == k->kind && S.press.i == k->i &&
 	       S.press.kind != K_NONE;
+}
+
+void draw_macro(ImDrawList *dl, const Key *k, int down)
+{
+	const struct macro *m = &S.macros.m[S.palette * 10 + k->i];
+	float size = (mod_phone() ? 10.0f : 11.0f) * S.pt;
+	bool empty = !S.loaded || !m->line[0][0];
+	char n[4];
+
+	draw_tile(dl, k, m->name, down | (empty ? MOD_KEY_OFF : 0), true);
+	snprintf(n, sizeof n, "%d", (k->i + 1) % 10);
+	mod_text(dl, MOD_FONT_LABEL, size,
+		 ImVec2(k->b.x - 11 * S.pt, k->a.y + 3 * S.pt), 10 * S.pt,
+		 empty ? MOD_TEXT_OFF : MOD_TEXT, n);
 }
 
 void draw(float w, float h)
@@ -426,32 +451,22 @@ void draw(float w, float h)
 	const Row *row = &ROWS[S.ctx];
 	for (int i = 0; i < S.nkeys; ++i) {
 		const Key *k = &S.keys[i];
-		char text[32];
+		int down = is_pressed(k) ? MOD_KEY_DOWN : 0;
+
 		switch (k->kind) {
 		case K_LAUNCH:
-			draw_key(dl, k, is_pressed(k), S.palette == k->i, 0,
-				 k->i == CTRL ? "Ctrl" : "Alt", 0);
+			draw_tile(dl, k, k->i == CTRL ? "Ctrl" : "Alt",
+				  down | (S.palette == k->i ? MOD_KEY_ON : 0),
+				  false);
 			break;
-		case K_MACRO: {
-			const struct macro *m =
-				&S.macros.m[S.palette * 10 + k->i];
-			int empty = !S.loaded || !m->line[0][0];
-			if (m->name[0])
-				snprintf(text, sizeof text, "%s", m->name);
-			else
-				snprintf(text, sizeof text, "%s %d",
-					 S.palette == CTRL ? "C" : "A",
-					 (k->i + 1) % 10);
-			draw_key(dl, k, is_pressed(k), 0, 0, text, empty);
+		case K_MACRO:
+			draw_macro(dl, k, down);
 			break;
-		}
 		case K_ACTION:
-			draw_key(dl, k, is_pressed(k), 0, k->i == row->n - 1,
-				 row->e[k->i].label, 0);
+			mod_key(dl, k->a, k->b, row->e[k->i].label, down);
 			break;
 		case K_FIXED:
-			draw_key(dl, k, is_pressed(k), 0, 0, FIXED[k->i].label,
-				 0);
+			mod_key(dl, k->a, k->b, FIXED[k->i].label, down);
 			break;
 		default:
 			break;
@@ -459,12 +474,12 @@ void draw(float w, float h)
 	}
 	if (S.palette != NONE) {
 		char set[64];
-		snprintf(set, sizeof set, "BOOK %d  \xc2\xb7  SET %d",
-			 S.book + 1, S.set + 1);
+		snprintf(set, sizeof set, "Book %d   Set %d", S.book + 1,
+			 S.set + 1);
 		float size = 11.0f * S.pt;
-		dl->AddText(mod_font(1), size,
-			    ImVec2(S.grid_x, S.grid_y - size - 4 * S.pt),
-			    MOD_TEXT, set);
+		mod_label(dl, size,
+			  ImVec2(S.grid_a.x, S.grid_a.y - size - 4 * S.pt),
+			  MOD_TEXT, set);
 	}
 }
 
@@ -489,9 +504,9 @@ void pointer(int id, int phase, float x, float y)
 	if (phase == MOD_CANCEL)
 		return;
 	float dx = x - S.x0, dy = y - S.y0, swipe = SWIPE * S.pt;
-	int on_grid = S.palette != NONE && S.x0 >= S.grid_x &&
-		      S.x0 < S.grid_x + S.grid_w && S.y0 >= S.grid_y &&
-		      S.y0 < S.grid_y + S.grid_h;
+	int on_grid = S.palette != NONE && S.x0 >= S.grid_a.x &&
+		      S.x0 < S.grid_b.x && S.y0 >= S.grid_a.y &&
+		      S.y0 < S.grid_b.y;
 	if (on_grid && (fabsf(dx) >= swipe || fabsf(dy) >= swipe)) {
 		if (fabsf(dy) >= fabsf(dx))
 			change_set(0, dy < 0 ? 1 : -1); /* up: the next set */

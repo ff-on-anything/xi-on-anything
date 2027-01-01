@@ -50,14 +50,6 @@ enum { NAME = 64, HELP = 320 };
 const float PAD = 14, CELL_H = 48, GAP = 6, KEY_H = 44, HELP_H = 40,
 	    FOOT_H = 64;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    CELL_BG = IM_COL32(21, 21, 21, 255),
-	    CELL_EDGE = IM_COL32(68, 68, 68, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    GREY = IM_COL32(85, 85, 85, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 struct St {
 	MenuList list;
 	struct jobio now;
@@ -187,24 +179,23 @@ void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		if (cb.y < a.y || ca.y > b.y)
 			continue;
-		dl->AddRectFilled(ca, cb,
-				  menu_list_body_pressed(&S.list, spot, -1) ?
-					  MOD_KEY_BG_DOWN :
-				  on ? LIT :
-				       CELL_BG);
-		dl->AddRect(ca, cb, on ? WHITE : CELL_EDGE, 0, 0, P(1));
-		mod_text(dl, on, P(13), ImVec2(ca.x + P(8), ca.y + P(6)),
+		mod_tile(dl, ca, cb,
+			 (menu_list_body_pressed(&S.list, spot, -1) ?
+				  MOD_KEY_DOWN :
+				  0) |
+				 (on ? MOD_KEY_ON : 0));
+		mod_text(dl, false, P(13), ImVec2(ca.x + P(8), ca.y + P(6)),
 			 cw - P(16),
-			 on  ? WHITE :
-			 can ? INK :
-			       GREY,
+			 on  ? MOD_TEXT :
+			 can ? MOD_TEXT :
+			       MOD_TEXT_OFF,
 			 S.names[j]);
 		lv[0] = 0;
 		if (!locked && S.now.level[j] > 0)
 			snprintf(lv, sizeof(lv), "Lv.%d", S.now.level[j]);
 		mod_text(dl, false, P(11),
 			 ImVec2(ca.x + P(8), cb.y - text_h(11) - P(6)),
-			 cw - P(16), can ? DIM : GREY, lv);
+			 cw - P(16), can ? MOD_TEXT_DIM : MOD_TEXT_OFF, lv);
 		if (can)
 			menu_list_body_spot(&S.list, spot, -1, ca, cb,
 					    MENU_AREA_ROWS);
@@ -219,10 +210,10 @@ void draw_foot(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float y = a.y + (P(FOOT_H) - P(KEY_H)) / 2;
 	bool on = jobio_can(&S.now, S.pick[SIDE_MAIN], S.pick[SIDE_SUB]);
 
-	dl->AddLine(a, ImVec2(b.x, a.y), LINE, P(1));
-	dl->AddText(mod_font(0), P(13),
-		    ImVec2(x, a.y + (P(FOOT_H) - text_h(13)) / 2), INK,
-		    S.question, NULL, right - kw - P(GAP) - x);
+	mod_rule(dl, a, ImVec2(b.x, a.y));
+	mod_put(dl, mod_font(0), P(13),
+		ImVec2(x, a.y + (P(FOOT_H) - text_h(13)) / 2), MOD_TEXT,
+		S.question, NULL, right - kw - P(GAP) - x);
 	menu_list_body_key(&S.list, dl, B_KEY * 10000, -1,
 			   ImVec2(right - kw, y), ImVec2(right, y + P(KEY_H)),
 			   CHANGE, on, !on);
@@ -287,11 +278,11 @@ void job_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	menu_list_draw(&S.list, dl, a, b, pt, &v);
 	a = S.list.body_a;
 	b = S.list.body_b;
-	dl->AddText(mod_font(0), P(13),
-		    ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
-		    INK, S.helps[S.side], NULL, b.x - a.x - 2 * P(PAD));
-	dl->AddLine(ImVec2(a.x, a.y + P(HELP_H)), ImVec2(b.x, a.y + P(HELP_H)),
-		    LINE, P(1));
+	mod_put(dl, mod_font(0), P(13),
+		ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
+		MOD_TEXT, S.helps[S.side], NULL, b.x - a.x - 2 * P(PAD));
+	mod_rule(dl, ImVec2(a.x, a.y + P(HELP_H)),
+		 ImVec2(b.x, a.y + P(HELP_H)));
 	draw_grid(dl, ImVec2(a.x, a.y + P(HELP_H) + P(1)),
 		  ImVec2(b.x, b.y - P(FOOT_H)));
 	draw_foot(dl, ImVec2(a.x, b.y - P(FOOT_H)), b);

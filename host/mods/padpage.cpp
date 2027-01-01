@@ -283,7 +283,10 @@ void draw(float w, float h)
 	ch = SDL_min(h - 16 * pt, 560 * pt);
 	S.a = ImVec2((w - cw) / 2, (h - ch) / 2);
 	S.b = ImVec2(S.a.x + cw, S.a.y + ch);
-	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), IM_COL32(0, 0, 0, 120));
+	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), MOD_SCRIM);
+	mod_window(dl, ImVec2(S.a.x - 12 * pt, S.a.y - 8 * pt),
+		   ImVec2(S.b.x + 12 * pt, S.b.y + 8 * pt), nullptr,
+		   MOD_WIN_DENSE);
 
 	side[SIDE_BUTTONS] = "Buttons";
 	tags[SIDE_BUTTONS] = "";

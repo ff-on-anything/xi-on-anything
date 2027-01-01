@@ -204,17 +204,15 @@ void slot_cell(ImDrawList *dl, const struct gear_piece *g, int slot, ImVec2 a,
 		gear_name(GEAR_K_WORN, g->id, t, sizeof(t));
 	else
 		snprintf(t, sizeof(t), "%s", has ? "Take off" : "Leave");
-	if (lit || has || menu_list_body_pressed(&U.list, spot, -1))
-		dl->AddRectFilled(a, b,
-				  menu_list_body_pressed(&U.list, spot, -1) ?
-					  MOD_KEY_BG_DOWN :
-				  lit ? LIT :
-					CELL);
-	dl->AddRect(a, b, lit ? WHITE : has ? EDGE : LINE, 0, 0, P(1));
-	menu_list_caps(&U.list, dl, ImVec2(a.x + P(6), a.y + P(4)),
-		       b.x - a.x - P(12), DIM, gear_slot_name(slot));
+	mod_tile(dl, a, b,
+		 (menu_list_body_pressed(&U.list, spot, -1) ? MOD_KEY_DOWN :
+							      0) |
+			 (lit ? MOD_KEY_ON : 0));
+	menu_list_small(&U.list, dl, ImVec2(a.x + P(6), a.y + P(4)),
+			b.x - a.x - P(12), MOD_TEXT_DIM, gear_slot_name(slot));
 	wrapped(dl, 11.5f, ImVec2(a.x + P(6), a.y + P(5) + text_h(11)),
-		ImVec2(b.x - P(4), b.y - P(2)), has ? WHITE : FAINT, t);
+		ImVec2(b.x - P(4), b.y - P(2)), has ? MOD_TEXT : MOD_TEXT_OFF,
+		t);
 	menu_list_body_spot(&U.list, spot, -1, a, b, -1);
 }
 
@@ -277,16 +275,13 @@ void piece_row(ImDrawList *dl, int i, ImVec2 a, ImVec2 b, const char *t,
 	int spot = T_PIECE * KIND + i;
 
 	if (lit || menu_list_body_pressed(&U.list, spot, -1))
-		dl->AddRectFilled(a, b, lit ? LIT : MOD_KEY_BG_DOWN);
-	if (lit)
-		dl->AddRectFilled(a, ImVec2(a.x + P(2), b.y), WHITE);
+		mod_row(dl, a, b);
 	mod_text(dl, false, P(13), ImVec2(a.x + P(PAD), a.y + P(8)),
-		 b.x - a.x - 2 * P(PAD), dim ? FAINT : WHITE, t);
-	menu_list_caps(&U.list, dl,
-		       ImVec2(a.x + P(PAD), b.y - text_h(11) - P(8)),
-		       b.x - a.x - 2 * P(PAD), DIM, help);
-	dl->AddLine(ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)), LINE,
-		    P(1));
+		 b.x - a.x - 2 * P(PAD), dim ? MOD_TEXT_OFF : MOD_TEXT, t);
+	menu_list_small(&U.list, dl,
+			ImVec2(a.x + P(PAD), b.y - text_h(11) - P(8)),
+			b.x - a.x - 2 * P(PAD), MOD_TEXT_DIM, help);
+	mod_rule(dl, ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)));
 	menu_list_body_spot(&U.list, spot, -1, a, b, MENU_AREA_ROWS);
 }
 
@@ -364,7 +359,7 @@ void sets_draw(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	if (!p->sets) {
 		panel(dl, ImVec2(x1, a.y), b);
 		wrapped(dl, 13, ImVec2(x1 + P(PAD), a.y),
-			ImVec2(b.x - P(PAD), a.y + P(50)), INK,
+			ImVec2(b.x - P(PAD), a.y + P(50)), MOD_TEXT,
 			"No sets yet. A set is what a rule puts on.");
 		menu_list_body_key(&U.list, dl, T_SET_KEY * KIND + IMPORT_KEY,
 				   -1, ImVec2(x1 + P(PAD), a.y + P(50)),

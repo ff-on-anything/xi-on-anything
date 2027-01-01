@@ -145,10 +145,10 @@ void mode_row(ImDrawList *dl, const struct gear_profile *p, int i, ImVec2 a,
 	for (int v = 0; v < m->count; ++v)
 		names[v] = m->value[v];
 	mod_text(dl, false, P(13), ImVec2(a.x + P(PAD), a.y + P(9)),
-		 b.x - a.x - 3 * P(PAD) - kw, WHITE, m->name);
+		 b.x - a.x - 3 * P(PAD) - kw, MOD_TEXT, m->name);
 	uses_text(gear_mode_uses(p, i), t, sizeof(t));
-	menu_list_caps(&U.list, dl, ImVec2(a.x + P(PAD), a.y + P(27)),
-		       b.x - a.x - 3 * P(PAD) - kw, DIM, t);
+	menu_list_small(&U.list, dl, ImVec2(a.x + P(PAD), a.y + P(27)),
+			b.x - a.x - 3 * P(PAD) - kw, MOD_TEXT_DIM, t);
 	menu_list_body_key(&U.list, dl, T_MODE_EDIT * KIND + i, -1,
 			   ImVec2(b.x - P(8) - kw, a.y + P(6)),
 			   ImVec2(b.x - P(8), y - P(6)), "Edit", false, false,
@@ -165,8 +165,7 @@ void mode_row(ImDrawList *dl, const struct gear_profile *p, int i, ImVec2 a,
 			 m->now - v, false, MENU_AREA_ROWS);
 		y += P(VALUE_H + VALUE_GAP);
 	}
-	dl->AddLine(ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)), LINE,
-		    P(1));
+	mod_rule(dl, ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)));
 }
 
 void draw_modes(ImDrawList *dl, const struct gear_profile *p, ImVec2 a,
@@ -190,7 +189,7 @@ void draw_modes(ImDrawList *dl, const struct gear_profile *p, ImVec2 a,
 			   p->modes == GEAR_MODES);
 	if (!p->modes) {
 		wrapped(dl, 13, ImVec2(a.x + P(PAD), y),
-			ImVec2(b.x - P(PAD), y + P(70)), INK,
+			ImVec2(b.x - P(PAD), y + P(70)), MOD_TEXT,
 			"No modes yet. A mode could be Melee, with the values "
 			"Normal and Accuracy.");
 		return;
@@ -219,21 +218,21 @@ void value_row(ImDrawList *dl, const struct gear_profile *p, int i, ImVec2 a,
 	float x = b.x - P(KEY_H), cx = x + P(KEY_H) / 2, cy = (a.y + b.y) / 2;
 	bool typing = U.typing == TYPE_MODE && E.value == i;
 	char t[GEAR_NAME * 2 + 4], help[48];
-	ImU32 cross = menu_list_body_pressed(&U.list, drop, -1) ? WHITE : INK;
+	ImU32 cross = menu_list_body_pressed(&U.list, drop, -1) ? MOD_TEXT_LIT :
+								  MOD_TEXT;
 
 	if (typing || menu_list_body_pressed(&U.list, spot, -1))
-		dl->AddRectFilled(a, ImVec2(x, b.y),
-				  typing ? LIT : MOD_KEY_BG_DOWN);
+		mod_row(dl, a, ImVec2(x, b.y));
 	if (typing)
 		snprintf(t, sizeof(t), "%s_", U.typed);
 	else
 		snprintf(t, sizeof(t), "%s", p->mode[E.mode].value[i]);
 	mod_text(dl, false, P(13), ImVec2(a.x + P(PAD), a.y + P(8)),
-		 x - a.x - P(PAD), WHITE, t);
+		 x - a.x - P(PAD), MOD_TEXT, t);
 	uses_text(gear_mode_value_uses(p, E.mode, i), help, sizeof(help));
-	menu_list_caps(&U.list, dl,
-		       ImVec2(a.x + P(PAD), b.y - text_h(11) - P(8)),
-		       x - a.x - P(PAD), DIM, help);
+	menu_list_small(&U.list, dl,
+			ImVec2(a.x + P(PAD), b.y - text_h(11) - P(8)),
+			x - a.x - P(PAD), MOD_TEXT_DIM, help);
 	menu_list_body_spot(&U.list, spot, -1, a, ImVec2(x, b.y),
 			    MENU_AREA_ROWS);
 	dl->AddLine(ImVec2(cx - P(5), cy - P(5)), ImVec2(cx + P(5), cy + P(5)),
@@ -242,8 +241,7 @@ void value_row(ImDrawList *dl, const struct gear_profile *p, int i, ImVec2 a,
 		    cross, P(1.5f));
 	menu_list_body_spot(&U.list, drop, -1, ImVec2(x, a.y), b,
 			    MENU_AREA_ROWS);
-	dl->AddLine(ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)), LINE,
-		    P(1));
+	mod_rule(dl, ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)));
 }
 
 void draw_edit(ImDrawList *dl, const struct gear_profile *p, ImVec2 a, ImVec2 b)
@@ -304,22 +302,22 @@ void draw_locks(ImDrawList *dl, const struct gear_profile *p, ImVec2 a,
 		int spot = T_LOCK * KIND + slot;
 		bool on = p->locks >> slot & 1;
 
-		dl->AddRectFilled(ca, cb,
-				  menu_list_body_pressed(&U.list, spot, -1) ?
-					  MOD_KEY_BG_DOWN :
-				  on ? LIT :
-				       CELL);
-		dl->AddRect(ca, cb, on ? WHITE : EDGE, 0, 0, P(1));
-		menu_list_caps(&U.list, dl, ImVec2(ca.x + P(6), ca.y + P(4)),
-			       cb.x - ca.x - P(12), DIM, gear_slot_name(slot));
+		mod_tile(dl, ca, cb,
+			 (menu_list_body_pressed(&U.list, spot, -1) ?
+				  MOD_KEY_DOWN :
+				  0) |
+				 (on ? MOD_KEY_ON : 0));
+		menu_list_small(&U.list, dl, ImVec2(ca.x + P(6), ca.y + P(4)),
+				cb.x - ca.x - P(12), MOD_TEXT_DIM,
+				gear_slot_name(slot));
 		wrapped(dl, 11.5f,
 			ImVec2(ca.x + P(6), ca.y + P(5) + text_h(11)),
-			ImVec2(cb.x - P(4), cb.y - P(2)), on ? WHITE : DIM,
-			on ? "Locked" : "Free");
+			ImVec2(cb.x - P(4), cb.y - P(2)),
+			on ? MOD_TEXT : MOD_TEXT_DIM, on ? "Locked" : "Free");
 		menu_list_body_spot(&U.list, spot, -1, ca, cb, -1);
 	}
 	wrapped(dl, 12, ImVec2(a.x + P(PAD), end),
-		ImVec2(b.x - P(16) - kw, b.y), INK,
+		ImVec2(b.x - P(16) - kw, b.y), MOD_TEXT,
 		"Changing a weapon loses your TP.");
 	menu_list_body_key(&U.list, dl, T_LOCK_WEAPONS * KIND, -1,
 			   ImVec2(b.x - P(8) - kw, end + P(6)),

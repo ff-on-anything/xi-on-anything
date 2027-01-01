@@ -60,10 +60,6 @@ const float PANEL_W = 360, PAD = 14, ROW_H = 44, KEY_H = 48, TEXT = 15,
  */
 const float PANEL_X = 64, PANEL_Y = 120, PANEL_MAX_H = 0.62f;
 
-const ImU32 CARD = IM_COL32(16, 18, 22, 235),
-	    EDGE = IM_COL32(255, 255, 255, 70),
-	    LINE = IM_COL32(255, 255, 255, 30);
-
 struct Spot {
 	int what;
 	ImVec2 a, b;
@@ -174,11 +170,7 @@ void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t)
 {
 	bool down = S.held >= 0 && S.spots[S.held].what == what;
 
-	dl->AddRectFilled(a, b, down ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	mod_text(dl, true, P(TEXT),
-		 ImVec2(a.x + P(8), a.y + (b.y - a.y - P(TEXT)) / 2),
-		 b.x - a.x - P(16), MOD_TEXT, t, true);
+	mod_key(dl, a, b, t, down ? MOD_KEY_DOWN : 0);
 	spot(what, a, b);
 }
 
@@ -191,8 +183,8 @@ void draw_row(ImDrawList *dl, int i, ImVec2 a, ImVec2 b)
 	char n[24];
 
 	if (down)
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-	dl->AddLine(ImVec2(a.x, b.y), b, LINE, P(1));
+		mod_row(dl, a, b);
+	mod_rule(dl, ImVec2(a.x, b.y), b);
 	if (S.v.kind == LIST_RANKING) {
 		snprintf(n, sizeof(n), "%d", r->rank);
 		mod_text(dl, true, P(TEXT), ImVec2(x, cy), P(36), ink, n);
@@ -229,9 +221,8 @@ void draw_panel(ImDrawList *dl, float w, float h)
 			     SDL_min(h * PANEL_MAX_H, h - y - P(PAD)) - foot);
 	float top;
 
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + pw, y + body + foot), CARD);
-	dl->AddRect(ImVec2(x, y), ImVec2(x + pw, y + body + foot), EDGE, 0, 0,
-		    P(1));
+	mod_window(dl, ImVec2(x, y), ImVec2(x + pw, y + body + foot), nullptr,
+		   MOD_WIN_DENSE);
 	S.scroll_max = SDL_max(0.0f, (float)S.v.n * P(ROW_H) - body);
 	S.scroll = SDL_clamp(S.scroll, 0.0f, S.scroll_max);
 	dl->PushClipRect(ImVec2(x, y), ImVec2(x + pw, y + body), true);
@@ -270,9 +261,9 @@ void draw(float w, float h)
 			S.hits[S.nhits++] = mod_rect{ a.x, a.y, kw, kh };
 		} else {
 			/* the question over its Yes and No */
-			dl->AddRectFilled(
-				a, ImVec2(a.x + kw, a.y + 2 * kh + P(PAD)),
-				CARD);
+			mod_window(dl, a,
+				   ImVec2(a.x + kw, a.y + 2 * kh + P(PAD)),
+				   nullptr, MOD_WIN_DENSE);
 			mod_text(dl, true, P(TEXT),
 				 ImVec2(a.x + P(8), a.y + (kh - P(TEXT)) / 2),
 				 kw - P(16), MOD_TEXT, t, true);

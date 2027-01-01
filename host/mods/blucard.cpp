@@ -55,10 +55,6 @@ const char *const HIDE = "bluequip,bluinven,bluepoin,bluehelp,persona";
 const float CARD_W = 760, PAD = 16, ROW_H = 46, KEY_H = 52, GAP = 10, TEXT = 16,
 	    SMALL = 12;
 
-const ImU32 SHADE = IM_COL32(0, 0, 0, 90), CARD = IM_COL32(16, 18, 22, 235),
-	    EDGE = IM_COL32(255, 255, 255, 70),
-	    LINE = IM_COL32(255, 255, 255, 30);
-
 struct Spot {
 	int what;
 	ImVec2 a, b;
@@ -176,11 +172,7 @@ bool down(int what)
 
 void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t)
 {
-	dl->AddRectFilled(a, b, down(what) ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	mod_text(dl, true, P(TEXT),
-		 ImVec2(a.x + P(8), a.y + (b.y - a.y - P(TEXT)) / 2),
-		 b.x - a.x - P(16), MOD_TEXT, t, true);
+	mod_key(dl, a, b, t, down(what) ? MOD_KEY_DOWN : 0);
 	spot(what, a, b);
 }
 
@@ -192,11 +184,9 @@ void row(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *lead,
 	float x = a.x + P(10), right = b.x - P(10);
 	char n[12];
 
-	if (down(what))
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-	if (lit)
-		dl->AddRect(a, b, MOD_KEY_LIT, 0, 0, P(2));
-	dl->AddLine(ImVec2(a.x, b.y), b, LINE, P(1));
+	if (down(what) || lit)
+		mod_row(dl, a, b);
+	mod_rule(dl, ImVec2(a.x, b.y), b);
 	if (lead[0]) {
 		mod_text(dl, false, P(SMALL),
 			 ImVec2(x, a.y + (P(ROW_H) - P(SMALL)) / 2), P(24),
@@ -208,9 +198,9 @@ void row(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *lead,
 
 		snprintf(n, sizeof(n), "%d", cost);
 		tw = mod_font(1)->CalcTextSizeA(P(TEXT), FLT_MAX, 0, n).x;
-		dl->AddText(mod_font(1), P(TEXT),
-			    ImVec2(right - tw, a.y + (P(ROW_H) - P(TEXT)) / 2),
-			    ink, n);
+		mod_put(dl, mod_font(1), P(TEXT),
+			ImVec2(right - tw, a.y + (P(ROW_H) - P(TEXT)) / 2), ink,
+			n);
 		right -= tw + P(10);
 	}
 	mod_text(dl, true, P(TEXT), ImVec2(x, a.y + (P(ROW_H) - P(TEXT)) / 2),
@@ -299,9 +289,9 @@ void draw(float w, float h)
 	ch = SDL_min(h - 2 * P(PAD), h * 0.86f);
 	x = (w - cw) / 2;
 	top = (h - ch) / 2;
-	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), SHADE);
-	dl->AddRectFilled(ImVec2(x, top), ImVec2(x + cw, top + ch), CARD);
-	dl->AddRect(ImVec2(x, top), ImVec2(x + cw, top + ch), EDGE, 0, 0, P(1));
+	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), MOD_SCRIM);
+	mod_window(dl, ImVec2(x, top), ImVec2(x + cw, top + ch), nullptr,
+		   MOD_WIN_DENSE);
 	y = top + P(PAD);
 	col = (cw - 3 * P(PAD)) / 2;
 	snprintf(points, sizeof(points), "%d / %d", S.b.used, S.b.max);

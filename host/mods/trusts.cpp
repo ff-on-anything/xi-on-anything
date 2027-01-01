@@ -615,41 +615,13 @@ bool pressed(Kind k, int i)
 	       S.press.i == i;
 }
 
-/* Text shrunk to fit w, then clipped to it. */
-void text_fit(ImDrawList *dl, bool bold, float size, ImVec2 at, float w,
-	      ImU32 col, const char *t, bool centre = false)
-{
-	ImFont *f = mod_font(bold);
-	ImVec2 sz = f->CalcTextSizeA(size, FLT_MAX, 0, t);
-
-	if (sz.x > w && sz.x > 0) {
-		size = SDL_max(size * w / sz.x, size * 0.75f);
-		sz = f->CalcTextSizeA(size, FLT_MAX, 0, t);
-	}
-	if (centre && sz.x < w)
-		at.x += (w - sz.x) / 2;
-	ImVec4 clip(at.x, at.y, at.x + w, at.y + sz.y + 2);
-	dl->AddText(f, size, at, col, t, NULL, 0, &clip);
-}
-
 void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
-	 bool lit = false, bool dim = false, float size = 13)
+	 bool lit = false, bool dim = false, float size = 0)
 {
-	float pad = P(4),
-	      th = mod_font(1)->CalcTextSizeA(P(size), FLT_MAX, 0, "A").y;
-
-	dl->AddRectFilled(a, b,
-			  lit		? MOD_KEY_LIT :
-			  pressed(k, i) ? MOD_KEY_BG_DOWN :
-					  MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	text_fit(dl, true, P(size),
-		 ImVec2(a.x + pad, a.y + (b.y - a.y - th) / 2),
-		 b.x - a.x - 2 * pad,
-		 lit ? MOD_TEXT_DARK :
-		 dim ? MOD_TEXT_DIM :
-		       MOD_TEXT,
-		 t, true);
+	mod_key(dl, a, b, t,
+		(lit ? MOD_KEY_ON : 0) | (dim ? MOD_KEY_OFF : 0) |
+			(pressed(k, i) ? MOD_KEY_DOWN : 0),
+		P(size));
 	spot(k, i, a, b);
 }
 
@@ -679,7 +651,7 @@ const char *slot_state(int k, const Trust *t, char *buf, size_t n, ImU32 *col)
 		*col = MOD_TEXT;
 		return "Arriving";
 	case SL_FAILED:
-		*col = IM_COL32(240, 110, 100, 255);
+		*col = MOD_TEXT_BAD;
 		return "Failed";
 	default:
 		break;
@@ -687,7 +659,7 @@ const char *slot_state(int k, const Trust *t, char *buf, size_t n, ImU32 *col)
 	if (!t)
 		return "Not known";
 	if (row_of(t) >= 0) {
-		*col = IM_COL32(120, 220, 130, 255);
+		*col = MOD_TEXT_GOOD;
 		return "Called";
 	}
 	if (!t->known)
@@ -713,12 +685,12 @@ void draw_slots(ImDrawList *dl, ImVec2 a, float w)
 		ImU32 col;
 		const char *st;
 
-		dl->AddRectFilled(ca, cb,
-				  pressed(K_SLOT, k) ? MOD_KEY_BG_DOWN :
-						       MOD_KEY_BG);
-		dl->AddRect(ca, cb, MOD_KEY_EDGE, 0, 0, P(1));
+		mod_tile(dl, ca, cb,
+			 k >= s->n	    ? MOD_KEY_OFF :
+			 pressed(K_SLOT, k) ? MOD_KEY_DOWN :
+					      0);
 		if (k >= s->n) {
-			text_fit(dl, false, P(11),
+			mod_text(dl, false, P(11),
 				 ImVec2(ca.x + pad,
 					ca.y + P(CARD_H) / 2 - P(7)),
 				 iw, MOD_TEXT_DIM, "Empty", true);
@@ -726,22 +698,22 @@ void draw_slots(ImDrawList *dl, ImVec2 a, float w)
 		}
 		spot(K_SLOT, k, ca, cb);
 		if (!t) {
-			text_fit(dl, true, P(12), ImVec2(ca.x + pad, y), iw,
+			mod_text(dl, true, P(12), ImVec2(ca.x + pad, y), iw,
 				 MOD_TEXT_DIM, "Unknown");
 			continue;
 		}
-		text_fit(dl, true, P(12), ImVec2(ca.x + pad, y), iw, MOD_TEXT,
+		mod_text(dl, true, P(12), ImVec2(ca.x + pad, y), iw, MOD_TEXT,
 			 t->name);
 		y += P(16);
 		if (t->role >= 0)
-			text_fit(dl, false, P(10), ImVec2(ca.x + pad, y), iw,
+			mod_text(dl, false, P(10), ImVec2(ca.x + pad, y), iw,
 				 ROLE_COL[t->role], ROLES[t->role]);
 		y += P(14);
 		st = slot_state(k, t, buf, sizeof(buf), &col);
-		text_fit(dl, true, P(11), ImVec2(ca.x + pad, y), iw, col, st);
+		mod_text(dl, true, P(11), ImVec2(ca.x + pad, y), iw, col, st);
 		y += P(14);
 		if (S.run.set == S.sel && S.run.st[k] == SL_FAILED)
-			text_fit(dl, false, P(9), ImVec2(ca.x + pad, y), iw,
+			mod_text(dl, false, P(9), ImVec2(ca.x + pad, y), iw,
 				 MOD_TEXT_DIM, S.run.why[k]);
 		else if (row_of(t) >= 0)
 			key(dl, K_RELEASE, k, ImVec2(ca.x + pad, cb.y - P(22)),
@@ -768,31 +740,26 @@ void draw_sets(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		if (isnew && S.nsets >= MAX_SETS)
 			break;
-		dl->AddRectFilled(ra, rb,
-				  sel		   ? MOD_KEY_LIT :
-				  pressed(kind, i) ? MOD_KEY_BG_DOWN :
-						     MOD_KEY_BG);
-		dl->AddRect(ra, rb, MOD_KEY_EDGE, 0, 0, P(1));
+		if (sel || pressed(kind, i))
+			mod_row(dl, ra, rb);
+		mod_rule(dl, ImVec2(ra.x, rb.y), rb);
 		if (isnew) {
-			text_fit(dl, true, P(12),
+			mod_text(dl, true, P(12),
 				 ImVec2(ra.x + pad, ra.y + P(SET_H) / 2 - P(7)),
 				 rb.x - ra.x - 2 * pad, MOD_TEXT, "+ New set");
 		} else {
-			text_fit(dl, true, P(12),
+			mod_text(dl, true, P(12),
 				 ImVec2(ra.x + pad, ra.y + P(5)),
 				 rb.x - ra.x - 2 * pad,
-				 sel ? MOD_TEXT_DARK : MOD_TEXT,
-				 S.sets[i].name);
+				 sel ? MOD_TEXT_LIT : MOD_TEXT, S.sets[i].name);
 			snprintf(buf, sizeof(buf), "%d of %d%s", S.sets[i].n,
 				 SET_MAX,
 				 S.run.on && S.run.set == i ?
 					 "  \xc2\xb7  calling" :
 					 "");
-			text_fit(dl, false, P(10),
+			mod_text(dl, false, P(10),
 				 ImVec2(ra.x + pad, ra.y + P(22)),
-				 rb.x - ra.x - 2 * pad,
-				 sel ? IM_COL32(16, 18, 22, 160) : MOD_TEXT_DIM,
-				 buf);
+				 rb.x - ra.x - 2 * pad, MOD_TEXT_DIM, buf);
 		}
 		spot_in(kind, i, ra, rb, a, b);
 	}
@@ -834,7 +801,7 @@ void draw_roster(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		empty = S.filter < 0 ? "No trusts known." :
 				       "No trusts known in this role.";
 	if (empty) {
-		text_fit(dl, false, P(12), ImVec2(a.x, a.y + P(8)), w,
+		mod_text(dl, false, P(12), ImVec2(a.x, a.y + P(8)), w,
 			 MOD_TEXT_DIM, empty);
 		return;
 	}
@@ -857,11 +824,9 @@ void draw_roster(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (tb.y < a.y || ta.y > b.y)
 			continue;
 		mine = in_set(t->spell);
-		dl->AddRectFilled(ta, tb,
-				  pressed(K_TRUST, i) ? MOD_KEY_BG_DOWN :
-							MOD_KEY_BG);
-		dl->AddRect(ta, tb, mine ? MOD_KEY_LIT : MOD_KEY_EDGE, 0, 0,
-			    P(mine ? 2 : 1));
+		mod_tile(dl, ta, tb,
+			 (mine ? MOD_KEY_ON : 0) |
+				 (pressed(K_TRUST, i) ? MOD_KEY_DOWN : 0));
 		if (t->role >= 0)
 			dl->AddRectFilled(ta, ImVec2(ta.x + P(3), tb.y),
 					  ROLE_COL[t->role]);
@@ -870,14 +835,15 @@ void draw_roster(ImDrawList *dl, ImVec2 a, ImVec2 b)
 			rw = mod_font(0)
 				     ->CalcTextSizeA(P(10), FLT_MAX, 0, buf)
 				     .x;
-			dl->AddText(mod_font(0), P(10),
-				    ImVec2(tb.x - pad - rw, ta.y + P(11)),
-				    MOD_TEXT_DIM, buf);
+			mod_put(dl, mod_font(0), P(10),
+				ImVec2(tb.x - pad - rw, ta.y + P(11)),
+				MOD_TEXT_DIM, buf);
 			rw += P(4);
 		}
-		text_fit(dl, true, P(12),
+		mod_text(dl, true, P(12),
 			 ImVec2(ta.x + pad + P(2), ta.y + P(9)),
-			 tw - 2 * pad - P(2) - rw, MOD_TEXT, t->name);
+			 tw - 2 * pad - P(2) - rw,
+			 mine ? MOD_TEXT_GOLD : MOD_TEXT, t->name);
 		spot_in(K_TRUST, i, ta, tb, a, b);
 	}
 	dl->PopClipRect();
@@ -897,14 +863,16 @@ void draw_sheet(ImDrawList *dl, float w, float h)
 	const Kind bar_kind[4] = { K_CALL, K_STOP, K_RELEASE_ALL, K_DELETE };
 	bool idle[4] = { S.run.on, !S.run.on, S.nours == 0, !editable() };
 
-	dl->AddRectFilled(ImVec2(sx, 0), ImVec2(w, h),
-			  IM_COL32(10, 12, 16, 225));
-	dl->AddLine(ImVec2(sx, 0), ImVec2(sx, h), MOD_KEY_EDGE, P(1));
+	mod_window(dl, ImVec2(sx, P(4)), ImVec2(w, h - P(4)), NULL,
+		   MOD_WIN_DENSE);
 	spot(K_SHEET, 0, ImVec2(sx, 0), ImVec2(w, h));
 
 	/* the header */
-	dl->AddText(mod_font(1), P(16), ImVec2(sx + m, m + P(7)), MOD_TEXT,
-		    "Trusts");
+	mod_head(dl, ImVec2(sx + m, m + P(5)),
+		 ImVec2(w - m - P(80), m + P(HEAD_H) - P(5)));
+	mod_put(dl, mod_font(MOD_FONT_BUTTON), P(16),
+		ImVec2(sx + m + P(8), m + P(HEAD_H) / 2 - P(9)), MOD_TEXT,
+		"Trusts");
 	key(dl, K_CLOSE, 0, ImVec2(w - m - P(72), m),
 	    ImVec2(w - m, m + P(HEAD_H)), "Close");
 	y = m + P(HEAD_H) + P(6);
@@ -940,7 +908,7 @@ void draw(float w, float h)
 {
 	ImDrawList *dl = ImGui::GetForegroundDrawList();
 	struct mod_rect hits[2];
-	float kx, ky, sw;
+	float sw;
 	int n = 0;
 
 	S.nspots = 0;
@@ -956,12 +924,11 @@ void draw(float w, float h)
 	}
 	/* the sheet covers the key and has its own Close; so does another's */
 	if (!mods_sheet_up()) {
-		kx = mod_side_key(w, h, MOD_SIDE_TRUST).x;
-		ky = mod_side_key(w, h, MOD_SIDE_TRUST).y;
-		key(dl, K_KEY, 0, ImVec2(kx, ky),
-		    ImVec2(kx + P(KEY), ky + P(KEY)), "Trust", false, false,
-		    11);
-		hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+		ModBox k = mod_side_key(w, h, MOD_SIDE_TRUST);
+
+		key(dl, K_KEY, 0, k.a, k.b, "Trust");
+		hits[n++] =
+			mod_rect{ k.a.x, k.a.y, k.b.x - k.a.x, k.b.y - k.a.y };
 	}
 	mods_set_hits(&MOD_TRUSTS, hits, n);
 }

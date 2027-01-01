@@ -228,14 +228,6 @@ struct Spot {
 const float MARGIN = 16, KEY = 44, HEAD_H = 34, GUTTER = 54, GAP = 6,
 	    ROW_H = 70, CHIP_H = 34, STAT_H = 25, DRAG = 8, SWIPE = 60;
 
-const ImU32 SHEET_BG = IM_COL32(17, 17, 17, 255),
-	    EDGE = IM_COL32(52, 52, 52, 255), RULE = IM_COL32(42, 42, 42, 255),
-	    LABEL = IM_COL32(138, 138, 138, 255),
-	    SOFT = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    BLACK = IM_COL32(0, 0, 0, 255), SEL_BG = IM_COL32(42, 42, 42, 255),
-	    DOWN_BG = IM_COL32(34, 34, 34, 255);
-
 /* seconds */
 const double PENDING = 1.5, REBUILD = 0.5, SET_WAIT = 1, LIST_POLL = 0.25,
 	     MSG_TIME = 4;
@@ -448,8 +440,7 @@ ImU32 term_col(const Term *t)
 
 	if (t->plain)
 		return MOD_TEXT;
-	return (t->val < 0) == lower ? IM_COL32(120, 220, 130, 255) :
-				       IM_COL32(240, 110, 100, 255);
+	return (t->val < 0) == lower ? MOD_TEXT_GOOD : MOD_TEXT_BAD;
 }
 
 /* --- the snapshot -------------------------------------------------------- */
@@ -741,33 +732,6 @@ bool pressed(Kind k, int i)
 	       S.press.i == i;
 }
 
-/* Text shrunk to fit w, then clipped to it. */
-void text_fit(ImDrawList *dl, bool bold, float size, ImVec2 at, float w,
-	      ImU32 col, const char *t, bool centre = false)
-{
-	ImFont *f = mod_font(bold);
-	ImVec2 sz = f->CalcTextSizeA(size, FLT_MAX, 0, t);
-
-	if (sz.x > w && sz.x > 0) {
-		size = SDL_max(size * w / sz.x, size * 0.75f);
-		sz = f->CalcTextSizeA(size, FLT_MAX, 0, t);
-	}
-	if (centre && sz.x < w)
-		at.x += (w - sz.x) / 2;
-	ImVec4 clip(at.x, at.y, at.x + w, at.y + sz.y + 2);
-	dl->AddText(f, size, at, col, t, NULL, 0, &clip);
-}
-
-/* Bold uppercase, standing in for the condensed face of the design. */
-void caps(const char *in, char *out, size_t n)
-{
-	size_t i = 0;
-
-	for (; in[i] && i + 1 < n; ++i)
-		out[i] = (char)toupper((unsigned char)in[i]);
-	out[i] = 0;
-}
-
 float text_w(bool bold, float size, const char *t)
 {
 	return mod_font(bold)->CalcTextSizeA(size, FLT_MAX, 0, t).x;
@@ -776,82 +740,44 @@ float text_w(bool bold, float size, const char *t)
 /* A header label; returns its width. */
 float label(ImDrawList *dl, float size, ImVec2 at, ImU32 col, const char *t)
 {
-	char buf[96];
-
-	caps(t, buf, sizeof(buf));
-	dl->AddText(mod_font(1), size, at, col, buf);
-	return text_w(true, size, buf);
+	mod_put(dl, mod_font(1), size, at, col, t);
+	return text_w(true, size, t);
 }
 
-/* A header key: an uppercase label that takes taps. */
-void head_key(ImDrawList *dl, Kind k, float right, float y, const char *t,
-	      bool x_mark)
+/* A small key in a column's head. */
+void head_key(ImDrawList *dl, Kind k, float right, float y, const char *t)
 {
-	char buf[32];
-	float size = P(15), mw = x_mark ? P(18) : 0;
-	float w = text_w(true, size, (caps(t, buf, sizeof(buf)), buf));
-	ImVec2 a(right - w - mw - P(6), y - P(6)), b(right + P(4), y + P(22));
-	ImU32 col = pressed(k, 0) ? WHITE : LABEL;
+	float cy = y + P(9);
+	ImVec2 a(right - mod_key_w(t), cy - P(KEY) / 2),
+		b(right, cy + P(KEY) / 2);
 
-	dl->AddText(mod_font(1), size, ImVec2(a.x + P(6), y), col, buf);
-	if (x_mark) {
-		float c = P(6.5f), cx = right - c, cy = y + size / 2;
-
-		dl->AddLine(ImVec2(cx - c, cy - c), ImVec2(cx + c, cy + c), col,
-			    P(1.6f));
-		dl->AddLine(ImVec2(cx - c, cy + c), ImVec2(cx + c, cy - c), col,
-			    P(1.6f));
-	}
+	mod_key(dl, a, b, t, pressed(k, 0) ? MOD_KEY_DOWN : 0);
 	spot(k, 0, a, b);
 }
 
-/* An outlined chip, or a filled one when lit. */
+/* A set's key: lit for the chosen one. */
 void chip(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
 	  bool lit, bool dim)
 {
-	char buf[64];
-	float size = P(14);
-
-	caps(t, buf, sizeof(buf));
-	dl->AddRectFilled(a, b, lit ? WHITE : pressed(k, i) ? DOWN_BG : 0);
-	dl->AddRect(a, b, lit ? WHITE : dim ? EDGE : SOFT, 0, 0, P(1.5f));
-	text_fit(dl, true, size,
-		 ImVec2(a.x + P(10), a.y + (b.y - a.y - size) / 2),
-		 b.x - a.x - P(20),
-		 lit ? BLACK :
-		 dim ? LABEL :
-		       WHITE,
-		 buf, true);
+	mod_key(dl, a, b, t,
+		(k == K_SET ? MOD_KEY_NAME : 0) | (lit ? MOD_KEY_ON : 0) |
+			(dim ? MOD_KEY_OFF : 0) |
+			(pressed(k, i) ? MOD_KEY_DOWN : 0));
 	spot(k, i, a, b);
 }
 
 float chip_w(const char *t)
 {
-	char buf[64];
-
-	caps(t, buf, sizeof(buf));
-	return text_w(true, P(14), buf) + P(28);
+	return text_w(false, P(mod_phone() ? 12 : 14), t) + P(22);
 }
 
-/* A plain outlined key, for the job's own screen. */
 void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
-	 bool lit = false, bool dim = false, float size = 13)
+	 bool lit = false, bool dim = false, float size = 0)
 {
-	float pad = P(4),
-	      th = mod_font(1)->CalcTextSizeA(P(size), FLT_MAX, 0, "A").y;
-
-	dl->AddRectFilled(a, b,
-			  lit		? MOD_KEY_LIT :
-			  pressed(k, i) ? MOD_KEY_BG_DOWN :
-					  MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	text_fit(dl, true, P(size),
-		 ImVec2(a.x + pad, a.y + (b.y - a.y - th) / 2),
-		 b.x - a.x - 2 * pad,
-		 lit ? MOD_TEXT_DARK :
-		 dim ? MOD_TEXT_DIM :
-		       MOD_TEXT,
-		 t, true);
+	mod_key(dl, a, b, t,
+		(lit ? MOD_KEY_ON : 0) | (dim ? MOD_KEY_OFF : 0) |
+			(pressed(k, i) ? MOD_KEY_DOWN : 0),
+		P(size));
 	spot(k, i, a, b);
 }
 
@@ -869,7 +795,7 @@ void draw_terms(ImDrawList *dl, ImVec2 at, float w, const Diff *d, float size)
 		tw = f->CalcTextSizeA(size, FLT_MAX, 0, buf).x;
 		if (x + tw > at.x + w && x > at.x)
 			break;
-		dl->AddText(f, size, ImVec2(x, at.y), term_col(&d->t[i]), buf);
+		mod_put(dl, f, size, ImVec2(x, at.y), term_col(&d->t[i]), buf);
 		x += tw + P(10);
 	}
 }
@@ -894,24 +820,22 @@ void draw_slots(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		float th = f->CalcTextSizeA(name, FLT_MAX, tw, t).y;
 		char buf[16];
 
-		dl->AddRectFilled(ca, cb,
-				  sel		     ? SEL_BG :
-				  pressed(K_SLOT, s) ? DOWN_BG :
-						       0);
-		dl->AddRect(ca, cb, sel ? WHITE : EDGE, 0, 0,
-			    P(sel ? 2 : 1.2f));
-		caps(S.pending[s] ? "..." : SLOT_NAMES[s], buf, sizeof(buf));
-		/* "EAR 1": the design names both ears and rings alike */
+		mod_tile(dl, ca, cb,
+			 (sel ? MOD_KEY_ON : 0) |
+				 (pressed(K_SLOT, s) ? MOD_KEY_DOWN : 0));
+		snprintf(buf, sizeof(buf), "%s",
+			 S.pending[s] ? "..." : SLOT_NAMES[s]);
+		/* "Ear 1": the design names both ears and rings alike */
 		if (!S.pending[s] && buf[strlen(buf) - 1] >= '1' &&
 		    buf[strlen(buf) - 1] <= '2')
 			buf[strlen(buf) - 2] = 0;
-		dl->AddText(mod_font(1), P(12), ImVec2(ca.x + pad, ca.y + pad),
-			    LABEL, buf);
+		mod_put(dl, mod_font(1), P(12), ImVec2(ca.x + pad, ca.y + pad),
+			sel ? MOD_TEXT_GOLD : MOD_TEXT_DIM, buf);
 		th = SDL_min(th, name * 2.6f);
 		ImVec4 clip(ca.x, ca.y + pad + P(16), cb.x, cb.y - P(4));
-		dl->AddText(f, name, ImVec2(ca.x + pad, cb.y - pad - th),
-			    blocked || !w->index ? LABEL : WHITE, t, NULL, tw,
-			    &clip);
+		mod_put(dl, f, name, ImVec2(ca.x + pad, cb.y - pad - th),
+			blocked || !w->index ? MOD_TEXT_OFF : MOD_TEXT, t, NULL,
+			tw, &clip);
 		spot(K_SLOT, s, ca, cb);
 	}
 }
@@ -925,8 +849,8 @@ void draw_list(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	S.list_scroll = SDL_clamp(S.list_scroll, 0.0f,
 				  SDL_max(0.0f, content - (b.y - a.y)));
 	if (!S.ncand) {
-		text_fit(dl, false, P(14), ImVec2(a.x, a.y + P(8)), w, LABEL,
-			 "Nothing you have fits this slot.");
+		mod_text(dl, false, P(14), ImVec2(a.x, a.y + P(8)), w,
+			 MOD_TEXT_DIM, "Nothing you have fits this slot.");
 		return;
 	}
 	dl->PushClipRect(a, b, true);
@@ -941,18 +865,25 @@ void draw_list(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		if (rb.y < a.y || ra.y > b.y)
 			continue;
-		caps(on ? "Worn" : bag_name(c->bag), bag, sizeof(bag));
+		snprintf(bag, sizeof(bag), "%s",
+			 on ? "Worn" : bag_name(c->bag));
 		bw = text_w(true, P(13), bag);
-		dl->AddRectFilled(ra, rb, pressed(K_ITEM, i) ? DOWN_BG : 0);
-		dl->AddRect(ra, rb, on ? WHITE : EDGE, 0, 0, P(on ? 2 : 1.2f));
-		text_fit(dl, false, P(17), ImVec2(ra.x + pad, ra.y + P(13)),
-			 w - 3 * pad - bw, c->can ? WHITE : LABEL, c->name);
-		dl->AddText(mod_font(1), P(13),
-			    ImVec2(rb.x - pad - bw, ra.y + P(15)), LABEL, bag);
+		if (on || pressed(K_ITEM, i))
+			mod_row(dl, ra, rb);
+		mod_rule(dl, ImVec2(ra.x, rb.y), rb);
+		mod_text(dl, false, P(17), ImVec2(ra.x + pad, ra.y + P(13)),
+			 w - 3 * pad - bw,
+			 !c->can ? MOD_TEXT_OFF :
+			 on	 ? MOD_TEXT_LIT :
+				   MOD_TEXT,
+			 c->name);
+		mod_put(dl, mod_font(1), P(13),
+			ImVec2(rb.x - pad - bw, ra.y + P(15)), MOD_TEXT_DIM,
+			bag);
 		if (!c->can)
-			text_fit(dl, false, P(14),
+			mod_text(dl, false, P(14),
 				 ImVec2(ra.x + pad, ra.y + P(41)), w - 2 * pad,
-				 LABEL, c->why);
+				 MOD_TEXT_DIM, c->why);
 		else if (!on)
 			draw_terms(dl, ImVec2(ra.x + pad, ra.y + P(41)),
 				   w - 2 * pad, &c->diff, P(14));
@@ -973,15 +904,15 @@ void draw_middle(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		fit += S.cand[i].can;
 	snprintf(buf, sizeof(buf), "%s \xc2\xb7 %d fit", SLOT_NAMES[S.slot],
 		 fit);
-	label(dl, P(15), a, WHITE, buf);
+	label(dl, P(15), a, MOD_TEXT, buf);
 	if (w->index && !blocked)
-		head_key(dl, K_REMOVE, b.x, a.y, "Remove", false);
+		head_key(dl, K_REMOVE, b.x, a.y, "Remove");
 	else
 		label(dl, P(15),
 		      ImVec2(b.x - text_w(true, P(15),
-					  blocked ? "LOCKED" : "ALL BAGS"),
+					  blocked ? "Locked" : "All bags"),
 			     a.y),
-		      LABEL, blocked ? "Locked" : "All bags");
+		      MOD_TEXT_DIM, blocked ? "Locked" : "All bags");
 	draw_list(dl, ImVec2(a.x, a.y + P(HEAD_H)), b);
 }
 
@@ -993,10 +924,10 @@ float draw_sets(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float max_h = (b.y - top) * 0.42f, content;
 	const char *save = S.confirm ? "Sure?" : "+ Save";
 
-	label(dl, P(15), a, WHITE, "Sets");
+	label(dl, P(15), a, MOD_TEXT, "Sets");
 	if (!S.sets_read) {
-		text_fit(dl, false, P(13), ImVec2(a.x, top), b.x - a.x, LABEL,
-			 "No equip sets found.");
+		mod_text(dl, false, P(13), ImVec2(a.x, top), b.x - a.x,
+			 MOD_TEXT_DIM, "No equip sets found.");
 		return top + P(24);
 	}
 	/* lay out once to know the height, then draw scrolled */
@@ -1062,24 +993,22 @@ void stat_row(ImDrawList *dl, ImVec2 a, float w, const char *name, int v,
 	float size = P(15), x = a.x + w;
 	char buf[24];
 
-	dl->AddText(f, size, a, LABEL, name);
+	mod_put(dl, f, size, a, MOD_TEXT_DIM, name);
 	/* below 0: no value, shown as the game does */
 	if (v < 0)
 		snprintf(buf, sizeof(buf), "---");
 	else
 		snprintf(buf, sizeof(buf), "%d", v);
 	x -= f->CalcTextSizeA(size, FLT_MAX, 0, buf).x;
-	dl->AddText(f, size, ImVec2(x, a.y), WHITE, buf);
+	mod_put(dl, f, size, ImVec2(x, a.y), MOD_TEXT, buf);
 	if (bonus) {
 		snprintf(buf, sizeof(buf), "%+d", bonus);
 		x -= f->CalcTextSizeA(P(13), FLT_MAX, 0, buf).x + P(6);
-		dl->AddText(f, P(13), ImVec2(x, a.y + P(1.5f)),
-			    bonus > 0 ? IM_COL32(120, 220, 130, 255) :
-					IM_COL32(240, 110, 100, 255),
-			    buf);
+		mod_put(dl, f, P(13), ImVec2(x, a.y + P(1.5f)),
+			bonus > 0 ? MOD_TEXT_GOOD : MOD_TEXT_BAD, buf);
 	}
-	dl->AddLine(ImVec2(a.x, a.y + P(STAT_H) - P(4)),
-		    ImVec2(a.x + w, a.y + P(STAT_H) - P(4)), RULE, P(1));
+	mod_rule(dl, ImVec2(a.x, a.y + P(STAT_H) - P(4)),
+		 ImVec2(a.x + w, a.y + P(STAT_H) - P(4)));
 }
 
 void draw_stats(ImDrawList *dl, ImVec2 a, ImVec2 b)
@@ -1091,7 +1020,7 @@ void draw_stats(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 	if (!st->on)
 		return;
-	label(dl, P(15), a, WHITE, "Stats");
+	label(dl, P(15), a, MOD_TEXT, "Stats");
 	dl->PushClipRect(a, b, true);
 	stat_row(dl, ImVec2(a.x, y), w, "HP", st->hp, 0);
 	stat_row(dl, ImVec2(a.x, y += rh), w, "MP", st->mp, 0);
@@ -1123,18 +1052,20 @@ void draw_sheet(ImDrawList *dl, float w, float h)
 	float sets_end;
 	char buf[64];
 
-	dl->AddRectFilled(ImVec2(x0, 0), ImVec2(w, h), SHEET_BG);
+	mod_window(dl, ImVec2(x0, P(4)), ImVec2(w, h - P(4)), NULL,
+		   MOD_WIN_DENSE);
 	spot(K_SHEET, 0, ImVec2(x0, 0), ImVec2(w, h));
 
 	snprintf(buf, sizeof(buf), "Wearing \xc2\xb7 %s %d", job_abbr(S.job),
 		 S.level);
-	label(dl, P(15), ImVec2(gx, top), WHITE, buf);
-	head_key(dl, K_CLOSE, gx + gw, top, "Close", true);
+	label(dl, P(15), ImVec2(gx, top), MOD_TEXT, buf);
+	head_key(dl, K_CLOSE, gx + gw, top, "Close");
 	if (S.msg[0] && S.now < S.msg_until)
-		text_fit(dl, false, P(13),
+		mod_text(dl, false, P(13),
 			 ImVec2(gx + text_w(true, P(15), buf) + P(16),
 				top + P(1)),
-			 gw - text_w(true, P(15), buf) - P(110), SOFT, S.msg);
+			 gw - text_w(true, P(15), buf) - P(110), MOD_TEXT_DIM,
+			 S.msg);
 	if (S.job_key || gear_page_ready()) {
 		float end = gx + gw;
 
@@ -1160,7 +1091,6 @@ void draw(float w, float h)
 {
 	ImDrawList *dl = ImGui::GetForegroundDrawList();
 	struct mod_rect hits[2];
-	float kx, ky;
 	int n = 0;
 
 	S.nspots = 0;
@@ -1176,12 +1106,11 @@ void draw(float w, float h)
 	}
 	/* the sheet has its own Close; another mod's sheet covers the key */
 	if (!mods_sheet_up()) {
-		kx = mod_side_key(w, h, MOD_SIDE_EQUIP).x;
-		ky = mod_side_key(w, h, MOD_SIDE_EQUIP).y;
-		key(dl, K_KEY, 0, ImVec2(kx, ky),
-		    ImVec2(kx + P(KEY), ky + P(KEY)), "Equip", false, false,
-		    11);
-		hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+		ModBox k = mod_side_key(w, h, MOD_SIDE_EQUIP);
+
+		key(dl, K_KEY, 0, k.a, k.b, "Equip");
+		hits[n++] =
+			mod_rect{ k.a.x, k.a.y, k.b.x - k.a.x, k.b.y - k.a.y };
 	}
 	mods_set_hits(&MOD_EQUIP, hits, n);
 }

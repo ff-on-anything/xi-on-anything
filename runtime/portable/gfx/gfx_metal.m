@@ -3065,7 +3065,7 @@ static const char CLEAR_MSL[] =
 	"}\n"
 	/*
 	 * iOS touch controls (gfx_set_touch_shapes), one quad each. The body is
-	 * dark glass, lighter at the top, with a thin light rim and a soft
+	 * the game's blue button, lighter at the top, with a dark rim and a soft
 	 * shadow. On it is a symbol drawn from distances (the PlayStation
 	 * face-button shapes, D-pad arrows, Back's chevron) or a label from the
 	 * atlas, rendered on the CPU in the system font. The body fills 0.86 of
@@ -3134,12 +3134,16 @@ static const char CLEAR_MSL[] =
 	"    if (all(uv >= 0.0) && all(uv <= 1.0)) ink = labels.sample(s, u.cell.xy + uv * u.cell.zw).r;\n"
 	"  }\n"
 	"  float top = saturate(p.y * 0.5 + 0.5);\n"
-	"  float3 glass = mix(float3(0.30, 0.30, 0.33), float3(0.11, 0.11, 0.13), top);\n"
-	"  float fill = 0.6;\n"
-	"  if (u.pressed != 0u) glass = mix(glass, float3(0.75), 0.45), fill = 0.8;\n"
-	"  if (u.kind == 3u) { glass = float3(0.1); fill = 0.22; rim *= 1.6; }\n" /* the stick's base: faint, a stronger rim */
-	"  if (u.kind == 4u) { glass = mix(float3(0.85), float3(0.6), top); fill = 0.85; }\n"
-	"  float3 col = mix(mix(glass, float3(1.0), rim * 0.35), inkc, ink);\n"
+	"  float3 glass = mix(float3(0.459, 0.467, 0.737), float3(0.314, 0.322, 0.596), top), edge = float3(0.204, 0.212, 0.416);\n"
+	"  float fill = 0.92;\n"
+	"  if (u.pressed != 0u) glass *= 0.8;\n"
+	"  if (u.kind == 3u) { glass = float3(0.078, 0.078, 0.157); edge = float3(1.0); fill = 0.25 + rim * 0.2; rim *= 0.6; }\n" /* the stick's base: faint, a light rim */
+	"  if (u.kind == 4u) {\n" /* the knob: lit from above */
+	"    float l = length(p - float2(0.0, -0.3)) / 1.3;\n"
+	"    glass = l < 0.55 ? mix(float3(0.667, 0.690, 0.863), float3(0.373, 0.376, 0.557), l / 0.55) :\n"
+	"                       mix(float3(0.373, 0.376, 0.557), float3(0.137, 0.122, 0.251), (l - 0.55) / 0.45);\n"
+	"  }\n"
+	"  float3 col = mix(mix(glass, edge, rim), inkc, ink);\n"
 	"  float a = max(body * mix(fill, 0.97, ink), shadow * (1.0 - body)) * u.alpha;\n"
 	"  return float4(body > 0.0 ? col : float3(0.0), a);\n"
 	"}\n"

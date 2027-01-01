@@ -40,9 +40,6 @@ enum { B_KEY = 2 };
 /* points */
 const float PAD = 14, KEY_H = 44, HELP_H = 40, FOOT_H = 64;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    INK = IM_COL32(207, 207, 207, 255);
-
 struct St {
 	MenuList list;
 	int sel, wait;
@@ -151,19 +148,19 @@ void remodel_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	menu_list_draw(&S.list, dl, a, b, pt, &v);
 	a = S.list.body_a;
 	b = S.list.body_b;
-	dl->AddText(mod_font(0), P(13),
-		    ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
-		    INK, S.help, NULL, b.x - a.x - 2 * P(PAD));
-	dl->AddLine(ImVec2(a.x, a.y + P(HELP_H)), ImVec2(b.x, a.y + P(HELP_H)),
-		    LINE, P(1));
+	mod_put(dl, mod_font(0), P(13),
+		ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
+		MOD_TEXT, S.help, NULL, b.x - a.x - 2 * P(PAD));
+	mod_rule(dl, ImVec2(a.x, a.y + P(HELP_H)),
+		 ImVec2(b.x, a.y + P(HELP_H)));
 	if (S.sel >= 0)
-		dl->AddText(mod_font(0), P(15),
-			    ImVec2(a.x + P(PAD), a.y + P(HELP_H) + P(PAD)), INK,
-			    S.question, NULL, b.x - a.x - 2 * P(PAD));
+		mod_put(dl, mod_font(0), P(15),
+			ImVec2(a.x + P(PAD), a.y + P(HELP_H) + P(PAD)),
+			MOD_TEXT, S.question, NULL, b.x - a.x - 2 * P(PAD));
 	kw = P(150);
 	y = b.y - P(FOOT_H) + (P(FOOT_H) - P(KEY_H)) / 2;
-	dl->AddLine(ImVec2(a.x, b.y - P(FOOT_H)), ImVec2(b.x, b.y - P(FOOT_H)),
-		    LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, b.y - P(FOOT_H)),
+		 ImVec2(b.x, b.y - P(FOOT_H)));
 	on = S.ok && S.sel >= 0;
 	menu_list_body_key(&S.list, dl, B_KEY * 10000, -1,
 			   ImVec2(b.x - P(PAD) - kw, y),

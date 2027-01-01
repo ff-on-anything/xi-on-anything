@@ -65,14 +65,6 @@ enum { SET_LESS, SET_MORE };
 const float PAD = 14, SEG_H = 40, GAP = 6, KEY_H = 44, CELL_H = 44, LINE_H = 40,
 	    HELP_H = 52;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    CELL_BG = IM_COL32(21, 21, 21, 255),
-	    CELL_EDGE = IM_COL32(68, 68, 68, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    GREY = IM_COL32(85, 85, 85, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 enum { MODE_MACRO, MODE_EQSET };
 
 struct St {
@@ -226,7 +218,7 @@ float draw_head(ImDrawList *dl, ImVec2 a, ImVec2 b)
 				   MODES[i], i == S.mode, false);
 	if (S.mode == MODE_EQSET) {
 		y += P(SEG_H) + P(8);
-		dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+		mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 		return y;
 	}
 	/* the set keys, as the game's Ctrl+Up and Down */
@@ -236,14 +228,14 @@ float draw_head(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	mod_text(dl, true, P(13),
 		 ImVec2(rx + sw + P(GAP) + P(8),
 			y + (P(SEG_H) - text_h(13)) / 2),
-		 P(110) - P(16), WHITE, S.title);
+		 P(110) - P(16), MOD_TEXT, S.title);
 	menu_list_body_key(&S.list, dl, B_SET * 10000 + SET_MORE, -1,
 			   ImVec2(rx + sw + P(110) + 2 * P(GAP), y),
 			   ImVec2(rx + 2 * sw + P(110) + 2 * P(GAP),
 				  y + P(SEG_H)),
 			   ">", false, !S.editable || S.set == MCIO_SETS - 1);
 	y += P(SEG_H) + P(8);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
 }
 
@@ -259,15 +251,14 @@ void draw_name(ImDrawList *dl, ImVec2 a, float w)
 	utf8(on ? S.typed : S.m[S.sel].name, name, sizeof(name));
 	snprintf(t, sizeof(t), "%s  %s", key,
 		 name[0] || on ? name : "Tap to name it");
-	dl->AddRectFilled(na, nb,
-			  menu_list_body_pressed(&S.list, B_NAME * 10000, -1) ?
-				  MOD_KEY_BG_DOWN :
-			  on ? LIT :
-			       CELL_BG);
-	dl->AddRect(na, nb, on ? WHITE : CELL_EDGE, 0, 0, P(1));
+	mod_tile(dl, na, nb,
+		 (menu_list_body_pressed(&S.list, B_NAME * 10000, -1) ?
+			  MOD_KEY_DOWN :
+			  0) |
+			 (on ? MOD_KEY_ON : 0));
 	mod_text(dl, false, P(13),
 		 ImVec2(na.x + P(8), na.y + (nb.y - na.y - text_h(13)) / 2),
-		 nb.x - na.x - P(16), WHITE, t);
+		 nb.x - na.x - P(16), MOD_TEXT, t);
 	menu_list_body_spot(&S.list, B_NAME * 10000, -1, na, nb, -1);
 }
 
@@ -288,9 +279,9 @@ void draw_help(ImDrawList *dl, ImVec2 a, float w)
 			 first[0] ? "  " : "", first);
 		help = t;
 	}
-	dl->AddText(mod_font(0), P(13),
-		    ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
-		    INK, help, NULL, w - 2 * P(PAD));
+	mod_put(dl, mod_font(0), P(13),
+		ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
+		MOD_TEXT, help, NULL, w - 2 * P(PAD));
 }
 
 void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
@@ -309,18 +300,18 @@ void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		int spot = B_CELL * 10000 + n;
 		bool on = n == S.sel;
 
-		dl->AddRectFilled(ca, cb,
-				  menu_list_body_pressed(&S.list, spot, -1) ?
-					  MOD_KEY_BG_DOWN :
-				  on ? LIT :
-				       CELL_BG);
-		dl->AddRect(ca, cb, on ? WHITE : CELL_EDGE, 0, 0, P(1));
+		mod_tile(dl, ca, cb,
+			 (menu_list_body_pressed(&S.list, spot, -1) ?
+				  MOD_KEY_DOWN :
+				  0) |
+				 (on ? MOD_KEY_ON : 0));
 		key_name(n, key, sizeof(key));
 		mod_text(dl, true, P(10), ImVec2(ca.x + P(6), ca.y + P(5)),
-			 cw - P(12), DIM, key);
+			 cw - P(12), MOD_TEXT_DIM, key);
 		mod_text(dl, false, P(13),
 			 ImVec2(ca.x + P(6), cb.y - text_h(13) - P(5)),
-			 cw - P(12), S.names[n][0] ? WHITE : GREY, S.names[n]);
+			 cw - P(12), S.names[n][0] ? MOD_TEXT : MOD_TEXT_OFF,
+			 S.names[n]);
 		menu_list_body_spot(&S.list, spot, -1, ca, cb, -1);
 	}
 }
@@ -338,20 +329,19 @@ void draw_lines(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		int spot = B_LINE * 10000 + k;
 		bool on = k == S.line, typing = k == S.typing;
 
-		dl->AddRectFilled(la, lb,
-				  menu_list_body_pressed(&S.list, spot, -1) ?
-					  MOD_KEY_BG_DOWN :
-				  on ? LIT :
-				       CELL_BG);
-		dl->AddRect(la, lb, on ? WHITE : CELL_EDGE, 0, 0, P(1));
+		mod_tile(dl, la, lb,
+			 (menu_list_body_pressed(&S.list, spot, -1) ?
+				  MOD_KEY_DOWN :
+				  0) |
+				 (on ? MOD_KEY_ON : 0));
 		snprintf(n, sizeof(n), "%d", k + 1);
 		mod_text(dl, true, P(11),
 			 ImVec2(la.x + P(8), la.y + (lh - text_h(11)) / 2),
-			 P(20), DIM, n);
+			 P(20), MOD_TEXT_DIM, n);
 		utf8(typing ? S.typed : S.m[S.sel].lines[k], t, sizeof(t));
 		mod_text(dl, false, P(13),
 			 ImVec2(la.x + P(32), la.y + (lh - text_h(13)) / 2),
-			 w - P(40), t[0] ? WHITE : GREY, t);
+			 w - P(40), t[0] ? MOD_TEXT : MOD_TEXT_OFF, t);
 		menu_list_body_spot(&S.list, spot, -1, la, lb, -1);
 	}
 	/* the game's help for the three line keys, where there is room */
@@ -359,10 +349,10 @@ void draw_lines(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	if (help_y + 3 * (text_h(12) + P(4)) > end)
 		return;
 	for (int i = 0; i < 3; ++i)
-		dl->AddText(mod_font(0), P(12),
-			    ImVec2(a.x + P(PAD),
-				   help_y + (float)i * (text_h(12) + P(4))),
-			    DIM, S.help[1 + i], NULL, w);
+		mod_put(dl, mod_font(0), P(12),
+			ImVec2(a.x + P(PAD),
+			       help_y + (float)i * (text_h(12) + P(4))),
+			MOD_TEXT_DIM, S.help[1 + i], NULL, w);
 }
 
 void draw_keys(ImDrawList *dl, ImVec2 a, ImVec2 b)
@@ -541,7 +531,7 @@ void macro_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	}
 	draw_help(dl, ImVec2(a.x, y), b.x - a.x);
 	y += P(HELP_H);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	if (S.editing && S.sel >= 0)
 		draw_lines(dl, ImVec2(a.x, y), b);
 	else

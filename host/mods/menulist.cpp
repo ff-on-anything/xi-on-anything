@@ -1,5 +1,4 @@
 /* The menu list. See menulist.hpp. */
-#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 
@@ -17,16 +16,6 @@ const float HEAD_H = 44, GAP = 8, SIDE_W = 200, SIDE_ROW = 44, SIDE_TOP = 30,
 	    TITLE_H = 44, ROW_H = 54, HEAD_ROW_H = 30, NOTE_H = 30, PAD = 14,
 	    DRAG = 8, BACK_W = 88, CLOSE_W = 80, STEP = 44, BAR_W = 110,
 	    CELL_W = 64;
-
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    DIVIDER = IM_COL32(34, 34, 34, 255),
-	    BOX = IM_COL32(10, 10, 10, 230), LIT = IM_COL32(38, 38, 38, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    FAINT = IM_COL32(107, 107, 107, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    BLACK = IM_COL32(0, 0, 0, 255), NOTE_BG = IM_COL32(20, 20, 20, 255),
-	    AMBER = IM_COL32(224, 192, 96, 255);
 
 enum { A_SIDE = MENU_AREA_SIDE, A_ROWS = MENU_AREA_ROWS };
 
@@ -59,17 +48,20 @@ bool pressed(const MenuList *l, int kind, int i, int part = -1)
 	       l->press.i == i && l->press.part == part;
 }
 
-/* Small capitals, for labels: the design's condensed caps. */
-void caps(ImDrawList *dl, const MenuList *l, ImVec2 at, float w, ImU32 col,
-	  const char *t, bool centre = false)
-{
-	char up[96];
-	size_t i = 0;
+/* The small text: labels, values and tags. */
+const float SMALL = 12;
 
-	for (; t[i] && i + 1 < sizeof(up); ++i)
-		up[i] = (char)toupper((unsigned char)t[i]);
-	up[i] = 0;
-	mod_text(dl, true, P(l, 11), at, w, col, up, centre);
+void small(ImDrawList *dl, const MenuList *l, ImVec2 at, float w, ImU32 col,
+	   const char *t, bool centre = false)
+{
+	mod_text(dl, MOD_FONT_LABEL, P(l, SMALL), at, w, col, t, centre);
+}
+
+float small_w(const MenuList *l, const char *t)
+{
+	return mod_font(MOD_FONT_LABEL)
+		->CalcTextSizeA(P(l, SMALL), FLT_MAX, 0, t)
+		.x;
 }
 
 float text_h(const MenuList *l, float size)
@@ -78,25 +70,9 @@ float text_h(const MenuList *l, float size)
 }
 
 void key(MenuList *l, ImDrawList *dl, int kind, ImVec2 a, ImVec2 b,
-	 const char *t, bool chevron)
+	 const char *t)
 {
-	float th = text_h(l, 11), cx = a.x + P(l, 12), cy = (a.y + b.y) / 2;
-
-	dl->AddRectFilled(a, b,
-			  pressed(l, kind, 0) ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(l, 1));
-	if (chevron) {
-		ImVec2 pts[3] = { ImVec2(cx + P(l, 5), cy - P(l, 5)),
-				  ImVec2(cx, cy),
-				  ImVec2(cx + P(l, 5), cy + P(l, 5)) };
-
-		dl->AddPolyline(pts, 3, WHITE, 0, P(l, 1.5f));
-		caps(dl, l, ImVec2(cx + P(l, 10), cy - th / 2),
-		     b.x - cx - P(l, 18), WHITE, t, true);
-	} else {
-		caps(dl, l, ImVec2(a.x, cy - th / 2), b.x - a.x, WHITE, t,
-		     true);
-	}
+	mod_key(dl, a, b, t, pressed(l, kind, 0) ? MOD_KEY_DOWN : 0);
 	spot(l, kind, 0, a, b);
 }
 
@@ -110,7 +86,7 @@ void scrollbar(MenuList *l, ImDrawList *dl, int area)
 	h = SDL_max(view * view / all, P(l, 24));
 	y = a.y + (view - h) * l->scroll[area] / l->scroll_max[area];
 	dl->AddRectFilled(ImVec2(b.x - P(l, 6), y),
-			  ImVec2(b.x - P(l, 3), y + h), FAINT, P(l, 1.5f));
+			  ImVec2(b.x - P(l, 3), y + h), MOD_RULE, P(l, 1.5f));
 }
 
 /* Sets the column's area and clamps its scroll to what it holds. */
@@ -125,8 +101,6 @@ void column(MenuList *l, int area, ImVec2 a, ImVec2 b, float content,
 	l->scroll[area] = SDL_clamp(l->scroll[area], 0.0f, l->scroll_max[area]);
 }
 
-float caps_w(const MenuList *l, const char *t);
-
 void draw_side(MenuList *l, ImDrawList *dl, ImVec2 a, ImVec2 b,
 	       const MenuListView *v)
 {
@@ -136,49 +110,40 @@ void draw_side(MenuList *l, ImDrawList *dl, ImVec2 a, ImVec2 b,
 	       P(l, SIDE_TOP) + (float)v->nside * P(l, SIDE_ROW) + P(l, 6));
 	dl->PushClipRect(a, b, true);
 	y = a.y - l->scroll[A_SIDE];
-	caps(dl, l, ImVec2(a.x + P(l, PAD), y + P(l, 12)),
-	     b.x - a.x - 2 * P(l, PAD), DIM, v->side_title);
+	small(dl, l, ImVec2(a.x + P(l, PAD), y + P(l, 12)),
+	      b.x - a.x - 2 * P(l, PAD), MOD_TEXT_DIM, v->side_title);
 	y += P(l, SIDE_TOP);
 	for (int i = 0; i < v->nside; ++i, y += P(l, SIDE_ROW)) {
 		ImVec2 ra(a.x, y), rb(b.x, y + P(l, SIDE_ROW));
 		bool lit = i == v->side_lit;
 
 		if (lit || pressed(l, MENU_TAP_SIDE, i))
-			dl->AddRectFilled(ra, rb, lit ? LIT : MOD_KEY_BG_DOWN);
+			mod_row(dl, ra, rb);
 		float tw = 0;
 
 		if (v->side_tags && v->side_tags[i] && v->side_tags[i][0]) {
-			tw = caps_w(l, v->side_tags[i]);
-			caps(dl, l,
-			     ImVec2(b.x - P(l, PAD) - tw,
-				    y + (P(l, SIDE_ROW) - text_h(l, 11)) / 2),
-			     tw + P(l, 2), v->side_warn >> i & 1 ? AMBER : DIM,
-			     v->side_tags[i]);
+			tw = small_w(l, v->side_tags[i]);
+			small(dl, l,
+			      ImVec2(b.x - P(l, PAD) - tw,
+				     y + (P(l, SIDE_ROW) - text_h(l, SMALL)) /
+						     2),
+			      tw + P(l, 2),
+			      v->side_warn >> i & 1 ? MOD_TEXT_LIT :
+						      MOD_TEXT_DIM,
+			      v->side_tags[i]);
 			tw += P(l, 6);
 		}
-		mod_text(dl, lit, P(l, 13),
+		mod_text(dl, false, P(l, 13),
 			 ImVec2(a.x + P(l, PAD), y + (P(l, SIDE_ROW) - th) / 2),
 			 b.x - a.x - 2 * P(l, PAD) - tw,
-			 v->side_grey >> i & 1 ? FAINT :
-			 lit		       ? WHITE :
-						 INK,
+			 v->side_grey >> i & 1 ? MOD_TEXT_OFF :
+			 lit		       ? MOD_TEXT_LIT :
+						 MOD_TEXT,
 			 v->side[i]);
 		spot_in(l, MENU_TAP_SIDE, i, ra, rb, A_SIDE);
 	}
 	dl->PopClipRect();
 	scrollbar(l, dl, A_SIDE);
-}
-
-/* The caps' width at the size caps() draws them. */
-float caps_w(const MenuList *l, const char *t)
-{
-	char up[96];
-	size_t i = 0;
-
-	for (; t[i] && i + 1 < sizeof(up); ++i)
-		up[i] = (char)toupper((unsigned char)t[i]);
-	up[i] = 0;
-	return mod_font(1)->CalcTextSizeA(P(l, 11), FLT_MAX, 0, up).x;
 }
 
 /* An eighth note, its top left at at: the font has no glyph for one. */
@@ -193,22 +158,17 @@ void note(ImDrawList *dl, const MenuList *l, ImVec2 at, ImU32 col)
 		    P(l, 1.2f));
 }
 
-/* A square key with - or +, at a. Off: dim, and no tap. */
+/* A key with - or +, at a. Off: dim, and no tap. */
 void step_key(MenuList *l, ImDrawList *dl, ImVec2 a, bool plus, int row,
 	      int part, bool off)
 {
-	float size = P(l, STEP), k = size * 0.22f;
-	ImVec2 b(a.x + size, a.y + size), c((a.x + b.x) / 2, (a.y + b.y) / 2);
-	ImU32 ink = off ? FAINT : WHITE;
+	float size = P(l, STEP), in = P(l, 5);
+	ImVec2 b(a.x + size, a.y + size);
+	bool down = !off && pressed(l, MENU_TAP_ROW, row, part);
 
-	if (!off && pressed(l, MENU_TAP_ROW, row, part))
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-	dl->AddRect(a, b, off ? LINE : FAINT, 0, 0, P(l, 1));
-	dl->AddLine(ImVec2(c.x - k, c.y), ImVec2(c.x + k, c.y), ink,
-		    P(l, 1.5f));
-	if (plus)
-		dl->AddLine(ImVec2(c.x, c.y - k), ImVec2(c.x, c.y + k), ink,
-			    P(l, 1.5f));
+	mod_key(dl, ImVec2(a.x + in, a.y), ImVec2(b.x - in, b.y),
+		plus ? "+" : "-",
+		(off ? MOD_KEY_OFF : 0) | (down ? MOD_KEY_DOWN : 0), P(l, 16));
 	if (!off)
 		spot_in(l, MENU_TAP_ROW, row, a, b, A_ROWS, part);
 }
@@ -226,38 +186,32 @@ float segments(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 	       float cy)
 {
 	enum { MAX_SEGS = 8 };
-	float h = P(l, 30), th = text_h(l, 11), w[MAX_SEGS], all = 0, sx;
+	float h = P(l, 36), w[MAX_SEGS], all = 0, sx;
 	int n = SDL_min(r->nsegs, (int)MAX_SEGS);
 
 	for (int k = 0; k < n; ++k) {
-		w[k] = SDL_max(P(l, 44), caps_w(l, r->segs[k]) + P(l, 18));
+		w[k] = SDL_max(P(l, 44), small_w(l, r->segs[k]) + P(l, 18));
 		if (r->sound >> k & 1)
 			w[k] += P(l, 10);
 		all += w[k];
 	}
 	sx = x - all;
 	for (int k = 0; k < n; ++k) {
-		ImVec2 a(sx, cy - h / 2), b(sx + w[k], cy + h / 2);
-		bool on = k == r->value, sound = r->sound >> k & 1;
+		ImVec2 a(sx, cy - h / 2), b(sx + w[k] - P(l, 5), cy + h / 2);
+		bool on = k == r->value;
 		bool off = r->grey || (r->grey_segs >> k & 1);
-		float tw = w[k] - (sound ? P(l, 10) : 0);
-		ImU32 ink = on ? BLACK : off ? FAINT : DIM;
+		bool down = !off && pressed(l, MENU_TAP_ROW, row, k);
+		int flags = (on ? MOD_KEY_ON : 0) | (off ? MOD_KEY_OFF : 0) |
+			    (down ? MOD_KEY_DOWN : 0);
 
-		if (on)
-			dl->AddRectFilled(a, b, off ? FAINT : WHITE);
-		else if (!off && pressed(l, MENU_TAP_ROW, row, k))
-			dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-		caps(dl, l, ImVec2(a.x, cy - th / 2), tw, ink, r->segs[k],
-		     true);
-		if (sound)
-			note(dl, l, ImVec2(a.x + tw - P(l, 6), cy - P(l, 6)),
-			     ink);
+		mod_key(dl, a, b, r->segs[k], flags, P(l, SMALL));
+		if (r->sound >> k & 1)
+			note(dl, l, ImVec2(b.x - P(l, 13), cy - P(l, 6)),
+			     mod_key_ink(flags));
 		if (!off)
 			spot_in(l, MENU_TAP_ROW, row, a, b, A_ROWS, k);
 		sx += w[k];
 	}
-	dl->AddRect(ImVec2(x - all, cy - h / 2), ImVec2(x, cy + h / 2), FAINT,
-		    0, 0, P(l, 1));
 	return x - all;
 }
 
@@ -265,7 +219,7 @@ float segments(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 float cells(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 	    float cy)
 {
-	float cw = P(l, CELL_W), h = P(l, 30), th = text_h(l, 11);
+	float cw = P(l, CELL_W), h = P(l, 36), th = text_h(l, SMALL);
 	float x0 = x - cw * (float)r->nsegs;
 
 	for (int k = 0; k < r->nsegs; ++k) {
@@ -274,20 +228,16 @@ float cells(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 		bool on = r->value >> k & 1;
 
 		if (r->end == MENU_END_HEAD) {
-			caps(dl, l, ImVec2(a.x, cy - th / 2), b.x - a.x, WHITE,
-			     r->segs[k], true);
+			small(dl, l, ImVec2(a.x, cy - th / 2), b.x - a.x,
+			      MOD_TEXT, r->segs[k], true);
 			continue;
 		}
-		if (on)
-			dl->AddRectFilled(a, b, r->grey ? FAINT : WHITE);
-		else if (!r->grey && pressed(l, MENU_TAP_ROW, row, k))
-			dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-		dl->AddRect(a, b, on ? WHITE : LINE, 0, 0, P(l, 1));
-		caps(dl, l, ImVec2(a.x, cy - th / 2), b.x - a.x,
-		     on	     ? BLACK :
-		     r->grey ? FAINT :
-			       DIM,
-		     on ? "On" : "Off", true);
+		mod_key(dl, a, b, on ? "On" : "Off",
+			(on ? MOD_KEY_ON : 0) | (r->grey ? MOD_KEY_OFF : 0) |
+				(pressed(l, MENU_TAP_ROW, row, k) ?
+					 MOD_KEY_DOWN :
+					 0),
+			P(l, SMALL));
 		if (!r->grey)
 			spot_in(l, MENU_TAP_ROW, row, a, b, A_ROWS, k);
 	}
@@ -306,17 +256,13 @@ float range(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 
 	step_key(l, dl, ImVec2(px, cy - s / 2), true, row, 1,
 		 r->grey || r->value >= r->hi);
-	dl->AddRectFilled(ImVec2(bx0, cy - P(l, 3)), ImVec2(bx1, cy + P(l, 3)),
-			  LINE);
-	dl->AddRectFilled(ImVec2(bx0, cy - P(l, 3)),
-			  ImVec2(bx0 + bw * SDL_clamp(f, 0.0f, 1.0f),
-				 cy + P(l, 3)),
-			  r->grey ? FAINT : WHITE);
+	mod_gauge(dl, ImVec2(bx0, cy - P(l, 3)), ImVec2(bx1, cy + P(l, 3)), f,
+		  MOD_GAUGE_PLAIN);
 	step_key(l, dl, ImVec2(mx, cy - s / 2), false, row, 0,
 		 r->grey || r->value <= r->lo);
 	snprintf(t, sizeof(t), "%d", r->value);
-	caps(dl, l, ImVec2(mx - gap - vw, cy - text_h(l, 11) / 2), vw,
-	     r->grey ? FAINT : INK, r->tag ? r->tag : t, true);
+	small(dl, l, ImVec2(mx - gap - vw, cy - text_h(l, SMALL) / 2), vw,
+	      r->grey ? MOD_TEXT_OFF : MOD_TEXT, r->tag ? r->tag : t, true);
 	return mx - gap - vw;
 }
 
@@ -328,8 +274,8 @@ float stepper(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 
 	step_key(l, dl, ImVec2(x - s, cy - s / 2), true, row, 1, r->grey);
 	step_key(l, dl, ImVec2(left, cy - s / 2), false, row, 0, r->grey);
-	caps(dl, l, ImVec2(left + s, cy - text_h(l, 11) / 2), w,
-	     r->grey ? FAINT : INK, r->tag ? r->tag : "", true);
+	small(dl, l, ImVec2(left + s, cy - text_h(l, SMALL) / 2), w,
+	      r->grey ? MOD_TEXT_OFF : MOD_TEXT, r->tag ? r->tag : "", true);
 	return left;
 }
 
@@ -338,7 +284,7 @@ void rgb(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, ImVec2 a,
 	 float x, float cy)
 {
 	static const char *const NAMES[3] = { "R", "G", "B" };
-	float s = P(l, STEP), th = text_h(l, 11), cx = a.x + P(l, PAD);
+	float s = P(l, STEP), th = text_h(l, SMALL), cx = a.x + P(l, PAD);
 	float ok = P(l, 72);
 	ImVec2 ka(x - ok, cy - s / 2), kb(x, cy + s / 2);
 	char t[8];
@@ -346,21 +292,21 @@ void rgb(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, ImVec2 a,
 	for (int c = 0; c < 3; ++c) {
 		int v = r->value >> (16 - 8 * c) & 0xff;
 
-		caps(dl, l, ImVec2(cx, cy - th / 2), P(l, 14), DIM, NAMES[c]);
+		small(dl, l, ImVec2(cx, cy - th / 2), P(l, 14), MOD_TEXT_DIM,
+		      NAMES[c]);
 		cx += P(l, 18);
 		step_key(l, dl, ImVec2(cx, cy - s / 2), false, row, c, v <= 0);
 		cx += s;
 		snprintf(t, sizeof(t), "%d", v);
-		caps(dl, l, ImVec2(cx, cy - th / 2), P(l, 36), WHITE, t, true);
+		small(dl, l, ImVec2(cx, cy - th / 2), P(l, 36), MOD_TEXT, t,
+		      true);
 		cx += P(l, 36);
 		step_key(l, dl, ImVec2(cx, cy - s / 2), true, row, 3 + c,
 			 v >= 255);
 		cx += s + P(l, 18);
 	}
-	dl->AddRectFilled(ka, kb,
-			  pressed(l, MENU_TAP_ROW, row, 6) ? MOD_KEY_BG_DOWN :
-							     MOD_KEY_LIT);
-	caps(dl, l, ImVec2(ka.x, cy - th / 2), ok, BLACK, "OK", true);
+	mod_key(dl, ka, kb, "OK",
+		pressed(l, MENU_TAP_ROW, row, 6) ? MOD_KEY_DOWN : 0);
 	spot_in(l, MENU_TAP_ROW, row, ka, kb, A_ROWS, 6);
 }
 
@@ -368,31 +314,25 @@ void rgb(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, ImVec2 a,
 float row_end(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 	      float cy)
 {
-	ImU32 ink = r->grey ? FAINT : INK;
-	float th = text_h(l, 11);
+	ImU32 ink = r->grey ? MOD_TEXT_OFF : MOD_TEXT;
+	float th = text_h(l, SMALL);
 
 	switch (r->end) {
 	case MENU_END_MOD: {
-		float w = P(l, 74), h = P(l, 24);
-		ImVec2 a(x - w, cy - h / 2), b(x, cy + h / 2);
+		float w = P(l, 84);
+		ImVec2 a(x - w, cy - P(l, 12)), b(x, cy + P(l, 12));
 
-		dl->AddRect(a, b, r->grey ? LINE : FAINT, 0, 0, P(l, 1));
-		caps(dl, l, ImVec2(a.x, cy - th / 2), w,
-		     r->grey ? FAINT : WHITE, "Opens mod", true);
+		mod_key(dl, a, b, "Opens mod", r->grey ? MOD_KEY_OFF : 0,
+			P(l, SMALL));
 		return a.x;
 	}
 	case MENU_END_SWITCH: {
-		float w = P(l, 44), h = P(l, 24), k = P(l, 8);
-		ImVec2 a(x - w, cy - h / 2), b(x, cy + h / 2);
-		bool on = r->value != 0;
+		ImVec2 a(x - P(l, 52), cy - P(l, 12)), b(x, cy + P(l, 12));
 
-		dl->AddRectFilled(a, b,
-				  on ? (r->grey ? FAINT : WHITE) : MOD_KEY_BG,
-				  h / 2);
-		dl->AddRect(a, b, FAINT, h / 2, 0, P(l, 1));
-		dl->AddCircleFilled(ImVec2(on ? b.x - P(l, 11) : a.x + P(l, 11),
-					   cy),
-				    k, on ? BLACK : DIM);
+		mod_key(dl, a, b, r->value ? "On" : "Off",
+			(r->value ? MOD_KEY_ON : 0) |
+				(r->grey ? MOD_KEY_OFF : 0),
+			P(l, SMALL));
 		return a.x;
 	}
 	case MENU_END_SEGMENTS:
@@ -406,9 +346,9 @@ float row_end(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 			return cells(l, dl, r, row, x, cy);
 		if (!r->tag)
 			return x;
-		tw = caps_w(l, r->tag);
-		caps(dl, l, ImVec2(x - tw, cy - th / 2), tw + P(l, 2), DIM,
-		     r->tag);
+		tw = small_w(l, r->tag);
+		small(dl, l, ImVec2(x - tw, cy - th / 2), tw + P(l, 2),
+		      MOD_TEXT_DIM, r->tag);
 		return x - tw;
 	}
 	case MENU_END_RANGE:
@@ -416,25 +356,25 @@ float row_end(MenuList *l, ImDrawList *dl, const MenuRow *r, int row, float x,
 	case MENU_END_STEP:
 		return stepper(l, dl, r, row, x, cy);
 	case MENU_END_TAG: {
-		float tw = caps_w(l, r->tag ? r->tag : ""), cx = x;
+		float tw = small_w(l, r->tag ? r->tag : ""), cx = x;
 
 		if (r->value) {
 			chevron(dl, l, x, cy, ink);
 			cx -= P(l, 16);
 		}
-		caps(dl, l, ImVec2(cx - tw, cy - th / 2), tw + P(l, 2),
-		     r->grey ? FAINT :
-		     r->ink  ? r->ink :
-			       DIM,
-		     r->tag ? r->tag : "");
+		small(dl, l, ImVec2(cx - tw, cy - th / 2), tw + P(l, 2),
+		      r->grey ? MOD_TEXT_OFF :
+		      r->ink  ? r->ink :
+				MOD_TEXT_DIM,
+		      r->tag ? r->tag : "");
 		return cx - tw;
 	}
 	case MENU_END_COLOR: {
 		float w = P(l, 40), h = P(l, 26);
 		ImVec2 a(x - w, cy - h / 2), b(x, cy + h / 2);
 
-		dl->AddRectFilled(a, b, r->ink ? r->ink : WHITE);
-		dl->AddRect(a, b, FAINT, 0, 0, P(l, 1));
+		dl->AddRectFilled(a, b, r->ink ? r->ink : MOD_TEXT);
+		dl->AddRect(a, b, IM_COL32_BLACK, 0, 0, P(l, 1));
 		return a.x;
 	}
 	default:
@@ -452,29 +392,28 @@ void draw_rows(MenuList *l, ImDrawList *dl, ImVec2 a, ImVec2 b,
 	       const MenuListView *v)
 {
 	char count[24];
-	float y, all = 0, lh = text_h(l, 14), hh = text_h(l, 11);
+	float y, all = 0, lh = text_h(l, 14), hh = text_h(l, SMALL);
 	ImVec2 ra = ImVec2(a.x, a.y + P(l, TITLE_H));
 
 	/* the title and the note stay; the rows scroll under them */
 	snprintf(count, sizeof(count), "%d rows", v->nrows);
-	mod_text(dl, true, P(l, 17),
+	mod_head(dl, ImVec2(a.x, a.y + P(l, 8)), ImVec2(b.x, ra.y - P(l, 8)));
+	mod_text(dl, MOD_FONT_BUTTON, P(l, 17),
 		 ImVec2(a.x + P(l, PAD),
 			a.y + (P(l, TITLE_H) - text_h(l, 17)) / 2),
-		 (b.x - a.x) * 0.6f, WHITE, v->title);
-	caps(dl, l,
-	     ImVec2(b.x - P(l, PAD) - P(l, 120),
-		    a.y + (P(l, TITLE_H) - hh) / 2 + P(l, 2)),
-	     P(l, 120), DIM, v->count ? v->count : count, true);
-	dl->AddLine(ImVec2(a.x, ra.y), ImVec2(b.x, ra.y), LINE, P(l, 1));
+		 (b.x - a.x) * 0.6f, MOD_TEXT, v->title);
+	small(dl, l,
+	      ImVec2(b.x - P(l, PAD) - P(l, 120),
+		     a.y + (P(l, TITLE_H) - hh) / 2 + P(l, 2)),
+	      P(l, 120), MOD_TEXT_DIM, v->count ? v->count : count, true);
 	if (v->note && v->note[0]) {
 		ImVec2 nb(b.x, ra.y + P(l, NOTE_H));
 
-		dl->AddRectFilled(ra, nb, NOTE_BG);
 		mod_text(dl, false, P(l, 12),
 			 ImVec2(a.x + P(l, PAD),
 				ra.y + (P(l, NOTE_H) - text_h(l, 12)) / 2),
-			 b.x - a.x - 2 * P(l, PAD), INK, v->note);
-		dl->AddLine(ImVec2(a.x, nb.y), nb, LINE, P(l, 1));
+			 b.x - a.x - 2 * P(l, PAD), MOD_TEXT, v->note);
+		mod_rule(dl, ImVec2(a.x, nb.y), nb);
 		ra.y = nb.y;
 	}
 
@@ -493,21 +432,23 @@ void draw_rows(MenuList *l, ImDrawList *dl, ImVec2 a, ImVec2 b,
 			continue;
 		whole = !r->grey && !head && r->end != MENU_END_RGB;
 		if (whole && pressed(l, MENU_TAP_ROW, i))
-			dl->AddRectFilled(rowa, rowb, MOD_KEY_BG_DOWN);
+			mod_row(dl, rowa, rowb);
 		/* the row first: its end's parts go over it */
 		if (whole)
 			spot_in(l, MENU_TAP_ROW, i, rowa, rowb, A_ROWS);
+		if (head)
+			mod_head(dl, ImVec2(a.x, y + P(l, 3)),
+				 ImVec2(b.x, rowb.y - P(l, 3)));
 		if (r->end == MENU_END_RGB) {
-			dl->AddRectFilled(rowa, rowb, NOTE_BG);
 			rgb(l, dl, r, i, rowa, b.x - P(l, PAD), cy);
 		} else {
 			end = row_end(l, dl, r, i, b.x - P(l, PAD), cy);
 			if (head) {
-				caps(dl, l,
-				     ImVec2(a.x + P(l, PAD),
-					    cy - hh / 2 + P(l, 2)),
-				     end - a.x - 2 * P(l, PAD), WHITE,
-				     r->label);
+				small(dl, l,
+				      ImVec2(a.x + P(l, PAD),
+					     cy - hh / 2 + P(l, 2)),
+				      end - a.x - 2 * P(l, PAD), MOD_TEXT,
+				      r->label);
 			} else {
 				ty = r->help && r->help[0] ?
 					     cy - (lh + hh + P(l, 4)) / 2 :
@@ -515,23 +456,24 @@ void draw_rows(MenuList *l, ImDrawList *dl, ImVec2 a, ImVec2 b,
 				mod_text(dl, false, P(l, 14),
 					 ImVec2(a.x + P(l, PAD), ty),
 					 end - a.x - 2 * P(l, PAD),
-					 r->grey ? FAINT :
+					 r->grey ? MOD_TEXT_OFF :
 					 r->end == MENU_END_COLOR && r->ink ?
 						   r->ink :
-						   WHITE,
+						   MOD_TEXT,
 					 r->label);
 				if (r->help && r->help[0])
 					mod_text(dl, false, P(l, 11),
 						 ImVec2(a.x + P(l, PAD),
 							ty + lh + P(l, 4)),
 						 end - a.x - 2 * P(l, PAD),
-						 r->grey ? FAINT : DIM,
+						 r->grey ? MOD_TEXT_OFF :
+							   MOD_TEXT_DIM,
 						 r->help);
 			}
 		}
-		dl->AddLine(ImVec2(a.x, rowb.y - P(l, 1)),
-			    ImVec2(b.x, rowb.y - P(l, 1)),
-			    head ? LINE : DIVIDER, P(l, 1));
+		if (!head)
+			mod_rule(dl, ImVec2(a.x, rowb.y - P(l, 1)),
+				 ImVec2(b.x, rowb.y - P(l, 1)));
 	}
 	dl->PopClipRect();
 	scrollbar(l, dl, A_ROWS);
@@ -575,21 +517,18 @@ void menu_list_draw(MenuList *l, ImDrawList *dl, ImVec2 a, ImVec2 b, float pt,
 
 	/* a body sets its own areas as it draws */
 	menu_list_begin(l, pt);
-	key(l, dl, MENU_TAP_BACK, a, ImVec2(a.x + P(l, BACK_W), hy), "Back",
-	    true);
+	key(l, dl, MENU_TAP_BACK, a, ImVec2(a.x + P(l, BACK_W), hy), "Back");
 	key(l, dl, MENU_TAP_CLOSE, ImVec2(b.x - P(l, CLOSE_W), a.y),
-	    ImVec2(b.x, hy), "Close", false);
-	caps(dl, l,
-	     ImVec2(a.x + P(l, BACK_W) + P(l, 12),
-		    a.y + (P(l, HEAD_H) - text_h(l, 11)) / 2),
-	     b.x - a.x - P(l, BACK_W) - P(l, CLOSE_W) - P(l, 24), DIM,
-	     v->crumb);
+	    ImVec2(b.x, hy), "Close");
+	mod_text(dl, MOD_FONT_BUTTON, P(l, 14),
+		 ImVec2(a.x + P(l, BACK_W) + P(l, 14),
+			a.y + (P(l, HEAD_H) - text_h(l, 14)) / 2),
+		 b.x - a.x - P(l, BACK_W) - P(l, CLOSE_W) - P(l, 28),
+		 MOD_TEXT_DIM, v->crumb);
 
-	dl->AddRectFilled(ImVec2(a.x, by), b, BOX);
-	dl->AddRect(ImVec2(a.x, by), b, LINE, 0, 0, P(l, 1));
+	mod_rule(dl, ImVec2(a.x, by), ImVec2(b.x, by));
 	if (sw > 0) {
-		dl->AddLine(ImVec2(a.x + sw, by), ImVec2(a.x + sw, b.y), LINE,
-			    P(l, 1));
+		mod_rule(dl, ImVec2(a.x + sw, by), ImVec2(a.x + sw, b.y));
 		draw_side(l, dl, ImVec2(a.x + P(l, 1), by + P(l, 1)),
 			  ImVec2(a.x + sw, b.y - P(l, 1)), v);
 	}
@@ -628,31 +567,20 @@ void menu_list_body_scrollbar(MenuList *l, ImDrawList *dl, int area)
 void menu_list_body_key(MenuList *l, ImDrawList *dl, int i, int part, ImVec2 a,
 			ImVec2 b, const char *t, bool lit, bool off, int area)
 {
-	float th = text_h(l, 11);
 	bool down = !off && pressed(l, MENU_TAP_BODY, i, part);
 
-	dl->AddRectFilled(a, b,
-			  down	      ? MOD_KEY_BG_DOWN :
-			  lit && !off ? WHITE :
-					MOD_KEY_BG);
-	dl->AddRect(a, b,
-		    off ? LINE :
-		    lit ? WHITE :
-			  MOD_KEY_EDGE,
-		    0, 0, P(l, 1));
-	caps(dl, l, ImVec2(a.x, (a.y + b.y - th) / 2), b.x - a.x,
-	     off	  ? FAINT :
-	     lit && !down ? BLACK :
-			    WHITE,
-	     t, true);
+	mod_key(dl, a, b, t,
+		(lit ? MOD_KEY_ON : 0) | (off ? MOD_KEY_OFF : 0) |
+			(down ? MOD_KEY_DOWN : 0),
+		P(l, SMALL));
 	if (!off)
 		menu_list_body_spot(l, i, part, a, b, area);
 }
 
-void menu_list_caps(const MenuList *l, ImDrawList *dl, ImVec2 at, float w,
-		    ImU32 col, const char *t, bool centre)
+void menu_list_small(const MenuList *l, ImDrawList *dl, ImVec2 at, float w,
+		     ImU32 col, const char *t, bool centre)
 {
-	caps(dl, l, at, w, col, t, centre);
+	small(dl, l, at, w, col, t, centre);
 }
 
 float menu_list_pt(const MenuList *l, float points)

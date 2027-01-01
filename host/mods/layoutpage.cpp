@@ -104,9 +104,6 @@ struct Row {
 /* points */
 const float KEY = 56, GAP = 6, PAD = 10, HEAD_H = 28, ROW_H = 44;
 
-const ImU32 BAR = IM_COL32(10, 10, 10, 220), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(110, 110, 110, 255);
-
 const char *const LABELS[LAYOUTIO_KEYS] = {
 	"Up", "Down", "Left", "Right", "Rotate", "OK", "Cancel", "View",
 };
@@ -156,12 +153,9 @@ void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
 	 bool off)
 {
 	bool down = S.held >= 0 && S.press.kind == k && S.press.i == i;
-	float th = mod_font(1)->CalcTextSizeA(P(12), FLT_MAX, 0, "A").y;
 
-	dl->AddRectFilled(a, b, down ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	mod_text(dl, true, P(12), ImVec2(a.x + P(4), (a.y + b.y - th) / 2),
-		 b.x - a.x - P(8), off ? DIM : INK, t, true);
+	mod_key(dl, a, b, t,
+		(down ? MOD_KEY_DOWN : 0) | (off ? MOD_KEY_OFF : 0));
 	if (!off && S.nspots < (int)SDL_arraysize(S.spots))
 		S.spots[S.nspots++] = Spot{ k, i, a, b };
 }
@@ -303,7 +297,8 @@ float draw_rows(ImDrawList *dl, ImVec2 o, float w)
 
 	if (!S.nrows)
 		return 0;
-	dl->AddRectFilled(ImVec2(o.x, o.y - h), ImVec2(o.x + w, o.y), BAR);
+	mod_window(dl, ImVec2(o.x, o.y - h), ImVec2(o.x + w, o.y), nullptr,
+		   MOD_WIN_DENSE);
 	for (int i = 0; i < S.nrows; ++i) {
 		const Row *r = &S.rows[i];
 		bool down = S.held >= 0 && S.press.kind == r->kind &&
@@ -312,14 +307,14 @@ float draw_rows(ImDrawList *dl, ImVec2 o, float w)
 			b(o.x + w - P(PAD), a.y + rh - P(2));
 		float ty = r->sub[0] ? a.y + P(4) : (a.y + b.y - th) / 2;
 
-		dl->AddRectFilled(a, b, down ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-		dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
+		mod_tile(dl, a, b, down ? MOD_KEY_DOWN : 0);
 		mod_text(dl, true, P(12), ImVec2(a.x + P(6), ty),
-			 b.x - a.x - P(12), r->off ? DIM : INK, r->text);
+			 b.x - a.x - P(12), r->off ? MOD_TEXT_DIM : MOD_TEXT,
+			 r->text);
 		if (r->sub[0])
 			mod_text(dl, false, P(10),
 				 ImVec2(a.x + P(6), a.y + P(6) + th),
-				 b.x - a.x - P(12), DIM, r->sub);
+				 b.x - a.x - P(12), MOD_TEXT_DIM, r->sub);
 		if (!r->off && S.nspots < (int)SDL_arraysize(S.spots))
 			S.spots[S.nspots++] = Spot{ r->kind, r->id, a, b };
 	}
@@ -414,7 +409,7 @@ void layout_draw(ImDrawList *dl, float w, float h, float pt,
 	}
 	read_rows();
 	top = draw_rows(dl, ImVec2(o.x, o.y - P(GAP)), pw);
-	dl->AddRectFilled(o, ImVec2(o.x + pw, o.y + ph), BAR);
+	mod_window(dl, o, ImVec2(o.x + pw, o.y + ph), nullptr, MOD_WIN_DENSE);
 	/* the header's keys, from the right: Close, Back, then Cancel */
 	kx = o.x + pw - P(PAD) - 2 * k - g;
 	key(dl, K_CLOSE, 0, ImVec2(kx, o.y + P(2)),
@@ -430,7 +425,7 @@ void layout_draw(ImDrawList *dl, float w, float h, float pt,
 	}
 	mod_text(dl, true, P(11),
 		 ImVec2(o.x + P(PAD), o.y + (P(HEAD_H) - th) / 2),
-		 kx - g - o.x - P(PAD), INK, S.crumb);
+		 kx - g - o.x - P(PAD), MOD_TEXT, S.crumb);
 	if (S.garden) {
 		*hit = mod_rect{ P(PAD), h - P(PAD) - ph - top, pw, ph + top };
 		return;

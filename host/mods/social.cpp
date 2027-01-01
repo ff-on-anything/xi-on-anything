@@ -52,18 +52,10 @@ namespace
 const float HEAD_H = 44, GAP = 6, CHIP_H = 44, KEY_H = 44, ROW_H = 50, PAD = 14,
 	    DRAG = 8, BACK_W = 88, CLOSE_W = 80;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    DIVIDER = IM_COL32(34, 34, 34, 255),
-	    BOX = IM_COL32(10, 10, 10, 230), LIT = IM_COL32(38, 38, 38, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    FAINT = IM_COL32(107, 107, 107, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    BLACK = IM_COL32(0, 0, 0, 255),
-	    GREEN = IM_COL32(127, 209, 139, 255),
-	    AMBER = IM_COL32(224, 192, 96, 255),
-	    BLUE = IM_COL32(143, 180, 255, 255),
-	    OFF = IM_COL32(68, 68, 68, 255);
+const ImU32 BLUE = IM_COL32(143, 180, 255, 255),
+	    OFF = IM_COL32(104, 102, 122, 255),
+	    SAID = IM_COL32(0x23, 0x1f, 0x40, 220),
+	    HEARD = IM_COL32(20, 20, 40, 200);
 
 /* Result flags: the icons the game's result rows draw (0x1020bf00). */
 enum : uint32_t {
@@ -804,48 +796,22 @@ float text_w(bool bold, float size, const char *t)
 void caps(ImDrawList *dl, ImVec2 at, float w, ImU32 col, const char *t,
 	  bool centre = false)
 {
-	char up[64];
-	size_t i = 0;
-
-	for (; t[i] && i + 1 < sizeof(up); ++i)
-		up[i] = (char)SDL_toupper((unsigned char)t[i]);
-	up[i] = 0;
-	mod_text(dl, true, P(11), at, w, col, up, centre);
+	mod_text(dl, true, P(11), at, w, col, t, centre);
 }
 
 void key(ImDrawList *dl, int kind, int i, ImVec2 a, ImVec2 b, const char *t,
 	 bool lit = false, bool grey = false)
 {
-	float cy = (a.y + b.y) / 2;
-
-	dl->AddRectFilled(a, b,
-			  lit			    ? MOD_KEY_LIT :
-			  !grey && pressed(kind, i) ? MOD_KEY_BG_DOWN :
-						      MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	caps(dl, ImVec2(a.x + P(4), cy - text_h(11) / 2), b.x - a.x - P(8),
-	     lit  ? MOD_TEXT_DARK :
-	     grey ? FAINT :
-		    WHITE,
-	     t, true);
+	mod_key(dl, a, b, t,
+		(lit ? MOD_KEY_ON : 0) | (grey ? MOD_KEY_OFF : 0) |
+			(!grey && pressed(kind, i) ? MOD_KEY_DOWN : 0));
 	if (!grey)
 		spot(kind, i, a, b);
 }
 
-/* A back chevron key, as the menu list draws it. */
 void back_key(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
-	float cx = a.x + P(12), cy = (a.y + b.y) / 2;
-	ImVec2 pts[3] = { ImVec2(cx + P(5), cy - P(5)), ImVec2(cx, cy),
-			  ImVec2(cx + P(5), cy + P(5)) };
-
-	dl->AddRectFilled(a, b,
-			  pressed(SP_BACK, 0) ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	dl->AddPolyline(pts, 3, WHITE, 0, P(1.5f));
-	caps(dl, ImVec2(cx + P(10), cy - text_h(11) / 2), b.x - cx - P(18),
-	     WHITE, "Back", true);
-	spot(SP_BACK, 0, a, b);
+	key(dl, SP_BACK, 0, a, b, "Back");
 }
 
 /* The list column: sets its area and clamps its scroll. */
@@ -867,7 +833,7 @@ void scrollbar(ImDrawList *dl)
 	h = SDL_max(view * view / (view + S.scroll_max), P(24));
 	y = a.y + (view - h) * S.scroll / S.scroll_max;
 	dl->AddRectFilled(ImVec2(b.x - P(6), y), ImVec2(b.x - P(3), y + h),
-			  FAINT, P(1.5f));
+			  MOD_TEXT_OFF, P(1.5f));
 }
 
 /* A row's spot, only where the row shows. */
@@ -896,10 +862,9 @@ float close_key(ImDrawList *dl, ImVec2 a, ImVec2 b)
 /* The box under the header, split into the list and the card. */
 void body(ImDrawList *dl, ImVec2 a, ImVec2 b, float *split)
 {
-	dl->AddRectFilled(a, b, BOX);
-	dl->AddRect(a, b, LINE, 0, 0, P(1));
+	mod_field(dl, a, b);
 	*split = a.x + (b.x - a.x) * 0.58f;
-	dl->AddLine(ImVec2(*split, a.y), ImVec2(*split, b.y), LINE, P(1));
+	mod_rule(dl, ImVec2(*split, a.y), ImVec2(*split, b.y));
 }
 
 /* The card's keys, stacked from y. */
@@ -916,10 +881,10 @@ void card_keys(ImDrawList *dl, float x0, float x1, float y, const int *acts,
 
 ImU32 result_colour(uint32_t f)
 {
-	return f & RF_SEEKING ? GREEN :
-	       f & RF_AWAY    ? AMBER :
+	return f & RF_SEEKING ? MOD_TEXT_GOOD :
+	       f & RF_AWAY    ? MOD_TEXT_LIT :
 	       f & RF_MENTOR  ? BLUE :
-				INK;
+				MOD_TEXT;
 }
 
 /* The result's state, by the icons the game draws for it. */
@@ -939,16 +904,14 @@ void draw_name_field(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float cy = (a.y + b.y) / 2, th = text_h(14);
 	char t[24];
 
-	dl->AddRectFilled(a, b,
-			  pressed(SP_NAME, 0) ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, lit ? WHITE : MOD_KEY_EDGE, 0, 0, P(1));
+	mod_field(dl, a, b);
 	if (s->name[0] || lit) {
 		snprintf(t, sizeof(t), "%s%s", s->name, lit ? "_" : "");
 		mod_text(dl, false, P(14), ImVec2(a.x + P(12), cy - th / 2),
-			 b.x - a.x - P(24), WHITE, t);
+			 b.x - a.x - P(24), MOD_TEXT, t);
 	} else {
 		mod_text(dl, false, P(14), ImVec2(a.x + P(12), cy - th / 2),
-			 b.x - a.x - P(24), FAINT, "Name");
+			 b.x - a.x - P(24), MOD_TEXT_OFF, "Name");
 	}
 	if (!S.fake[SOCIAL_SEARCH])
 		spot(SP_NAME, 0, a, b);
@@ -975,22 +938,17 @@ float draw_chips(ImDrawList *dl, float x0, float x1, float y)
 		ImVec2 a(x, y), b(x + w, y + h);
 		float ty = y + (h - text_h(12)) / 2;
 
-		dl->AddRectFilled(a, b,
-				  on		      ? WHITE :
-				  pressed(SP_CHIP, c) ? MOD_KEY_BG_DOWN :
-							MOD_KEY_BG,
-				  h / 2);
-		dl->AddRect(a, b, on ? WHITE : FAINT, h / 2, 0, P(1));
-		if (c == s->open_chip)
-			dl->AddRect(ImVec2(a.x - P(2), a.y - P(2)),
-				    ImVec2(b.x + P(2), b.y + P(2)), WHITE,
-				    h / 2, 0, P(1));
-		mod_text(dl, true, P(12), ImVec2(x + P(12), ty), lw + P(1),
-			 on ? BLACK : INK, label);
+		ImU32 ink = mod_key_ground(
+			dl, a, b,
+			(on ? MOD_KEY_ON : 0) |
+				(c == s->open_chip ? MOD_KEY_SET : 0) |
+				(pressed(SP_CHIP, c) ? MOD_KEY_DOWN : 0));
+		mod_text(dl, true, P(12), ImVec2(x + P(12), ty), lw + P(1), ink,
+			 label);
 		if (v[0])
 			mod_text(dl, false, P(12),
 				 ImVec2(x + P(12) + lw + P(6), ty),
-				 w - lw - P(30), IM_COL32(85, 85, 85, 255), v);
+				 w - lw - P(30), ink, v);
 		spot(SP_CHIP, c, a, b);
 		x += w + P(GAP);
 	}
@@ -1005,14 +963,15 @@ float draw_bound(ImDrawList *dl, int bound, const char *label, int value,
 	float kw = P(48), h = P(KEY_H);
 	char t[8];
 
-	caps(dl, ImVec2(x, y + (h - text_h(11)) / 2), P(36), DIM, label);
+	caps(dl, ImVec2(x, y + (h - text_h(11)) / 2), P(36), MOD_TEXT_DIM,
+	     label);
 	x += P(40);
 	for (int k = 0; k < 4; ++k) {
 		if (k == 2) {
 			snprintf(t, sizeof(t), "%d", value);
 			mod_text(dl, true, P(16),
 				 ImVec2(x, y + (h - text_h(16)) / 2), P(44),
-				 WHITE, t, true);
+				 MOD_TEXT, t, true);
 			x += P(44);
 		}
 		key(dl, SP_STEP, bound * 4 + k, ImVec2(x, y),
@@ -1086,8 +1045,8 @@ void draw_results(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		count[0] = 0;
 	mod_text(dl, false, P(11),
 		 ImVec2(a.x + P(PAD), a.y + (th - text_h(11)) / 2),
-		 b.x - a.x - 2 * P(PAD), DIM, count);
-	dl->AddLine(ImVec2(a.x, la.y), ImVec2(b.x, la.y), DIVIDER, P(1));
+		 b.x - a.x - 2 * P(PAD), MOD_TEXT_DIM, count);
+	mod_rule(dl, ImVec2(a.x, la.y), ImVec2(b.x, la.y));
 
 	list_area(la, b, (float)s->nrows * P(ROW_H));
 	dl->PushClipRect(la, b, true);
@@ -1101,19 +1060,19 @@ void draw_results(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (rb.y < la.y || ra.y > b.y)
 			continue;
 		if (i == s->sel || pressed(SP_ROW, i))
-			dl->AddRectFilled(ra, rb,
-					  i == s->sel ? LIT : MOD_KEY_BG_DOWN);
+			mod_row(dl, ra, rb);
 		dot(dl, ImVec2(a.x + P(PAD) + P(5), cy),
 		    result_colour(r->flags));
 		zw = SDL_min(text_w(false, 12, z), (b.x - a.x) * 0.45f);
 		mod_text(dl, true, P(14),
 			 ImVec2(a.x + P(PAD) + P(18), cy - text_h(14) / 2),
-			 b.x - a.x - 3 * P(PAD) - P(18) - zw, WHITE, r->name);
+			 b.x - a.x - 3 * P(PAD) - P(18) - zw, MOD_TEXT,
+			 r->name);
 		mod_text(dl, false, P(12),
 			 ImVec2(b.x - P(PAD) - zw, cy - text_h(12) / 2), zw,
-			 DIM, z);
-		dl->AddLine(ImVec2(a.x, rb.y - P(1)), ImVec2(b.x, rb.y - P(1)),
-			    DIVIDER, P(1));
+			 MOD_TEXT_DIM, z);
+		mod_rule(dl, ImVec2(a.x, rb.y - P(1)),
+			 ImVec2(b.x, rb.y - P(1)));
 		row_spot(i, ra, rb);
 	}
 	dl->PopClipRect();
@@ -1134,9 +1093,9 @@ void draw_result_card(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		return;
 	r = &s->rows[s->sel];
 	self = !S.fake[SOCIAL_SEARCH] && r->id == mods_own_id();
-	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, WHITE, r->name);
+	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, MOD_TEXT, r->name);
 	y += text_h(18) + P(6);
-	mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, DIM,
+	mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, MOD_TEXT_DIM,
 		 zone_name(r->zone));
 	y += text_h(12) + P(4);
 	flag = result_flag(r->flags);
@@ -1144,7 +1103,7 @@ void draw_result_card(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		dot(dl, ImVec2(x0 + P(5), y + text_h(12) / 2),
 		    result_colour(r->flags));
 		mod_text(dl, false, P(12), ImVec2(x0 + P(16), y),
-			 x1 - x0 - P(16), INK, flag);
+			 x1 - x0 - P(16), MOD_TEXT, flag);
 	}
 	y += text_h(12) + P(14);
 	grey[0] = self || r->flags & RF_KNOCK;
@@ -1182,8 +1141,8 @@ const char *const STATES[3] = { "Online", "Away", "Offline" };
 
 ImU32 friend_colour(int state)
 {
-	return state == MOD_FRIEND_ONLINE ? GREEN :
-	       state == MOD_FRIEND_AWAY	  ? AMBER :
+	return state == MOD_FRIEND_ONLINE ? MOD_TEXT_GOOD :
+	       state == MOD_FRIEND_AWAY	  ? MOD_TEXT_LIT :
 					    OFF;
 }
 
@@ -1206,16 +1165,13 @@ void draw_tab(ImDrawList *dl, int i, ImVec2 a, ImVec2 b, const char *t,
 	float x = a.x + (b.x - a.x - tw - sw) / 2;
 
 	if (pressed(SP_TAB, i))
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
+		mod_row(dl, a, b);
 	mod_text(dl, true, P(13), ImVec2(x, cy - text_h(13) / 2), tw + P(1),
-		 lit ? WHITE : DIM, t);
+		 lit ? MOD_TEXT : MOD_TEXT_DIM, t);
 	if (sub)
 		mod_text(dl, false, P(11),
-			 ImVec2(x + tw + P(8), cy - text_h(11) / 2), sw, DIM,
-			 sub);
-	if (lit)
-		dl->AddLine(ImVec2(a.x + P(8), b.y - P(2)),
-			    ImVec2(b.x - P(8), b.y - P(2)), WHITE, P(2));
+			 ImVec2(x + tw + P(8), cy - text_h(11) / 2), sw,
+			 MOD_TEXT_DIM, sub);
 	spot(SP_TAB, i, a, b);
 }
 
@@ -1225,7 +1181,7 @@ float draw_status(ImDrawList *dl, float x0, float x1, float y)
 	static const char *const ST[3] = { "Online", "Away", "Invisible" };
 	float sw = (x1 - x0 - 2 * P(GAP)) / 3;
 
-	caps(dl, ImVec2(x0, y), x1 - x0, DIM, "You are");
+	caps(dl, ImVec2(x0, y), x1 - x0, MOD_TEXT_DIM, "You are");
 	y += text_h(11) + P(6);
 	for (int i = 0; i < 3; ++i) {
 		float x = x0 + (sw + P(GAP)) * (float)i;
@@ -1246,8 +1202,8 @@ void draw_friends_list(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	snprintf(count, sizeof(count), "%d / %d online", f->online, f->n);
 	mod_text(dl, false, P(11),
 		 ImVec2(a.x + P(PAD), a.y + (th - text_h(11)) / 2),
-		 b.x - a.x - 2 * P(PAD), DIM, count);
-	dl->AddLine(ImVec2(a.x, la.y), ImVec2(b.x, la.y), DIVIDER, P(1));
+		 b.x - a.x - 2 * P(PAD), MOD_TEXT_DIM, count);
+	mod_rule(dl, ImVec2(a.x, la.y), ImVec2(b.x, la.y));
 
 	list_area(la, b, (float)f->n * P(ROW_H));
 	dl->PushClipRect(la, b, true);
@@ -1263,28 +1219,27 @@ void draw_friends_list(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (rb.y < la.y || ra.y > b.y)
 			continue;
 		if (i == f->sel || pressed(SP_ROW, i))
-			dl->AddRectFilled(ra, rb,
-					  i == f->sel ? LIT : MOD_KEY_BG_DOWN);
+			mod_row(dl, ra, rb);
 		dot(dl, ImVec2(a.x + P(PAD) + P(5), cy),
 		    friend_colour(r->state));
 		friend_where(r, where, sizeof(where));
 		if (where[0]) {
 			mod_text(dl, true, P(14),
 				 ImVec2(tx, cy - text_h(14) - P(1)),
-				 b.x - tx - sw - P(PAD), off ? DIM : WHITE,
-				 r->handle);
+				 b.x - tx - sw - P(PAD),
+				 off ? MOD_TEXT_DIM : MOD_TEXT, r->handle);
 			mod_text(dl, false, P(11), ImVec2(tx, cy + P(3)),
-				 b.x - tx - sw - P(PAD), DIM, where);
+				 b.x - tx - sw - P(PAD), MOD_TEXT_DIM, where);
 		} else {
 			mod_text(dl, true, P(14),
 				 ImVec2(tx, cy - text_h(14) / 2),
-				 b.x - tx - sw - P(PAD), off ? DIM : WHITE,
-				 r->handle);
+				 b.x - tx - sw - P(PAD),
+				 off ? MOD_TEXT_DIM : MOD_TEXT, r->handle);
 		}
 		caps(dl, ImVec2(b.x - P(PAD) - sw, cy - text_h(11) / 2), sw,
-		     off ? FAINT : INK, STATES[r->state]);
-		dl->AddLine(ImVec2(a.x, rb.y - P(1)), ImVec2(b.x, rb.y - P(1)),
-			    DIVIDER, P(1));
+		     off ? MOD_TEXT_OFF : MOD_TEXT, STATES[r->state]);
+		mod_rule(dl, ImVec2(a.x, rb.y - P(1)),
+			 ImVec2(b.x, rb.y - P(1)));
 		row_spot(i, ra, rb);
 	}
 	dl->PopClipRect();
@@ -1302,20 +1257,20 @@ void draw_friend_card(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 	if (f->status >= 0) {
 		y = draw_status(dl, x0, x1, y) + P(PAD);
-		dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), DIVIDER, P(1));
+		mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 		y += P(PAD);
 	}
 	if (f->sel < 0 || f->sel >= f->n)
 		return;
 	r = &f->list[f->sel];
-	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, WHITE, r->handle);
+	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, MOD_TEXT, r->handle);
 	y += text_h(18) + P(6);
 	dot(dl, ImVec2(x0 + P(5), y + text_h(12) / 2), friend_colour(r->state));
-	mod_text(dl, false, P(12), ImVec2(x0 + P(16), y), x1 - x0 - P(16), INK,
-		 STATES[r->state]);
+	mod_text(dl, false, P(12), ImVec2(x0 + P(16), y), x1 - x0 - P(16),
+		 MOD_TEXT, STATES[r->state]);
 	y += text_h(12) + P(4);
 	friend_where(r, where, sizeof(where));
-	mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, DIM, where);
+	mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, MOD_TEXT_DIM, where);
 	y += text_h(12) + P(14);
 	grey[0] = !r->tell;
 	grey[1] = r->no_send != 0;
@@ -1380,22 +1335,22 @@ void name_row(ImDrawList *dl, int i, ImVec2 a, ImVec2 b, bool lit,
 	float w = b.x - tx - rw - P(PAD);
 
 	if (lit || pressed(SP_ROW, i))
-		dl->AddRectFilled(a, b, lit ? LIT : MOD_KEY_BG_DOWN);
+		mod_row(dl, a, b);
 	if (dot_col)
 		dot(dl, ImVec2(a.x + P(PAD) + P(5), cy), dot_col);
 	if (line && line[0]) {
 		mod_text(dl, true, P(14), ImVec2(tx, cy - text_h(14) - P(1)), w,
-			 WHITE, name);
-		mod_text(dl, false, P(11), ImVec2(tx, cy + P(3)), w, DIM, line);
+			 MOD_TEXT, name);
+		mod_text(dl, false, P(11), ImVec2(tx, cy + P(3)), w,
+			 MOD_TEXT_DIM, line);
 	} else {
 		mod_text(dl, true, P(14), ImVec2(tx, cy - text_h(14) / 2), w,
-			 WHITE, name);
+			 MOD_TEXT, name);
 	}
 	if (right)
-		caps(dl, ImVec2(b.x - rw, cy - text_h(11) / 2), rw, FAINT,
-		     right);
-	dl->AddLine(ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)), DIVIDER,
-		    P(1));
+		caps(dl, ImVec2(b.x - rw, cy - text_h(11) / 2), rw,
+		     MOD_TEXT_OFF, right);
+	mod_rule(dl, ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)));
 	row_spot(i, a, b);
 }
 
@@ -1465,10 +1420,9 @@ void draw_bubbles(ImDrawList *dl, const Thread *t, ImVec2 a, ImVec2 b)
 
 		y -= bh;
 		dl->AddRectFilled(ImVec2(x, y), ImVec2(x + bw, y + bh),
-				  l->out ? IM_COL32(52, 58, 72, 255) : LIT,
-				  P(6));
-		dl->AddText(f, size, ImVec2(x + P(8), y + P(5)), INK, l->text,
-			    NULL, wrap);
+				  l->out ? SAID : HEARD, P(6));
+		mod_put(dl, f, size, ImVec2(x + P(8), y + P(5)), MOD_TEXT,
+			l->text, NULL, wrap);
 		y -= P(GAP);
 	}
 	dl->PopClipRect();
@@ -1484,7 +1438,7 @@ void draw_thread(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	if (m->sel < 0 || m->sel >= m->nth)
 		return;
 	t = &m->th[m->sel];
-	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, WHITE, t->name);
+	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, MOD_TEXT, t->name);
 	y += text_h(18) + P(10);
 	draw_bubbles(dl, t, ImVec2(x0, y),
 		     ImVec2(x1, b.y - P(PAD) - P(KEY_H) - P(10)));
@@ -1509,7 +1463,7 @@ void draw_mail(ImDrawList *dl, ImVec2 a, ImVec2 b, ImVec2 pa, ImVec2 pb)
 			 friend_colour(r->state), r->handle, where, NULL);
 	});
 	/* no friend picked: all of your messages */
-	mod_text(dl, true, P(18), ImVec2(x0, y), pb.x - x0 - P(PAD), WHITE,
+	mod_text(dl, true, P(18), ImVec2(x0, y), pb.x - x0 - P(PAD), MOD_TEXT,
 		 m->mail_sel >= 0 ? S.f.list[idx[m->mail_sel]].handle :
 				    "PlayOnline");
 	pane_keys(dl, pa, pb, ACTS, 1, false);
@@ -1525,11 +1479,11 @@ void draw_ls(ImDrawList *dl, ImVec2 a, ImVec2 b, ImVec2 pa, ImVec2 pb)
 		name_row(dl, k, ra, rb, k == m->ls_sel, 0, LS_NAMES[k], NULL,
 			 NULL);
 	});
-	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, WHITE,
+	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, MOD_TEXT,
 		 LS_NAMES[m->ls_sel]);
 	y += text_h(18) + P(8);
 	/* the /lsmes command's help, "nothing" */
-	mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, DIM,
+	mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, MOD_TEXT_DIM,
 		 "Display current set message.");
 	pane_keys(dl, pa, pb, ACTS, 1, false);
 }
@@ -1540,7 +1494,7 @@ void draw_ask(ImDrawList *dl, ImVec2 a, ImVec2 b, const char *q)
 	float y = b.y - P(PAD) - P(KEY_H), kw = (x1 - x0 - P(GAP)) / 2;
 
 	mod_text(dl, false, P(14), ImVec2(x0, y - text_h(14) - P(10)), x1 - x0,
-		 WHITE, q);
+		 MOD_TEXT, q);
 	key(dl, SP_YES, 0, ImVec2(x0, y), ImVec2(x0 + kw, y + P(KEY_H)), "Yes",
 	    true);
 	key(dl, SP_NO, 0, ImVec2(x1 - kw, y), ImVec2(x1, y + P(KEY_H)), "No");
@@ -1564,7 +1518,7 @@ void draw_blocked(ImDrawList *dl, ImVec2 a, ImVec2 b, ImVec2 pa, ImVec2 pb)
 		    ImVec2(vx + vw, vy + P(KEY_H)), VIEWS[v], v == m->view);
 	}
 	vy += P(KEY_H) + P(8);
-	dl->AddLine(ImVec2(a.x, vy), ImVec2(b.x, vy), DIVIDER, P(1));
+	mod_rule(dl, ImVec2(a.x, vy), ImVec2(b.x, vy));
 	rows(dl, ImVec2(a.x, vy), b, n, [&](int k, ImVec2 ra, ImVec2 rb) {
 		const char *t = m->view ? m->muted[k].name : m->black[k].name;
 
@@ -1575,7 +1529,7 @@ void draw_blocked(ImDrawList *dl, ImVec2 a, ImVec2 b, ImVec2 pa, ImVec2 pb)
 		name = m->black[m->bsel].name;
 	if (m->view == 1 && m->msel >= 0 && m->msel < m->nmuted)
 		name = m->muted[m->msel].name;
-	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, WHITE,
+	mod_text(dl, true, P(18), ImVec2(x0, y), x1 - x0, MOD_TEXT,
 		 name ? name : VIEWS[m->view]);
 	y += text_h(18) + P(8);
 	if (m->view == 1 && m->ask && name) {
@@ -1584,11 +1538,11 @@ void draw_blocked(ImDrawList *dl, ImVec2 a, ImVec2 b, ImVec2 pa, ImVec2 pb)
 	}
 	/* the game's help for its rows and commands */
 	if (name)
-		mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, DIM,
+		mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, MOD_TEXT_DIM,
 			 m->view ? "Remove from the Mute list." :
 				   "Delete from blacklist.");
 	else if (m->view == 0)
-		mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, DIM,
+		mod_text(dl, false, P(12), ImVec2(x0, y), x1 - x0, MOD_TEXT_DIM,
 			 "Add a PC to your blacklist.");
 	if (m->view == 0)
 		pane_keys(dl, pa, pb, name ? BL_ACTS : BL_ACTS + 1,

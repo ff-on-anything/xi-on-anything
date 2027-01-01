@@ -95,11 +95,6 @@ const float PANEL_W = 420, PAD = 14, ROW_H = 44, KEY_H = 56, TEXT = 15,
 /* clear of the status icons above and the buff lists on the right */
 const float PANEL_X = 64, PANEL_Y = 100, PANEL_MAX_H = 0.78f;
 
-const ImU32 CARD = IM_COL32(16, 18, 22, 235),
-	    EDGE = IM_COL32(255, 255, 255, 70),
-	    LINE = IM_COL32(255, 255, 255, 30),
-	    LIT = IM_COL32(224, 192, 96, 255);
-
 struct Spot {
 	int what;
 	ImVec2 a, b;
@@ -260,7 +255,7 @@ float wrapped(ImDrawList *dl, ImVec2 at, float w, const char *t)
 {
 	ImFont *f = mod_font(0);
 
-	dl->AddText(f, P(TEXT), at, MOD_TEXT, t, NULL, w);
+	mod_put(dl, f, P(TEXT), at, MOD_TEXT, t, NULL, w);
 	return f->CalcTextSizeA(P(TEXT), FLT_MAX, w, t).y;
 }
 
@@ -278,11 +273,9 @@ bool held_on(int what)
 void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t,
 	 bool lit = false, bool dim = false)
 {
-	dl->AddRectFilled(a, b, held_on(what) ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, lit ? LIT : MOD_KEY_EDGE, 0, 0, P(lit ? 2 : 1));
-	mod_text(dl, true, P(TEXT),
-		 ImVec2(a.x + P(8), a.y + (b.y - a.y - P(TEXT)) / 2),
-		 b.x - a.x - P(16), dim ? MOD_TEXT_DIM : MOD_TEXT, t, true);
+	mod_key(dl, a, b, t,
+		(held_on(what) ? MOD_KEY_DOWN : 0) | (lit ? MOD_KEY_ON : 0) |
+			(dim ? MOD_KEY_OFF : 0));
 	if (!dim)
 		spot(what, a, b);
 }
@@ -295,8 +288,7 @@ void draw_dead(ImDrawList *dl, float w)
 	ImVec2 a((w - kw) / 2, P(PANEL_Y));
 	float h = th + 2 * kh + 2 * P(PAD);
 
-	dl->AddRectFilled(a, ImVec2(a.x + kw, a.y + h), CARD);
-	dl->AddRect(a, ImVec2(a.x + kw, a.y + h), EDGE, 0, 0, P(1));
+	mod_window(dl, a, ImVec2(a.x + kw, a.y + h), nullptr, MOD_WIN_DENSE);
 	mod_text(dl, true, P(TEXT), ImVec2(a.x + P(PAD), a.y + P(PAD)),
 		 kw - 2 * P(PAD), MOD_TEXT, S.ko);
 	key(dl, K_RETRY, ImVec2(a.x + P(PAD), a.y + th),
@@ -309,14 +301,14 @@ void draw_dead(ImDrawList *dl, float w)
 void row_base(ImDrawList *dl, int what, ImVec2 a, ImVec2 b)
 {
 	if (held_on(what))
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-	dl->AddLine(ImVec2(a.x, b.y), b, LINE, P(1));
+		mod_row(dl, a, b);
+	mod_rule(dl, ImVec2(a.x, b.y), b);
 }
 
 void draw_row(ImDrawList *dl, int i, ImVec2 a, ImVec2 b)
 {
 	const struct mon_row *r = &S.v.row[i];
-	ImU32 ink = r->dim ? MOD_TEXT_DIM : r->now ? LIT : MOD_TEXT;
+	ImU32 ink = r->dim ? MOD_TEXT_DIM : r->now ? MOD_TEXT_LIT : MOD_TEXT;
 	float x = a.x + P(8), cy = (a.y + b.y - P(TEXT)) / 2, right = b.x;
 	char c[16];
 
@@ -350,7 +342,8 @@ void draw_family_row(ImDrawList *dl, int f, ImVec2 a, ImVec2 b)
 	row_base(dl, K_PICK_FAMILY + f, a, b);
 	mod_text(dl, now, P(TEXT),
 		 ImVec2(a.x + P(8), (a.y + b.y - P(TEXT)) / 2),
-		 b.x - a.x - P(16), now ? LIT : MOD_TEXT, FAMILIES[f].name);
+		 b.x - a.x - P(16), now ? MOD_TEXT_LIT : MOD_TEXT,
+		 FAMILIES[f].name);
 	spot(K_PICK_FAMILY + f, a, b);
 }
 
@@ -366,11 +359,9 @@ float draw_slots(ImDrawList *dl, float x, float y, float w)
 		ImVec2 b(a.x + cw, a.y + P(SLOT_H));
 		bool lit = s == S.pick_slot;
 
-		dl->AddRectFilled(a, b,
-				  held_on(K_SLOT + s) ? MOD_KEY_BG_DOWN :
-							MOD_KEY_BG);
-		dl->AddRect(a, b, lit ? LIT : MOD_KEY_EDGE, 0, 0,
-			    P(lit ? 2 : 1));
+		mod_tile(dl, a, b,
+			 (held_on(K_SLOT + s) ? MOD_KEY_DOWN : 0) |
+				 (lit ? MOD_KEY_ON : 0));
 		mod_text(dl, false, P(SMALL),
 			 ImVec2(a.x + P(4), a.y + (P(SLOT_H) - P(SMALL)) / 2),
 			 cw - P(8), MOD_TEXT, S.slots[s][0] ? S.slots[s] : "-");
@@ -483,9 +474,8 @@ void draw_list(ImDrawList *dl, float w, float h)
 		    S.cancel);
 	}
 	dl->ChannelsSetCurrent(0);
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + pw, by + body + foot), CARD);
-	dl->AddRect(ImVec2(x, y), ImVec2(x + pw, by + body + foot), EDGE, 0, 0,
-		    P(1));
+	mod_window(dl, ImVec2(x, y), ImVec2(x + pw, by + body + foot), nullptr,
+		   MOD_WIN_DENSE);
 	dl->ChannelsMerge();
 	S.hits[S.nhits++] = mod_rect{ x, y, pw, by + body + foot - y };
 }

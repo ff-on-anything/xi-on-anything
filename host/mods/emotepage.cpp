@@ -50,14 +50,6 @@ enum { K_MOTION, K_PERFORM };
 const float PAD = 14, CELL_H = 44, GAP = 6, KEY_H = 44, HELP_H = 40,
 	    FOOT_H = 64, CELL_W = 120;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    CELL_BG = IM_COL32(21, 21, 21, 255),
-	    CELL_EDGE = IM_COL32(68, 68, 68, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    GREY = IM_COL32(85, 85, 85, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 struct Row {
 	char text[TEXT], help[HELP];
 	bool dim, blocked;
@@ -118,11 +110,11 @@ void draw_help(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	const Row *r = picked();
 	float y = a.y + (P(HELP_H) - text_h(13)) / 2;
 
-	dl->AddText(mod_font(0), P(13), ImVec2(a.x + P(PAD), y), INK,
-		    r && r->help[0] ? r->help : S.none, NULL,
-		    b.x - a.x - 2 * P(PAD));
-	dl->AddLine(ImVec2(a.x, a.y + P(HELP_H)), ImVec2(b.x, a.y + P(HELP_H)),
-		    LINE, P(1));
+	mod_put(dl, mod_font(0), P(13), ImVec2(a.x + P(PAD), y), MOD_TEXT,
+		r && r->help[0] ? r->help : S.none, NULL,
+		b.x - a.x - 2 * P(PAD));
+	mod_rule(dl, ImVec2(a.x, a.y + P(HELP_H)),
+		 ImVec2(b.x, a.y + P(HELP_H)));
 }
 
 void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
@@ -148,19 +140,18 @@ void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		if (cb.y < a.y || ca.y > b.y)
 			continue;
-		dl->AddRectFilled(ca, cb,
-				  menu_list_body_pressed(&S.list, spot, -1) ?
-					  MOD_KEY_BG_DOWN :
-				  on ? LIT :
-				       CELL_BG);
-		dl->AddRect(ca, cb, on ? WHITE : CELL_EDGE, 0, 0, P(1));
+		mod_tile(dl, ca, cb,
+			 (menu_list_body_pressed(&S.list, spot, -1) ?
+				  MOD_KEY_DOWN :
+				  0) |
+				 (on ? MOD_KEY_ON : 0));
 		mod_text(dl, false, P(13),
 			 ImVec2(ca.x + P(8),
 				ca.y + (P(CELL_H) - text_h(13)) / 2),
 			 cw - P(16),
-			 r->dim ? GREY :
-			 on	? WHITE :
-				  INK,
+			 r->dim ? MOD_TEXT_OFF :
+			 on	? MOD_TEXT :
+				  MOD_TEXT,
 			 r->text);
 		menu_list_body_spot(&S.list, spot, -1, ca, cb, MENU_AREA_ROWS);
 	}
@@ -177,11 +168,11 @@ void draw_foot(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float x = a.x + P(PAD), y = a.y + (P(FOOT_H) - P(KEY_H)) / 2;
 	float kw = P(130), right = b.x - P(PAD);
 
-	dl->AddLine(a, ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, a, ImVec2(b.x, a.y));
 	if (r)
 		mod_text(dl, false, P(13),
 			 ImVec2(x, a.y + (P(FOOT_H) - text_h(13)) / 2),
-			 right - x - 2 * (kw + P(GAP)), DIM, r->text);
+			 right - x - 2 * (kw + P(GAP)), MOD_TEXT_DIM, r->text);
 	for (int i = 0; i < 2; ++i) {
 		float kx =
 			right - (float)(2 - i) * kw - (float)(1 - i) * P(GAP);

@@ -60,10 +60,6 @@ const int DONE_WAIT = 15;
 /* The part of the screen above a phone's keyboard. */
 const float TYPING_H = 0.5f;
 
-const ImU32 SHADE = IM_COL32(0, 0, 0, 90), CARD = IM_COL32(16, 18, 22, 240),
-	    EDGE = IM_COL32(255, 255, 255, 70),
-	    LINE = IM_COL32(255, 255, 255, 30);
-
 struct Spot {
 	int what;
 	ImVec2 a, b;
@@ -202,12 +198,12 @@ ImU32 ink(const struct winio_text *t, bool dim)
 	int v[3];
 
 	if (dim)
-		return MOD_TEXT_DIM;
+		return MOD_TEXT_OFF;
 	for (int i = 0; i < 3; ++i)
 		v[i] = SDL_min(255, (int)(c >> (16 - 8 * i) & 0xff) * 2);
 	/* the game greys what it refuses */
 	if (v[0] < 160 && v[1] < 160 && v[2] < 160)
-		return MOD_TEXT_DIM;
+		return MOD_TEXT_OFF;
 	return IM_COL32(v[0], v[1], v[2], 255);
 }
 
@@ -224,11 +220,7 @@ bool down(int what)
 
 void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t)
 {
-	dl->AddRectFilled(a, b, down(what) ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	mod_text(dl, true, P(TEXT),
-		 ImVec2(a.x + P(6), a.y + (b.y - a.y - P(TEXT)) / 2),
-		 b.x - a.x - P(12), MOD_TEXT, t, true);
+	mod_key(dl, a, b, t, down(what) ? MOD_KEY_DOWN : 0);
 	spot(what, a, b);
 }
 
@@ -303,23 +295,20 @@ void draw_line(ImDrawList *dl, const struct winio_win *w, const Line *l,
 		} else {
 			dim = r->dim;
 		}
-		if (down(r->id))
-			dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-		else if (r->id == w->cursor && w->focus)
-			dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
+		if (down(r->id) || (r->id == w->cursor && w->focus))
+			mod_row(dl, a, b);
 		if (!r->dim && w->focus)
 			spot(r->id, a, b);
 	}
 	if (l->rows)
-		dl->AddLine(ImVec2(x, y + h), ImVec2(x + tw, y + h), LINE,
-			    P(1));
+		mod_rule(dl, ImVec2(x, y + h), ImVec2(x + tw, y + h));
 	/* the game's own cursor colours pulse */
 	if (!draw_words(dl, w, l, x + P(6), y, tw - P(12), h, dim,
 			rows == 1 && !dim && one->id == w->cursor) &&
 	    rows == 1)
 		mod_text(dl, true, P(TEXT),
 			 ImVec2(x + P(6), y + (h - P(TEXT)) / 2), tw - P(12),
-			 dim ? MOD_TEXT_DIM : MOD_TEXT, one->help);
+			 dim ? MOD_TEXT_OFF : MOD_TEXT, one->help);
 }
 
 /* A window's words as one string, for the title and the help line. */
@@ -394,8 +383,8 @@ void draw_side(ImDrawList *dl, float x, float y, float tw)
 		make_lines(w);
 		if (!S.nlines && !w->title[0])
 			continue;
-		dl->AddLine(ImVec2(x, y + P(GAP) / 2),
-			    ImVec2(x + tw, y + P(GAP) / 2), LINE, P(1));
+		mod_rule(dl, ImVec2(x, y + P(GAP) / 2),
+			 ImVec2(x + tw, y + P(GAP) / 2));
 		y += P(GAP);
 		y = draw_box(dl, w, x, y, tw);
 	}
@@ -485,9 +474,7 @@ void draw_boxes(float w, float h)
 			    x;
 		x = SDL_clamp(x, 0.0f, SDL_max(0.0f, w - bw));
 		y = SDL_clamp(y, 0.0f, SDL_max(0.0f, h - bh));
-		dl->AddRectFilled(ImVec2(x, y), ImVec2(x + bw, y + bh), CARD);
-		dl->AddRect(ImVec2(x, y), ImVec2(x + bw, y + bh), EDGE, 0, 0,
-			    P(1));
+		mod_window(dl, ImVec2(x, y), ImVec2(x + bw, y + bh));
 		draw_box(dl, win, x + P(GAP), y + P(GAP), bw - 2 * P(GAP));
 	}
 }
@@ -513,9 +500,8 @@ void draw_behind(float w)
 		     w - 2 * P(PAD));
 	x = (w - cw) / 2;
 	bh = (float)(S.nlines + !!win->title[0]) * P(LINE_H) + 2 * P(PAD);
-	dl->AddRectFilled(ImVec2(x, P(GAP)), ImVec2(x + cw, P(GAP) + bh), CARD);
-	dl->AddRect(ImVec2(x, P(GAP)), ImVec2(x + cw, P(GAP) + bh), EDGE, 0, 0,
-		    P(1));
+	mod_window(dl, ImVec2(x, P(GAP)), ImVec2(x + cw, P(GAP) + bh), NULL,
+		   MOD_WIN_DENSE);
 	draw_box(dl, win, x + P(PAD), P(GAP) + P(PAD), cw - 2 * P(PAD));
 	S.behind = P(GAP) + bh;
 }
@@ -569,9 +555,9 @@ void draw(float w, float h)
 	x = (w - cw) / 2;
 	y = SDL_max(P(GAP), (h - ch) / 2);
 	hit = mod_rect{ x, y, cw, ch };
-	dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, SHADE);
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + cw, y + ch), CARD);
-	dl->AddRect(ImVec2(x, y), ImVec2(x + cw, y + ch), EDGE, 0, 0, P(1));
+	dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, MOD_SCRIM);
+	mod_window(dl, ImVec2(x, y), ImVec2(x + cw, y + ch), NULL,
+		   MOD_WIN_DENSE);
 	x += P(PAD);
 	y += P(PAD);
 	if (title[0]) {
@@ -599,8 +585,8 @@ void draw(float w, float h)
 	draw_side(dl, x, y, tw);
 	y += side;
 	if (help[0]) {
-		dl->AddText(mod_font(0), P(SMALL), ImVec2(x, y + P(GAP) / 2),
-			    MOD_TEXT_DIM, help, NULL, tw);
+		mod_put(dl, mod_font(0), P(SMALL), ImVec2(x, y + P(GAP) / 2),
+			MOD_TEXT_DIM, help, NULL, tw);
 		y += hh;
 	}
 	draw_keys(dl, win, x, y + P(GAP), tw);

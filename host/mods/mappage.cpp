@@ -81,11 +81,7 @@ enum { PEND_FRAMES = 120, REOPEN_FRAMES = 180 };
 const float HEAD_H = 52, TAB_H = 44, KEY_H = 44, SIDE_W = 260, ROW_H = 44,
 	    PIN = 44, PAD = 10, DRAG = 8, TOP = 56;
 
-const ImU32 BAR = IM_COL32(10, 10, 10, 220), LIT = IM_COL32(38, 38, 38, 235),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    RING = IM_COL32(255, 255, 255, 200);
+const ImU32 RING = IM_COL32(0xff, 0xf1, 0xc0, 230);
 
 enum Kind { K_NONE, K_BACK, K_CLOSE, K_TAB, K_ROW, K_PIN, K_MAP, K_PANEL };
 
@@ -179,13 +175,19 @@ void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
 {
 	float th = mod_font(1)->CalcTextSizeA(P(12), FLT_MAX, 0, "A").y;
 
-	dl->AddRectFilled(a, b,
-			  pressed(k, i) ? MOD_KEY_BG_DOWN :
-			  lit		? LIT :
-					  MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	mod_text(dl, true, P(12), ImVec2(a.x + P(PAD), (a.y + b.y - th) / 2),
-		 b.x - a.x - 2 * P(PAD), lit ? WHITE : INK, t, k != K_ROW);
+	if (k != K_ROW) {
+		/* clear of the window's edges */
+		mod_key(dl, ImVec2(a.x + P(4), a.y), ImVec2(b.x - P(4), b.y), t,
+			(pressed(k, i) ? MOD_KEY_DOWN : 0) |
+				(lit ? MOD_KEY_ON : 0));
+	} else {
+		if (lit || pressed(k, i))
+			mod_row(dl, a, b);
+		mod_text(dl, true, P(12),
+			 ImVec2(a.x + P(PAD), (a.y + b.y - th) / 2),
+			 b.x - a.x - 2 * P(PAD), lit ? MOD_TEXT_LIT : MOD_TEXT,
+			 t);
+	}
 	spot(k, i, a, b);
 }
 
@@ -502,19 +504,20 @@ void map_draw(ImDrawList *dl, float w, float h, float pt)
 
 	/* Left: the game's help line runs along the top, its menu at right. */
 	top = P(TOP);
-	dl->AddRectFilled(ImVec2(0, top), ImVec2(P(SIDE_W), h - P(PAD)), BAR);
+	mod_window(dl, ImVec2(0, top), ImVec2(P(SIDE_W), h - P(PAD)), nullptr,
+		   MOD_WIN_DENSE);
 	spot(K_PANEL, 0, ImVec2(0, top), ImVec2(P(SIDE_W), h - P(PAD)));
 	game_text(CAT_TITLES, T_MAP, t, sizeof(t));
 	snprintf(crumb, sizeof(crumb), "Menu / %s", t);
 	th = text_h(11);
 	mod_text(dl, true, P(11), ImVec2(P(PAD), top + P(6)),
-		 P(SIDE_W) - 2 * P(PAD), DIM, crumb);
+		 P(SIDE_W) - 2 * P(PAD), MOD_TEXT_DIM, crumb);
 	tw = mod_font(1)->CalcTextSizeA(P(13), FLT_MAX, 0, S.grid).x;
 	mod_text(dl, true, P(13), ImVec2(P(PAD), top + P(10) + th),
-		 P(SIDE_W) - 3 * P(PAD) - tw, WHITE, S.area);
+		 P(SIDE_W) - 3 * P(PAD) - tw, MOD_TEXT, S.area);
 	mod_text(dl, true, P(13),
 		 ImVec2(P(SIDE_W) - P(PAD) - tw, top + P(10) + th), tw + P(2),
-		 INK, S.grid);
+		 MOD_TEXT, S.grid);
 	top += P(HEAD_H);
 	for (int i = 0; i < TABS; ++i) {
 		float x0 = (float)i * P(SIDE_W) / TABS;
@@ -539,8 +542,7 @@ void map_draw(ImDrawList *dl, float w, float h, float pt)
 			break;
 		y += P(ROW_H);
 		if (r->lit || pressed(K_ROW, i))
-			dl->AddRectFilled(ra, rb,
-					  r->lit ? LIT : MOD_KEY_BG_DOWN);
+			mod_row(dl, ra, rb);
 		if (S.tab == TAB_MARKERS && !S.acts) {
 			/*
 			 * The slot number, a marker for a placed slot as
@@ -550,27 +552,27 @@ void map_draw(ImDrawList *dl, float w, float h, float pt)
 
 			mod_text(dl, true, P(11),
 				 ImVec2(P(PAD), ra.y + (P(ROW_H) - th) / 2), gw,
-				 DIM, r->tag);
+				 MOD_TEXT_DIM, r->tag);
 			if (!r->dim)
 				dl->AddCircleFilled(ImVec2(mx,
 							   ra.y + P(ROW_H) / 2),
-						    P(5), WHITE);
+						    P(5), MOD_TEXT);
 			mod_text(dl, false, P(13),
 				 ImVec2(mx + P(12),
 					ra.y + (P(ROW_H) - text_h(13)) / 2),
 				 P(SIDE_W) - P(PAD) - mx - P(12),
-				 r->dim ? DIM : INK, r->text);
+				 r->dim ? MOD_TEXT_DIM : MOD_TEXT, r->text);
 		} else {
 			mod_text(dl, false, P(13),
 				 ImVec2(P(PAD),
 					ra.y + (P(ROW_H) - text_h(13)) / 2),
 				 P(SIDE_W) - 2 * P(PAD) - gw,
-				 r->lit ? WHITE : INK, r->text);
+				 r->lit ? MOD_TEXT_LIT : MOD_TEXT, r->text);
 			if (gw > 0)
 				mod_text(dl, true, P(11),
 					 ImVec2(P(SIDE_W) - P(PAD) - gw + P(8),
 						ra.y + (P(ROW_H) - th) / 2),
-					 gw, DIM, r->tag);
+					 gw, MOD_TEXT_DIM, r->tag);
 		}
 		spot(K_ROW, i, ra, rb);
 	}

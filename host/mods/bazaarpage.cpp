@@ -55,11 +55,6 @@ const char *const STEP_TEXT[] = { "+1,000", "+100", "+10", "+1",
 /* points */
 const float PAD = 14, SEG_H = 40, GAP = 6, KEY_H = 44, STEP_H = 44;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 struct St {
 	MenuList list;
 	struct bio_item items[NITEMS];
@@ -154,7 +149,7 @@ float draw_segment(ImDrawList *dl, ImVec2 a, ImVec2 b)
 					  y + P(SEG_H)),
 				   MODES[i], i == 0, false);
 	y += P(SEG_H) + P(8);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
 }
 
@@ -179,15 +174,16 @@ void draw_price(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	char t[64], most[24];
 	const char *help = S.sel < 0 ? S.help[0] : S.names[S.sel];
 
-	dl->AddText(mod_font(0), P(13), ImVec2(x, y), INK, help, NULL, w);
+	mod_put(dl, mod_font(0), P(13), ImVec2(x, y), MOD_TEXT, help, NULL, w);
 	y += P(40);
 	draw_steps(dl, x, y, w);
 	y += 2 * (P(STEP_H) + P(GAP)) + P(12);
 	gil(S.price, t, sizeof(t));
 	gil(BIO_MAX_PRICE, most, sizeof(most));
-	mod_text(dl, true, P(18), ImVec2(x, y), w, S.sel < 0 ? DIM : WHITE, t);
-	mod_text(dl, false, P(12), ImVec2(x, y + text_h(18) + P(4)), w, DIM,
-		 most);
+	mod_text(dl, true, P(18), ImVec2(x, y), w,
+		 S.sel < 0 ? MOD_TEXT_DIM : MOD_TEXT, t);
+	mod_text(dl, false, P(12), ImVec2(x, y + text_h(18) + P(4)), w,
+		 MOD_TEXT_DIM, most);
 	y += text_h(18) + text_h(12) + P(20);
 	{
 		float kw = (w - P(GAP)) / 2;
@@ -202,7 +198,8 @@ void draw_price(ImDrawList *dl, ImVec2 a, ImVec2 b)
 				   !on);
 	}
 	y += P(KEY_H) + P(12);
-	dl->AddText(mod_font(0), P(12), ImVec2(x, y), DIM, S.help[1], NULL, w);
+	mod_put(dl, mod_font(0), P(12), ImVec2(x, y), MOD_TEXT_DIM, S.help[1],
+		NULL, w);
 }
 
 void step(int k)

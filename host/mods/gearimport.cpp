@@ -68,20 +68,18 @@ void piece_cell(ImDrawList *dl, const struct gear_game_set *s, int slot,
 		gear_name(GEAR_K_WORN, g->id, t, sizeof(t));
 	else
 		snprintf(t, sizeof(t), "%s", has ? "Take off" : "Leave");
-	if (has)
-		dl->AddRectFilled(a, b, CELL);
-	dl->AddRect(a, b, has ? EDGE : LINE, 0, 0, P(1));
-	menu_list_caps(&U.list, dl, ImVec2(a.x + P(6), a.y + P(4)),
-		       b.x - a.x - P(12), DIM, gear_slot_name(slot));
+	mod_tile(dl, a, b, has ? 0 : MOD_KEY_OFF);
+	menu_list_small(&U.list, dl, ImVec2(a.x + P(6), a.y + P(4)),
+			b.x - a.x - P(12), MOD_TEXT_DIM, gear_slot_name(slot));
 	if (note[0]) {
 		float w = P(62);
 
-		menu_list_caps(&U.list, dl, ImVec2(b.x - w, a.y + P(4)),
-			       w - P(4), INK, note, true);
+		menu_list_small(&U.list, dl, ImVec2(b.x - w, a.y + P(4)),
+				w - P(4), MOD_TEXT, note, true);
 	}
 	wrapped(dl, 11.5f, ImVec2(a.x + P(6), a.y + P(5) + text_h(11)),
 		ImVec2(b.x - P(4), b.y - P(2)),
-		has && !lost && !other ? WHITE : FAINT, t);
+		has && !lost && !other ? MOD_TEXT : MOD_TEXT_OFF, t);
 }
 
 void draw_set(ImDrawList *dl, const struct gear_profile *p, ImVec2 a, ImVec2 b)
@@ -166,7 +164,7 @@ void import_draw(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	if (!I.sets) {
 		panel(dl, a, b);
 		wrapped(dl, 13, ImVec2(a.x + P(PAD), a.y),
-			ImVec2(b.x - P(PAD), a.y + P(50)), INK,
+			ImVec2(b.x - P(PAD), a.y + P(50)), MOD_TEXT,
 			"The game has no equipment sets saved for this "
 			"character.");
 		return;

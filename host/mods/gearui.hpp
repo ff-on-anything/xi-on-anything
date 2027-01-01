@@ -109,14 +109,6 @@ extern Ui U;
 /* points */
 const float PAD = 10, GAP = 8, KEY_H = 44, FOOT_H = 56, BAR_H = 34, SIDE_H = 40;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255), BOX = IM_COL32(10, 10, 10, 235),
-	    EDGE = IM_COL32(107, 107, 107, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), CELL = IM_COL32(21, 21, 21, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    FAINT = IM_COL32(138, 138, 138, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 /* --- shared, gearpage.cpp --- */
 
 float P(float points);

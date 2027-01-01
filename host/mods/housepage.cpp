@@ -54,13 +54,6 @@ enum { K_RETRIEVE, K_STORE };
 const float PAD = 14, CELL_H = 44, GAP = 6, KEY_H = 44, HELP_H = 40,
 	    FOOT_H = 64, CELL_W = 150, ICON = 28;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    CELL_BG = IM_COL32(21, 21, 21, 255),
-	    CELL_EDGE = IM_COL32(68, 68, 68, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 struct Item {
 	uint16_t id;
 	uint32_t count;
@@ -196,10 +189,10 @@ void draw_help(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
 	float y = a.y + (P(HELP_H) - text_h(13)) / 2;
 
-	dl->AddText(mod_font(0), P(13), ImVec2(a.x + P(PAD), y), INK,
-		    S.stores[S.row].help, NULL, b.x - a.x - 2 * P(PAD));
-	dl->AddLine(ImVec2(a.x, a.y + P(HELP_H)), ImVec2(b.x, a.y + P(HELP_H)),
-		    LINE, P(1));
+	mod_put(dl, mod_font(0), P(13), ImVec2(a.x + P(PAD), y), MOD_TEXT,
+		S.stores[S.row].help, NULL, b.x - a.x - 2 * P(PAD));
+	mod_rule(dl, ImVec2(a.x, a.y + P(HELP_H)),
+		 ImVec2(b.x, a.y + P(HELP_H)));
 }
 
 void draw_cell(ImDrawList *dl, int i, ImVec2 ca, ImVec2 cb)
@@ -210,13 +203,11 @@ void draw_cell(ImDrawList *dl, int i, ImVec2 ca, ImVec2 cb)
 	char n[16] = "";
 	bool on = i == S.sel;
 
-	dl->AddRectFilled(ca, cb,
-			  menu_list_body_pressed(&S.list, B_CELL * 10000 + i,
-						 -1) ?
-				  MOD_KEY_BG_DOWN :
-			  on ? LIT :
-			       CELL_BG);
-	dl->AddRect(ca, cb, on ? WHITE : CELL_EDGE, 0, 0, P(1));
+	mod_tile(dl, ca, cb,
+		 (menu_list_body_pressed(&S.list, B_CELL * 10000 + i, -1) ?
+			  MOD_KEY_DOWN :
+			  0) |
+			 (on ? MOD_KEY_ON : 0));
 	if (t)
 		dl->AddImage(ImTextureRef(t),
 			     ImVec2(x, ca.y + (P(CELL_H) - P(ICON)) / 2),
@@ -227,18 +218,18 @@ void draw_cell(ImDrawList *dl, int i, ImVec2 ca, ImVec2 cb)
 	if (it->count > 1) {
 		snprintf(n, sizeof(n), "%u", (unsigned)it->count);
 		w -= mod_font(0)->CalcTextSizeA(P(11), FLT_MAX, 0, n).x + P(4);
-		dl->AddText(mod_font(0), P(11),
-			    ImVec2(cb.x - P(8) -
-					   mod_font(0)
-						   ->CalcTextSizeA(
-							   P(11), FLT_MAX, 0, n)
-						   .x,
-				   ca.y + (P(CELL_H) - text_h(11)) / 2),
-			    DIM, n);
+		mod_put(dl, mod_font(0), P(11),
+			ImVec2(cb.x - P(8) -
+				       mod_font(0)
+					       ->CalcTextSizeA(P(11), FLT_MAX,
+							       0, n)
+					       .x,
+			       ca.y + (P(CELL_H) - text_h(11)) / 2),
+			MOD_TEXT_DIM, n);
 	}
 	mod_text(dl, false, P(13),
 		 ImVec2(x, ca.y + (P(CELL_H) - text_h(13)) / 2), w,
-		 on ? WHITE : INK, it->name);
+		 on ? MOD_TEXT_LIT : MOD_TEXT, it->name);
 }
 
 void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
@@ -278,11 +269,11 @@ void draw_foot(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float x = a.x + P(PAD), y = a.y + (P(FOOT_H) - P(KEY_H)) / 2;
 	float kw = P(130), right = b.x - P(PAD);
 
-	dl->AddLine(a, ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, a, ImVec2(b.x, a.y));
 	if (S.sel >= 0)
 		mod_text(dl, false, P(13),
 			 ImVec2(x, a.y + (P(FOOT_H) - text_h(13)) / 2),
-			 right - x - 2 * (kw + P(GAP)), DIM,
+			 right - x - 2 * (kw + P(GAP)), MOD_TEXT_DIM,
 			 S.items[S.sel].name);
 	for (int i = 0; i < 2; ++i) {
 		float kx =

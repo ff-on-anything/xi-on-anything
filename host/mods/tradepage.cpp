@@ -55,12 +55,6 @@ enum {
 const float PAD = 8, SLOT = 46, ICON = 30, KEY_H = 44, GAP = 6, TILE = 52,
 	    HEAD_H = 26, FOOT_H = 56;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255), LIT = IM_COL32(38, 38, 38, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    OK_INK = IM_COL32(129, 178, 154, 255);
-
 /* Body spot ids: kind * 1000 + a number. */
 enum { B_MINE = 1, B_INV, B_GIL, B_PICK, B_KEY };
 enum { G_LESS, G_MORE };
@@ -293,7 +287,7 @@ void count_at(ImDrawList *dl, ImVec2 b, uint32_t n)
 		return;
 	snprintf(t, sizeof(t), "%u", (unsigned)n);
 	mod_text(dl, true, P(11), ImVec2(b.x - P(30), b.y - text_h(11) - P(2)),
-		 P(28), WHITE, t);
+		 P(28), MOD_TEXT, t);
 }
 
 /* A side's name, its OK, its eight slots and its gil. */
@@ -306,12 +300,12 @@ void pane(ImDrawList *dl, ImVec2 a, ImVec2 b, bool mine)
 	char gil[24];
 	bool ok = state == PRESSED_OK;
 
-	dl->AddRect(a, b, ok ? OK_INK : LINE, 0, 0, P(1));
-	mod_text(dl, true, P(13), ImVec2(x, y), w - P(40), WHITE,
+	mod_tile(dl, a, b, ok ? MOD_KEY_ON : 0);
+	mod_text(dl, true, P(13), ImVec2(x, y), w - P(40), MOD_TEXT,
 		 mine && !S.t.npc ? S.me : S.t.partner);
 	if (ok)
-		menu_list_caps(&S.list, dl, ImVec2(b.x - P(PAD) - P(36), y),
-			       P(36), OK_INK, "OK");
+		menu_list_small(&S.list, dl, ImVec2(b.x - P(PAD) - P(36), y),
+				P(36), MOD_TEXT_GOOD, "OK");
 	y += P(HEAD_H);
 	for (int k = 1; k <= SLOTS; ++k) {
 		ImVec2 ta(x + (float)((k - 1) % 4) * (sw + P(4)),
@@ -321,8 +315,8 @@ void pane(ImDrawList *dl, ImVec2 a, ImVec2 b, bool mine)
 		int id = B_MINE * 1000 + k;
 
 		if (mine && full && menu_list_body_pressed(&S.list, id, -1))
-			dl->AddRectFilled(ta, tb, MOD_KEY_BG_DOWN);
-		dl->AddRect(ta, tb, full ? DIM : LINE, 0, 0, P(1));
+			mod_row(dl, ta, tb);
+		mod_tile(dl, ta, tb, full ? 0 : MOD_KEY_OFF);
 		if (!full)
 			continue;
 		icon(dl, s[k].id,
@@ -335,14 +329,14 @@ void pane(ImDrawList *dl, ImVec2 a, ImVec2 b, bool mine)
 			menu_list_body_spot(&S.list, id, -1, ta, tb, -1);
 	}
 	y += 2 * (sw + P(4)) + P(4);
-	menu_list_caps(&S.list, dl, ImVec2(x, y + (P(KEY_H) - text_h(11)) / 2),
-		       P(40), DIM, "Gil");
+	menu_list_small(&S.list, dl, ImVec2(x, y + (P(KEY_H) - text_h(11)) / 2),
+			P(40), MOD_TEXT_DIM, "Gil");
 	snprintf(gil, sizeof(gil), "%u",
 		 (unsigned)(mine ? gil_shown() : s[GIL].count));
 	if (!mine) {
 		mod_text(dl, true, P(14),
 			 ImVec2(x + P(44), y + (P(KEY_H) - text_h(14)) / 2),
-			 w - P(44), INK, gil);
+			 w - P(44), MOD_TEXT, gil);
 		return;
 	}
 	menu_list_body_key(&S.list, dl, B_GIL * 1000 + G_LESS, -1,
@@ -351,7 +345,7 @@ void pane(ImDrawList *dl, ImVec2 a, ImVec2 b, bool mine)
 			   false, !gil_shown());
 	mod_text(dl, true, P(14),
 		 ImVec2(x + P(44) + P(KEY_H), y + (P(KEY_H) - text_h(14)) / 2),
-		 w - P(48) - 2 * P(KEY_H), INK, gil, true);
+		 w - P(48) - 2 * P(KEY_H), MOD_TEXT, gil, true);
 	menu_list_body_key(&S.list, dl, B_GIL * 1000 + G_MORE, -1,
 			   ImVec2(b.x - P(PAD) - P(KEY_H), y),
 			   ImVec2(b.x - P(PAD), y + P(KEY_H)), "+", false,
@@ -381,8 +375,8 @@ void grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
 			continue;
 		if (lit || menu_list_body_pressed(&S.list,
 						  B_INV * 1000 + v->index, -1))
-			dl->AddRectFilled(ta, tb, lit ? LIT : MOD_KEY_BG_DOWN);
-		dl->AddRect(ta, tb, lit || in ? WHITE : LINE, 0, 0, P(1));
+			mod_row(dl, ta, tb);
+		mod_tile(dl, ta, tb, lit || in ? MOD_KEY_ON : 0);
 		icon(dl, v->id,
 		     ImVec2((ta.x + tb.x - is) / 2, (ta.y + tb.y - is) / 2), is,
 		     !on);
@@ -415,13 +409,13 @@ void picker(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	snprintf(t, sizeof(t), "%u / %u", (unsigned)S.pick.n,
 		 (unsigned)S.pick.max);
 	mod_text(dl, true, P(13), ImVec2(x, y + (k - text_h(13)) / 2), P(150),
-		 WHITE, name);
+		 MOD_TEXT, name);
 	x += P(156);
 	menu_list_body_key(&S.list, dl, B_PICK * 1000 + P_LESS, -1,
 			   ImVec2(x, y), ImVec2(x + k, y + k), "-", false,
 			   S.pick.n <= 1);
 	mod_text(dl, true, P(14), ImVec2(x + k, y + (k - text_h(14)) / 2),
-		 P(80), WHITE, t, true);
+		 P(80), MOD_TEXT, t, true);
 	x += k + P(80);
 	menu_list_body_key(&S.list, dl, B_PICK * 1000 + P_MORE, -1,
 			   ImVec2(x, y), ImVec2(x + k, y + k), "+", false,
@@ -440,7 +434,7 @@ void footer(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float k = P(KEY_H), y = a.y + (P(FOOT_H) - k) / 2, right = b.x - P(PAD);
 	bool ok = S.t.state == PRESSED_OK;
 
-	dl->AddLine(a, ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, a, ImVec2(b.x, a.y));
 	if (S.pick.index >= 0) {
 		picker(dl, a, b);
 		return;
@@ -626,8 +620,8 @@ void trade_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	if (!S.t.npc)
 		pane(dl, ImVec2(a.x + half + P(GAP), a.y), ImVec2(b.x, top),
 		     false);
-	menu_list_caps(&S.list, dl, ImVec2(a.x + P(PAD), top + P(PAD)), P(200),
-		       DIM, "Inventory");
+	menu_list_small(&S.list, dl, ImVec2(a.x + P(PAD), top + P(PAD)), P(200),
+			MOD_TEXT_DIM, "Inventory");
 	grid(dl, ImVec2(a.x, top + P(PAD) + P(HEAD_H) - P(6)),
 	     ImVec2(b.x, b.y - P(FOOT_H)));
 	footer(dl, ImVec2(a.x, b.y - P(FOOT_H)), b);

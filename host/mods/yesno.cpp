@@ -46,9 +46,6 @@ enum {
 /* points */
 const float CARD_W = 380, PAD = 18, KEY_H = 56, GAP = 12, TEXT = 17, TAG = 13;
 
-const ImU32 SHADE = IM_COL32(0, 0, 0, 90), CARD = IM_COL32(16, 18, 22, 235),
-	    EDGE = IM_COL32(255, 255, 255, 70);
-
 struct Key {
 	int row;
 	const char *label;
@@ -192,20 +189,17 @@ void draw(float w, float h)
 			      h - hh - th - P(KEY_H) - 3 * P(PAD));
 	y = top;
 	if (S.now.kind != YN_DEAD)
-		dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), SHADE);
-	dl->AddRectFilled(ImVec2(x, y),
-			  ImVec2(x + cw, y + hh + th + P(KEY_H) + 2 * P(PAD)),
-			  CARD);
-	dl->AddRect(ImVec2(x, y),
-		    ImVec2(x + cw, y + hh + th + P(KEY_H) + 2 * P(PAD)), EDGE,
-		    0, 0, P(1));
+		dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), MOD_SCRIM);
+	mod_window(dl, ImVec2(x, y),
+		   ImVec2(x + cw, y + hh + th + P(KEY_H) + 2 * P(PAD)), NULL,
+		   MOD_WIN_DENSE);
 	y += P(PAD);
 	if (title[0])
-		dl->AddText(fb, P(TAG), ImVec2(x + P(PAD), y), MOD_TEXT_DIM,
-			    title, NULL, tw);
+		mod_put(dl, fb, P(TAG), ImVec2(x + P(PAD), y), MOD_TEXT_DIM,
+			title, NULL, tw);
 	if (text[0])
-		dl->AddText(f, P(TEXT), ImVec2(x + P(PAD), y + hh), MOD_TEXT,
-			    text, NULL, tw);
+		mod_put(dl, f, P(TEXT), ImVec2(x + P(PAD), y + hh), MOD_TEXT,
+			text, NULL, tw);
 	y += hh + th;
 	kw = (tw - (float)(S.nkeys - 1) * P(GAP)) / (float)S.nkeys;
 	for (int i = 0; i < S.nkeys; ++i) {
@@ -216,14 +210,8 @@ void draw(float w, float h)
 
 		k->a = ImVec2(x + P(PAD) + (float)i * (kw + P(GAP)), y);
 		k->b = ImVec2(k->a.x + kw, y + P(KEY_H));
-		dl->AddRectFilled(k->a, k->b,
-				  down ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-		dl->AddRect(k->a, k->b, lit ? MOD_KEY_LIT : MOD_KEY_EDGE, 0, 0,
-			    P(lit ? 2 : 1));
-		mod_text(dl, true, P(TEXT),
-			 ImVec2(k->a.x + P(8),
-				k->a.y + (P(KEY_H) - P(TEXT)) / 2),
-			 kw - P(16), MOD_TEXT, k->label, true);
+		mod_key(dl, k->a, k->b, k->label,
+			(lit ? MOD_KEY_ON : 0) | (down ? MOD_KEY_DOWN : 0));
 	}
 	hit = mod_rect{ x, top, cw, y + P(KEY_H) + P(PAD) - top };
 	mods_set_hits(&MOD_YESNO, &hit, 1);

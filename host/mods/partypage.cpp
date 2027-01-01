@@ -152,16 +152,6 @@ enum { NMEM = 6, NHELP = 48 };
 const float PAD = 10, MEM_H = 44, KEY_H = 44, GAP = 6, FOOT_H = 56, OPT_H = 44,
 	    BAR_H = 4;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    ROW_LINE = IM_COL32(30, 30, 30, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), GOLD = IM_COL32(224, 192, 96, 255),
-	    HP_INK = IM_COL32(129, 178, 154, 255),
-	    MP_INK = IM_COL32(143, 180, 255, 255),
-	    BAR_BG = IM_COL32(42, 42, 42, 255);
-
 /* Body spot ids: kind * 1000 + a number. */
 enum { B_MEM = 1, B_OPT, B_KEY };
 
@@ -785,14 +775,14 @@ float top_bar(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float y = a.y + P(8), w = b.x - a.x - 2 * P(PAD), h;
 	const char *t = help(row_help());
 
-	mod_text(dl, true, P(15), ImVec2(a.x + P(PAD), y), w, WHITE,
+	mod_text(dl, true, P(15), ImVec2(a.x + P(PAD), y), w, MOD_TEXT,
 		 menu()->rows[S.row].label);
 	y += text_h(15) + P(4);
-	dl->AddText(mod_font(0), P(12), ImVec2(a.x + P(PAD), y), DIM, t, NULL,
-		    w);
+	mod_put(dl, mod_font(0), P(12), ImVec2(a.x + P(PAD), y), MOD_TEXT_DIM,
+		t, NULL, w);
 	h = mod_font(0)->CalcTextSizeA(P(12), FLT_MAX, w, t).y;
 	y += h + P(8);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
 }
 
@@ -817,17 +807,8 @@ float opt_row(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		x += w + P(GAP);
 	}
 	y += P(OPT_H) + P(PAD);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), ROW_LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
-}
-
-void bar(ImDrawList *dl, ImVec2 a, float w, int pct, ImU32 col)
-{
-	dl->AddRectFilled(a, ImVec2(a.x + w, a.y + P(BAR_H)), BAR_BG);
-	dl->AddRectFilled(a,
-			  ImVec2(a.x + w * (float)SDL_clamp(pct, 0, 100) / 100,
-				 a.y + P(BAR_H)),
-			  col);
 }
 
 void member(ImDrawList *dl, int i, ImVec2 a, ImVec2 b)
@@ -840,16 +821,17 @@ void member(ImDrawList *dl, int i, ImVec2 a, ImVec2 b)
 	char zone[64];
 
 	if (lit || menu_list_body_pressed(&S.list, B_MEM * 1000 + i, -1))
-		dl->AddRectFilled(a, b, lit ? LIT : MOD_KEY_BG_DOWN);
+		mod_row(dl, a, b);
 	if (lit)
 		dl->AddLine(ImVec2(a.x + P(1), a.y), ImVec2(a.x + P(1), b.y),
-			    WHITE, P(2));
-	dl->AddLine(ImVec2(a.x, b.y), ImVec2(b.x, b.y), ROW_LINE, P(1));
+			    MOD_TEXT, P(2));
+	mod_rule(dl, ImVec2(a.x, b.y), ImVec2(b.x, b.y));
 	if (is_leader(i)) {
 		float r = P(4);
 
 		dl->AddQuadFilled(ImVec2(x + r, cy - r), ImVec2(x + 2 * r, cy),
-				  ImVec2(x + r, cy + r), ImVec2(x, cy), GOLD);
+				  ImVec2(x + r, cy + r), ImVec2(x, cy),
+				  MOD_TEXT_LIT);
 	}
 	x += P(16);
 	job[0] = 0;
@@ -858,25 +840,27 @@ void member(ImDrawList *dl, int i, ImVec2 a, ImVec2 b)
 	if (m->sj > 0 && m->sj < (int)SDL_arraysize(JOBS))
 		snprintf(job + strlen(job), sizeof(job) - strlen(job),
 			 " / %s%d", JOBS[m->sj], m->sl);
-	mod_text(dl, true, P(13), ImVec2(x, a.y + P(5)), nw, WHITE, m->name);
+	mod_text(dl, true, P(13), ImVec2(x, a.y + P(5)), nw, MOD_TEXT, m->name);
 	mod_text(dl, false, P(11), ImVec2(x, a.y + P(5) + text_h(13) + P(2)),
-		 nw, DIM, job);
+		 nw, MOD_TEXT_DIM, job);
 	x += nw + P(8);
 	snprintf(v, sizeof(v), "HP %d%%", m->hpp);
-	mod_text(dl, false, P(11), ImVec2(x, cy - text_h(11) - P(2)), mw, INK,
-		 v);
-	bar(dl, ImVec2(x, cy + P(3)), mw, m->hpp, HP_INK);
+	mod_text(dl, false, P(11), ImVec2(x, cy - text_h(11) - P(2)), mw,
+		 MOD_TEXT, v);
+	mod_gauge(dl, ImVec2(x, cy + P(3)), ImVec2(x + mw, cy + P(3 + BAR_H)),
+		  (float)m->hpp / 100, MOD_GAUGE_HP);
 	x += mw + P(8);
 	snprintf(v, sizeof(v), "MP %d%%", m->mpp);
-	mod_text(dl, false, P(11), ImVec2(x, cy - text_h(11) - P(2)), mw, INK,
-		 v);
-	bar(dl, ImVec2(x, cy + P(3)), mw, m->mpp, MP_INK);
+	mod_text(dl, false, P(11), ImVec2(x, cy - text_h(11) - P(2)), mw,
+		 MOD_TEXT, v);
+	mod_gauge(dl, ImVec2(x, cy + P(3)), ImVec2(x + mw, cy + P(3 + BAR_H)),
+		  (float)m->mpp / 100, MOD_GAUGE_MP);
 	x += mw + P(8);
 	/* the zone, for a member somewhere else */
 	if (m->zone && m->zone != S.zone) {
 		mod_zone_name((uint32_t)m->zone, zone, sizeof(zone));
 		mod_text(dl, false, P(11), ImVec2(x, cy - text_h(11) / 2), zw,
-			 DIM, zone);
+			 MOD_TEXT_DIM, zone);
 	}
 }
 
@@ -908,7 +892,7 @@ void footer(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float x = b.x - P(PAD), y = a.y + (P(FOOT_H) - P(KEY_H)) / 2;
 	const char *t = "";
 
-	dl->AddLine(ImVec2(a.x, a.y), ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, a.y), ImVec2(b.x, a.y));
 	for (int i = n - 1; i >= 0; --i) {
 		float w = SDL_max(P(88),
 				  mod_font(1)->CalcTextSizeA(P(12), FLT_MAX, 0,
@@ -929,9 +913,9 @@ void footer(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		t = S.n ? S.m[S.pick].name : "";
 	else if ((c == C_DIST || c == C_DISTC) && S.qm >= 0)
 		t = S.m[S.qm].name;
-	dl->AddText(mod_font(0), P(12),
-		    ImVec2(a.x + P(PAD), a.y + (P(FOOT_H) - text_h(12)) / 2),
-		    INK, t, NULL, x - a.x - 2 * P(PAD));
+	mod_put(dl, mod_font(0), P(12),
+		ImVec2(a.x + P(PAD), a.y + (P(FOOT_H) - text_h(12)) / 2),
+		MOD_TEXT, t, NULL, x - a.x - 2 * P(PAD));
 }
 
 } // namespace

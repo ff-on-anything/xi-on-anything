@@ -40,10 +40,7 @@ enum { NPINS = 192, NSPOTS = 8 + NPINS };
 const float HEAD_H = 28, KEY_H = 44, SIDE_W = 176, ROW_H = 44, PIN = 44,
 	    PAD = 10, DRAG = 8;
 
-const ImU32 BAR = IM_COL32(10, 10, 10, 220), LIT = IM_COL32(38, 38, 38, 235),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    RING = IM_COL32(255, 255, 255, 200);
+const ImU32 RING = IM_COL32(0xff, 0xf1, 0xc0, 230);
 
 enum Kind { K_NONE, K_BACK, K_CLOSE, K_ROW, K_PIN, K_MAP };
 
@@ -105,13 +102,19 @@ void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
 {
 	float th = mod_font(1)->CalcTextSizeA(P(12), FLT_MAX, 0, "A").y;
 
-	dl->AddRectFilled(a, b,
-			  pressed(k, i) ? MOD_KEY_BG_DOWN :
-			  lit		? LIT :
-					  MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	mod_text(dl, true, P(12), ImVec2(a.x + P(PAD), (a.y + b.y - th) / 2),
-		 b.x - a.x - 2 * P(PAD), lit ? WHITE : INK, t, k != K_ROW);
+	if (k != K_ROW) {
+		/* clear of the window's edges */
+		mod_key(dl, ImVec2(a.x + P(4), a.y), ImVec2(b.x - P(4), b.y), t,
+			(pressed(k, i) ? MOD_KEY_DOWN : 0) |
+				(lit ? MOD_KEY_ON : 0));
+	} else {
+		if (lit || pressed(k, i))
+			mod_row(dl, a, b);
+		mod_text(dl, true, P(12),
+			 ImVec2(a.x + P(PAD), (a.y + b.y - th) / 2),
+			 b.x - a.x - 2 * P(PAD), lit ? MOD_TEXT_LIT : MOD_TEXT,
+			 t);
+	}
 	spot(k, i, a, b);
 }
 
@@ -224,21 +227,19 @@ void region_draw(ImDrawList *dl, float w, float h, float pt)
 	 * sit at the bottom right.
 	 */
 	top = h - P(PAD) - P(KEY_H) - 4 * P(ROW_H) - P(HEAD_H);
-	dl->AddRectFilled(ImVec2(0, top), ImVec2(P(SIDE_W), h - P(PAD)), BAR);
+	mod_window(dl, ImVec2(0, top), ImVec2(P(SIDE_W), h - P(PAD)), nullptr,
+		   MOD_WIN_DENSE);
 	snprintf(S.crumb, sizeof(S.crumb), "Region Info / %s",
 		 ROWS[SDL_clamp(S.row, 0, 3)]);
 	th = mod_font(1)->CalcTextSizeA(P(11), FLT_MAX, 0, "A").y;
 	mod_text(dl, true, P(11), ImVec2(P(PAD), top + (P(HEAD_H) - th) / 2),
-		 P(SIDE_W) - 2 * P(PAD), INK, S.crumb);
+		 P(SIDE_W) - 2 * P(PAD), MOD_TEXT, S.crumb);
 	top += P(HEAD_H);
 	for (int i = 0; i < 4; ++i) {
 		float y = top + (float)i * P(ROW_H);
 
 		key(dl, K_ROW, i, ImVec2(0, y), ImVec2(P(SIDE_W), y + P(ROW_H)),
 		    ROWS[i], i == S.row);
-		if (i == S.row)
-			dl->AddLine(ImVec2(P(1), y), ImVec2(P(1), y + P(ROW_H)),
-				    WHITE, P(2));
 	}
 	top += 4 * P(ROW_H);
 	half = P(SIDE_W) / 2;

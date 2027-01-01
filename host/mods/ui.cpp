@@ -13,40 +13,55 @@
 #include "../svc/res.h"
 #include "ui.hpp"
 
-ImFont *mod_font(int bold)
+/* points: the keys' sizes on a phone, and on a tablet */
+struct Sizes {
+	float right, foot; /* from the screen's edges */
+	float key_w, block_w;
+	float tile_w, tile_h;
+	float side_gap; /* from the Menu column to the block */
+};
+static const Sizes PHONE = { 4, 14, 56, 324, 48, 42, 72 };
+static const Sizes TABLET = { 12, 24, 78, 388, 60, 53, 12 };
+static const float TAP = 44, TILE_GAP = 4, ROW_GAP = 10;
+
+static const Sizes *sizes(void)
 {
-	static ImFont *fonts[2];
-	ImFont **f = &fonts[bold ? 1 : 0];
-
-	if (!*f) {
-		size_t n = 0;
-		const char *ttf = xi_embedded(
-			bold ? "font/Inter-Bold" : "font/Inter-Regular", &n);
-		ImFontConfig cfg;
-
-		cfg.FontDataOwnedByAtlas = false;
-		*f = ttf ? ImGui::GetIO().Fonts->AddFontFromMemoryTTF(
-				   (void *)ttf, (int)n, 16.0f, &cfg) :
-			   ImGui::GetFont();
-	}
-	return *f;
+	return mod_phone() ? &PHONE : &TABLET;
 }
 
-/* The launchers' place, as actions.cpp lays them out, in points. */
-static const float LAUNCH_MARGIN_X = 12, LAUNCH_MARGIN_Y = 14, LAUNCH_H = 44,
-		   LAUNCH_GAP = 4, SIDE_KEY = 44, SIDE_GAP = 6;
-enum { LAUNCH_ROWS = 3 };
-
-ImVec2 mod_side_key(float w, float h, int slot)
+float mod_margin(void)
 {
-	float pt = mod_points(w);
-	float right = w - LAUNCH_MARGIN_X * pt;
-	float top = h - LAUNCH_MARGIN_Y * pt - LAUNCH_ROWS * LAUNCH_H * pt -
-		    (LAUNCH_ROWS - 1) * LAUNCH_GAP * pt;
-	int below = MOD_SIDE_COUNT - slot;
+	return sizes()->right * mod_unit();
+}
 
-	return ImVec2(right - SIDE_KEY * pt,
-		      top - below * (SIDE_KEY + SIDE_GAP) * pt);
+ModBox mod_command_block(float w, float h)
+{
+	const Sizes *z = sizes();
+	float pt = mod_points(w), right = w - z->right * pt;
+	float foot = h - z->foot * pt;
+	float tall = 2 * z->tile_h + TILE_GAP + ROW_GAP;
+
+	return { ImVec2(right - z->block_w * pt,
+			foot - mod_key_h() - tall * pt),
+		 ImVec2(right, foot) };
+}
+
+ModBox mod_side_key(float w, float h, int slot)
+{
+	const Sizes *z = sizes();
+	ModBox block = mod_command_block(w, h);
+	float pt = mod_points(w), kw = z->key_w * pt, tap = TAP * pt, x, cy;
+
+	if (slot <= MOD_SIDE_CANCEL) {
+		x = block.a.x - z->side_gap * pt - kw;
+		cy = block.b.y - mod_key_h() / 2 -
+		     (float)(MOD_SIDE_CANCEL - slot) * tap;
+	} else {
+		x = block.b.x -
+		    (float)(MOD_SIDE_EQUIP - slot + 1) * (kw + 8 * pt) + 8 * pt;
+		cy = block.a.y - ROW_GAP * pt - mod_key_h() / 2;
+	}
+	return { ImVec2(x, cy - tap / 2), ImVec2(x + kw, cy + tap / 2) };
 }
 
 float mod_points(float w)
@@ -54,11 +69,12 @@ float mod_points(float w)
 	return draw_points((uint32_t)w);
 }
 
-void mod_text(ImDrawList *dl, bool bold, float size, ImVec2 at, float w,
+void mod_text(ImDrawList *dl, int font, float size, ImVec2 at, float w,
 	      ImU32 col, const char *t, bool centre)
 {
-	ImFont *f = mod_font(bold);
+	ImFont *f = mod_font(font);
 	ImVec2 sz = f->CalcTextSizeA(size, FLT_MAX, 0, t);
+	float rim = 2 * mod_unit();
 
 	if (sz.x > w && sz.x > 0) {
 		size = SDL_max(size * w / sz.x, size * 0.75f);
@@ -66,8 +82,9 @@ void mod_text(ImDrawList *dl, bool bold, float size, ImVec2 at, float w,
 	}
 	if (centre && sz.x < w)
 		at.x += (w - sz.x) / 2;
-	ImVec4 clip(at.x, at.y, at.x + w, at.y + sz.y + 2);
-	dl->AddText(f, size, at, col, t, NULL, 0, &clip);
+	ImVec4 clip(at.x - rim, at.y - rim, at.x + w + rim,
+		    at.y + sz.y + 2 * rim);
+	mod_put(dl, f, size, at, col, t, NULL, 0, &clip);
 }
 
 void mod_zone_name(uint32_t id, char *out, size_t n)
