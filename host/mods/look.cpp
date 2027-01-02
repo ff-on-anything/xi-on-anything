@@ -10,9 +10,12 @@ extern "C" {
 #include "../svc/config.h"
 }
 #include "../svc/draw.h"
+#include "../svc/look.h"
 #include "host.h"
 #include "imgui_internal.h"
 #include "look.hpp"
+#include "mods.h"
+#include "ui.hpp"
 
 namespace
 {
@@ -531,4 +534,56 @@ void mod_arrow(ImDrawList *dl, ImVec2 tip)
 {
 	arrow_half(dl, tip, -1);
 	arrow_half(dl, tip, 1);
+}
+
+/* --- for mods in C (svc/look.h) ------------------------------------------- */
+
+void look_window(float x0, float y0, float x1, float y1, const char *title)
+{
+	ImDrawList *dl = xi_gui_step_list();
+
+	if (dl)
+		mod_window(dl, ImVec2(x0, y0), ImVec2(x1, y1), title);
+}
+
+void look_gauge(float x0, float y0, float x1, float y1, float full)
+{
+	ImDrawList *dl = xi_gui_step_list();
+
+	if (dl)
+		mod_gauge(dl, ImVec2(x0, y0), ImVec2(x1, y1), full,
+			  MOD_GAUGE_TP);
+}
+
+void look_label(float x, float y, float size, uint32_t argb, const char *utf8,
+		float room)
+{
+	ImDrawList *dl = xi_gui_step_list();
+	ImU32 col = IM_COL32(argb >> 16 & 0xff, argb >> 8 & 0xff, argb & 0xff,
+			     argb >> 24);
+
+	if (dl)
+		mod_label(dl, size, ImVec2(x, y), col, utf8, room);
+}
+
+float look_label_width(float size, const char *utf8)
+{
+	return mod_label_w(size, utf8);
+}
+
+int look_phone(void)
+{
+	return mod_phone();
+}
+
+int look_list_spot(float *x, float *top, float *bottom)
+{
+	float h = ImGui::GetIO().DisplaySize.y;
+
+	if (!mods_blocks(MOD_BLOCK_CHAT_LOG))
+		return 0;
+	*x = mod_margin();
+	*top = P(mod_phone() ? 78 : 142);
+	*bottom = h - P(mod_phone() ? 150 : 260);
+	return 1;
 }

@@ -26,5 +26,7 @@ const ModwinArt *modwin_gauge(void);
 
 /* What dl draws next blends so, as D3DBLEND values (gui.cpp). */
 extern "C" void xi_gui_blend(struct ImDrawList *dl, int src, int dst);
+/* The list a mod's draw step (svc/draw.h) draws on. NULL outside one. */
+extern "C" struct ImDrawList *xi_gui_step_list(void);
 
 #endif

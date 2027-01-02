@@ -6,6 +6,7 @@
  *    leader.
  *  - The other two parties of an alliance have a window each: above yours
  *    on a tablet, narrow and to its left on a phone.
+ *  - Windows that would reach the keys on the right move clear of them.
  *  - Tap a row to target that member, as F1-F6 do. While the game waits
  *    for a party pick (<stpt>, <stal>, the party menus) the game's cursor
  *    row is lit, a tap picks, and Cancel cancels.
@@ -16,7 +17,7 @@
  * it is a prompt that takes every tap. Escape leaves it up: the game's
  * window answers only Yes or No (2026-12-03 0x10207ae0).
  * XI_MODS_FAKE_INVITE=1 shows a sample card; its keys only close it.
- * XI_MODS_FAKE_ALLIANCE=1 fills the empty rows with sample members.
+ * XI_MODS_FAKE_ALLIANCE=18 fills that many rows with sample members.
  */
 #include <math.h>
 #include <stdio.h>
@@ -81,7 +82,7 @@ struct St {
 	bool pick = false;
 	int pick_row = 0, pick_lo = 0, pick_hi = 0;
 	/* a party invite the game waits on */
-	bool fake_alliance = false;
+	int fake_rows = 0;
 	bool invite = false, fake_invite = false, modal = false;
 	char inviter[17] = "", invite_line[160] = "";
 	Spot spots[NMEMBERS + 4];
@@ -117,7 +118,7 @@ void read_party(void)
 
 		memset(m, 0, sizeof(*m));
 		if (!p || !xi_game_rd8(p + PM_ACTIVE)) {
-			if (S.fake_alliance)
+			if (i < S.fake_rows)
 				sample_member(m, i);
 			continue;
 		}
@@ -318,21 +319,35 @@ void draw_invite(ImDrawList *dl, float w, float h)
 		 ImVec2(b.x - pad, y + P(KEY_H)), "No");
 }
 
-/* The window of one of the three parties, its top right corner at at. */
-float draw_party(ImDrawList *dl, int party, ImVec2 at, float width)
+/* The members of one of the three parties: their rows, and how many. */
+int party_rows(int party, int rows[6])
 {
-	bool yours = party == 0;
-	float u = P(mod_phone() ? 150 : 180) / 112;
-	float row_h = (yours ? 20.0f : 16.0f) * u, pad = (yours ? 7 : 5) * u;
-	ImVec2 a(at.x - width, at.y), b(at.x, at.y + 2 * pad);
-	int rows[6], n = 0;
+	int n = 0;
 
 	for (int i = party * 6; i < party * 6 + 6; ++i)
 		if (S.m[i].active)
 			rows[n++] = i;
+	return n;
+}
+
+/* The height of a party's window, 0 when it has nobody. */
+float party_h(int party, float u)
+{
+	int rows[6], n = party_rows(party, rows);
+
+	return !n ? 0 : (party ? 10 + 16 * (float)n : 14 + 20 * (float)n) * u;
+}
+
+/* A party's window, its top right corner at at. */
+void draw_party(ImDrawList *dl, int party, ImVec2 at, float width, float u)
+{
+	bool yours = party == 0;
+	float row_h = (yours ? 20.0f : 16.0f) * u, pad = (yours ? 7 : 5) * u;
+	ImVec2 a(at.x - width, at.y), b(at.x, at.y + party_h(party, u));
+	int rows[6], n = party_rows(party, rows);
+
 	if (!n)
-		return 0;
-	b.y += row_h * (float)n;
+		return;
 	mod_window(dl, a, b, yours ? n > 1 ? "Party" : "Solo" : NULL);
 	for (int k = 0; k < n; ++k) {
 		ImVec2 ra(a.x, a.y + pad + row_h * (float)k);
@@ -343,15 +358,63 @@ float draw_party(ImDrawList *dl, int party, ImVec2 at, float width)
 		else
 			draw_far_row(dl, rows[k], ra, rb, u);
 	}
-	return b.y - a.y;
+}
+
+/*
+ * A phone's windows, side by side. Yours is in the corner while it ends
+ * above the keys there (mod_side_key). A taller one goes left of the keys,
+ * and the other parties get the corner, shrunk to fit if they must.
+ * Returns the bottom right corner of yours.
+ */
+ImVec2 draw_phone(ImDrawList *dl, float right, ModBox keys)
+{
+	float u = P(150) / 112, far_u = u, top = P(TOP), x = right, far = right;
+	float tall = SDL_max(party_h(1, u), party_h(2, u));
+	float step = P(NARROW_W + GAP);
+
+	if (top + party_h(0, u) > keys.a.y) {
+		x = SDL_min(keys.a.x - P(GAP), right - 2 * step);
+		if (top + tall > keys.a.y)
+			far_u = u * (keys.a.y - top) / tall;
+	} else {
+		far -= P(150 + GAP);
+	}
+	draw_party(dl, 1, ImVec2(far - step, top), P(NARROW_W), far_u);
+	draw_party(dl, 2, ImVec2(far, top), P(NARROW_W), far_u);
+	draw_party(dl, 0, ImVec2(x, top), P(150), u);
+	return ImVec2(x, top + party_h(0, u));
+}
+
+/*
+ * A tablet's windows, yours under the other parties. Where that would
+ * reach the keys, the others go to its left. Returns the bottom right
+ * corner of yours.
+ */
+ImVec2 draw_tablet(ImDrawList *dl, float right, ModBox keys)
+{
+	float u = P(180) / 112, y = P(TOP), x = right, all = y;
+
+	for (int party = 1; party < 3; ++party)
+		if (party_h(party, u) > 0)
+			all += party_h(party, u) + P(GAP);
+	all += P(4); /* room for the title */
+	if (all + party_h(0, u) > keys.a.y) {
+		x -= P(180 + GAP);
+		all = y;
+	}
+	for (int party = 1; party < 3; ++party) {
+		draw_party(dl, party, ImVec2(x, y), P(180), u);
+		if (party_h(party, u) > 0)
+			y += party_h(party, u) + P(GAP);
+	}
+	draw_party(dl, 0, ImVec2(right, all), P(180), u);
+	return ImVec2(right, all + party_h(0, u));
 }
 
 void draw(float w, float h)
 {
 	ImDrawList *dl = ImGui::GetForegroundDrawList();
 	struct mod_rect hits[NMEMBERS + 4];
-	float right, width, y;
-	bool phone = mod_phone();
 	int nhits = 0;
 
 	S.nspots = 0;
@@ -360,27 +423,18 @@ void draw(float w, float h)
 		mods_set_hits(&MOD_PARTY, NULL, 0);
 		return;
 	}
-	right = w - mod_margin();
-	width = P(phone ? 150 : 180);
-	y = P(TOP);
-	for (int party = 1; party < 3; ++party) {
-		float far = phone ? P(NARROW_W) : width, x = right, used;
-
-		if (phone)
-			x -= width + P(GAP) +
-			     (float)(2 - party) * (far + P(GAP));
-		used = draw_party(dl, party, ImVec2(x, y), far);
-		if (used > 0 && !phone)
-			y += used + P(GAP);
-	}
-	if (!phone)
-		y += P(4); /* room for the title */
-	y += draw_party(dl, 0, ImVec2(right, y), width);
+	float right = w - mod_margin();
+	ModBox keys = mod_side_key(w, h, MOD_SIDE_TAB);
+	ImVec2 end = mod_phone() ? draw_phone(dl, right, keys) :
+				   draw_tablet(dl, right, keys);
 
 	if (S.pick) {
-		ImVec2 b(right, y + P(KEY_H)), a(right - P(78), y);
+		float y = end.y + P(KEY_H), x = end.x;
 
-		card_key(dl, K_CANCEL, a, b, "Cancel");
+		if (y > keys.a.y)
+			x = SDL_min(x, keys.a.x - P(GAP));
+		card_key(dl, K_CANCEL, ImVec2(x - P(78), end.y), ImVec2(x, y),
+			 "Cancel");
 	}
 	if (S.invite)
 		draw_invite(dl, w, h);
@@ -461,10 +515,12 @@ bool env_on(const char *name)
 
 void on(int on)
 {
+	const char *rows = getenv("XI_MODS_FAKE_ALLIANCE");
+
 	if (!on)
 		S.held = -1;
 	S.fake_invite = on && env_on("XI_MODS_FAKE_INVITE");
-	S.fake_alliance = on && env_on("XI_MODS_FAKE_ALLIANCE");
+	S.fake_rows = on && rows ? atoi(rows) : 0;
 }
 
 void frame(void)

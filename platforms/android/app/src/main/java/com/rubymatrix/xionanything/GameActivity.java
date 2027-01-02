@@ -299,6 +299,7 @@ public final class GameActivity extends SDLActivity {
             fill.setMaskFilter(null);
             canvas.restore();
             // the button's blue, lighter at the top
+            fill.setColor(Color.BLACK); // a gradient is drawn through the paint's alpha
             if (kind == RING) {
                 fill.setColor(rgb(0.078f, 0.078f, 0.157f, 0.25f * alpha));
             } else if (kind == KNOB) {

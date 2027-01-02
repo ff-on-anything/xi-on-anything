@@ -14,20 +14,22 @@ float mod_points(float w);
 /*
  * Where the on-screen keys go, in the lower right of the screen:
  *
- *                          [NPC] [Trust] [Equip]
- *   [Menu]      [ macros, 5 x 2 ]       [Ctrl]
- *   [Tab]       [               ]       [Alt ]
- *   [Cancel]    [ the target's commands      ]
+ *                           [Tab   ] [Menu ]
+ *                           [NPC   ] [Trust]
+ *                           [Cancel] [Equip]
+ *   [ macros, 5 x 2 ]                [Ctrl ]
+ *   [               ]                [Alt  ]
+ *   [ the target's commands                ]
  *
  * actions.cpp draws most of them. The Menu, Trust and Equip keys belong
  * to the mods that own the sheets.
  */
 enum {
-	MOD_SIDE_MENU,
 	MOD_SIDE_TAB,
-	MOD_SIDE_CANCEL,
+	MOD_SIDE_MENU,
 	MOD_SIDE_NPC,
 	MOD_SIDE_TRUST,
+	MOD_SIDE_CANCEL,
 	MOD_SIDE_EQUIP,
 };
 struct ModBox {

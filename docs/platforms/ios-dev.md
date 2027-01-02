@@ -168,7 +168,8 @@ gamepad, so the game sees an Xbox pad and uses its own button mapping.
   - Tall: everything at the foot. The stick and face buttons sit 17.5% of the height up, the rest
     above them, and SELECT/START at the very foot.
 - **Toggle:** the gamepad button in the left bar (an iPad: the top-left corner) hides or shows the
-  controls.
+  controls. A phone without a wide bar has it by the stick while the touch chat window is on,
+  else in the top-left corner.
 - **Moving them:** the lock beside the toggle, or a long press on the toggle, unlocks the layout.
   - Drag a group (the stick, the D-pad, the face buttons with Target, L1/L2, R1/R2, SELECT/START)
     anywhere in its box.

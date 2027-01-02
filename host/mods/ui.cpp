@@ -18,10 +18,9 @@ struct Sizes {
 	float right, foot; /* from the screen's edges */
 	float key_w, block_w;
 	float tile_w, tile_h;
-	float side_gap; /* from the Menu column to the block */
 };
-static const Sizes PHONE = { 4, 14, 56, 324, 48, 42, 72 };
-static const Sizes TABLET = { 12, 24, 78, 388, 60, 53, 12 };
+static const Sizes PHONE = { 4, 14, 56, 324, 48, 42 };
+static const Sizes TABLET = { 12, 24, 78, 388, 60, 53 };
 static const float TAP = 44, TILE_GAP = 4, ROW_GAP = 10;
 
 static const Sizes *sizes(void)
@@ -50,17 +49,11 @@ ModBox mod_side_key(float w, float h, int slot)
 {
 	const Sizes *z = sizes();
 	ModBox block = mod_command_block(w, h);
-	float pt = mod_points(w), kw = z->key_w * pt, tap = TAP * pt, x, cy;
+	float pt = mod_points(w), kw = z->key_w * pt, tap = TAP * pt;
+	float left = (float)(1 - slot % 2), up = (float)(2 - slot / 2);
+	float x = block.b.x - kw - left * (kw + 8 * pt);
+	float cy = block.a.y - ROW_GAP * pt - mod_key_h() / 2 - up * tap;
 
-	if (slot <= MOD_SIDE_CANCEL) {
-		x = block.a.x - z->side_gap * pt - kw;
-		cy = block.b.y - mod_key_h() / 2 -
-		     (float)(MOD_SIDE_CANCEL - slot) * tap;
-	} else {
-		x = block.b.x -
-		    (float)(MOD_SIDE_EQUIP - slot + 1) * (kw + 8 * pt) + 8 * pt;
-		cy = block.a.y - ROW_GAP * pt - mod_key_h() / 2;
-	}
 	return { ImVec2(x, cy - tap / 2), ImVec2(x + kw, cy + tap / 2) };
 }
 

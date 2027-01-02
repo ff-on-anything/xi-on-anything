@@ -213,7 +213,7 @@ It applies at once. A mod with settings has a Settings button there, which opens
 | `itemrows` | Rows | 10 (10–30); `rows`. The Items list and the Mog House's inventory and storage lists, from the next time one opens. Only in game builds with the mod's sites (`mods/itemrows/sites.json`); elsewhere the mod is not built |
 | `autotarget` | Health, Claim, Swipe | Any / Any / On; `health`, `claim`, `swipe`. When the game picks a target for you (the target cursor opening, Tab with nothing to cycle to), it takes the nearest enemy after you: engaged, and unclaimed or claimed by your party. One in front of you or the camera comes before one behind. Health: lowest or highest first. Claim: unclaimed (yellow) or claimed (red) first. With none, the game picks as before. Swipe: on a touch screen a quick sideways swipe targets the nearest thing beside the target on screen, in the camera's view; with nothing there the target stays. Chat: `/autotarget health any|lowest|highest`, `claim any|unclaimed|claimed`, and `left|right` (the swipes, for a key bind). Only in game builds with the mod's sites (`mods/autotarget/sites.json`) |
 | `touch` (off) | One switch for each touch control or menu | All on; `[touch] <part>=1\|0`. See [mods.md](mods.md#touch-ui) |
-| `timers` | Left, Top | 0.78 / 0.30; `x`, `y`, as parts of the screen |
+| `timers` | Left, Top | 0.78 / 0.30; `x`, `y`, as parts of the screen. With the touch UI on, the list is under the chat window until you set one |
 
 Gear Rules is a part of the `touch` mod. It opens from Equipment › Gear Rules or `/gear`.
 

@@ -26,6 +26,7 @@
 #include "ipc.h"
 #include "keys.h"
 #include "life.h"
+#include "look.h"
 #include "mods.h"
 #include "overlay.h"
 #include "packets.h"

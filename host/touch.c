@@ -94,6 +94,10 @@ enum {
 	TOGGLE_MARGIN =
 		16, /* from the safe area's corner where there is no bar (an iPad) */
 	BAR_TOP = 44, /* down a phone's bar, clear of its ~62 pt corner */
+	/* a phone's stick, from the safe area's bottom-left corner */
+	STICK_LEFT = 26,
+	STICK_UP = 18,
+	BESIDE = 10, /* between the stick and the buttons by it */
 };
 #define EDIT_HOLD_NS \
 	600000000 /* hold the toggle this long to edit the layout */
@@ -586,20 +590,37 @@ static void layout(SDL_Window *win, int controls)
 	g_group = G_NONE;
 	/*
 	 * The toggle goes in a phone's black bar left of the game, else in
-	 * the safe area's top-left corner.
+	 * the safe area's top-left corner. Where a phone has the chat mod's
+	 * window there, it goes by the stick.
 	 */
 	int bar = sx >= TOGGLE + 8;
+	int lobby = SDL_GetAtomicInt(&g_lobby);
+	int beside = !bar && !lobby && sh <= 600 &&
+		     mods_blocks(MOD_BLOCK_CHAT_LOG);
 
 	g_bar = bar;
 	float tx = bar ? sx * 0.5f : sx + TOGGLE_MARGIN + TOGGLE * 0.5f;
 	float ty = sy + (bar ? BAR_TOP : TOGGLE_MARGIN) + TOGGLE * 0.5f;
+
+	if (beside) {
+		float reach = STICK + BESIDE + TOGGLE * 0.5f;
+
+		tx = SDL_clamp(sx + STICK + STICK_LEFT + g_off[G_STICK][0] * sw,
+			       (float)STICK, (float)w - STICK);
+		ty = SDL_clamp(sy + sh - STICK - STICK_UP +
+				       g_off[G_STICK][1] * sh,
+			       (float)STICK, (float)h - STICK);
+		/* right of it, or left where the screen ends */
+		tx += tx + reach + TOGGLE > sx + sw ? -reach : reach;
+		ty = SDL_max(ty + STICK - TOGGLE * 0.5f,
+			     sy + 3 * (TOGGLE + 10.0f));
+	}
 	add(C_TOGGLE, 0, GFX_TOUCH_BUTTON, GFX_SYM_PAD, NULL, tx, ty,
 	    TOGGLE * 0.5f, TOGGLE * 0.5f);
 	gameui_compass_at(-1, 0);
 	gameui_compass_spot_set(-1, 0);
 	if (!controls)
 		return;
-	int lobby = SDL_GetAtomicInt(&g_lobby);
 	/*
 	 * In the world the touch mods' own keys stand in for the pad, so only
 	 * the stick stays. The sign-in screens keep the whole pad, and so does
@@ -607,12 +628,19 @@ static void layout(SDL_Window *win, int controls)
 	 */
 	int stick_only = !lobby && touch_mods_on() && !g_editing &&
 			 !modern_gamepad_open();
-	/* The lock goes under it in a phone's bar, right of it on an iPad. */
+	/*
+	 * The lock goes under it in a phone's bar, over it by the stick, and
+	 * right of it on an iPad.
+	 */
 	if (!stick_only)
 		add(C_LOCK, 0, GFX_TOUCH_BUTTON,
 		    g_editing ? GFX_SYM_UNLOCK : GFX_SYM_LOCK, NULL,
-		    bar ? tx : tx + TOGGLE + 10, bar ? ty + TOGGLE + 10 : ty,
+		    bar || beside ? tx : tx + TOGGLE + 10,
+		    bar	   ? ty + TOGGLE + 10 :
+		    beside ? ty - TOGGLE - 10 :
+			     ty,
 		    TOGGLE * 0.5f, TOGGLE * 0.5f);
+	float after = stick_only ? 1 : 2; /* past the toggle and the lock */
 	/*
 	 * Between the controller and the touch menus. In a phone's bar it goes
 	 * at the bottom: a camera cutout covers the middle.
@@ -620,8 +648,10 @@ static void layout(SDL_Window *win, int controls)
 	if (!lobby && !g_editing && mods_find("touch") >= 0)
 		add(C_STYLE, 0, GFX_TOUCH_BUTTON, GFX_SYM_NONE,
 		    touch_mods_on() ? "Pad" : "Touch",
-		    bar ? tx : tx + (stick_only ? 1 : 2) * (TOGGLE + 10),
-		    bar ? (float)h - BAR_TOP - TOGGLE * 0.5f : ty,
+		    bar || beside ? tx : tx + after * (TOGGLE + 10),
+		    bar	   ? (float)h - BAR_TOP - TOGGLE * 0.5f :
+		    beside ? ty - after * (TOGGLE + 10) :
+			     ty,
 		    TOGGLE * 0.5f, TOGGLE * 0.5f);
 	/*
 	 * Group positions. On a phone: the top row along the top, the D-pad
@@ -649,7 +679,8 @@ static void layout(SDL_Window *win, int controls)
 	} else {
 		fx = sx + sw - FACE_GAP - FACE - 18,
 		fy = sy + sh - FACE_GAP - FACE - 14;
-		g_stick_x = sx + STICK + 26, g_stick_y = sy + sh - STICK - 18;
+		g_stick_x = sx + STICK + STICK_LEFT,
+		g_stick_y = sy + sh - STICK - STICK_UP;
 		dx = sx + DPAD_GAP + DPAD + 18,
 		dy = top + PILL_H + 14 + DPAD_GAP + DPAD;
 		ly = ry = sel_y = top;
@@ -735,20 +766,21 @@ placed:
 			      (float)h - STICK);
 	/*
 	 * The compass sits over the log's top, which is the stick's corner on
-	 * a phone. With the log hidden, it moves to the bottom past the stick.
+	 * a phone. With the log hidden, it moves to the bottom past the stick
+	 * and the buttons beside it.
 	 */
 	int mw, mh;
+	float past = g_stick_x + STICK + 8 - sx;
+
+	if (beside && tx > g_stick_x)
+		past += BESIDE + TOGGLE;
 
 	modern_menu_size(&mw, &mh);
-	if (sh <= 600 && mw > 0 && mods_blocks(MOD_BLOCK_CHAT_LOG)) {
-		float past = g_stick_x + STICK + 8 - sx;
-
+	if (sh <= 600 && mw > 0 && mods_blocks(MOD_BLOCK_CHAT_LOG))
 		gameui_compass_at((int)(past * (float)mw / sw) + 68, mh - 40);
-	}
 	/* past the stick too, as parts of the safe area the game fills */
 	if (sh <= 600)
-		gameui_compass_spot_set((g_stick_x + STICK + 8 - sx) / sw,
-					(sh - 6) / sh);
+		gameui_compass_spot_set(past / sw, (sh - 6) / sh);
 	/* Reset, Setup and Done, in the middle */
 	if (g_editing) {
 		g_group = G_NONE;
@@ -809,19 +841,6 @@ static int hit(float x, float y)
 			return i;
 	}
 	return -1;
-}
-
-float touch_corner(void)
-{
-	float r = 0;
-
-	SDL_LockMutex(g_lock);
-	for (int i = 0; !g_bar && g_safe.w > 0 && i < g_nctl; ++i)
-		if (!g_ctl[i].group)
-			r = SDL_max(r, (g_ctl[i].x + g_ctl[i].hw - g_safe.x) /
-					       g_safe.w);
-	SDL_UnlockMutex(g_lock);
-	return r;
 }
 
 /* The stick floats from around its rest spot, wherever it was moved. */

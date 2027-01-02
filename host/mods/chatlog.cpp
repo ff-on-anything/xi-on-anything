@@ -41,7 +41,6 @@
 #include "host.h"
 #include "mods.h"
 #include "../svc/res.h"
-#include "../touch.h"
 #include "ui.hpp"
 
 namespace
