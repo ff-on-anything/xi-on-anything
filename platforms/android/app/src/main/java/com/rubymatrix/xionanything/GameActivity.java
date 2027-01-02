@@ -46,6 +46,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -530,6 +532,35 @@ public final class GameActivity extends SDLActivity {
     /* And its environment for the game: a String[] of NAME=value. */
     public static final String EXTRA_ENV = "com.rubymatrix.xionanything.ENV";
 
+    /* Copies the files under from that are missing under to, and never overwrites one. It gives the
+     * app the macros and settings in the game folder's USER. Each goes in under another name first,
+     * so a copy that is cut short is not taken for a whole file. Returns how many were copied. */
+    private static int copyMissing(File from, File to) {
+        File[] files = from.listFiles();
+        if (files == null)
+            return 0;
+        to.mkdirs();
+        int copied = 0;
+        for (File f : files) {
+            File dst = new File(to, f.getName());
+            if (f.isDirectory()) {
+                copied += copyMissing(f, dst);
+                continue;
+            }
+            if (dst.exists())
+                continue;
+            File part = new File(to, f.getName() + ".part");
+            try {
+                Files.copy(f.toPath(), part.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                if (part.renameTo(dst))
+                    copied++;
+            } catch (IOException e) {
+                Log.w("xi", "could not copy " + f, e);
+            }
+        }
+        return copied;
+    }
+
     // run.args (one argument per line) replaces the default command line
     // below. The game is the "FINAL FANTASY XI" folder (with the PlayOnline
     // viewer beside it) that the launcher's phone page copies here or into
@@ -563,6 +594,10 @@ public final class GameActivity extends SDLActivity {
             game = new File(chosen, "FINAL FANTASY XI");
         } else if (!game.isDirectory())
             game = new File(base, "game");
+        File user = new File(data, "USER");
+        int copied = copyMissing(new File(game, "USER"), user);
+        if (copied > 0)
+            Log.i("xi", copied + " settings and macro files copied from the game folder");
         File reg = new File(getFilesDir(), "ffxi.reg");
         try (InputStream in = getAssets().open("ffxi.reg"); OutputStream out = new FileOutputStream(reg)) {
             byte[] buf = new byte[8192];
@@ -573,7 +608,7 @@ public final class GameActivity extends SDLActivity {
         }
         ArrayList<String> args = new ArrayList<>(Arrays.asList("--game", game.getPath(), "--data-dir", data.getPath(),
                 "--reg", reg.getPath(), "--reg-overlay", new File(data, "settings.reg").getPath(), "--user-dir",
-                new File(data, "USER").getPath(), "--aspect", "off"));
+                user.getPath(), "--aspect", "off"));
         // the launcher's, when it started the game (an account's server and options), after these
         String[] extra = getIntent().getStringArrayExtra(EXTRA_ARGS);
         if (extra != null)
