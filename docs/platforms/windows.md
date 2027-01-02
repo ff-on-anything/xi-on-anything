@@ -70,6 +70,26 @@ python tools\build_mingw.py host64
 `host64.exe`, `SDL3.dll`, `runtime.json` and the FSR DLLs land in `build\mingw` (`--out` to change
 it). This build opens no console window.
 
+### Vulkan (optional)
+
+Direct3D 12 is the default. The llvm-mingw build can also draw with the Vulkan back end, which
+has effects Direct3D lacks. It needs a Vulkan 1.3 driver, glslang built with llvm-mingw, and the
+[Vulkan headers](https://github.com/KhronosGroup/Vulkan-Headers):
+
+```bat
+set PATH=C:\llvm-mingw\bin;%PATH%
+cmake -S glslang -B build-glslang -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ^
+    -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_BINARIES=OFF ^
+    -DCMAKE_INSTALL_PREFIX=C:\xi-deps
+cmake --build build-glslang --target install
+xcopy /e /i Vulkan-Headers\include C:\xi-deps\include
+set XI_DEPS=C:\xi-deps
+python tools\build_mingw.py host64 --gfx vulkan
+```
+
+The result is `build\mingw\host64-vk.exe`.
+
 Builds are incremental. Run `prepare` again when your server hands out a new game version.
 
 ## Run

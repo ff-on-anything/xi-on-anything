@@ -91,6 +91,12 @@ void mods_frame(void);
 int mods_wants_draw(void);
 void mods_draw(float w, float h);
 /*
+ * The strip left clear at each side of a phone's screen, in the addons'
+ * pixels. The mods' own pixels start past it (xi_gui_mods).
+ */
+void mods_set_margin(float margin, float w);
+float mods_margin(void);
+/*
  * A pointer in the addons' pixels, from any thread. Returns 1 if a mod took
  * it (down) or holds it (move, up).
  */

@@ -1,0 +1,9 @@
+{
+  "name": "fastzone",
+  "title": "Fast zone download",
+  "description": "Shortens Downloading Data after you change zones.",
+  "version": "1.0",
+  "platforms": ["*"],
+  "default": "off",
+  "needs": {"sites": ["addresses.net_zone", "addresses.net_zone_flags"]}
+}

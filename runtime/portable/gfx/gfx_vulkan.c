@@ -79,6 +79,7 @@
 
 #include "../cachedir.h"
 #include "../gfx.h"
+#include "../plat.h"
 #include "../recfile.h"
 #if defined(GFX_QUEUE)
 #define GFX_QUEUE_IMPL
@@ -21974,7 +21975,7 @@ int gfx_init(void *window, int vsync)
 
 	vk_cache_load();
 	if (!g_sync_pipelines) {
-		long cores = sysconf(_SC_NPROCESSORS_ONLN);
+		int cores = SDL_GetNumLogicalCPUCores();
 		g_workers = cores > 4 ? 3 : cores > 2 ? 2 : 1;
 		for (int i = 0; i < g_workers; ++i) {
 			pthread_t t;

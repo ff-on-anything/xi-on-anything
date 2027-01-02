@@ -189,7 +189,7 @@ static void pbr_init(void)
 	}
 	if (env.dump) {
 		snprintf(g_pbr.dump, sizeof(g_pbr.dump), "%s", env.dump);
-		mkdir(g_pbr.dump, 0755);
+		plat_mkdir(g_pbr.dump);
 		g_pbr.dumping = 1;
 		fprintf(stderr, "[recomp] gfx: PBR texture dump to %s\n",
 			g_pbr.dump);

@@ -13,15 +13,21 @@ enum {
 	MAX_UI_H = 1200, /* above this, interface text is too small to read */
 };
 
+static int even(double v)
+{
+	return 2 * (int)lround(v / 2);
+}
+
 void display_policy(const DisplayIn *in, DisplayOut *out)
 {
 	float d = in->density > 0.0f ? in->density : 1.0f;
-	int sx = in->safe_x, sy = in->safe_y, sw = in->safe_w, sh = in->safe_h;
-	if (sw <= 0 || sh <= 0) /* no safe area: the window */
-		sx = 0, sy = 0, sw = in->win_w, sh = in->win_h;
+	int sw = in->win_w, sh = in->win_h, inset = in->inset;
+
 	if (sw <= 0 || sh <= 0)
 		sw = 1280, sh = 720;
-	/* Back buffer: the safe area's pixels, scaled down to the budget. */
+	if (inset < 0 || inset * 4 >= sw)
+		inset = 0;
+	/* Back buffer: the window's pixels, scaled down to the budget. */
 	double px = d;
 	if (in->max_pixels > 0 && (double)sw * sh * d * d > in->max_pixels)
 		px = sqrt(in->max_pixels / ((double)sw * sh));
@@ -29,27 +35,24 @@ void display_policy(const DisplayIn *in, DisplayOut *out)
 	out->w = (w < 320 ? 320 : w) & ~1;
 	out->h = (h < 240 ? 240 : h) & ~1;
 	/* Interface: ui_points points per pixel, within the size limits. */
+	int box = sw - 2 * inset;
+	double shape = (double)box / sh;
 	double u = in->ui_points > 0.0f ? in->ui_points : 1.0;
 	if (sh / u > MAX_UI_H)
 		u = (double)sh / MAX_UI_H;
-	if (sw / u < MIN_UI_W || sh / u < MIN_UI_H)
-		u = fmin((double)sw / MIN_UI_W, (double)sh / MIN_UI_H);
-	out->menu_w = (int)lround(sw / u) & ~1;
-	out->menu_h = (int)lround(sh / u) & ~1;
+	if (box / u < MIN_UI_W || sh / u < MIN_UI_H)
+		u = fmin((double)box / MIN_UI_W, (double)sh / MIN_UI_H);
+	out->menu_h = even(sh / u);
+	out->menu_w = even(out->menu_h * shape);
 	/* The player's UI Scale wins if the interface keeps 640x480. */
 	if (in->ui_scale > 0.0f) {
-		int mw = (int)lround(out->w / in->ui_scale) & ~1,
-		    mh = (int)lround(out->h / in->ui_scale) & ~1;
+		int mh = even(out->h / in->ui_scale), mw = even(mh * shape);
+
 		if (mw >= MIN_UI_W && mh >= MIN_UI_H)
 			out->menu_w = mw, out->menu_h = mh;
 	}
-	out->rect_x = (int)lround(sx * d), out->rect_y = (int)lround(sy * d);
-	out->rect_w = (int)lround(sw * d), out->rect_h = (int)lround(sh * d);
-	/* Whole points can round past the edge, and Vulkan refuses that. */
-	if (in->px_w > 0 && out->rect_x + out->rect_w > in->px_w)
-		out->rect_w = in->px_w - out->rect_x;
-	if (in->px_h > 0 && out->rect_y + out->rect_h > in->px_h)
-		out->rect_h = in->px_h - out->rect_y;
+	/* From the rounded sizes: d3d8 knows the menu target by its shape. */
+	out->ui_aspect = inset ? (float)out->menu_w / (float)out->menu_h : 0.0f;
 }
 
 #ifndef DISPLAY_FIT_POLICY_ONLY
@@ -75,6 +78,26 @@ static float g_coords =
 static float g_scale; /* the player's UI Scale, set by display_fit_scale */
 
 /*
+ * The wider of the safe area's side insets, in points, so the interface stays
+ * centred. The home bar overlaps the game's foot. Android drops and restores
+ * the inset around its keyboard, so the widest seen at this window size holds.
+ */
+static int side_inset(SDL_Window *win, int w, int h)
+{
+	static int for_w, for_h, widest;
+	SDL_Rect safe;
+
+	if (w != for_w || h != for_h)
+		for_w = w, for_h = h, widest = 0;
+	if (SDL_GetWindowSafeArea(win, &safe) && safe.w > 0) {
+		int side = SDL_max(safe.x, w - safe.x - safe.w);
+
+		widest = SDL_max(widest, side);
+	}
+	return (int)lroundf((float)widest / g_coords);
+}
+
+/*
  * Reads the window's current state. FFXI_MAX_PIXELS and FFXI_UI_POINTS
  * override the defaults. A phone (under 600 points high) gets about
  * 2.4 MP, two thirds of its native pixels, since it runs hot and on
@@ -98,14 +121,7 @@ static int read_window(SDL_Window *win, DisplayIn *in)
 	in->density = (float)pw / (float)in->win_w;
 	in->px_w = pw;
 	in->px_h = ph;
-	SDL_Rect safe;
-
-	/* sides only; home bar overlaps */
-	if (SDL_GetWindowSafeArea(win, &safe))
-		in->safe_x = (int)lroundf((float)safe.x / g_coords),
-		in->safe_y = 0,
-		in->safe_w = (int)lroundf((float)safe.w / g_coords),
-		in->safe_h = in->win_h;
+	in->inset = side_inset(win, cw, ch);
 	const char *e = getenv("FFXI_UI_POINTS");
 	in->ui_points = e ? (float)atof(e) : 1.0f;
 	e = getenv("FFXI_MAX_PIXELS");
@@ -124,14 +140,15 @@ void display_fit_start(void *sdl_window, const char *data_dir)
 	if (!g_window || !read_window(g_window, &in))
 		return;
 	display_policy(&in, &o);
+	user32_set_ui_fit(o.ui_aspect);
 	reg_set_dword(SETTINGS_KEY, "0001", (uint32_t)o.w);
 	reg_set_dword(SETTINGS_KEY, "0002", (uint32_t)o.h);
 	reg_set_dword(SETTINGS_KEY, "0037", (uint32_t)o.menu_w);
 	reg_set_dword(SETTINGS_KEY, "0038", (uint32_t)o.menu_h);
 	fprintf(stderr,
-		"[display] %dx%d points at %.2f, safe %dx%d at %d,%d: the game at %dx%d, the interface %dx%d\n",
-		in.win_w, in.win_h, in.density, in.safe_w, in.safe_h, in.safe_x,
-		in.safe_y, o.w, o.h, o.menu_w, o.menu_h);
+		"[display] %dx%d points at %.2f, %d clear each side: the game at %dx%d, the interface %dx%d\n",
+		in.win_w, in.win_h, in.density, in.inset, o.w, o.h, o.menu_w,
+		o.menu_h);
 }
 
 void display_fit_frame(void)
@@ -145,20 +162,18 @@ void display_fit_frame(void)
 	g_last = in;
 	DisplayOut o;
 	display_policy(&in, &o);
+	user32_set_ui_fit(o.ui_aspect);
 	modern_window_size(o.w, o.h, o.menu_w, o.menu_h);
-	gfx_set_present_rect(o.rect_x, o.rect_y, o.rect_w, o.rect_h);
+	gfx_set_present_rect(0, 0, in.px_w, in.px_h);
 	/* Map the pointer through the same rectangle. */
-	float c = g_coords / in.density;
-	user32_set_view((float)o.rect_x * c, (float)o.rect_y * c,
-			(float)o.rect_w * c, (float)o.rect_h * c);
+	user32_set_view(0, 0, (float)in.win_w * g_coords,
+			(float)in.win_h * g_coords);
 #ifdef __ANDROID__
-	android_overlay_present_rect(o.rect_x, o.rect_y, o.rect_w,
-				     o.rect_h); /* wallpaper around it */
+	android_overlay_present_rect(0, 0, in.px_w, in.px_h);
 #endif
 	fprintf(stderr,
-		"[display] presented into %dx%d at %d,%d of the drawable; the game %dx%d, the interface %dx%d\n",
-		o.rect_w, o.rect_h, o.rect_x, o.rect_y, o.w, o.h, o.menu_w,
-		o.menu_h);
+		"[display] presented into %dx%d, %d points clear each side; the game %dx%d, the interface %dx%d\n",
+		in.px_w, in.px_h, in.inset, o.w, o.h, o.menu_w, o.menu_h);
 }
 void display_fit_scale(float scale)
 {

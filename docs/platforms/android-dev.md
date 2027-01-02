@@ -136,11 +136,11 @@ So `run.args` must give `--data-dir` (without it the app exits with code 2), and
 These are the iPhone build's ([ios.md](ios-dev.md)), shared through `FFXI_MOBILE`:
 
 - **Screen:** `host/display_fit.c` sizes the game for the screen it is on: the back buffer at the
-  safe area's pixels (beside a camera cutout) within a pixel budget (about 2.4 MP on a phone, 4 MP
+  whole window's pixels within a pixel budget (about 2.4 MP on a phone, 4 MP
   on a tablet or a Fold's inner screen; `FFXI_MAX_PIXELS` overrides it), and the interface at about a
-  dp a pixel. It follows window changes, such as a Fold opened or closed. The frame is presented into
-  the safe area and the pointer is mapped to match. The safe area leaves out only a camera
-  cutout, not the navigation bar or the back gesture's strips (`GameActivity.createSDLSurface`).
+  dp a pixel. It follows window changes, such as a Fold opened or closed. The world fills
+  the window. The game's interface and the touch mods keep clear of the safe area's insets, the same
+  at both sides. Those leave out only a camera cutout, not the navigation bar or the back gesture's strips (`GameActivity.createSDLSurface`).
 - **Touch controls:** `host/touch.c`, from the sign-in screen on. It is SDL's virtual gamepad, so
   the game sees an Xbox pad.
   - A floating left stick, a drag elsewhere for the camera, PlayStation-shaped face buttons, the
@@ -169,8 +169,6 @@ These are the iPhone build's ([ios.md](ios-dev.md)), shared through `FFXI_MOBILE
   you type in the chat line. A tap outside the text hides it and the next tap brings it back. The
   view pans to keep the field or chat line above it. The game's own soft keyboard (the PS2
   client's) is off.
-- **Wallpaper:** `wallpaper.png` or `.jpg` beside `run.args` fills the bars beside the game,
-  cropped to fill and dimmed. None is in the APK.
 
 ## Controls and defaults
 

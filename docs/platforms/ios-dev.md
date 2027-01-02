@@ -125,7 +125,7 @@ It can't set environment variables. The log goes to `Documents/host64.log`, or t
 
 `host/display_fit.c` sizes the game for the screen, by the web port's rule:
 - **Resolution:** the window has the screen's real pixels (`SDL_WINDOW_HIGH_PIXEL_DENSITY`). The
-  game draws at the safe area's pixels, scaled down to a budget: about 2.4 MP on a phone, 4 MP on
+  game draws at the whole screen's pixels, scaled down to a budget: about 2.4 MP on a phone, 4 MP on
   an iPad. `FFXI_MAX_PIXELS` overrides the budget.
 - **Interface:** about one point per interface pixel, within 640x480 to 1200 lines. A phone 402
   points high gets 480 lines. `FFXI_UI_POINTS` sets the points per interface pixel. The player's
@@ -133,12 +133,10 @@ It can't set environment variables. The log goes to `Documents/host64.log`, or t
   640x480.
 - **When:** the size goes into the registry before the game starts, and the game follows later
   changes of size or safe area (`modern_window_size`).
-- **Safe area:** the frame fills its width at the screen's full height. A phone's Dynamic Island
-  gets bars at the sides, and the home indicator sits over the game's foot. The pointer is mapped
-  through the same rectangle (`user32_set_view`).
-- **Wallpaper:** a picture fills the bars. Put `wallpaper.png`, `.jpg` or `.jpeg` in Documents, or
-  build one in with `build_ios.py app --wallpaper picture`. It is the player's own, never in the
-  source, and is cropped to fill the screen and dimmed.
+- **Full screen:** the world fills the screen, under the Dynamic Island too. The game's interface
+  and the touch mods stay between the island's insets (`user32_set_ui_fit`, drawn as
+  `--ui-aspect` does). The home indicator sits over the game's foot. Plain fills against a side,
+  such as a mod's sheet, reach the screen's edge. Addons get the whole screen.
 - **Defaults:**
   - the scene effects are off (`FFXI_FX=0`). `fx` is a fixed key, so no menu row or `fx.txt`
     turns them on, and a device can't set the variable.

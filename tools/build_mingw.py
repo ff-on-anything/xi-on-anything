@@ -1,6 +1,6 @@
 """Build driver for Windows without Visual Studio: clang from llvm-mingw.
 
-  python tools/build_mingw.py host64 [--out build\\mingw]
+  python tools/build_mingw.py host64 [--out build\\mingw] [--gfx vulkan]
 
 Builds the same game host as tools/build.py host64 (Direct3D 12 and 11,
 SChannel and mbedtls, SDL3) with llvm-mingw's clang and lld, so a player's
@@ -8,6 +8,10 @@ PC needs no Visual Studio. The launcher can carry this toolchain because it
 may be redistributed. MSVC may not. llvm-mingw has everything except SDL3, which
 comes from its development package (SDL3_DIR, as for build.py). lld links
 its import library as it is.
+
+--gfx vulkan builds host64-vk.exe instead, drawing with the Vulkan back end.
+It needs XI_DEPS: a folder with glslang built by llvm-mingw and the Vulkan
+headers.
 
 Finds clang on PATH or in LLVM_MINGW (the unpacked llvm-mingw folder).
 Objects go to build\\mingw\\obj, apart from build.py's. host64.exe, SDL3.dll
@@ -40,6 +44,18 @@ LIBS = ['-lsynchronization', '-lws2_32', '-ladvapi32', '-lbcrypt', '-lsecur32',
 
 # FFXI_PROGRESS=1 (the launcher): the compile's progress as lines of their own, as build_posix.py
 PROGRESS = bool(os.environ.get('FFXI_PROGRESS'))
+
+# --gfx vulkan: build_posix.py's Vulkan back end and render queue
+VK_SOURCES = ['runtime/portable/gfx/' + f for f in (
+    'gfx_fx.c', 'gfx_scene.c', 'gfx_msl.c', 'gfx_msl_shaders.c',
+    'gfx_pbr_pack.c', 'gfx_vulkan.c', 'gfx_vma.cpp', 'gfx_queue.c')
+             ] + ['third_party/volk/volk.c']
+# the host's and the addons' sources both need these: they include gfx.h
+VK_CFLAGS = ['-DXI_GFX_VULKAN', '-DGFX_QUEUE', '-DXI_GFX_PBR_PACK',
+             '-I', 'third_party/vma', '-I', 'third_party/volk']
+GLSLANG = ['glslang-default-resource-limits', 'glslang', 'SPIRV',
+           'MachineIndependent', 'GenericCodeGen', 'OSDependent',
+           'SPIRV-Tools-opt', 'SPIRV-Tools']
 
 
 def posix(p):
@@ -143,7 +159,22 @@ def luajit(env):
     return lib
 
 
-def addon_objects(env, sdl_inc):
+def vulkan_flags():
+    """The Vulkan build's extra compile flags and libraries, from XI_DEPS."""
+    deps = os.environ.get('XI_DEPS')
+    if not deps or not os.path.exists(os.path.join(deps, 'lib',
+                                                   'libglslang.a')):
+        raise SystemExit('--gfx vulkan: set XI_DEPS to a folder with '
+                         'lib/libglslang.a and include/vulkan/vulkan.h')
+    lib_dir = os.path.join(deps, 'lib')
+    # SPIRV-Tools is there only when glslang was built with its optimiser
+    libs = ['-l' + n for n in GLSLANG
+            if os.path.exists(os.path.join(lib_dir, f'lib{n}.a'))]
+    cflags = VK_CFLAGS + ['-I', posix(os.path.join(deps, 'include'))]
+    return cflags, ['-L' + posix(lib_dir)] + libs + ['-lpthread']
+
+
+def addon_objects(env, sdl_inc, obj, extra):
     """The addon host and the libraries it links, as build.py's addon_objects."""
     run(env, [sys.executable, 'tools/embed_lua.py'])
     names = ['addons/' + f for f in sorted(os.listdir(build.ADDON_DIR))]
@@ -152,8 +183,10 @@ def addon_objects(env, sdl_inc):
                if f.endswith('.c') or f.endswith('.cpp')]
     sources += ['generated/addons_lua.c']
     inc = gnu(build.ADDON_INCLUDES)
-    objs = compile_stale(env, sources, OBJ + '/addons', inc + sdl_inc + gnu(build.HOST_INCLUDES) + ['-I', 'runtime/portable'])
-    objs += compile_stale(env, build.IMGUI, OBJ + '/imgui', inc)
+    objs = compile_stale(
+        env, sources, obj + '/addons', inc + sdl_inc +
+        gnu(build.HOST_INCLUDES) + ['-I', 'runtime/portable'] + extra)
+    objs += compile_stale(env, build.IMGUI, obj + '/imgui', inc + extra)
     objs += compile_stale(env, build.LUASOCKET, OBJ + '/luasocket', inc)
     # without LuaSocket's src/ on the path: its io.h would stand in for the CRT's (build.py)
     objs += compile_stale(env, ['third_party/lfs/lfs.c'], OBJ + '/lfs', ['-I', 'third_party/luajit/src'])
@@ -162,9 +195,14 @@ def addon_objects(env, sdl_inc):
     return objs + [luajit(env)]
 
 
-def host64(env, out, dump=False):
+def host64(env, out, dump=False, vulkan=False):
     name = 'host64-dump' if dump else 'host64'
     extra = ['-DXI_DUMP_TOOLS', '-DXI_ZONE_DUMP'] if dump else []
+    vk_cflags, vk_libs = vulkan_flags() if vulkan else ([], [])
+    # objects built with other flags stay apart
+    obj = OBJ
+    if vulkan:
+        name, obj = name + '-vk', OBJ + '-vk'
     if build.BUILD is None:
         buildinfo.current()  # exits: run tools/prepare.py first
     build.write_build_h()
@@ -183,13 +221,18 @@ def host64(env, out, dump=False):
         print('@phase compile', flush=True)
     objs = compile_stale(env, gen('all'), OBJ + '/all64', ['-I', 'generated/all'])
     objs += compile_stale(env, gen('ffxi'), OBJ + '/ffxi64', ['-I', 'generated/ffxi'])
-    host = build.PORTABLE + build.HOST_SOURCES + build.MULTI_SOURCES
+    if vulkan:
+        host = build.PORTABLE + build.HOST_BASE + VK_SOURCES
+        gfx_cflags = vk_cflags
+    else:
+        host = build.PORTABLE + build.HOST_SOURCES + build.MULTI_SOURCES
+        gfx_cflags = gnu(build.MULTI_CFLAGS)
     if dump:
         host = host + ['host/zone_dump.c']
-    objs += compile_stale(env, host, OBJ + '/' + name,
-                          sdl_inc + gnu(build.HOST_INCLUDES) +
-                          gnu(build.MULTI_CFLAGS) + extra)
-    objs += addon_objects(env, sdl_inc)
+    objs += compile_stale(env, host, obj + '/' + name,
+                          sdl_inc + gnu(build.HOST_INCLUDES) + gfx_cflags +
+                          extra)
+    objs += addon_objects(env, sdl_inc, obj, vk_cflags)
     for n, (inc, sources) in enumerate(build.mbedtls_groups()):
         objs += compile_stale(env, sources, f'{OBJ}/mbedtls{n}',
                               gnu(inc) + ['-w', '-DNDEBUG'])
@@ -205,7 +248,8 @@ def host64(env, out, dump=False):
         f.write('\n'.join('"%s"' % posix(o) for o in objs))
     # -mwindows: a GUI program, so Windows opens no console beside the game; its output still reaches
     # whoever started it through inherited handles (the launcher reads it from pipes)
-    run(env, ['clang++', '-static', '-mwindows', '-o', exe, '@' + rsp, posix(sdl_lib)] + LIBS)
+    run(env, ['clang++', '-static', '-mwindows', '-o', exe, '@' + rsp,
+              posix(sdl_lib)] + vk_libs + LIBS)
     shutil.copy(os.path.join(build.SDL3, 'lib', 'x64', 'SDL3.dll'), os.path.join(ROOT, out))
     build.fsr_dlls(out)
     buildinfo.stamp(os.path.join(ROOT, out, 'runtime.json'))
@@ -216,8 +260,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('target', choices=['host64', 'host64-dump'])
     ap.add_argument('--out', default=os.path.join('build', 'mingw'))
+    ap.add_argument('--gfx', choices=['d3d', 'vulkan'], default='d3d',
+                    help='d3d: Direct3D 12 and 11 (the default)')
     a = ap.parse_args()
-    host64(toolchain(), a.out, a.target == 'host64-dump')
+    host64(toolchain(), a.out, a.target == 'host64-dump', a.gfx == 'vulkan')
 
 
 if __name__ == '__main__':

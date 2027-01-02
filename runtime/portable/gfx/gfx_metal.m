@@ -14340,18 +14340,10 @@ void gfx_present(GfxTex *bb)
 					int gx = boxed ? g_present_rect.x : 0,
 					    gy = boxed ? g_present_rect.y : 0;
 					pthread_mutex_lock(&g_touch_lock);
-					/*
-					 * beside the Back button, not under it
-					 */
+					/* clear of the controls' toggle */
 					for (int i = 0; i < g_ntouch; ++i)
-						if (g_touch[i].kind ==
-							    GFX_TOUCH_BACK &&
-						    gx < g_touch[i].x +
-								    g_touch[i]
-									    .hw &&
-						    gy < g_touch[i].y +
-								    g_touch[i]
-									    .hh)
+						if (g_touch[i].sym ==
+						    GFX_SYM_PAD)
 							gx = (int)(g_touch[i].x +
 								   g_touch[i]
 									   .hw);

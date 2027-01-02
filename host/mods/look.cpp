@@ -582,7 +582,7 @@ int look_list_spot(float *x, float *top, float *bottom)
 
 	if (!mods_blocks(MOD_BLOCK_CHAT_LOG))
 		return 0;
-	*x = mod_margin();
+	*x = mods_margin() + mod_margin();
 	*top = P(mod_phone() ? 78 : 142);
 	*bottom = h - P(mod_phone() ? 150 : 260);
 	return 1;

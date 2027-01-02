@@ -36,6 +36,7 @@
 
 extern "C" {
 #include "../../runtime/portable/winapi/d3d8.h"
+#include "../../runtime/portable/winapi/user32.h"
 /* gfx.h, through the render queue on builds that have one (OpenGL). */
 #include "../../runtime/portable/gfx/gfx_queue.h"
 #include "host.h"
@@ -1627,6 +1628,50 @@ static int build_objects(void)
  * axis is picked from a list, or by Record, which takes the next button pressed
  * on the controller. Every change is saved and applied at once.
  */
+/* How far a draw list had got before the mods drew. */
+struct ListMark {
+	ImDrawList *dl;
+	int vtx, cmd;
+};
+
+static ListMark list_mark(ImDrawList *dl)
+{
+	int cmd = dl->CmdBuffer.Size;
+
+	/* an empty last command is the next draw's */
+	if (cmd && !dl->CmdBuffer[cmd - 1].ElemCount)
+		--cmd;
+	return { dl, dl->VtxBuffer.Size, cmd };
+}
+
+/*
+ * Moves what was drawn since the mark past the margin. Plain fills against a
+ * side, such as a sheet or its shade, grow out to the screen's edge.
+ */
+static void list_inset(const ListMark &m, float margin, float w)
+{
+	const ImVec2 plain = ImGui::GetIO().Fonts->TexUvWhitePixel;
+	const float full = w + 2 * margin;
+
+	for (int i = m.vtx; i < m.dl->VtxBuffer.Size; ++i) {
+		ImDrawVert &v = m.dl->VtxBuffer[i];
+		bool fill = v.uv.x == plain.x && v.uv.y == plain.y;
+
+		if (fill && v.pos.x == 0)
+			continue;
+		if (fill && v.pos.x == w)
+			v.pos.x = full;
+		else
+			v.pos.x += margin;
+	}
+	for (int i = m.cmd; i < m.dl->CmdBuffer.Size; ++i) {
+		ImVec4 &c = m.dl->CmdBuffer[i].ClipRect;
+
+		c.x = c.x <= 0 ? 0 : c.x + margin;
+		c.z = c.z >= w ? full : c.z + margin;
+	}
+}
+
 /* The mods' drawing (host/mods), over the addons'. */
 extern "C" void xi_gui_mods(void)
 {
@@ -1638,7 +1683,21 @@ extern "C" void xi_gui_mods(void)
 		begin_imgui_frame(g_frame_w, g_frame_h);
 	}
 	ImGuiIO &io = ImGui::GetIO();
-	mods_draw(io.DisplaySize.x, io.DisplaySize.y);
+	float fit = user32_ui_fit(), w = io.DisplaySize.x, h = io.DisplaySize.y;
+	float margin = fit > 0 ? floorf((w - fit * h) / 2) : 0;
+
+	if (margin < 1) {
+		mods_set_margin(0, w);
+		mods_draw(w, h);
+		return;
+	}
+	w -= 2 * margin;
+	mods_set_margin(margin, w);
+	ListMark under = list_mark(ImGui::GetBackgroundDrawList());
+	ListMark over = list_mark(ImGui::GetForegroundDrawList());
+	mods_draw(w, h);
+	list_inset(under, margin, w);
+	list_inset(over, margin, w);
 }
 
 /* The native mods' settings windows (modwin.cpp). */

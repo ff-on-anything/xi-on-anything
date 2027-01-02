@@ -9,7 +9,7 @@
  * each change to the bytes texload writes, so a pack of old bytes starts
  * over (texcache.c build_id).
  */
-#define TEXLOAD_VERSION 1
+#define TEXLOAD_VERSION 2
 
 /*
  * Installs the wraps on a build that has them. FFXI_TEXLOAD=0 keeps the

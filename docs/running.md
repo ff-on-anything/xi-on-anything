@@ -280,6 +280,7 @@ and no newline. Numbers are unsigned decimal. Use a fresh positive
 | `FFXI_BG_FPS=<n>` | Hold uncapped frames to n a second while another app has the focus (30; 0 never). |
 | `FFXI_FX_FILE=<file>` | The saved graphics settings file, in place of `fx.txt` in the cache folder. |
 | `FFXI_ADDONS=0` | No addons. |
+| `FFXI_ADDON_GC=0` | Leave each addon's Lua garbage collector automatic. By default the host collects a little at the end of every frame, so a burst of collecting does not hold one frame. Addon heaps run larger. |
 | `FFXI_BUNDLED_TEXTURES=0` | Skip the bundled texture packs. |
 | `FFXI_GPU=<name>` | Vulkan: prefer the GPU whose name contains this. |
 | `FFXI_RT_OFF=1` | Vulkan: no ray tracing. |
@@ -300,7 +301,7 @@ and no newline. Numbers are unsigned decimal. Use a fresh positive
 | `FFXI_ASYNC_READBACK=1` | Small read-only surface locks take the newest finished copy instead of waiting for the GPU. |
 | `FFXI_VSYNC=0` | Never wait for the display, to measure frame rates past its refresh rate. |
 | `FFXI_NATIVE_GEOMETRY=1` | Skin characters with SSE-order kernels (NEON or SSE2, `runtime/portable/geometry/geometry_simd.c`) instead of the translated x87 code, on builds with a verified layout (2025-11-12). Same output as the original's SSE path; no measured FPS gain on desktop. |
-| `FFXI_TEXLOAD=0` | Build zone textures' DXT blocks and normal maps with the translated D3DX and game code instead of `host/texload.c`'s C. Both give the same bytes; the C cuts a zone change's frameless stretch from about 700 ms to 270 ms. `FFXI_TEXLOAD=check` runs both on every block and normal map and logs the counts per zone change and any difference. |
+| `FFXI_TEXLOAD=0` | Build zone textures' DXT blocks and normal maps with the translated D3DX and game code instead of `host/texload.c`'s C. Both give the same bytes, except that DXT blocks the game builds at 24-bit x87 precision can differ in rounding; the C cuts a zone change's frameless stretch from about 700 ms to 270 ms. `FFXI_TEXLOAD=check` runs both on every block and normal map and logs the counts per zone change and any difference. |
 | `FFXI_TEXCACHE=0` | Load every zone texture's surfaces with D3DX instead of `host/texcache.c`'s pack. The pack, `<data dir>/texcache.pack` (the cache folder without one), keeps the bytes of each D3DX surface load the game makes, keyed by a hash of its source bytes, formats and sizes, so a zone visited before skips D3DX: its loads take about 4 ms instead of about 110 ms. A damaged or partial pack is cut back to its last whole batch and those loads are written again; a pack from another FFXiMain.dll starts over. `FFXI_TEXCACHE=check` runs D3DX on every hit too and logs any difference from the pack. Each zone change logs its hits, misses and time as `[texcache]`. Off by default on the Wii, where it keeps 4 MB (`FFXI_TEXCACHE=1`). |
 | `FFXI_TEXCACHE_MB=<n>` | The pack's size limit in megabytes (default 1024). Twelve outdoor zones and the sign-in filled 45 MB, so the default holds about 250 zones. A zone change whose new loads would pass the limit starts the pack over. |
 | `FFXI_COLLISION=0` | Test collision rays against every triangle of a model, as the game does. By default `host/collfast.c` first leaves out the triangles that are nowhere near the ray, which gives the same hits. Only on the 2026-12-03 build. |

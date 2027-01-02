@@ -522,8 +522,10 @@ static void menu_size(int ww, int wh, float scale, int *mw, int *mh)
 {
 	int h = (int)lroundf((float)wh / scale),
 	    w = (int)lroundf((float)ww / scale);
-	if (g_ui_aspect > 0.0f && (int)lroundf((float)h * g_ui_aspect) < w)
-		w = (int)lroundf((float)h * g_ui_aspect);
+	float box = user32_ui_box();
+
+	if (box > 0.0f && (int)lroundf((float)h * box) < w)
+		w = (int)lroundf((float)h * box);
 	*mw = (w + 1) & ~1, *mh = (h + 1) & ~1;
 }
 

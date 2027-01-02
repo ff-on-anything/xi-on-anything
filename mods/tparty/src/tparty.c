@@ -44,7 +44,7 @@ static struct {
 } g_tp = { 1, 1 };
 
 struct place {
-	float w, h; /* the screen */
+	float w, h; /* the interface's right and bottom edges, in pixels */
 	float sx, sy; /* its pixels per interface unit */
 };
 
@@ -97,8 +97,8 @@ static uint32_t target(void)
 
 static void draw(uint32_t w, uint32_t h)
 {
-	struct place p = { (float)w, (float)h, 0, 0 };
-	float uw = 0, uh = 0;
+	struct place p;
+	float uw = 0, uh = 0, f[4];
 	uint32_t count, t;
 
 	if (xi_game_login_status() != 2 || !up("partywin"))
@@ -106,8 +106,11 @@ static void draw(uint32_t w, uint32_t h)
 	panel_ui_size(&uw, &uh);
 	if (!(uw > 0) || !(uh > 0))
 		return;
-	p.sx = p.w / uw;
-	p.sy = p.h / uh;
+	panel_ui_frame(f);
+	p.w = f[2] * (float)w;
+	p.h = f[3] * (float)h;
+	p.sx = (f[2] - f[0]) * (float)w / uw;
+	p.sy = (f[3] - f[1]) * (float)h / uh;
 	count = xi_game_rd8(xi_game_alliance() + A_COUNT1);
 	if (count < 1 || count > PARTY)
 		count = 1;

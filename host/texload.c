@@ -25,13 +25,15 @@
  *
  * The translation holds x87 values as doubles and rounds to float where the
  * code stores a dword (guest.h). This C rounds at the same points in the
- * same order, so its output matches the translation byte for byte.
+ * same order, so at 53 bits its output matches the translation byte for byte.
  * FFXI_TEXLOAD=check runs both on every call and logs every difference.
  * FFXI_TEXLOAD=0 keeps the translation.
  *
+ * At an x87 precision control of 24 bits the translation rounds every
+ * result to float. The block encoders do not, so a few blocks differ there.
+ *
  * Two cases go back to the translation:
- *  - an x87 precision control of 24 bits, under which the translation
- *    rounds every result to float (the game thread runs at 53).
+ *  - a normal map at 24-bit precision.
  *  - a block with a point a step and a half before the first end point.
  *    There OptimizeRGB's step index goes negative and D3DX reads its stack
  *    below its step table.
@@ -595,9 +597,11 @@ static void wrap_block(Guest *g, int bc2, uint32_t out, uint32_t colours,
 		pt[i].b = rdf32(colours + 8);
 		pt[i].a = rdf32(colours + 12);
 	}
-	int path = !x87_double(g) ? DEFER :
-		   bc2		  ? encode_bc2(pt, mine) :
-				    encode_rgb(pt, key, mine);
+	/*
+	 * Used at 24-bit precision too. Its rounding then differs from the
+	 * game's in a few blocks.
+	 */
+	int path = bc2 ? encode_bc2(pt, mine) : encode_rgb(pt, key, mine);
 	if (g_mode == 2) {
 		uint64_t now = rt_monotonic_ns();
 		tally_flush(now);

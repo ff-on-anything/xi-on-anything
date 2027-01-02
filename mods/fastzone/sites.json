@@ -1,0 +1,40 @@
+{
+  "builds": {
+    "2025-11-12": {
+      "addresses": {
+        "net_zone": "0x104ddb28",
+        "net_zone_flags": "0x100fbd50"
+      }
+    },
+    "2025-12-26": {
+      "addresses": {
+        "net_zone": "0x104ddc28",
+        "net_zone_flags": "0x100fbd60"
+      }
+    },
+    "2026-09-03": {
+      "addresses": {
+        "net_zone": "0x104dfd98",
+        "net_zone_flags": "0x100fc160"
+      }
+    },
+    "2026-10-05": {
+      "addresses": {
+        "net_zone": "0x104dfd98",
+        "net_zone_flags": "0x100fc160"
+      }
+    },
+    "2026-11-02": {
+      "addresses": {
+        "net_zone": "0x104e0f48",
+        "net_zone_flags": "0x100fc2b0"
+      }
+    },
+    "2026-12-03": {
+      "addresses": {
+        "net_zone": "0x104e0f48",
+        "net_zone_flags": "0x100fc3a0"
+      }
+    }
+  }
+}

@@ -56,6 +56,7 @@ static struct {
 static struct queued g_queue[QUEUE];
 static struct mod_rect g_keep_out[KEEP_OUT];
 static int g_nkeep_out;
+static float g_margin, g_inner_w; /* mods_set_margin */
 static int g_nqueue;
 
 int mods_count(void)
@@ -340,6 +341,21 @@ int mods_wants_draw(void)
 	return g_on[WINDOWS_AT];
 }
 
+void mods_set_margin(float margin, float w)
+{
+	if (!g_lock)
+		return;
+	SDL_LockMutex(g_lock);
+	g_margin = margin;
+	g_inner_w = w;
+	SDL_UnlockMutex(g_lock);
+}
+
+float mods_margin(void)
+{
+	return g_margin;
+}
+
 void mods_draw(float w, float h)
 {
 	int top = SDL_GetAtomicInt(&g_modal) - 1;
@@ -434,9 +450,6 @@ static int hit(float x, float y)
 	const int top = SDL_GetAtomicInt(&g_modal) - 1;
 	const int solo = SDL_GetAtomicInt(&g_solo) - 1;
 
-	for (int i = 0; i < g_nkeep_out; ++i)
-		if (inside(&g_keep_out[i], x, y))
-			return -1;
 	if (top >= 0 && g_on[top])
 		return top;
 	if (solo >= 0 && g_on[solo])
@@ -449,6 +462,26 @@ static int hit(float x, float y)
 				return i;
 	}
 	return -1;
+}
+
+/* A settings window is there, in the addons' pixels. g_lock held. */
+static int kept_out(float x, float y)
+{
+	for (int i = 0; i < g_nkeep_out; ++i)
+		if (inside(&g_keep_out[i], x, y))
+			return 1;
+	return 0;
+}
+
+/*
+ * x in the mods' pixels. What they draw against a side reaches the screen's
+ * edge, so a tap in the margin counts as one on that side.
+ */
+static float inner_x(float x)
+{
+	if (g_margin <= 0)
+		return x;
+	return SDL_clamp(x - g_margin, 0.0f, g_inner_w - 1);
 }
 
 /* g_lock held. The slot of pointer id, or of a new one for mod; -1 if full. */
@@ -488,7 +521,10 @@ int mods_pointer(int id, int phase, float x, float y)
 		return 0;
 	SDL_LockMutex(g_lock);
 	slot = slot_of(id, -1);
-	if (slot < 0 && phase == MOD_DOWN)
+	int out = slot < 0 && kept_out(x, y);
+
+	x = inner_x(x);
+	if (slot < 0 && phase == MOD_DOWN && !out)
 		slot = slot_of(id, hit(x, y));
 	mod = slot >= 0 ? g_held[slot].mod : -1;
 	if (mod >= 0 && g_nqueue < QUEUE)

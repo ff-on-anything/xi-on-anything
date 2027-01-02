@@ -104,7 +104,7 @@ The log goes to `Documents/host64.log`, or to the terminal with `run`.
 - **Touch controls:** a gamepad over the game, from the sign-in screen on. The left stick starts
   where your thumb lands, a drag elsewhere turns the camera, and a quick tap is a click. The lock
   beside the gamepad button lets you move the controls.
-- **Pad and Touch:** the button at the foot of the left bar switches between the controller with the
+- **Pad and Touch:** the button at the foot of the left edge switches between the controller with the
   game's own menus and the touch menus.
 - **Controller setup:** tap the lock, then Setup. Turn single buttons on or off, and make up to six
   shortcuts that press two or three buttons from one key.
@@ -114,5 +114,3 @@ The log goes to `Documents/host64.log`, or to the terminal with `run`.
 - **Scene effects:** off on iPhone and iPad. No setting turns them on.
 - **Frame rate:** at most 60, even if Config > Advanced > Display > [Performance] Frame Rate is
   higher. FPS Counter, on the same page, shows the gauge.
-- **Wallpaper:** put `wallpaper.png`, `wallpaper.jpg` or `wallpaper.jpeg` in Documents to fill the
-  bars beside the game, or build one in with `build_ios.py app --wallpaper <picture>`.

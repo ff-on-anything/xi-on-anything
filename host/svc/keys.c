@@ -423,7 +423,7 @@ static void ui_point(float px, float py, float sx, float sy, float *x, float *y)
 
 	*x = px * sx, *y = py * sy;
 	/*
-	 * A phone's safe area: vx, vy become client pixels. The game can draw
+	 * On a phone, vx, vy become client pixels. The game can draw
 	 * at another size than the client's.
 	 */
 	if (!user32_view_point(&vx, &vy))

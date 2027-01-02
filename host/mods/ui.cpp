@@ -59,7 +59,7 @@ ModBox mod_side_key(float w, float h, int slot)
 
 float mod_points(float w)
 {
-	return draw_points((uint32_t)w);
+	return draw_points((uint32_t)(w + 2 * mods_margin()));
 }
 
 void mod_text(ImDrawList *dl, int font, float size, ImVec2 at, float w,

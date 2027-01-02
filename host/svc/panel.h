@@ -17,6 +17,12 @@ extern "C" {
 
 /* The size of the target the interface draws to. */
 void panel_ui_size(float *w, float *h);
+/*
+ * Where that target's interface is on the screen: x0, y0, x1, y1 as parts
+ * of it. Less than all of it with a set interface shape, or on a phone with
+ * a camera cutout.
+ */
+void panel_ui_frame(float f[4]);
 
 /* Clips the interface's draws to the box, until panel_unclip. */
 void panel_clip(float x0, float y0, float x1, float y1);
@@ -30,7 +36,7 @@ void panel_mouse_box(float x0, float y0, float x1, float y1);
 
 /*
  * What the mouse did over the box since the last call, in fractions of the
- * window: the wheel's zoom (1 for none) and a left drag. With Shift held,
+ * interface: the wheel's zoom (1 for none) and a left drag. With Shift held,
  * the box's growth (1 for none) and a drag of the box, placed once let go.
  */
 struct panel_input {

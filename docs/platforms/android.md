@@ -67,8 +67,7 @@ The log and settings are in `/sdcard/Android/data/com.rubymatrix.xionanything/fi
 | `cache/` | Shader and effect files |
 | `gamepads.txt` | Controller mappings from Config > Gamepad |
 
-Beside `data`, in `files`, you can add `run.args` (one argument per line) and `wallpaper.png` or
-`wallpaper.jpg` to fill the bars beside the game. Your touch layout is kept there too, in
+Beside `data`, in `files`, you can add `run.args` (one argument per line). Your touch layout is kept there too, in
 `touch-layout.txt`. `run.args` replaces the app's whole command line, so copy the defaults from
 [the developer notes](android-dev.md#build-from-source) and keep `--data-dir`.
 

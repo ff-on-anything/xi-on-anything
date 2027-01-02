@@ -96,6 +96,7 @@ static int g_app_focused = 1;
 static int g_sdl_up;
 static float
 	g_ui_aspect; /* --ui-aspect: width / height of the interface's box, 0 off */
+static float g_ui_fit; /* user32_set_ui_fit, 0 off */
 static int
 	g_cmd_ctrl; /* Command (the GUI keys) is Ctrl to the game (Apple keyboards have no right Ctrl) */
 
@@ -107,13 +108,22 @@ static Wnd *wnd(uint32_t hwnd)
 	return i < MAX_WINDOWS && g_wnds[i].used ? &g_wnds[i] : NULL;
 }
 
+float user32_ui_box(void)
+{
+	if (!(g_ui_aspect > 0))
+		return g_ui_fit;
+	return g_ui_fit > 0 && g_ui_fit < g_ui_aspect ? g_ui_fit : g_ui_aspect;
+}
+
 /* The fraction of the client's width the interface keeps under --ui-aspect: 1 when it is off or the
  * window is no wider than the aspect. */
 static float ui_squeeze(const Wnd *w)
 {
-	if (!(g_ui_aspect > 0) || w->w <= 0 || w->h <= 0)
+	float box = user32_ui_box();
+
+	if (!(box > 0) || w->w <= 0 || w->h <= 0)
 		return 1.0f;
-	float s = g_ui_aspect * (float)w->h / (float)w->w;
+	float s = box * (float)w->h / (float)w->w;
 	return s < 1.0f ? s : 1.0f;
 }
 
@@ -121,9 +131,11 @@ static float ui_squeeze(const Wnd *w)
  * screen): 1 when it is off or the window is no taller. */
 static float ui_squeeze_y(const Wnd *w)
 {
-	if (!(g_ui_aspect > 0) || w->w <= 0 || w->h <= 0)
+	float box = user32_ui_box();
+
+	if (!(box > 0) || w->w <= 0 || w->h <= 0)
 		return 1.0f;
-	float s = (float)w->w / (g_ui_aspect * (float)w->h);
+	float s = (float)w->w / (box * (float)w->h);
 	return s < 1.0f ? s : 1.0f;
 }
 
@@ -1683,10 +1695,12 @@ void user32_set_window(uint32_t hwnd, int mode, int width, int height)
 		return;
 	uint32_t dw = 0, dh = 0, hz;
 	user32_desktop_mode(&dw, &dh, &hz);
-#ifdef SDL_PLATFORM_IOS
+#ifdef FFXI_MOBILE
 	/*
-	 * iOS gives the desktop in portrait, whatever way the app is turned.
-	 * The window fills the screen, so the size asked is the desktop's.
+	 * The window fills the screen, so the size asked is the back buffer's.
+	 * d3d8 finds the menus' target by the interface's share of this window,
+	 * so the two must have the same shape. iOS also gives the desktop in
+	 * portrait, whatever way the app is turned.
 	 */
 	if (mode == 3)
 		dw = (uint32_t)width, dh = (uint32_t)height;
@@ -3212,6 +3226,16 @@ void *user32_sdl_window(uint32_t hwnd)
 void user32_set_ui_aspect(float aspect)
 {
 	g_ui_aspect = aspect;
+}
+
+void user32_set_ui_fit(float aspect)
+{
+	g_ui_fit = aspect;
+}
+
+float user32_ui_fit(void)
+{
+	return g_ui_fit;
 }
 
 void user32_post(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam)

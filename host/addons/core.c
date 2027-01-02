@@ -1172,6 +1172,153 @@ int addons_control_frame(void)
 	       call_hook_0(a, &k_hook_frame, "frame");
 }
 
+/*
+ * The addons' garbage is collected here, a little each frame. LuaJIT on its
+ * own does a burst's collecting in the same frame as the burst, which held
+ * frames for 100 to 200 ms. Each state's own collector waits until the heap is
+ * GC_PAUSE percent of what was live, so it cannot grow without limit.
+ * All addons share one time budget a frame, a larger one while any is behind.
+ * FFXI_ADDON_GC=0 leaves the collector alone.
+ */
+#define GC_PAUSE 600
+#define GC_BUDGET_NS 600000
+#define GC_BEHIND_NS 4000000
+
+/* when the slice under way stops */
+static uint64_t g_gc_end;
+
+static int gc_slice(lua_State *L)
+{
+	int done = 0;
+
+	do
+		done = lua_gc(L, LUA_GCSTEP, 0);
+	while (!done && rt_monotonic_ns() < g_gc_end);
+	lua_pushboolean(L, done);
+	return 1;
+}
+
+/*
+ * Puts the threshold of the state's own collector at GC_PAUSE percent of what
+ * was live. A pause of 100 starts it at once, when the heap is past that.
+ */
+static void gc_hold(lua_State *L, int live_kb)
+{
+	int kb = lua_gc(L, LUA_GCCOUNT, 0) + 1;
+	int64_t pause = (int64_t)(live_kb + 1024) * GC_PAUSE / kb;
+
+	lua_gc(L, LUA_GCSETPAUSE, pause < 100 ? 100 : (int)pause);
+	lua_gc(L, LUA_GCRESTART, -1);
+	/* the cycles it runs by itself after this one */
+	lua_gc(L, LUA_GCSETPAUSE, GC_PAUSE);
+}
+
+static void gc_pace(void)
+{
+	static int on = -1;
+	static unsigned int next;
+
+	if (on < 0) {
+		const char *e = getenv("FFXI_ADDON_GC");
+
+		on = !e || strcmp(e, "0") != 0;
+		if (on)
+			xi_log("addon memory is collected a little each frame");
+	}
+	if (!on || !g_naddons || g_depth)
+		return;
+	uint64_t start = rt_monotonic_ns(), budget = GC_BUDGET_NS;
+
+	next++;
+	for (unsigned int k = 0; k < g_naddons; ++k) {
+		unsigned int i = (next + k) % g_naddons;
+		Addon *a = g_addons[i];
+
+		if (a->dead || a->unloading || !a->L)
+			continue;
+		lua_State *L = a->L;
+		int kb = lua_gc(L, LUA_GCCOUNT, 0);
+
+		if (!a->gc_live_kb) {
+			a->gc_live_kb = kb ? kb : 1;
+			gc_hold(L, a->gc_live_kb);
+			continue;
+		}
+		int live = a->gc_live_kb;
+		/*
+		 * the work follows what was made since the last frame, or a
+		 * cycle never ends in an addon that allocates a lot
+		 */
+		int made = kb > a->gc_last_kb ? kb - a->gc_last_kb : 0;
+		int behind = kb > live * 2 + 8192;
+
+		a->gc_last_kb = kb;
+		if (!a->gc_collecting && kb > live + live / 2 + 2048) {
+			a->gc_collecting = 1;
+			a->gc_made_kb = 0;
+		}
+		if (!a->gc_collecting)
+			continue;
+		a->gc_made_kb += made;
+		if (behind)
+			budget = GC_BEHIND_NS;
+		uint64_t now = rt_monotonic_ns();
+
+		if (now >= start + budget)
+			continue;
+		uint64_t slice = 100000 + (uint64_t)made * 3000;
+
+		if (behind)
+			slice *= 2;
+		g_gc_end = now + slice;
+		if (g_gc_end > start + budget)
+			g_gc_end = start + budget;
+		int top = lua_gettop(L);
+
+		lua_pushcfunction(L, gc_slice);
+		/* a finalizer runs here: guarded, and marked as this addon's */
+		g_running[g_depth++] = a;
+		gt_noyield(1);
+		int r = guarded_pcall(a, L, 0, 1, 0);
+
+		if (--g_depth == 0)
+			gt_noyield(0);
+		if (r == -1)
+			continue;
+		if (r) {
+			xi_addon_error(a, "gc",
+				       lua_tostring(L, -1) ?
+					       lua_tostring(L, -1) :
+					       "error");
+		} else if (lua_toboolean(L, -1)) {
+			/*
+			 * What is left also holds what was made during the
+			 * cycle, so that is taken off. Counting it as live
+			 * would raise the limit with every cycle. The estimate
+			 * falls slowly, as a long cycle takes off too much.
+			 */
+			int after = lua_gc(L, LUA_GCCOUNT, 0) + 1;
+			int left = after - a->gc_made_kb;
+			int most = live + live / 8 + 1024;
+			int least = live - live / 8;
+
+			a->gc_collecting = 0;
+			if (left < least)
+				left = least;
+			a->gc_live_kb = left < most ? left : most;
+		}
+		lua_settop(L, top);
+		a->gc_last_kb = lua_gc(L, LUA_GCCOUNT, 0);
+		gc_hold(L, a->gc_live_kb);
+		uint64_t took = rt_monotonic_ns() - now;
+
+		if (took > 20000000)
+			xi_log("%s: collecting memory took %.0f ms (%.1f MB)",
+			       a->name, took / 1e6,
+			       lua_gc(L, LUA_GCCOUNT, 0) / 1024.0);
+	}
+}
+
 void addons_frame(void)
 {
 	if (g_shut)
@@ -1214,6 +1361,7 @@ void addons_frame(void)
 		xi_gui_end();
 		xi_frame_draw("postrender");
 	}
+	gc_pace();
 	xi_prof_frame_end();
 }
 

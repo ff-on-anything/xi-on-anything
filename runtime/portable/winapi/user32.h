@@ -70,6 +70,14 @@ void user32_post(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);
  * borderless over the desktop) at w x h, while it runs */
 void user32_set_window(uint32_t hwnd, int mode, int w, int h);
 float user32_ui_aspect(void);
+/*
+ * The widest interface the screen has room for, clear of a phone's camera
+ * cutout (host/display_fit.c). 0 is off. user32_ui_box is the shape in use:
+ * the narrower of this and the player's own.
+ */
+void user32_set_ui_fit(float aspect);
+float user32_ui_fit(void);
+float user32_ui_box(void);
 /* Command as Ctrl (Apple keyboards): the GUI keys reach the game as the Ctrl keys on their side, in
  * DirectInput and in the window's messages; on macOS the menu bar's Command shortcuts other than
  * Quit are off meanwhile. The overlay still sees Command. 0 (the default) is off. */
