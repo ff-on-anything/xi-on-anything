@@ -71,11 +71,6 @@ const float PANEL_W = 440, PAD = 14, ROW_H = 44, KEY_H = 56, TEXT = 15,
 	    SMALL = 12, ICON = 28, CHIP_H = 36, SLOT_H = 40;
 const float PANEL_X = 64, PANEL_Y = 90, PANEL_MAX_H = 0.8f;
 
-const ImU32 CARD = IM_COL32(16, 18, 22, 235),
-	    EDGE = IM_COL32(255, 255, 255, 70),
-	    LINE = IM_COL32(255, 255, 255, 30),
-	    LIT = IM_COL32(224, 192, 96, 255);
-
 struct Spot {
 	int what;
 	ImVec2 a, b;
@@ -188,20 +183,19 @@ bool held_on(int what)
 void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t,
 	 const char *help = NULL, bool lit = false, bool dim = false)
 {
-	ImU32 ink = dim ? MOD_TEXT_DIM : MOD_TEXT;
+	int flags = (held_on(what) ? MOD_KEY_DOWN : 0) |
+		    (lit ? MOD_KEY_ON : 0) | (dim ? MOD_KEY_OFF : 0);
+	ImU32 ink = mod_key_ink(flags);
 
-	dl->AddRectFilled(a, b, held_on(what) ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, lit ? LIT : MOD_KEY_EDGE, 0, 0, P(lit ? 2 : 1));
 	if (help && help[0]) {
+		mod_tile(dl, a, b, flags);
 		mod_text(dl, true, P(TEXT), ImVec2(a.x + P(8), a.y + P(6)),
 			 b.x - a.x - P(16), ink, t);
 		mod_text(dl, false, P(SMALL),
 			 ImVec2(a.x + P(8), b.y - P(SMALL) - P(7)),
 			 b.x - a.x - P(16), MOD_TEXT_DIM, help);
 	} else {
-		mod_text(dl, true, P(TEXT),
-			 ImVec2(a.x + P(8), a.y + (b.y - a.y - P(TEXT)) / 2),
-			 b.x - a.x - P(16), ink, t, true);
+		mod_key(dl, a, b, t, flags);
 	}
 	if (!dim)
 		spot(what, a, b);
@@ -211,12 +205,12 @@ void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t,
 void row(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *name,
 	 const char *n1, const char *n2, unsigned int icon, bool dim, bool lit)
 {
-	ImU32 ink = dim ? MOD_TEXT_DIM : lit ? LIT : MOD_TEXT;
+	ImU32 ink = dim ? MOD_TEXT_DIM : lit ? MOD_TEXT_LIT : MOD_TEXT;
 	float x = a.x + P(8), cy = (a.y + b.y - P(TEXT)) / 2, right = b.x;
 
 	if (held_on(what))
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-	dl->AddLine(ImVec2(a.x, b.y), b, LINE, P(1));
+		mod_row(dl, a, b);
+	mod_rule(dl, ImVec2(a.x, b.y), b);
 	if (ImTextureID t = icon ? mod_item_icon(icon) : 0) {
 		dl->AddImage(ImTextureRef(t),
 			     ImVec2(x, a.y + (P(ROW_H) - P(ICON)) / 2),
@@ -234,7 +228,8 @@ void row(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *name,
 			 ink, n1);
 		right -= P(68);
 	}
-	mod_text(dl, lit, P(TEXT), ImVec2(x, cy), right - P(8) - x, ink, name);
+	mod_text(dl, false, P(TEXT), ImVec2(x, cy), right - P(8) - x, ink,
+		 name);
 	if (!dim)
 		spot(what, a, b);
 }
@@ -310,7 +305,7 @@ float wrapped(ImDrawList *dl, ImVec2 at, float w, const char *t)
 {
 	ImFont *f = mod_font(0);
 
-	dl->AddText(f, P(TEXT), at, MOD_TEXT, t, NULL, w);
+	mod_put(dl, f, P(TEXT), at, MOD_TEXT, t, NULL, w);
 	return f->CalcTextSizeA(P(TEXT), FLT_MAX, w, t).y;
 }
 
@@ -342,7 +337,8 @@ void draw_panel(ImDrawList *dl, float w, float h)
 	case ASC_ENTRIES:
 		snprintf(t, sizeof(t), "%d/%d", S.v.points, POINTS_MOST);
 		mod_text(dl, true, P(TEXT), ImVec2(x + P(PAD), cy), iw,
-			 S.v.points >= POINTS_MOST ? LIT : MOD_TEXT, t);
+			 S.v.points >= POINTS_MOST ? MOD_TEXT_LIT : MOD_TEXT,
+			 t);
 		cy += P(TEXT) + P(8);
 		if (S.v.kind == ASC_CATS)
 			cy += wrapped(dl, ImVec2(x + P(PAD), cy), iw,
@@ -370,8 +366,8 @@ void draw_panel(ImDrawList *dl, float w, float h)
 	    ImVec2(x + pw - P(PAD), cy + foot - P(PAD) / 2), S.cancel);
 	cy += foot;
 	dl->ChannelsSetCurrent(0);
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + pw, cy), CARD);
-	dl->AddRect(ImVec2(x, y), ImVec2(x + pw, cy), EDGE, 0, 0, P(1));
+	mod_window(dl, ImVec2(x, y), ImVec2(x + pw, cy), nullptr,
+		   MOD_WIN_DENSE);
 	dl->ChannelsMerge();
 	S.hits[S.nhits++] = mod_rect{ x, y, pw, cy - y };
 }

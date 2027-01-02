@@ -12,6 +12,7 @@
 #include "addons/d3d_ffi.h"
 #include "mods/mods.h"
 #include "mods/padset.h"
+#include "svc/look.h"
 
 #ifdef FFXI_WII
 #include <stdlib.h>
@@ -324,6 +325,50 @@ uint8_t *xi_image_decode(const uint8_t *p, size_t n, XiImageInfo *info)
 	(void)n;
 	(void)info;
 	return NULL;
+}
+/* The touch UI's look (svc/look.h), which draws the same way. */
+void look_window(float x0, float y0, float x1, float y1, const char *title)
+{
+	(void)x0;
+	(void)y0;
+	(void)x1;
+	(void)y1;
+	(void)title;
+}
+void look_gauge(float x0, float y0, float x1, float y1, float full)
+{
+	(void)x0;
+	(void)y0;
+	(void)x1;
+	(void)y1;
+	(void)full;
+}
+void look_label(float x, float y, float size, uint32_t argb, const char *utf8,
+		float room)
+{
+	(void)x;
+	(void)y;
+	(void)size;
+	(void)argb;
+	(void)utf8;
+	(void)room;
+}
+float look_label_width(float size, const char *utf8)
+{
+	(void)size;
+	(void)utf8;
+	return 0;
+}
+int look_phone(void)
+{
+	return 0;
+}
+int look_list_spot(float *x, float *top, float *bottom)
+{
+	(void)x;
+	(void)top;
+	(void)bottom;
+	return 0;
 }
 int addons_control_frame(void)
 {

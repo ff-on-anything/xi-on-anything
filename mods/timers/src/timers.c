@@ -27,6 +27,9 @@
 #define TOP 0.30f
 #define LAST 0.95f
 #define TICKS 60.0f /* the game's recast timers count 1/60 s */
+#define READY_NS 3000000000ull /* how long one that is back says Ready */
+#define WHITE 0xFFFFFFFFu
+#define AMBER 0xFFFFC262u
 
 enum kind { CUSTOM, ABILITY, SPELL };
 
@@ -37,13 +40,18 @@ struct timer {
 	float total, left; /* seconds */
 	uint64_t end_ns; /* custom timers */
 	uint32_t icon;
-	int key; /* recast id, for recasts */
 };
 
 static struct timer g_custom[MAX_TIMERS];
 static int g_ncustom;
 static struct timer g_shown[MAX_TIMERS];
 static int g_nshown;
+/* Recasts that just came back. */
+static struct {
+	char name[NAME_LEN];
+	uint64_t end_ns;
+} g_ready[MAX_TIMERS];
+static int g_nready;
 /* The longest each recast was seen at: the bar's full length. */
 static float g_ability_total[256], g_spell_total[SPELLS];
 
@@ -179,10 +187,40 @@ static void spells(void)
 	}
 }
 
+/*
+ * Notes each recast that ran out since the last step: the old list had it
+ * about to end, and the new one does not have it.
+ */
+static void note_ready(const struct timer *old, int n, uint64_t now)
+{
+	for (int i = 0; i < n; ++i) {
+		int k = 0;
+
+		if (old[i].kind == CUSTOM || old[i].left <= 0 ||
+		    old[i].left > 1 || g_nready == MAX_TIMERS)
+			continue;
+		while (k < g_nshown && strcmp(g_shown[k].name, old[i].name))
+			++k;
+		if (k < g_nshown)
+			continue;
+		snprintf(g_ready[g_nready].name, NAME_LEN, "%s", old[i].name);
+		g_ready[g_nready++].end_ns = now + READY_NS;
+	}
+	for (int i = 0; i < g_nready; ++i) {
+		if (now >= g_ready[i].end_ns)
+			g_ready[i--] = g_ready[--g_nready];
+		else
+			add_shown(g_ready[i].name, ABILITY, 0, 0, 0, 0);
+	}
+}
+
 static void step(void)
 {
+	static struct timer old[MAX_TIMERS];
 	uint64_t now = life_now_ns();
+	int nold = g_nshown;
 
+	memcpy(old, g_shown, sizeof(old[0]) * (size_t)nold);
 	g_nshown = 0;
 	for (int i = 0; i < g_ncustom; ++i) {
 		struct timer *t = &g_custom[i];
@@ -197,40 +235,67 @@ static void step(void)
 	}
 	abilities();
 	spells();
+	note_ready(old, nold, now);
 }
 
-static uint32_t bar_colour(enum kind k)
+static int by_left(const void *a, const void *b)
 {
-	return k == CUSTOM  ? 0xC04A9A5Au :
-	       k == ABILITY ? 0xC0A8803Cu :
-			      0xC0507ABEu;
+	float x = ((const struct timer *)a)->left;
+	float y = ((const struct timer *)b)->left;
+
+	return (x > y) - (x < y);
+}
+
+/* The name left, the time right, and a thin bar under them. */
+static void draw_timer(const struct timer *t, float x0, float x1, float y,
+		       float size, float bar)
+{
+	float part = t->total > 0 ? t->left / t->total : 0;
+	float tall = size + 1.5f * bar, at;
+	int secs = (int)(t->left + 0.999f);
+	char clock[16] = "Ready";
+
+	if (t->icon) {
+		draw_image(t->icon, x0, y, x0 + tall, y + tall, 0xFFFFFFFFu);
+		x0 += tall + bar;
+	}
+	if (t->left > 0)
+		snprintf(clock, sizeof(clock), "%d:%02d", secs / 60, secs % 60);
+	at = x1 - look_label_width(size, clock);
+	look_label(x0, y, size, WHITE, t->name, at - x0 - bar);
+	look_label(at, y, size, t->left > 0 ? WHITE : AMBER, clock, 0);
+	if (t->left > 0)
+		look_gauge(x0, y + size + bar / 2, x1, y + tall,
+			   t->up ? 1 - part : part);
 }
 
 static void draw(uint32_t w, uint32_t h)
 {
-	float s = xi_ui_scale(), size = 14 * s, row = 20 * s, width = 220 * s;
-	float x = (float)w * config_get_float("timers", "x", LEFT);
-	float y = (float)h * config_get_float("timers", "y", TOP);
+	float pt = draw_points(w), x, y, bottom = (float)h;
+	int phone = look_phone(), n = g_nshown, room;
+	float width = (phone ? 150 : 200) * pt, pad = 7 * pt;
+	float size = (phone ? 11 : 13) * pt, bar = 4 * pt;
+	float row = size + 2.5f * bar;
 
-	for (int i = 0; i < g_nshown; ++i, y += row + 2 * s) {
-		const struct timer *t = &g_shown[i];
-		float part = t->total > 0 ? t->left / t->total : 0;
-		float bx = x + (t->icon ? row + 2 * s : 0);
-		float fill = t->up ? 1 - part : part;
-		char clock[16];
-		int secs = (int)(t->left + 0.999f);
-
-		if (t->icon)
-			draw_image(t->icon, x, y, x + row, y + row,
-				   0xFFFFFFFFu);
-		draw_rect(bx, y, x + width, y + row, 0xA0101010u);
-		draw_rect(bx, y, bx + (x + width - bx) * fill, y + row,
-			  bar_colour(t->kind));
-		draw_text(bx + 4 * s, y + 3 * s, size, 0xFFFFFFFFu, t->name);
-		snprintf(clock, sizeof(clock), "%d:%02d", secs / 60, secs % 60);
-		draw_text(x + width - 4 * s - draw_text_width(size, clock),
-			  y + 3 * s, size, 0xFFFFFFFFu, clock);
+	if (!n)
+		return;
+	if (config_get("timers", "x", NULL) ||
+	    config_get("timers", "y", NULL) ||
+	    !look_list_spot(&x, &y, &bottom)) {
+		x = (float)w * config_get_float("timers", "x", LEFT);
+		y = (float)h * config_get_float("timers", "y", TOP);
+		x = x + width > (float)w ? (float)w - width : x;
 	}
+	room = (int)((bottom - y - 2 * pad) / row);
+	if (n > room) {
+		/* the ones back soonest */
+		qsort(g_shown, (size_t)n, sizeof(g_shown[0]), by_left);
+		n = room > 1 ? room : 1;
+	}
+	look_window(x, y, x + width, y + 2 * pad + row * (float)n, "Recast");
+	for (int i = 0; i < n; ++i)
+		draw_timer(&g_shown[i], x + pad, x + width - pad,
+			   y + pad + row * (float)i, size, bar);
 }
 
 static const struct config_row ROWS[] = {

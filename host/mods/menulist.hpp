@@ -136,15 +136,14 @@ void menu_list_body_spot(MenuList *l, int i, int part, ImVec2 a, ImVec2 b,
 bool menu_list_body_pressed(const MenuList *l, int i, int part);
 void menu_list_body_scrollbar(MenuList *l, ImDrawList *dl, int area);
 /*
- * A key in the body: lit is the main one, off draws it dim with no spot.
- * Small caps, as the header's keys.
+ * A key in the body: lit is the chosen one, off draws it dim with no spot.
  */
 void menu_list_body_key(MenuList *l, ImDrawList *dl, int i, int part, ImVec2 a,
 			ImVec2 b, const char *t, bool lit, bool off,
 			int area = -1);
-/* The list's small capitals and its points, for a body's labels. */
-void menu_list_caps(const MenuList *l, ImDrawList *dl, ImVec2 at, float w,
-		    ImU32 col, const char *t, bool centre = false);
+/* The list's small text and its points, for a body's labels. */
+void menu_list_small(const MenuList *l, ImDrawList *dl, ImVec2 at, float w,
+		     ImU32 col, const char *t, bool centre = false);
 float menu_list_pt(const MenuList *l, float points);
 
 /* Back to the top, and lets go of any pointer: for a new level. */

@@ -69,12 +69,6 @@ enum { K_HISTORY, K_ACT, K_OK, K_CANCEL };
 const float PAD = 14, ROW_H = 54, ICON = 32, GAP = 6, KEY_H = 44,
 	    MENU_FOOT = 110, PAD_FOOT = 170, HELP_H = 36;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    LIT = IM_COL32(38, 38, 38, 255);
-
 struct Row {
 	unsigned int icon;
 	bool dim;
@@ -279,31 +273,31 @@ void draw_row(ImDrawList *dl, int i, ImVec2 ra, ImVec2 rb)
 	float x = ra.x + P(8), rw = 0, y = ra.y + P(8);
 
 	if (menu_list_body_pressed(&S.list, spot, -1))
-		dl->AddRectFilled(ra, rb, MOD_KEY_BG_DOWN);
+		mod_row(dl, ra, rb);
 	else if (i == S.sel && item_menu())
-		dl->AddRectFilled(ra, rb, LIT);
-	dl->AddLine(ImVec2(ra.x, rb.y), rb, LINE, P(1));
+		mod_row(dl, ra, rb);
+	mod_rule(dl, ImVec2(ra.x, rb.y), rb);
 	if (t) {
 		dl->AddImage(ImTextureRef(t),
 			     ImVec2(x, ra.y + (P(ROW_H) - P(ICON)) / 2),
 			     ImVec2(x + P(ICON),
 				    ra.y + (P(ROW_H) + P(ICON)) / 2),
 			     ImVec2(0, 0), ImVec2(1, 1),
-			     w->dim ? IM_COL32(255, 255, 255, 110) : WHITE);
+			     w->dim ? IM_COL32(255, 255, 255, 110) : MOD_TEXT);
 		x += P(ICON) + P(10);
 	}
 	if (w->right[0]) {
 		rw = mod_font(0)->CalcTextSizeA(P(14), FLT_MAX, 0, w->right).x;
-		dl->AddText(mod_font(0), P(14),
-			    ImVec2(rb.x - P(8) - rw,
-				   ra.y + (P(ROW_H) - text_h(14)) / 2),
-			    w->dim ? DIM : INK, w->right);
+		mod_put(dl, mod_font(0), P(14),
+			ImVec2(rb.x - P(8) - rw,
+			       ra.y + (P(ROW_H) - text_h(14)) / 2),
+			w->dim ? MOD_TEXT_DIM : MOD_TEXT, w->right);
 	}
 	mod_text(dl, true, P(14), ImVec2(x, y), rb.x - P(16) - rw - x,
-		 w->dim ? DIM : WHITE, w->label);
+		 w->dim ? MOD_TEXT_DIM : MOD_TEXT, w->label);
 	if (w->sub[0])
 		mod_text(dl, false, P(12), ImVec2(x, y + text_h(14) + P(4)),
-			 rb.x - P(16) - rw - x, DIM, w->sub);
+			 rb.x - P(16) - rw - x, MOD_TEXT_DIM, w->sub);
 	if (!w->dim && !S.v.gil && S.v.list != AUC_LIST_HISTORY)
 		menu_list_body_spot(&S.list, spot, -1, ra, rb, MENU_AREA_ROWS);
 }
@@ -341,9 +335,9 @@ void draw_menu_foot(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float x = a.x + P(PAD), y = a.y + P(10), right = b.x - P(PAD);
 	float kw = (right - x - P(GAP)) / 2;
 
-	dl->AddLine(a, ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, a, ImVec2(b.x, a.y));
 	if (w)
-		mod_text(dl, true, P(15), ImVec2(x, y), right - x, WHITE,
+		mod_text(dl, true, P(15), ImVec2(x, y), right - x, MOD_TEXT,
 			 w->label);
 	y += text_h(15) + P(10);
 	key(dl, K_HISTORY, ImVec2(x, y), ImVec2(x + kw, y + P(KEY_H)), HISTORY,
@@ -359,11 +353,11 @@ void draw_keypad(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float kw = P(110);
 	char t[48], most[48], line[112];
 
-	dl->AddLine(a, ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, a, ImVec2(b.x, a.y));
 	gil(S.amount, t, sizeof(t));
 	gil(S.v.gil_most, most, sizeof(most));
 	snprintf(line, sizeof(line), "%s / %s", t, most);
-	mod_text(dl, true, P(17), ImVec2(x, y), right - x, WHITE, line);
+	mod_text(dl, true, P(17), ImVec2(x, y), right - x, MOD_TEXT, line);
 	y += text_h(17) + P(10);
 	for (int d = 0; d < DIGITS; ++d) {
 		char lab[4];
@@ -595,10 +589,10 @@ void auctionpage_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	a = S.list.body_a;
 	b = S.list.body_b;
 	top = a.y + P(8);
-	dl->AddText(mod_font(0), P(13), ImVec2(a.x + P(PAD), top), DIM,
-		    help_line(), NULL, b.x - a.x - 2 * P(PAD));
+	mod_put(dl, mod_font(0), P(13), ImVec2(a.x + P(PAD), top), MOD_TEXT_DIM,
+		help_line(), NULL, b.x - a.x - 2 * P(PAD));
 	top += P(HELP_H);
-	dl->AddLine(ImVec2(a.x, top), ImVec2(b.x, top), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, top), ImVec2(b.x, top));
 	if (S.v.gil)
 		foot = P(PAD_FOOT);
 	else if (item_menu())

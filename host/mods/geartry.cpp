@@ -249,7 +249,7 @@ void draw_rows(ImDrawList *dl, ImVec2 a, ImVec2 b)
 			len += P(T.row[i].kind == HEADING ? HEADING_H : SIDE_H);
 	if (len <= 0)
 		wrapped(dl, 13, ImVec2(a.x + P(PAD), a.y),
-			ImVec2(b.x - P(PAD), a.y + P(60)), INK,
+			ImVec2(b.x - P(PAD), a.y + P(60)), MOD_TEXT,
 			"Nothing has that in its name.");
 	scroll = menu_list_body_area(&U.list, MENU_AREA_SIDE, a, b, len, false);
 	dl->PushClipRect(a, b, true);
@@ -261,10 +261,10 @@ void draw_rows(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (!shown(r))
 			continue;
 		if (y + h > a.y && r->kind == HEADING)
-			menu_list_caps(&U.list, dl,
-				       ImVec2(a.x + P(PAD),
-					      y + h - text_h(11) - P(4)),
-				       b.x - a.x - 2 * P(PAD), DIM, r->name);
+			menu_list_small(
+				&U.list, dl,
+				ImVec2(a.x + P(PAD), y + h - text_h(11) - P(4)),
+				b.x - a.x - 2 * P(PAD), MOD_TEXT_DIM, r->name);
 		else if (y + h > a.y)
 			side_row(dl, T_TRY * KIND + i, ImVec2(a.x, y),
 				 ImVec2(b.x, y + h), r->name, "", i == T.sel);
@@ -348,16 +348,15 @@ void outfit_cell(ImDrawList *dl, const struct gear_profile *p, int slot,
 			 gear_slot_name(slot), by + 1);
 	else
 		snprintf(label, sizeof(label), "%s", gear_slot_name(slot));
-	dl->AddRectFilled(a, b,
-			  menu_list_body_pressed(&U.list, spot, -1) ?
-				  MOD_KEY_BG_DOWN :
-			  lit ? LIT :
-				CELL);
-	dl->AddRect(a, b, lit ? WHITE : has ? EDGE : LINE, 0, 0, P(1));
-	menu_list_caps(&U.list, dl, ImVec2(a.x + P(6), a.y + P(3)),
-		       b.x - a.x - P(12), DIM, label);
+	mod_tile(dl, a, b,
+		 (menu_list_body_pressed(&U.list, spot, -1) ? MOD_KEY_DOWN :
+							      0) |
+			 (lit ? MOD_KEY_ON : 0));
+	menu_list_small(&U.list, dl, ImVec2(a.x + P(6), a.y + P(3)),
+			b.x - a.x - P(12), MOD_TEXT_DIM, label);
 	wrapped(dl, 11.5f, ImVec2(a.x + P(6), a.y + P(3) + text_h(11)),
-		ImVec2(b.x - P(4), b.y - P(1)), has ? WHITE : FAINT, t);
+		ImVec2(b.x - P(4), b.y - P(1)), has ? MOD_TEXT : MOD_TEXT_OFF,
+		t);
 	menu_list_body_spot(&U.list, spot, -1, a, b, -1);
 }
 
@@ -419,7 +418,7 @@ void draw_outfit(ImDrawList *dl, const struct gear_profile *p, ImVec2 a,
 	}
 	why_text(p, t, sizeof(t));
 	wrapped(dl, 12.5f, ImVec2(a.x + P(PAD), end), ImVec2(b.x - P(PAD), b.y),
-		WHITE, t);
+		MOD_TEXT, t);
 }
 
 /* What a rule that does not fit asked for, and what there was instead. */
@@ -452,33 +451,31 @@ void check_row(ImDrawList *dl, const struct gear_profile *p, int i, ImVec2 a,
 	int spot = T_TRY_RULE * KIND + i, fit = T.r.fit[i];
 	bool won = T.r.by[T.slot] == i;
 	float x = a.x + P(PAD + 24), tw = P(56);
-	ImU32 ink = fit ? WHITE : DIM;
+	ImU32 ink = fit ? MOD_TEXT : MOD_TEXT_DIM;
 	char t[512], n[8];
 
 	if (won || menu_list_body_pressed(&U.list, spot, -1))
-		dl->AddRectFilled(a, b, won ? LIT : MOD_KEY_BG_DOWN);
-	if (won)
-		dl->AddRectFilled(a, ImVec2(a.x + P(2), b.y), WHITE);
+		mod_row(dl, a, b);
 	snprintf(n, sizeof(n), "%d", i + 1);
-	menu_list_caps(&U.list, dl, ImVec2(a.x + P(PAD), a.y + P(8)), P(22),
-		       DIM, n);
+	menu_list_small(&U.list, dl, ImVec2(a.x + P(PAD), a.y + P(8)), P(22),
+			MOD_TEXT_DIM, n);
 	mod_text(dl, false, P(13), ImVec2(x, a.y + P(6)), b.x - tw - x, ink,
 		 p->set[r->set].name);
-	menu_list_caps(&U.list, dl, ImVec2(b.x - tw, a.y + P(8)), tw - P(4),
-		       ink,
-		       fit == GEAR_FITS	      ? "Fits" :
-		       fit == GEAR_UNDERNEATH ? "Under it" :
-		       r->on		      ? "No" :
-						"Off",
-		       true);
+	menu_list_small(&U.list, dl, ImVec2(b.x - tw, a.y + P(8)), tw - P(4),
+			ink,
+			fit == GEAR_FITS       ? "Fits" :
+			fit == GEAR_UNDERNEATH ? "Under it" :
+			r->on		       ? "No" :
+						 "Off",
+			true);
 	if (fit)
 		gear_rule_text(p, r, gear_name, t, sizeof(t));
 	else
 		need_text(p, r, t, sizeof(t));
 	wrapped(dl, 12, ImVec2(x, a.y + P(8) + text_h(13)),
-		ImVec2(b.x - P(8), b.y - P(4)), fit ? INK : DIM, t);
-	dl->AddLine(ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)), LINE,
-		    P(1));
+		ImVec2(b.x - P(8), b.y - P(4)), fit ? MOD_TEXT : MOD_TEXT_DIM,
+		t);
+	mod_rule(dl, ImVec2(a.x, b.y - P(1)), ImVec2(b.x, b.y - P(1)));
 	menu_list_body_spot(&U.list, spot, -1, a, b, MENU_AREA_ROWS);
 }
 
@@ -507,7 +504,7 @@ void draw_checks(ImDrawList *dl, const struct gear_profile *p, ImVec2 a,
 				list[n++] = i;
 	if (!n)
 		wrapped(dl, 13, ImVec2(a.x + P(PAD), a.y),
-			ImVec2(b.x - P(PAD), a.y + P(60)), INK,
+			ImVec2(b.x - P(PAD), a.y + P(60)), MOD_TEXT,
 			"No rule is for this moment.");
 	scroll = menu_list_body_area(&U.list, MENU_AREA_ROWS, a, b,
 				     (float)n * P(CHECK_H), false);

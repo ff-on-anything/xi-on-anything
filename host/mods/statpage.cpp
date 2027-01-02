@@ -175,22 +175,8 @@ const ImU32 ELEMENT_INK[8] = {
 /* points */
 const float PAD = 10, LINE_H = 36, CELL_H = 52, GAP = 6, BAR = 4, KEY_H = 44;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    ROW_LINE = IM_COL32(30, 30, 30, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    FAINT = IM_COL32(85, 85, 85, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    GOLD = IM_COL32(224, 192, 96, 255),
-	    UP = IM_COL32(129, 178, 154, 255),
-	    DOWN = IM_COL32(224, 122, 95, 255),
-	    BAR_BG = IM_COL32(42, 42, 42, 255),
-	    HP_INK = IM_COL32(129, 178, 154, 255),
-	    MP_INK = IM_COL32(143, 180, 255, 255),
-	    TP_INK = IM_COL32(242, 238, 203, 255),
-	    EXP_INK = IM_COL32(224, 192, 96, 255),
-	    /* the windows' colour for a capped skill (0x802060a0, doubled) */
-	CAPPED = IM_COL32(64, 192, 255, 255);
+/* the windows' colour for a capped skill (0x802060a0, doubled) */
+const ImU32 CAPPED = IM_COL32(64, 192, 255, 255);
 
 /* Body spot ids: kind * 1000 + a number. */
 enum { B_GAME = 1, B_PLAY };
@@ -503,18 +489,18 @@ void line(ImDrawList *dl, Flow *f, const char *label, const char *value,
 	float vw = (f->b.x - f->a.x) * 0.45f, right = f->b.x - P(PAD);
 
 	if (id >= 0 && menu_list_body_pressed(&S.list_ui, id, -1))
-		dl->AddRectFilled(ra, rb, MOD_KEY_BG_DOWN);
+		mod_row(dl, ra, rb);
 	if (tag) {
 		float tw = P(110);
 
-		menu_list_caps(&S.list_ui, dl,
-			       ImVec2(right - tw,
-				      f->y + (P(LINE_H) - text_h(11)) / 2),
-			       tw, DIM, tag);
+		menu_list_small(&S.list_ui, dl,
+				ImVec2(right - tw,
+				       f->y + (P(LINE_H) - text_h(11)) / 2),
+				tw, MOD_TEXT_DIM, tag);
 		right -= tw + P(8);
 	}
 	mod_text(dl, false, P(13), ImVec2(f->a.x + P(PAD), ty),
-		 right - vw - f->a.x - P(PAD), INK, label);
+		 right - vw - f->a.x - P(PAD), MOD_TEXT, label);
 	if (value) {
 		float w =
 			mod_font(0)->CalcTextSizeA(P(13), FLT_MAX, 0, value).x;
@@ -523,22 +509,22 @@ void line(ImDrawList *dl, Flow *f, const char *label, const char *value,
 		mod_text(dl, false, P(13), ImVec2(right - w, ty), w, ink,
 			 value);
 	}
-	dl->AddLine(ImVec2(f->a.x, rb.y - P(1)), ImVec2(f->b.x, rb.y - P(1)),
-		    ROW_LINE, P(1));
+	mod_rule(dl, ImVec2(f->a.x, rb.y - P(1)), ImVec2(f->b.x, rb.y - P(1)));
 	if (id >= 0)
 		menu_list_body_spot(&S.list_ui, id, -1, ra, rb, MENU_AREA_ROWS);
 	f->y += P(LINE_H);
 }
 
-/* A cell of a grid: a label in small capitals over a value. */
+/* A cell of a grid: a small label over a value. */
 void cell(ImDrawList *dl, ImVec2 a, ImVec2 b, const char *label,
-	  const char *value, ImU32 ink, ImU32 edge, const char *sub = NULL,
+	  const char *value, ImU32 ink, bool lit, const char *sub = NULL,
 	  ImU32 sub_ink = 0)
 {
 	float x = a.x + P(8), w = b.x - a.x - P(16);
 
-	dl->AddRect(a, b, edge, 0, 0, P(1));
-	menu_list_caps(&S.list_ui, dl, ImVec2(x, a.y + P(7)), w, DIM, label);
+	mod_tile(dl, a, b, lit ? MOD_KEY_ON : 0);
+	menu_list_small(&S.list_ui, dl, ImVec2(x, a.y + P(7)), w, MOD_TEXT_DIM,
+			label);
 	mod_text(dl, false, P(15), ImVec2(x, b.y - P(7) - text_h(15)),
 		 sub ? w * 0.6f : w, ink, value);
 	if (sub && sub[0]) {
@@ -558,22 +544,20 @@ float cell_w(const Flow *f, int n)
 }
 
 void meter(ImDrawList *dl, ImVec2 a, ImVec2 b, const char *label, int v,
-	   int max, ImU32 ink)
+	   int max, int kind)
 {
 	char t[32];
 	float x = a.x + P(8), w = b.x - a.x - P(16);
 	float k = max > 0 ? SDL_clamp((float)v / (float)max, 0.0f, 1.0f) : 0;
 
 	snprintf(t, sizeof(t), "%d / %d", v, max);
-	dl->AddRect(a, b, LINE, 0, 0, P(1));
-	menu_list_caps(&S.list_ui, dl, ImVec2(x, a.y + P(7)), P(40), DIM,
-		       label);
+	mod_tile(dl, a, b, 0);
+	menu_list_small(&S.list_ui, dl, ImVec2(x, a.y + P(7)), P(40),
+			MOD_TEXT_DIM, label);
 	mod_text(dl, false, P(13), ImVec2(x + P(40), a.y + P(7) - P(1)),
-		 w - P(40), WHITE, t);
-	dl->AddRectFilled(ImVec2(x, b.y - P(10) - P(BAR)),
-			  ImVec2(x + w, b.y - P(10)), BAR_BG);
-	dl->AddRectFilled(ImVec2(x, b.y - P(10) - P(BAR)),
-			  ImVec2(x + w * k, b.y - P(10)), ink);
+		 w - P(40), MOD_TEXT, t);
+	mod_gauge(dl, ImVec2(x, b.y - P(10) - P(BAR)),
+		  ImVec2(x + w, b.y - P(10)), k, kind);
 }
 
 void page_status(ImDrawList *dl, Flow *f)
@@ -590,10 +574,10 @@ void page_status(ImDrawList *dl, Flow *f)
 			const char *k;
 			int v, max;
 			ImU32 ink;
-		} m[4] = { { "HP", n->hp, n->hp_max, HP_INK },
-			   { "MP", n->mp, n->mp_max, MP_INK },
-			   { "TP", n->tp, 3000, TP_INK },
-			   { exp, n->exp, n->exp_next, EXP_INK } };
+		} m[4] = { { "HP", n->hp, n->hp_max, MOD_GAUGE_HP },
+			   { "MP", n->mp, n->mp_max, MOD_GAUGE_MP },
+			   { "TP", n->tp, 3000, MOD_GAUGE_TP },
+			   { exp, n->exp, n->exp_next, MOD_GAUGE_PLAIN } };
 
 		for (int i = 0; i < 4; ++i) {
 			float x = f->a.x + P(PAD) + (float)i * (w + P(GAP));
@@ -613,31 +597,32 @@ void page_status(ImDrawList *dl, Flow *f)
 		if (n->bonus[i])
 			snprintf(s, sizeof(s), "%+d", n->bonus[i]);
 		cell(dl, ImVec2(x, f->y), ImVec2(x + w, f->y + P(CELL_H)),
-		     STATS[i], v, WHITE, LINE, s, n->bonus[i] > 0 ? UP : DOWN);
+		     STATS[i], v, MOD_TEXT, false, s,
+		     n->bonus[i] > 0 ? MOD_TEXT_GOOD : MOD_TEXT_BAD);
 	}
 	f->y += P(CELL_H) + P(GAP);
 	w = cell_w(f, 2);
 	snprintf(v, sizeof(v), "%d", n->attack);
 	cell(dl, ImVec2(f->a.x + P(PAD), f->y),
-	     ImVec2(f->a.x + P(PAD) + w, f->y + P(CELL_H)), "Attack", v, WHITE,
-	     LINE);
+	     ImVec2(f->a.x + P(PAD) + w, f->y + P(CELL_H)), "Attack", v,
+	     MOD_TEXT, false);
 	snprintf(v, sizeof(v), "%d", n->defense);
 	cell(dl, ImVec2(f->a.x + P(PAD) + w + P(GAP), f->y),
 	     ImVec2(f->a.x + P(PAD) + 2 * w + P(GAP), f->y + P(CELL_H)),
-	     "Defense", v, WHITE, LINE);
+	     "Defense", v, MOD_TEXT, false);
 	f->y += P(CELL_H) + P(GAP);
 	w = cell_w(f, 8);
 	for (int i = 0; i < 8; ++i) {
 		float x = f->a.x + P(PAD) + (float)i * (w + P(GAP));
 		ImVec2 a(x, f->y), b(x + w, f->y + P(LINE_H));
 
-		dl->AddRect(a, b, LINE, 0, 0, P(1));
+		mod_tile(dl, a, b, 0);
 		dl->AddCircleFilled(ImVec2(x + P(12), (a.y + b.y) / 2), P(5),
 				    ELEMENT_INK[i]);
 		snprintf(v, sizeof(v), "%d", n->resist[i]);
 		mod_text(dl, false, P(13),
 			 ImVec2(x + P(24), (a.y + b.y - text_h(13)) / 2),
-			 w - P(30), WHITE, v);
+			 w - P(30), MOD_TEXT, v);
 	}
 	f->y += P(LINE_H) + P(PAD);
 }
@@ -647,28 +632,28 @@ void page_profile(ImDrawList *dl, Flow *f)
 	const Now *n = &S.now;
 	char v[16];
 
-	line(dl, f, S.title_word[0] ? S.title_word : "Title", n->title, WHITE,
-	     -1);
-	line(dl, f, "Nation", n->nation, WHITE, -1);
-	line(dl, f, "Race", n->race, WHITE, -1);
-	line(dl, f, "Home Point", n->home, WHITE, -1);
+	line(dl, f, S.title_word[0] ? S.title_word : "Title", n->title,
+	     MOD_TEXT, -1);
+	line(dl, f, "Nation", n->nation, MOD_TEXT, -1);
+	line(dl, f, "Race", n->race, MOD_TEXT, -1);
+	line(dl, f, "Home Point", n->home, MOD_TEXT, -1);
 	snprintf(v, sizeof(v), "%d", n->rank);
-	line(dl, f, "Rank", v, WHITE, -1);
+	line(dl, f, "Rank", v, MOD_TEXT, -1);
 	snprintf(v, sizeof(v), "%d", n->rank_points);
-	line(dl, f, "Rank Points", v, WHITE, -1);
+	line(dl, f, "Rank Points", v, MOD_TEXT, -1);
 	if (n->tier[0]) {
 		snprintf(v, sizeof(v), "%d", n->tier_points);
-		line(dl, f, n->tier, v, WHITE, -1);
+		line(dl, f, n->tier, v, MOD_TEXT, -1);
 	}
 	if (!n->monster)
 		return;
 	snprintf(v, sizeof(v), "%d", n->mon.mastery);
-	line(dl, f, "Mastery Rank", v, WHITE, -1);
-	line(dl, f, "Gladiator Rank", n->mon.rank[0] ? n->mon.rank : "-", WHITE,
-	     -1);
+	line(dl, f, "Mastery Rank", v, MOD_TEXT, -1);
+	line(dl, f, "Gladiator Rank", n->mon.rank[0] ? n->mon.rank : "-",
+	     MOD_TEXT, -1);
 	snprintf(v, sizeof(v), "%d", n->mon.prestige);
-	line(dl, f, S.prestige_word[0] ? S.prestige_word : "Prestige", v, WHITE,
-	     -1);
+	line(dl, f, S.prestige_word[0] ? S.prestige_word : "Prestige", v,
+	     MOD_TEXT, -1);
 }
 
 void page_levels(ImDrawList *dl, Flow *f, bool master)
@@ -691,10 +676,10 @@ void page_levels(ImDrawList *dl, Flow *f, bool master)
 			snprintf(v, sizeof(v), "-");
 		cell(dl, ImVec2(x, y), ImVec2(x + w, y + P(CELL_H)),
 		     job_abbr(j), v,
-		     main || sub ? WHITE :
-		     lv > 0	 ? INK :
-				   FAINT,
-		     main ? WHITE : LINE, master ? NULL : tag, DIM);
+		     main || sub ? MOD_TEXT :
+		     lv > 0	 ? MOD_TEXT :
+				   MOD_TEXT_OFF,
+		     main, master ? NULL : tag, MOD_TEXT_DIM);
 	}
 	f->y += 4 * (P(CELL_H) + P(GAP)) + P(PAD);
 }
@@ -712,8 +697,8 @@ void page_skills(ImDrawList *dl, Flow *f, const Skill *list, int count)
 		snprintf(v, sizeof(v), "%d", raw & 0x7fff);
 		line(dl, f, list[i].name, v,
 		     raw & SKILL_CAPPED ? CAPPED :
-		     raw & 0x7fff	? WHITE :
-					  FAINT,
+		     raw & 0x7fff	? MOD_TEXT :
+					  MOD_TEXT_OFF,
 		     -1);
 	}
 }
@@ -734,8 +719,8 @@ void page_craft(ImDrawList *dl, Flow *f)
 			 level);
 		line(dl, f, CRAFT[i], v,
 		     raw & SKILL_CAPPED ? CAPPED :
-		     level		? WHITE :
-					  FAINT,
+		     level		? MOD_TEXT :
+					  MOD_TEXT_OFF,
 		     -1);
 	}
 }
@@ -746,14 +731,14 @@ void page_currencies(ImDrawList *dl, Flow *f, int two)
 	char v[16];
 
 	if (!c->n) {
-		line(dl, f, "-", NULL, DIM, -1);
+		line(dl, f, "-", NULL, MOD_TEXT_DIM, -1);
 		return;
 	}
 	for (int i = 0; i < c->n; ++i) {
 		if (!c->label[i][0] || !strcmp(c->label[i], " "))
 			continue;
 		snprintf(v, sizeof(v), "%u", (unsigned)c->rows[i].value);
-		line(dl, f, c->label[i], v, WHITE, -1);
+		line(dl, f, c->label[i], v, MOD_TEXT, -1);
 	}
 }
 
@@ -769,7 +754,7 @@ void page_play(ImDrawList *dl, Flow *f, const char *name)
 	f->y += k + P(PAD);
 	for (int i = 0; i < S.nplay; ++i) {
 		mod_text(dl, false, P(13), ImVec2(x, f->y), f->b.x - x - P(PAD),
-			 WHITE, S.play[i]);
+			 MOD_TEXT, S.play[i]);
 		f->y += text_h(13) + P(6);
 	}
 }
@@ -778,7 +763,7 @@ void page_play(ImDrawList *dl, Flow *f, const char *name)
 void page_game(ImDrawList *dl, Flow *f, const char *const *rows, int n)
 {
 	for (int i = 0; i < n; ++i)
-		line(dl, f, rows[i], NULL, WHITE, B_GAME * 1000 + i,
+		line(dl, f, rows[i], NULL, MOD_TEXT, B_GAME * 1000 + i,
 		     "Game window");
 }
 
@@ -790,10 +775,11 @@ void page_merit(ImDrawList *dl, Flow *f, const char *name)
 	static const char *const ROWS[] = { "Categories", "Mode Switch" };
 
 	snprintf(v, sizeof(v), "%d / %d", n->merits, n->merits_max);
-	line(dl, f, name, v, WHITE, -1);
+	line(dl, f, name, v, MOD_TEXT, -1);
 	snprintf(v, sizeof(v), "%d", n->limit);
-	line(dl, f, "Limit Points", v, WHITE, -1);
-	line(dl, f, "Mode", n->limit_mode ? "Limit Points" : "EXP", GOLD, -1);
+	line(dl, f, "Limit Points", v, MOD_TEXT, -1);
+	line(dl, f, "Mode", n->limit_mode ? "Limit Points" : "EXP",
+	     MOD_TEXT_LIT, -1);
 	f->y += P(PAD);
 	page_game(dl, f, ROWS, (int)SDL_arraysize(ROWS));
 }
@@ -810,7 +796,7 @@ void page_jp(ImDrawList *dl, Flow *f)
 		if (!p->cp && !p->jp && !p->spent && j != n->mj)
 			continue;
 		snprintf(v, sizeof(v), "JP %d  Spent %d", p->jp, p->spent);
-		line(dl, f, job_abbr(j), v, j == n->mj ? WHITE : INK,
+		line(dl, f, job_abbr(j), v, j == n->mj ? MOD_TEXT : MOD_TEXT,
 		     B_GAME * 1000 + shown++, "Game window");
 	}
 }
@@ -854,7 +840,7 @@ void page(ImDrawList *dl, Flow *f, const char *const *names, int nn)
 		/* ut_point's figure, its most a constant of the game's */
 		if (S.now.unity && S.accolades_word[0]) {
 			snprintf(v, sizeof(v), "%u/99999", S.now.accolades);
-			line(dl, f, S.accolades_word, v, WHITE, -1);
+			line(dl, f, S.accolades_word, v, MOD_TEXT, -1);
 			f->y += P(PAD);
 		}
 
@@ -882,13 +868,13 @@ float top_bar(ImDrawList *dl, ImVec2 a, ImVec2 b, const char *name,
 {
 	float y = a.y + P(8), w = b.x - a.x - 2 * P(PAD), h;
 
-	mod_text(dl, true, P(15), ImVec2(a.x + P(PAD), y), w, WHITE, name);
+	mod_text(dl, true, P(15), ImVec2(a.x + P(PAD), y), w, MOD_TEXT, name);
 	y += text_h(15) + P(4);
-	dl->AddText(mod_font(0), P(12), ImVec2(a.x + P(PAD), y), DIM, help,
-		    NULL, w);
+	mod_put(dl, mod_font(0), P(12), ImVec2(a.x + P(PAD), y), MOD_TEXT_DIM,
+		help, NULL, w);
 	h = mod_font(0)->CalcTextSizeA(P(12), FLT_MAX, w, help).y;
 	y += h + P(8);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
 }
 
@@ -987,7 +973,7 @@ void stat_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt,
 	y = top_bar(dl, a, b, name, help);
 	if (!S.now.ok) {
 		mod_text(dl, false, P(13), ImVec2(a.x + P(PAD), y + P(PAD)),
-			 b.x - a.x, DIM, "-");
+			 b.x - a.x, MOD_TEXT_DIM, "-");
 		return;
 	}
 	scroll = menu_list_body_area(&S.list_ui, MENU_AREA_ROWS, ImVec2(a.x, y),

@@ -154,24 +154,21 @@ void draw_note(ImDrawList *dl, float h)
 	const char *action, *sets;
 	int64_t ms = gear_last(&action, &sets);
 	float alpha, x = K.ax, y = K.ay + K.h + Pt(SPACE), aw, sw;
-	char up[128];
 
 	if (ms < 0 || (float)ms >= NOTE_MS + FADE_MS)
 		return;
 	alpha = SDL_min(1.0f, (NOTE_MS + FADE_MS - (float)ms) / FADE_MS);
 	if (y + Pt(NOTE_H) > h)
 		y = K.ay - Pt(SPACE + NOTE_H);
-	SDL_utf8strlcpy(up, action, sizeof(up));
-	SDL_strupr(up);
-	aw = mod_font(1)->CalcTextSizeA(Pt(11), FLT_MAX, 0, up).x;
+	aw = mod_font(1)->CalcTextSizeA(Pt(11), FLT_MAX, 0, action).x;
 	sw = mod_font(0)->CalcTextSizeA(Pt(12), FLT_MAX, 0, sets).x;
-	dl->AddRectFilled(ImVec2(x, y),
-			  ImVec2(x + aw + sw + Pt(28), y + Pt(NOTE_H)),
-			  fade(IM_COL32(0, 0, 0, 184), alpha));
+	if (alpha >= 1)
+		mod_field(dl, ImVec2(x, y),
+			  ImVec2(x + aw + sw + Pt(28), y + Pt(NOTE_H)));
 	mod_text(dl, true, Pt(11), ImVec2(x + Pt(10), y + Pt(7)), aw + 1,
-		 fade(DIM, alpha), up);
+		 fade(MOD_TEXT_DIM, alpha), action);
 	mod_text(dl, false, Pt(12), ImVec2(x + aw + Pt(18), y + Pt(6)), sw + 1,
-		 fade(WHITE, alpha), sets);
+		 fade(MOD_TEXT, alpha), sets);
 }
 
 const Key *key_at(float x, float y)
@@ -238,12 +235,13 @@ void keys_draw(float w, float h)
 		ImVec2 b(a.x + k->w, a.y + Pt(KEY_H));
 		bool down = K.held >= 0 && !K.dragging && K.press == k->id;
 
-		dl->AddRectFilled(a, b, down ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-		dl->AddRect(a, b, k->bright ? WHITE : EDGE, 0, 0, Pt(1));
+		mod_tile(dl, a, b,
+			 (down ? MOD_KEY_DOWN : 0) |
+				 (k->bright ? MOD_KEY_ON : 0));
 		mod_text(dl, true, Pt(10), ImVec2(a.x + Pt(4), a.y + Pt(8)),
-			 k->w - Pt(8), DIM, k->name, true);
+			 k->w - Pt(8), MOD_TEXT_DIM, k->name, true);
 		mod_text(dl, true, Pt(12), ImVec2(a.x + Pt(4), a.y + Pt(23)),
-			 k->w - Pt(8), WHITE, k->value, true);
+			 k->w - Pt(8), MOD_TEXT, k->value, true);
 		hits[i] = mod_rect{ a.x, a.y, k->w, Pt(KEY_H) };
 	}
 	draw_note(dl, h);

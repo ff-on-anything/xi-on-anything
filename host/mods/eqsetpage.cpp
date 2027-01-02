@@ -83,14 +83,6 @@ const uint32_t IT_ID = 0x0;
 const float PAD = 14, GAP = 6, ROW_H = 40, KEY_H = 44, CELL_H = 52, HELP_H = 44,
 	    SIDE_W = 200, SET_H = 34;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    CELL_BG = IM_COL32(21, 21, 21, 255),
-	    CELL_EDGE = IM_COL32(68, 68, 68, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    GREY = IM_COL32(85, 85, 85, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 struct Gear {
 	uint8_t bag, index;
 	uint16_t id;
@@ -304,12 +296,10 @@ void press_key(int k)
 void cell(ImDrawList *dl, int spot, int part, ImVec2 a, ImVec2 b, bool on,
 	  int area)
 {
-	dl->AddRectFilled(a, b,
-			  menu_list_body_pressed(S.list, spot, part) ?
-				  MOD_KEY_BG_DOWN :
-			  on ? LIT :
-			       CELL_BG);
-	dl->AddRect(a, b, on ? WHITE : CELL_EDGE, 0, 0, P(1));
+	mod_tile(dl, a, b,
+		 (menu_list_body_pressed(S.list, spot, part) ? MOD_KEY_DOWN :
+							       0) |
+			 (on ? MOD_KEY_ON : 0));
 	menu_list_body_spot(S.list, spot, part, a, b, area);
 }
 
@@ -323,14 +313,14 @@ float draw_head(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	mod_text(dl, true, P(13),
 		 ImVec2(x + kw + P(GAP),
 			y + (P(ROW_H) - P(8) - text_h(13)) / 2),
-		 tw, WHITE, S.page_name, true);
+		 tw, MOD_TEXT, S.page_name, true);
 	menu_list_body_key(S.list, dl, B_PAGE * 10000 + 1, -1,
 			   ImVec2(x + kw + tw + 2 * P(GAP), y),
 			   ImVec2(x + 2 * kw + tw + 2 * P(GAP),
 				  y + P(ROW_H) - P(8)),
 			   ">", false, S.page == EQSET_PAGES - 1);
 	y = a.y + P(ROW_H);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
 }
 
@@ -358,7 +348,8 @@ void draw_sets(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		mod_text(dl, i == S.sel, P(13),
 			 ImVec2(ra.x + P(8),
 				ra.y + (P(SET_H) - P(2) - text_h(13)) / 2),
-			 rb.x - ra.x - P(16), i == S.sel ? WHITE : INK,
+			 rb.x - ra.x - P(16),
+			 i == S.sel ? MOD_TEXT_LIT : MOD_TEXT,
 			 t ? shown : S.names[i]);
 	}
 	dl->PopClipRect();
@@ -371,9 +362,9 @@ void draw_help(ImDrawList *dl, ImVec2 a, float w)
 
 	if (S.picking)
 		t = S.storage;
-	dl->AddText(mod_font(0), P(13),
-		    ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
-		    INK, t, NULL, w - 2 * P(PAD));
+	mod_put(dl, mod_font(0), P(13),
+		ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
+		MOD_TEXT, t, NULL, w - 2 * P(PAD));
 }
 
 void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
@@ -388,10 +379,11 @@ void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		cell(dl, B_SLOT * 10000 + s, -1, ca, cb, s == S.slot, -1);
 		mod_text(dl, true, P(10), ImVec2(ca.x + P(6), ca.y + P(5)),
-			 cw - P(12), DIM, SLOT_NAMES[s]);
+			 cw - P(12), MOD_TEXT_DIM, SLOT_NAMES[s]);
 		mod_text(dl, false, P(13),
 			 ImVec2(ca.x + P(6), cb.y - text_h(13) - P(6)),
-			 cw - P(12), S.items[s][0] ? WHITE : GREY, S.items[s]);
+			 cw - P(12), S.items[s][0] ? MOD_TEXT : MOD_TEXT_OFF,
+			 S.items[s]);
 	}
 }
 
@@ -417,10 +409,10 @@ void draw_pick(ImDrawList *dl, ImVec2 a, ImVec2 b)
 			continue;
 		cell(dl, B_PICK * 10000 + j, -1, ca, cb, false,
 		     MENU_AREA_BODY2);
-		mod_text(dl, j < PICK_GEAR, P(13),
-			 ImVec2(ca.x + P(8),
-				ca.y + (P(ROW_H) - text_h(13)) / 2),
-			 cw - P(16), j < PICK_GEAR ? DIM : WHITE, t);
+		mod_text(
+			dl, j < PICK_GEAR, P(13),
+			ImVec2(ca.x + P(8), ca.y + (P(ROW_H) - text_h(13)) / 2),
+			cw - P(16), j < PICK_GEAR ? MOD_TEXT_DIM : MOD_TEXT, t);
 	}
 	dl->PopClipRect();
 	menu_list_body_scrollbar(S.list, dl, MENU_AREA_BODY2);
@@ -490,15 +482,15 @@ void eqset_draw(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	ImVec2 r(a.x + side, y);
 
 	draw_sets(dl, ImVec2(a.x, y), ImVec2(r.x, keys_y));
-	dl->AddLine(ImVec2(r.x, y), ImVec2(r.x, keys_y), LINE, P(1));
+	mod_rule(dl, ImVec2(r.x, y), ImVec2(r.x, keys_y));
 	draw_help(dl, r, b.x - r.x);
 	r.y += P(HELP_H);
-	dl->AddLine(r, ImVec2(b.x, r.y), LINE, P(1));
+	mod_rule(dl, r, ImVec2(b.x, r.y));
 	if (S.picking)
 		draw_pick(dl, r, ImVec2(b.x, keys_y));
 	else
 		draw_grid(dl, r, ImVec2(b.x, keys_y));
-	dl->AddLine(ImVec2(a.x, keys_y), ImVec2(b.x, keys_y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, keys_y), ImVec2(b.x, keys_y));
 	draw_keys(dl, a, b);
 }
 

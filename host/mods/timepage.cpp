@@ -50,13 +50,6 @@ enum { B_KEY = 1 };
 const float PAD = 14, TILE_H = 72, GAP = 6, KEY_H = 44, HELP_H = 40,
 	    FOOT_H = 64, KEY_W = 130;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    CELL_BG = IM_COL32(21, 21, 21, 255),
-	    CELL_EDGE = IM_COL32(68, 68, 68, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 struct St {
 	MenuList list;
 	char title[NAME], crumb[96], help[HELP];
@@ -110,10 +103,10 @@ void draw_help(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
 	float y = a.y + (P(HELP_H) - text_h(13)) / 2;
 
-	dl->AddText(mod_font(0), P(13), ImVec2(a.x + P(PAD), y), INK, S.help,
-		    NULL, b.x - a.x - 2 * P(PAD));
-	dl->AddLine(ImVec2(a.x, a.y + P(HELP_H)), ImVec2(b.x, a.y + P(HELP_H)),
-		    LINE, P(1));
+	mod_put(dl, mod_font(0), P(13), ImVec2(a.x + P(PAD), y), MOD_TEXT,
+		S.help, NULL, b.x - a.x - 2 * P(PAD));
+	mod_rule(dl, ImVec2(a.x, a.y + P(HELP_H)),
+		 ImVec2(b.x, a.y + P(HELP_H)));
 }
 
 void draw_tiles(ImDrawList *dl, ImVec2 a, ImVec2 b)
@@ -128,13 +121,12 @@ void draw_tiles(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		if (ca.y > b.y)
 			break;
-		dl->AddRectFilled(ca, cb, CELL_BG);
-		dl->AddRect(ca, cb, CELL_EDGE, 0, 0, P(1));
+		mod_tile(dl, ca, cb, 0);
 		mod_text(dl, true, P(22), ImVec2(ca.x + P(10), ca.y + P(12)),
-			 cw - P(20), WHITE, S.value[i]);
-		menu_list_caps(&S.list, dl,
-			       ImVec2(ca.x + P(10), cb.y - P(10) - text_h(11)),
-			       cw - P(20), DIM, LABELS[i]);
+			 cw - P(20), MOD_TEXT, S.value[i]);
+		menu_list_small(&S.list, dl,
+				ImVec2(ca.x + P(10), cb.y - P(10) - text_h(11)),
+				cw - P(20), MOD_TEXT_DIM, LABELS[i]);
 	}
 }
 
@@ -143,10 +135,10 @@ void draw_foot(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float x = a.x + P(PAD), y = a.y + (P(FOOT_H) - P(KEY_H)) / 2;
 	float kx = b.x - P(PAD) - P(KEY_W);
 
-	dl->AddLine(a, ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, a, ImVec2(b.x, a.y));
 	mod_text(dl, false, P(13),
 		 ImVec2(x, a.y + (P(FOOT_H) - text_h(13)) / 2), kx - P(GAP) - x,
-		 INK, CLOCK);
+		 MOD_TEXT, CLOCK);
 	menu_list_body_key(&S.list, dl, B_KEY * 10000, -1, ImVec2(kx, y),
 			   ImVec2(kx + P(KEY_W), y + P(KEY_H)),
 			   S.on == 1 ? ON : OFF, S.on == 1, S.on < 0);

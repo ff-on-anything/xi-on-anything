@@ -2298,6 +2298,14 @@ extern "C" void xi_gui_d3d_layer(int layer)
 	g_d3d_blend = g_layer_blend[layer];
 }
 
+extern "C" ImDrawList *xi_gui_step_list(void)
+{
+	if (!d3d_ready())
+		return NULL;
+	d3d_blend(D3D_BLEND_DEFAULT);
+	return g_d3d;
+}
+
 extern "C" void xi_gui_d3d_triangles(uint32_t tex, const XiD3DVert *v,
 				     uint32_t n, int blend, int src, int dst)
 {

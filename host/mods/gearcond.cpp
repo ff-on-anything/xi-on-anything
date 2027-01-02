@@ -341,7 +341,7 @@ void draw_options(ImDrawList *dl, ImVec2 a, ImVec2 b)
 				     C.laid_h + 2 * P(8), false);
 	if (!C.laid_h) {
 		wrapped(dl, 13, ImVec2(a.x + P(PAD), a.y),
-			ImVec2(b.x - P(PAD), a.y + P(50)), INK,
+			ImVec2(b.x - P(PAD), a.y + P(50)), MOD_TEXT,
 			C.find[0] ? "Nothing has that in its name." :
 			is_name() ? "No name near you. Type one." :
 				    "Nothing to pick now.");
@@ -356,16 +356,14 @@ void draw_options(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		if (q->y < 0 || cb.y < a.y || ca.y > b.y)
 			continue;
-		dl->AddRectFilled(ca, cb,
-				  menu_list_body_pressed(&U.list, spot, -1) ?
-					  MOD_KEY_BG_DOWN :
-				  C.lit[i] ? WHITE :
-					     CELL);
-		dl->AddRect(ca, cb, C.lit[i] ? WHITE : EDGE, 0, 0, P(1));
+		mod_tile(dl, ca, cb,
+			 (menu_list_body_pressed(&U.list, spot, -1) ?
+				  MOD_KEY_DOWN :
+				  0) |
+				 (C.lit[i] ? MOD_KEY_ON : 0));
 		mod_text(dl, false, P(13),
 			 ImVec2(ca.x + P(6), (ca.y + cb.y - text_h(13)) / 2),
-			 q->w - P(12),
-			 C.lit[i] ? IM_COL32(0, 0, 0, 255) : WHITE,
+			 q->w - P(12), C.lit[i] ? MOD_TEXT_LIT : MOD_TEXT,
 			 C.options[i].name, true);
 		menu_list_body_spot(&U.list, spot, -1, ca, cb, MENU_AREA_BODY2);
 	}
@@ -390,13 +388,10 @@ void draw_number(ImDrawList *dl, ImVec2 a, ImVec2 b)
 			   "+", false, C.c.value[0].n >= k->hi);
 	gear_value_text(gear_profile_now(), C.c.key, C.c.arg, &C.c.value[0],
 			gear_name, t, sizeof(t));
-	mod_text(dl, false, P(24), ImVec2(x0, a.y - P(1)), x1 - x0, WHITE, t,
+	mod_text(dl, false, P(24), ImVec2(x0, a.y - P(1)), x1 - x0, MOD_TEXT, t,
 		 true);
-	dl->AddRectFilled(ImVec2(x0, y), ImVec2(x1, y + P(4)), LINE);
-	dl->AddRectFilled(ImVec2(x0, y),
-			  ImVec2(x0 + (x1 - x0) * SDL_clamp(f, 0.0f, 1.0f),
-				 y + P(4)),
-			  WHITE);
+	mod_gauge(dl, ImVec2(x0, y - P(1)), ImVec2(x1, y + P(5)), f,
+		  MOD_GAUGE_PLAIN);
 	for (int i = 0; i < BAR_PARTS; ++i)
 		menu_list_body_spot(
 			&U.list, T_BAR * KIND, i,
@@ -474,11 +469,11 @@ void draw_values(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	if (ok)
 		gear_cond_text(p, &C.c, gear_name, line, sizeof(line));
 	wrapped(dl, 12, ImVec2(a.x + P(PAD), end + P(3)),
-		ImVec2(b.x - kw - P(16), b.y - P(20)), WHITE, line);
+		ImVec2(b.x - kw - P(16), b.y - P(20)), MOD_TEXT, line);
 	if (ok)
-		menu_list_caps(&U.list, dl,
-			       ImVec2(a.x + P(PAD), b.y - text_h(11) - P(6)),
-			       b.x - a.x - kw - P(26), DIM, fits);
+		menu_list_small(&U.list, dl,
+				ImVec2(a.x + P(PAD), b.y - text_h(11) - P(6)),
+				b.x - a.x - kw - P(26), MOD_TEXT_DIM, fits);
 	menu_list_body_key(&U.list, dl, T_SAVE_COND * KIND, -1,
 			   ImVec2(b.x - P(8) - kw, end + P(6)),
 			   ImVec2(b.x - P(8), b.y - P(6)),
@@ -535,9 +530,7 @@ void draw_picks(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (rb.y < a.y || ra.y > b.y)
 			continue;
 		if (lit || menu_list_body_pressed(&U.list, spot, -1))
-			dl->AddRectFilled(ra, rb, lit ? LIT : MOD_KEY_BG_DOWN);
-		if (lit)
-			dl->AddRectFilled(ra, ImVec2(ra.x + P(2), rb.y), WHITE);
+			mod_row(dl, ra, rb);
 		c.key = k->key;
 		c.arg = k->arg;
 		if (dead)
@@ -549,13 +542,13 @@ void draw_picks(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		else
 			gear_now_text(p, &c, &U.now, gear_name, t, sizeof(t));
 		mod_text(dl, false, P(13), ImVec2(ra.x + P(PAD), ra.y + P(9)),
-			 rb.x - ra.x - 2 * P(PAD), dead ? FAINT : WHITE,
-			 k->label);
-		menu_list_caps(&U.list, dl,
-			       ImVec2(ra.x + P(PAD), rb.y - text_h(11) - P(9)),
-			       rb.x - ra.x - 2 * P(PAD), DIM, t);
-		dl->AddLine(ImVec2(ra.x, rb.y - P(1)),
-			    ImVec2(rb.x, rb.y - P(1)), LINE, P(1));
+			 rb.x - ra.x - 2 * P(PAD),
+			 dead ? MOD_TEXT_OFF : MOD_TEXT, k->label);
+		menu_list_small(&U.list, dl,
+				ImVec2(ra.x + P(PAD), rb.y - text_h(11) - P(9)),
+				rb.x - ra.x - 2 * P(PAD), MOD_TEXT_DIM, t);
+		mod_rule(dl, ImVec2(ra.x, rb.y - P(1)),
+			 ImVec2(rb.x, rb.y - P(1)));
 		menu_list_body_spot(&U.list, spot, -1, ra, rb, MENU_AREA_ROWS);
 	}
 	dl->PopClipRect();

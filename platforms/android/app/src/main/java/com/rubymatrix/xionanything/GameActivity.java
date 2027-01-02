@@ -19,6 +19,7 @@ import android.graphics.LightingColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -45,6 +46,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -173,7 +176,7 @@ public final class GameActivity extends SDLActivity {
     }
 
     /* What host/touch.c asks for, drawn as the Metal back end draws it on iOS (gfx_metal.m touch_fs):
-     * dark glass, lighter at the top, a light rim and a soft shadow, with a symbol or a label. The
+     * the game's blue button, lighter at the top, a dark rim and a soft shadow, with a symbol or a label. The
      * shapes are in the surface's pixels, which this view's are. Not focusable, and not clickable:
      * every touch is the surface's. */
     static final class Overlay extends View {
@@ -297,32 +300,26 @@ public final class GameActivity extends SDLActivity {
             canvas.drawPath(path, fill);
             fill.setMaskFilter(null);
             canvas.restore();
-            // the glass
-            float a = 0.6f, top0 = 0.30f, top1 = 0.33f, bot0 = 0.11f, bot1 = 0.13f, rim = 0.35f;
-            int light, dark;
+            // the button's blue, lighter at the top
+            fill.setColor(Color.BLACK); // a gradient is drawn through the paint's alpha
             if (kind == RING) {
-                light = dark = rgb(0.1f, 0.1f, 0.1f, 0.22f * alpha);
-                rim = 0.56f;
+                fill.setColor(rgb(0.078f, 0.078f, 0.157f, 0.25f * alpha));
             } else if (kind == KNOB) {
-                light = rgb(0.85f, 0.85f, 0.85f, 0.85f * alpha);
-                dark = rgb(0.6f, 0.6f, 0.6f, 0.85f * alpha);
+                fill.setShader(new RadialGradient(x, y - 0.3f * r, 1.3f * r,
+                        new int[] { rgb(0.667f, 0.690f, 0.863f, 0.92f * alpha), rgb(0.373f, 0.376f, 0.557f, 0.92f * alpha),
+                                rgb(0.137f, 0.122f, 0.251f, 0.92f * alpha) },
+                        new float[] { 0, 0.55f, 1 }, Shader.TileMode.CLAMP));
             } else {
-                if (pressed) {
-                    a = 0.8f;
-                    top0 = top0 + (0.75f - top0) * 0.45f;
-                    top1 = top1 + (0.75f - top1) * 0.45f;
-                    bot0 = bot0 + (0.75f - bot0) * 0.45f;
-                    bot1 = bot1 + (0.75f - bot1) * 0.45f;
-                }
-                light = rgb(top0, top0, top1, a * alpha);
-                dark = rgb(bot0, bot0, bot1, a * alpha);
+                float k = pressed ? 0.8f : 1;
+                fill.setShader(new LinearGradient(0, y - hh, 0, y + hh,
+                        rgb(0.459f * k, 0.467f * k, 0.737f * k, 0.92f * alpha),
+                        rgb(0.314f * k, 0.322f * k, 0.596f * k, 0.92f * alpha), Shader.TileMode.CLAMP));
             }
-            fill.setShader(new LinearGradient(0, y - hh, 0, y + hh, light, dark, Shader.TileMode.CLAMP));
             canvas.drawPath(path, fill);
             fill.setShader(null);
             // the rim
             line.setStrokeWidth(Math.max(1.5f, r * 0.04f));
-            line.setColor(rgb(1, 1, 1, rim * alpha));
+            line.setColor(kind == RING ? rgb(1, 1, 1, 0.4f * alpha) : rgb(0.204f, 0.212f, 0.416f, 0.92f * alpha));
             float inset = line.getStrokeWidth() * 0.5f;
             body(x, y, hw - inset, hh - inset, kind);
             canvas.drawPath(path, line);
@@ -397,7 +394,7 @@ public final class GameActivity extends SDLActivity {
                 canvas.drawRoundRect(box, 0.12f * r, 0.12f * r, fill);
                 canvas.drawCircle(x - 0.33f * r, y + 0.12f * r, 0.17f * r, fill);
                 canvas.drawCircle(x + 0.33f * r, y + 0.12f * r, 0.17f * r, fill);
-                fill.setColor(rgb(0.2f, 0.2f, 0.22f, ink)); // the D-pad and two buttons, cut out
+                fill.setColor(rgb(0.39f, 0.39f, 0.67f, ink)); // the D-pad and two buttons, cut out
                 canvas.drawRect(x - 0.37f * r, y - 0.052f * r, x - 0.17f * r, y + 0.012f * r, fill);
                 canvas.drawRect(x - 0.302f * r, y - 0.12f * r, x - 0.238f * r, y + 0.08f * r, fill);
                 canvas.drawCircle(x + 0.24f * r, y - 0.07f * r, 0.045f * r, fill);
@@ -535,6 +532,35 @@ public final class GameActivity extends SDLActivity {
     /* And its environment for the game: a String[] of NAME=value. */
     public static final String EXTRA_ENV = "com.rubymatrix.xionanything.ENV";
 
+    /* Copies the files under from that are missing under to, and never overwrites one. It gives the
+     * app the macros and settings in the game folder's USER. Each goes in under another name first,
+     * so a copy that is cut short is not taken for a whole file. Returns how many were copied. */
+    private static int copyMissing(File from, File to) {
+        File[] files = from.listFiles();
+        if (files == null)
+            return 0;
+        to.mkdirs();
+        int copied = 0;
+        for (File f : files) {
+            File dst = new File(to, f.getName());
+            if (f.isDirectory()) {
+                copied += copyMissing(f, dst);
+                continue;
+            }
+            if (dst.exists())
+                continue;
+            File part = new File(to, f.getName() + ".part");
+            try {
+                Files.copy(f.toPath(), part.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                if (part.renameTo(dst))
+                    copied++;
+            } catch (IOException e) {
+                Log.w("xi", "could not copy " + f, e);
+            }
+        }
+        return copied;
+    }
+
     // run.args (one argument per line) replaces the default command line
     // below. The game is the "FINAL FANTASY XI" folder (with the PlayOnline
     // viewer beside it) that the launcher's phone page copies here or into
@@ -568,6 +594,10 @@ public final class GameActivity extends SDLActivity {
             game = new File(chosen, "FINAL FANTASY XI");
         } else if (!game.isDirectory())
             game = new File(base, "game");
+        File user = new File(data, "USER");
+        int copied = copyMissing(new File(game, "USER"), user);
+        if (copied > 0)
+            Log.i("xi", copied + " settings and macro files copied from the game folder");
         File reg = new File(getFilesDir(), "ffxi.reg");
         try (InputStream in = getAssets().open("ffxi.reg"); OutputStream out = new FileOutputStream(reg)) {
             byte[] buf = new byte[8192];
@@ -578,7 +608,7 @@ public final class GameActivity extends SDLActivity {
         }
         ArrayList<String> args = new ArrayList<>(Arrays.asList("--game", game.getPath(), "--data-dir", data.getPath(),
                 "--reg", reg.getPath(), "--reg-overlay", new File(data, "settings.reg").getPath(), "--user-dir",
-                new File(data, "USER").getPath(), "--aspect", "off"));
+                user.getPath(), "--aspect", "off"));
         // the launcher's, when it started the game (an account's server and options), after these
         String[] extra = getIntent().getStringArrayExtra(EXTRA_ARGS);
         if (extra != null)

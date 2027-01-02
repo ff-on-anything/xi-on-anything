@@ -381,11 +381,6 @@ enum {
 const float SIDE = 58, TOP = 14, KEY = 44, HEAD_H = 44, GAP = 6, TILE_H = 58,
 	    RECENT_W = 150;
 
-const ImU32 BADGE = IM_COL32(220, 70, 60, 255), SCRIM = IM_COL32(0, 0, 0, 184),
-	    TILE_BG = IM_COL32(16, 16, 16, 235),
-	    TILE_EDGE = IM_COL32(42, 42, 42, 255),
-	    DIM = IM_COL32(154, 154, 154, 255);
-
 enum Kind {
 	K_NONE,
 	K_BACK, /* outside the sheet */
@@ -1367,18 +1362,11 @@ float text_h(float size)
 }
 
 void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *t,
-	 bool lit = false, float size = 12)
+	 bool lit = false, float size = 0)
 {
-	float pad = P(4);
-
-	dl->AddRectFilled(a, b,
-			  lit		? MOD_KEY_LIT :
-			  pressed(k, i) ? MOD_KEY_BG_DOWN :
-					  MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	mod_text(dl, true, P(size),
-		 ImVec2(a.x + pad, a.y + (b.y - a.y - text_h(size)) / 2),
-		 b.x - a.x - 2 * pad, lit ? MOD_TEXT_DARK : MOD_TEXT, t, true);
+	mod_key(dl, a, b, t,
+		(lit ? MOD_KEY_ON : 0) | (pressed(k, i) ? MOD_KEY_DOWN : 0),
+		P(size));
 	spot(k, i, a, b);
 }
 
@@ -1391,7 +1379,7 @@ void badge(ImDrawList *dl, float x, float y, int n)
 	snprintf(t, sizeof(t), "%d", n > 99 ? 99 : n);
 	w = SDL_max(h,
 		    mod_font(1)->CalcTextSizeA(size, FLT_MAX, 0, t).x + P(8));
-	dl->AddRectFilled(ImVec2(x - w, y), ImVec2(x, y + h), BADGE, h / 2);
+	dl->AddRectFilled(ImVec2(x - w, y), ImVec2(x, y + h), MOD_RED, h / 2);
 	mod_text(dl, true, size, ImVec2(x - w, y + P(1)), w, MOD_TEXT, t, true);
 }
 
@@ -1400,24 +1388,24 @@ void draw_tile(ImDrawList *dl, int t, ImVec2 a, ImVec2 b)
 	const TileNow *n = &S.tiles[t];
 	float pad = P(9), rx = b.x - pad;
 
-	dl->AddRectFilled(a, b,
-			  pressed(K_TILE, t) && !n->grey ? MOD_KEY_BG_DOWN :
-							   TILE_BG);
-	dl->AddRect(a, b, TILE_EDGE, 0, 0, P(1));
+	mod_tile(dl, a, b,
+		 n->grey	    ? MOD_KEY_OFF :
+		 pressed(K_TILE, t) ? MOD_KEY_DOWN :
+				      0);
 	if (n->badge > 0) {
 		badge(dl, rx, a.y + P(7), n->badge);
 		rx -= P(24);
 	}
-	mod_text(dl, false, P(12.5f), ImVec2(a.x + pad, a.y + P(8)),
-		 rx - a.x - pad, n->grey ? MOD_TEXT_DIM : MOD_TEXT,
+	mod_text(dl, MOD_FONT_BUTTON, P(13.5f), ImVec2(a.x + pad, a.y + P(8)),
+		 rx - a.x - pad, n->grey ? MOD_TEXT_OFF : MOD_TEXT,
 		 tile_name(t));
 	if (n->sub[0])
 		mod_text(dl, true, P(10.5f),
 			 ImVec2(a.x + pad, b.y - P(8) - text_h(10.5f)),
 			 b.x - a.x - 2 * pad,
-			 n->grey ? MOD_TEXT_DIM :
-			 n->hot	 ? MOD_TEXT :
-				   DIM,
+			 n->grey ? MOD_TEXT_OFF :
+			 n->hot	 ? MOD_TEXT_LIT :
+				   MOD_TEXT_DIM,
 			 n->sub);
 	spot(K_TILE, t, a, b);
 }
@@ -1429,17 +1417,16 @@ void draw_recent(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float x = a.x + P(70), pad = P(8), w = P(RECENT_W);
 
 	mod_text(dl, true, P(11), ImVec2(a.x, (a.y + b.y - text_h(11)) / 2),
-		 P(64), DIM, S.nrecent ? "RECENT" : "RECENT: NONE");
+		 P(64), MOD_TEXT_DIM, S.nrecent ? "Recent" : "Recent: none");
 	for (int i = 0; i < S.nrecent && x + w <= b.x; ++i, x += w + P(GAP)) {
 		const RecentNow *r = &S.recent[i];
 		ImVec2 ra(x, a.y), rb(x + w, b.y);
 
-		dl->AddRectFilled(ra, rb,
-				  pressed(K_RECENT, i) ? MOD_KEY_BG_DOWN :
-							 TILE_BG);
-		dl->AddRect(ra, rb, TILE_EDGE, 0, 0, P(1));
+		mod_field(dl, ra, rb);
+		if (pressed(K_RECENT, i))
+			mod_row(dl, ra, rb);
 		mod_text(dl, false, P(10), ImVec2(ra.x + pad, ra.y + P(5)),
-			 w - 2 * pad, DIM,
+			 w - 2 * pad, MOD_TEXT_DIM,
 			 r->kind >= 0 && r->kind < 3 ? KINDS[r->kind] : "");
 		mod_text(dl, true, P(12),
 			 ImVec2(ra.x + pad, rb.y - P(5) - text_h(12)),
@@ -1453,9 +1440,9 @@ void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float y = a.y + P(HEAD_H) + P(10), x = b.x, gap = P(GAP);
 	float tw = (b.x - a.x - 5 * gap) / 6, th, room;
 
-	dl->AddText(mod_font(1), P(13),
-		    ImVec2(a.x, a.y + (P(HEAD_H) - text_h(13)) / 2), MOD_TEXT,
-		    "MENU");
+	mod_head(dl, ImVec2(a.x, a.y + P(10)), ImVec2(b.x, a.y + P(34)));
+	mod_put(dl, mod_font(MOD_FONT_BUTTON), P(15),
+		ImVec2(a.x + P(8), a.y + P(14)), MOD_TEXT, "Main Menu");
 	key(dl, K_CLOSE, 0, ImVec2(x - P(80), a.y), ImVec2(x, a.y + P(KEY)),
 	    "Close");
 	x -= P(80) + gap;
@@ -1553,8 +1540,8 @@ void draw_typing(ImDrawList *dl, float w)
 
 	if (!le_active() || !win || !SDL_ScreenKeyboardShown(win))
 		return;
-	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, P(KEY) + 2 * y),
-			  IM_COL32(12, 12, 12, 255));
+	mod_window(dl, ImVec2(0, 0), ImVec2(w, P(KEY) + 2 * y), NULL,
+		   MOD_WIN_DENSE);
 	spot(K_TYPE, 0, ImVec2(0, 0), ImVec2(w, P(KEY) + 2 * y));
 	key(dl, K_TYPE_CANCEL, 0, ImVec2(pad, y), ImVec2(pad + kw, y + P(KEY)),
 	    "Cancel");
@@ -1562,8 +1549,7 @@ void draw_typing(ImDrawList *dl, float w)
 	    ImVec2(w - pad, y + P(KEY)), "Done", true);
 	fa = ImVec2(2 * pad + kw, y);
 	fb = ImVec2(w - 2 * pad - kw, y + P(KEY));
-	dl->AddRectFilled(fa, fb, TILE_BG);
-	dl->AddRect(fa, fb, MOD_KEY_MAIN, 0, 0, P(1));
+	mod_field(dl, fa, fb);
 	text[0] = 0;
 	if (le_text()[0])
 		res_utf8(le_text(), (size_t)-1, text, sizeof(text), 0);
@@ -1573,8 +1559,8 @@ void draw_typing(ImDrawList *dl, float w)
 	right = fb.x - pad;
 	x = SDL_min(fa.x + pad, right - tw);
 	dl->PushClipRect(fa, fb, true);
-	dl->AddText(mod_font(0), P(16),
-		    ImVec2(x, y + (P(KEY) - text_h(16)) / 2), MOD_TEXT, line);
+	mod_put(dl, mod_font(0), P(16),
+		ImVec2(x, y + (P(KEY) - text_h(16)) / 2), MOD_TEXT, line);
 	dl->PopClipRect();
 }
 
@@ -1585,8 +1571,10 @@ void draw_sheet(ImDrawList *dl, float w, float h)
 	ImVec2 a((w - cw) / 2, (h - ch) / 2), b(a.x + cw, a.y + ch);
 
 	/* a tap outside the sheet closes it */
-	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), SCRIM);
+	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), MOD_SCRIM);
 	spot(K_BACK, 0, ImVec2(0, 0), ImVec2(w, h));
+	mod_window(dl, ImVec2(a.x - P(12), a.y - P(8)),
+		   ImVec2(b.x + P(12), b.y + P(8)), NULL, MOD_WIN_DENSE);
 	spot(K_SHEET, 0, a, b);
 	if (social() >= 0)
 		social_draw(dl, a, b, S.pt);
@@ -1642,7 +1630,6 @@ void draw(float w, float h)
 {
 	ImDrawList *dl = ImGui::GetForegroundDrawList();
 	struct mod_rect hits[2];
-	float kx, ky;
 	int n = 0;
 
 	S.nspots = 0;
@@ -1678,15 +1665,17 @@ void draw(float w, float h)
 		draw_sheet(dl, w, h);
 		hits[n++] = mod_rect{ 0, 0, w, h };
 	}
-	/* another mod's sheet covers the key */
-	if (S.open || !mods_sheet_up()) {
-		kx = mod_side_key(w, h, MOD_SIDE_MENU).x;
-		ky = mod_side_key(w, h, MOD_SIDE_MENU).y;
-		key(dl, K_KEY, 0, ImVec2(kx, ky),
-		    ImVec2(kx + P(KEY), ky + P(KEY)), "Menu", S.open, 11);
-		if (S.tells > 0 && !S.open)
-			badge(dl, kx - P(4), ky - P(4), S.tells);
-		hits[n++] = mod_rect{ kx, ky, P(KEY), P(KEY) };
+	/* a sheet covers the key */
+	if (!S.open && !mods_sheet_up()) {
+		ModBox k = mod_side_key(w, h, MOD_SIDE_MENU);
+
+		mod_side_draw(dl, k, MOD_SIDE_MENU,
+			      pressed(K_KEY, 0) ? MOD_KEY_DOWN : 0);
+		spot(K_KEY, 0, k.a, k.b);
+		if (S.tells > 0)
+			badge(dl, k.b.x, k.a.y, S.tells);
+		hits[n++] =
+			mod_rect{ k.a.x, k.a.y, k.b.x - k.a.x, k.b.y - k.a.y };
 	}
 	if (S.open)
 		draw_typing(dl, w);

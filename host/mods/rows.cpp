@@ -63,10 +63,6 @@ enum { K_CANCEL = 1000, K_LOT, K_PASS, K_LESS, K_MORE, K_OK, K_PASS_ALL };
 const float CARD_W = 440, PAD = 16, ROW_H = 52, KEY_H = 52, GAP = 10, TEXT = 16,
 	    SMALL = 12, ICON = 32;
 
-const ImU32 SHADE = IM_COL32(0, 0, 0, 90), CARD = IM_COL32(16, 18, 22, 235),
-	    EDGE = IM_COL32(255, 255, 255, 70),
-	    LINE = IM_COL32(255, 255, 255, 30);
-
 struct Spot {
 	int what;
 	ImVec2 a, b;
@@ -233,12 +229,9 @@ void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t, bool lit,
 {
 	bool down = S.held >= 0 && S.spots[S.held].what == what;
 
-	dl->AddRectFilled(a, b, down ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, lit ? MOD_KEY_LIT : MOD_KEY_EDGE, 0, 0,
-		    P(lit ? 2 : 1));
-	mod_text(dl, true, P(TEXT),
-		 ImVec2(a.x + P(8), a.y + (b.y - a.y - P(TEXT)) / 2),
-		 b.x - a.x - P(16), off ? MOD_TEXT_DIM : MOD_TEXT, t, true);
+	mod_key(dl, a, b, t,
+		(lit ? MOD_KEY_ON : 0) | (off ? MOD_KEY_OFF : 0) |
+			(down ? MOD_KEY_DOWN : 0));
 	if (!off)
 		spot(what, a, b);
 }
@@ -246,16 +239,18 @@ void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t, bool lit,
 void draw_row(ImDrawList *dl, int i, ImVec2 a, ImVec2 b)
 {
 	const struct rows_row *w = &S.r.row[i];
-	ImU32 ink = w->dim ? MOD_TEXT_DIM : MOD_TEXT;
+	ImU32 ink = w->dim ? MOD_TEXT_OFF : MOD_TEXT;
 	float x = a.x + P(10), right = b.x - P(10);
 	bool down = S.held >= 0 && S.spots[S.held].what == i;
 	char tag[24] = "";
 
-	if (down)
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-	else if (S.r.kind != ROWS_LOOT && i == S.r.cursor)
-		dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	dl->AddLine(ImVec2(a.x, b.y), b, LINE, P(1));
+	bool lit = S.r.kind != ROWS_LOOT && i == S.r.cursor;
+
+	if (down || lit)
+		mod_row(dl, a, b);
+	if (lit && !w->dim)
+		ink = MOD_TEXT_LIT;
+	mod_rule(dl, ImVec2(a.x, b.y), b);
 	if (S.r.kind == ROWS_LOOT) {
 		ImTextureID t = mod_item_icon(w->id);
 
@@ -280,9 +275,9 @@ void draw_row(ImDrawList *dl, int i, ImVec2 a, ImVec2 b)
 		float tw =
 			mod_font(1)->CalcTextSizeA(P(TEXT), FLT_MAX, 0, tag).x;
 
-		dl->AddText(mod_font(1), P(TEXT),
-			    ImVec2(right - tw, a.y + (P(ROW_H) - P(TEXT)) / 2),
-			    MOD_TEXT, tag);
+		mod_put(dl, mod_font(1), P(TEXT),
+			ImVec2(right - tw, a.y + (P(ROW_H) - P(TEXT)) / 2),
+			MOD_TEXT, tag);
 		right -= tw + P(10);
 	}
 	if (S.helps[i][0]) {
@@ -323,10 +318,9 @@ void draw_pass_all(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
 	bool down = S.held >= 0 && S.spots[S.held].what == K_PASS_ALL;
 
-	dl->AddRectFilled(a, b, down ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	dl->AddText(mod_font(0), P(SMALL + 2), ImVec2(a.x + P(10), a.y + P(10)),
-		    MOD_TEXT, S.pass_all, NULL, b.x - a.x - 2 * P(10));
+	mod_tile(dl, a, b, down ? MOD_KEY_DOWN : 0);
+	mod_put(dl, mod_font(0), P(SMALL + 2), ImVec2(a.x + P(10), a.y + P(10)),
+		MOD_TEXT, S.pass_all, NULL, b.x - a.x - 2 * P(10));
 	spot(K_PASS_ALL, a, b);
 }
 
@@ -385,19 +379,19 @@ void draw(float w, float h)
 	     (choosing ? P(TEXT) + P(GAP) : 0) + body + pa + P(KEY_H);
 	top = (h - ch) / 2;
 	y = top;
-	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), SHADE);
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + cw, y + ch), CARD);
-	dl->AddRect(ImVec2(x, y), ImVec2(x + cw, y + ch), EDGE, 0, 0, P(1));
+	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), MOD_SCRIM);
+	mod_window(dl, ImVec2(x, y), ImVec2(x + cw, y + ch), NULL,
+		   MOD_WIN_DENSE);
 	y += P(PAD);
 	if (title[0]) {
-		dl->AddText(mod_font(1), P(SMALL), ImVec2(x + P(PAD), y),
-			    MOD_TEXT_DIM, title, NULL, tw);
+		mod_put(dl, mod_font(1), P(SMALL), ImVec2(x + P(PAD), y),
+			MOD_TEXT_DIM, title, NULL, tw);
 		y += P(SMALL) + P(10);
 	}
 	x += P(PAD);
 	if (ph > 0) {
-		dl->AddText(mod_font(0), P(TEXT), ImVec2(x, y), MOD_TEXT,
-			    S.prompt, NULL, tw);
+		mod_put(dl, mod_font(0), P(TEXT), ImVec2(x, y), MOD_TEXT,
+			S.prompt, NULL, tw);
 		y += ph;
 	}
 	if (S.r.kind == ROWS_COUNT) {

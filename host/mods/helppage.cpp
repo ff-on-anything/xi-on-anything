@@ -61,10 +61,6 @@ enum { K_OK, K_CANCEL, K_FIELD };
 const float PAD = 14, KEY_W = 110, KEY_H = 44, FOOT_H = 64, FIELD_H = 48,
 	    TITLE_H = 44;
 
-const ImU32 RULE = IM_COL32(42, 42, 42, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 /* The game's window, while the sheet shows it. */
 struct Game {
 	bool on, seen;
@@ -213,9 +209,9 @@ void key(ImDrawList *dl, int k, int at, ImVec2 fa, ImVec2 b, const char *t,
 float draw_title(ImDrawList *dl, ImVec2 a, ImVec2 b)
 {
 	mod_text(dl, true, P(15), ImVec2(a.x + P(PAD), a.y + P(13)),
-		 b.x - a.x - 2 * P(PAD), WHITE, S.title);
-	dl->AddLine(ImVec2(a.x, a.y + P(TITLE_H)),
-		    ImVec2(b.x, a.y + P(TITLE_H)), RULE, P(1));
+		 b.x - a.x - 2 * P(PAD), MOD_TEXT, S.title);
+	mod_rule(dl, ImVec2(a.x, a.y + P(TITLE_H)),
+		 ImVec2(b.x, a.y + P(TITLE_H)));
 	return a.y + P(TITLE_H);
 }
 
@@ -234,11 +230,11 @@ void draw_text(ImDrawList *dl, ImVec2 a, ImVec2 b, const char *head,
 				     hh + th + 2 * P(PAD), false);
 	dl->PushClipRect(a, b, true);
 	if (head[0])
-		dl->AddText(mod_font(1), P(15),
-			    ImVec2(a.x + P(PAD), a.y + P(PAD) - scroll), WHITE,
-			    head, NULL, w);
-	dl->AddText(f, P(14), ImVec2(a.x + P(PAD), a.y + P(PAD) + hh - scroll),
-		    INK, text, NULL, w);
+		mod_put(dl, mod_font(1), P(15),
+			ImVec2(a.x + P(PAD), a.y + P(PAD) - scroll), MOD_TEXT,
+			head, NULL, w);
+	mod_put(dl, f, P(14), ImVec2(a.x + P(PAD), a.y + P(PAD) + hh - scroll),
+		MOD_TEXT, text, NULL, w);
 	dl->PopClipRect();
 	menu_list_body_scrollbar(&S.list, dl, MENU_AREA_ROWS);
 }
@@ -252,18 +248,17 @@ void draw_keyword(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	ImVec2 c, d;
 
 	y = draw_title(dl, a, b) + P(PAD);
-	dl->AddText(mod_font(0), P(14), ImVec2(a.x + P(PAD), y), INK, g->how,
-		    NULL, w);
+	mod_put(dl, mod_font(0), P(14), ImVec2(a.x + P(PAD), y), MOD_TEXT,
+		g->how, NULL, w);
 	y += mod_font(0)->CalcTextSizeA(P(14), FLT_MAX, w, g->how).y + P(PAD);
 	c = ImVec2(a.x + P(PAD), y);
 	d = ImVec2(b.x - P(PAD), y + P(FIELD_H));
-	dl->AddRectFilled(c, d, IM_COL32(0, 0, 0, 120));
-	dl->AddRect(c, d, g->typing ? WHITE : RULE, 0, 0, P(1));
+	mod_field(dl, c, d);
 	mod_text(dl, false, P(15), ImVec2(c.x + P(12), c.y + P(15)),
-		 d.x - c.x - P(24), g->kw[0] ? WHITE : INK,
+		 d.x - c.x - P(24), g->kw[0] ? MOD_TEXT : MOD_TEXT_OFF,
 		 g->kw[0] ? g->kw : g->prompt);
 	menu_list_body_spot(&S.list, K_FIELD, -1, c, d, -1);
-	dl->AddLine(fa, ImVec2(b.x, fa.y), RULE, P(1));
+	mod_rule(dl, fa, ImVec2(b.x, fa.y));
 	key(dl, K_OK, 0, fa, b, "OK", g->kw_raw[0] != 0);
 	key(dl, K_CANCEL, 1, fa, b, g->cancel, false);
 }

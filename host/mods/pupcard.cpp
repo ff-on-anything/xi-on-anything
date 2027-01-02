@@ -54,10 +54,6 @@ const char *const HIDE = "automato,statpup,bluinven,bluehelp";
 const float CARD_W = 760, PAD = 16, ROW_H = 46, KEY_H = 52, GAP = 10, TEXT = 16,
 	    SMALL = 12, ICON = 28, CHIP = 10;
 
-const ImU32 SHADE = IM_COL32(0, 0, 0, 90), CARD = IM_COL32(16, 18, 22, 235),
-	    EDGE = IM_COL32(255, 255, 255, 70),
-	    LINE = IM_COL32(255, 255, 255, 30);
-
 /* Fire, ice, wind, earth, thunder, water, light, dark (H: the order). */
 const ImU32 ELEMENT[PUP_ELEMENTS] = {
 	IM_COL32(230, 80, 60, 255),   IM_COL32(120, 200, 240, 255),
@@ -181,11 +177,8 @@ bool down(int what)
 
 void key(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *t, bool off)
 {
-	dl->AddRectFilled(a, b, down(what) ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	mod_text(dl, true, P(TEXT),
-		 ImVec2(a.x + P(8), a.y + (b.y - a.y - P(TEXT)) / 2),
-		 b.x - a.x - P(16), off ? MOD_TEXT_DIM : MOD_TEXT, t, true);
+	mod_key(dl, a, b, t,
+		(down(what) ? MOD_KEY_DOWN : 0) | (off ? MOD_KEY_OFF : 0));
 	if (!off)
 		spot(what, a, b);
 }
@@ -201,8 +194,8 @@ float costs(ImDrawList *dl, const int *cost, float right, float cy)
 			continue;
 		snprintf(n, sizeof(n), "%d", cost[e]);
 		tw = mod_font(1)->CalcTextSizeA(P(SMALL), FLT_MAX, 0, n).x;
-		dl->AddText(mod_font(1), P(SMALL),
-			    ImVec2(right - tw, cy - P(SMALL) / 2), MOD_TEXT, n);
+		mod_put(dl, mod_font(1), P(SMALL),
+			ImVec2(right - tw, cy - P(SMALL) / 2), MOD_TEXT, n);
 		right -= tw + P(3);
 		dl->AddRectFilled(ImVec2(right - P(CHIP), cy - P(CHIP) / 2),
 				  ImVec2(right, cy + P(CHIP) / 2), ELEMENT[e]);
@@ -218,11 +211,9 @@ void row(ImDrawList *dl, int what, ImVec2 a, ImVec2 b, const char *lead, int id,
 	float x = a.x + P(8), right = b.x - P(8), cy = (a.y + b.y) / 2;
 	ImTextureID t = id ? mod_item_icon((uint32_t)id) : 0;
 
-	if (down(what))
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-	if (lit)
-		dl->AddRect(a, b, MOD_KEY_LIT, 0, 0, P(2));
-	dl->AddLine(ImVec2(a.x, b.y), b, LINE, P(1));
+	if (down(what) || lit)
+		mod_row(dl, a, b);
+	mod_rule(dl, ImVec2(a.x, b.y), b);
 	if (lead[0]) {
 		mod_text(dl, false, P(SMALL), ImVec2(x, cy - P(SMALL) / 2),
 			 P(22), MOD_TEXT_DIM, lead);
@@ -353,9 +344,9 @@ void draw(float w, float h)
 	x = (w - cw) / 2;
 	top = (h - ch) / 2;
 	col = (cw - 3 * P(PAD)) / 2;
-	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), SHADE);
-	dl->AddRectFilled(ImVec2(x, top), ImVec2(x + cw, top + ch), CARD);
-	dl->AddRect(ImVec2(x, top), ImVec2(x + cw, top + ch), EDGE, 0, 0, P(1));
+	dl->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), MOD_SCRIM);
+	mod_window(dl, ImVec2(x, top), ImVec2(x + cw, top + ch), nullptr,
+		   MOD_WIN_DENSE);
 	y = top + P(PAD);
 	draw_capacity(dl, x + P(PAD), y, cw - 2 * P(PAD));
 	y += P(KEY_H) + P(GAP);

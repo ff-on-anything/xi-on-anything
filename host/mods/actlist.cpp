@@ -143,15 +143,6 @@ const char *const ELEMENT[8] = { "Fire",      "Ice",   "Wind",	"Earth",
 const float TOP_H = 44, ROW_H = 44, CARD_W = 240, PAD = 8, KEY_H = 44,
 	    ASK_H = 58, DOT = 10;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255), LIT = IM_COL32(38, 38, 38, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    FAINT = IM_COL32(102, 102, 102, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    AMBER = IM_COL32(224, 192, 96, 255),
-	    NOTE_BG = IM_COL32(20, 20, 20, 255),
-	    ROW_LINE = IM_COL32(30, 30, 30, 255);
-
 /* Body spot ids: kind * 10000 + a number. */
 enum { B_ROW = 1, B_KEY, B_SORT, B_ASK };
 enum Sort { S_AUTO, S_BLUE };
@@ -768,7 +759,7 @@ float wrapped(ImDrawList *dl, float size, ImVec2 at, float w, ImU32 col,
 {
 	ImFont *f = mod_font(0);
 
-	dl->AddText(f, size, at, col, t, NULL, w);
+	mod_put(dl, f, size, at, col, t, NULL, w);
 	return f->CalcTextSizeA(size, FLT_MAX, w, t).y;
 }
 
@@ -787,10 +778,10 @@ float top_bar(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	count[0] = 0;
 	if (d->kind != L_RANGED)
 		snprintf(count, sizeof(count), "%d", S.nrows);
-	mod_text(dl, true, P(15), ImVec2(a.x + P(PAD), y), P(170), WHITE,
+	mod_text(dl, true, P(15), ImVec2(a.x + P(PAD), y), P(170), MOD_TEXT,
 		 title());
-	menu_list_caps(&S.list_ui, dl, ImVec2(a.x + P(PAD) + P(174), y + P(3)),
-		       P(40), DIM, count);
+	menu_list_small(&S.list_ui, dl, ImVec2(a.x + P(PAD) + P(174), y + P(3)),
+			P(40), MOD_TEXT_DIM, count);
 	if (spells && d->type == SPELL_BLUE) {
 		x -= kw + P(4);
 		menu_list_body_key(&S.list_ui, dl, B_SORT * 10000 + S_BLUE, -1,
@@ -810,10 +801,9 @@ float top_bar(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		snprintf(pool, sizeof(pool), "MP %d", S.mp);
 	else if (list_type() == WEAPON_SKILLS)
 		snprintf(pool, sizeof(pool), "TP %d", S.tp);
-	menu_list_caps(&S.list_ui, dl, ImVec2(x - P(84), y + P(3)), P(76), DIM,
-		       pool);
-	dl->AddLine(ImVec2(a.x, a.y + P(TOP_H)), ImVec2(b.x, a.y + P(TOP_H)),
-		    LINE, P(1));
+	menu_list_small(&S.list_ui, dl, ImVec2(x - P(84), y + P(3)), P(76),
+			MOD_TEXT_DIM, pool);
+	mod_rule(dl, ImVec2(a.x, a.y + P(TOP_H)), ImVec2(b.x, a.y + P(TOP_H)));
 	return a.y + P(TOP_H);
 }
 
@@ -836,10 +826,9 @@ float blue_bar(ImDrawList *dl, ImVec2 a, float right)
 				    text)
 		    .y +
 	    P(14);
-	dl->AddRectFilled(a, ImVec2(right, a.y + h), NOTE_BG);
 	wrapped(dl, P(12), ImVec2(a.x + P(PAD), a.y + P(7)),
-		right - a.x - 2 * P(PAD), INK, text);
-	dl->AddLine(ImVec2(a.x, a.y + h), ImVec2(right, a.y + h), LINE, P(1));
+		right - a.x - 2 * P(PAD), MOD_TEXT, text);
+	mod_rule(dl, ImVec2(a.x, a.y + h), ImVec2(right, a.y + h));
 	return a.y + h;
 }
 
@@ -849,10 +838,10 @@ float ask_bar(ImDrawList *dl, ImVec2 a, float right)
 	float h = P(ASK_H), k = P(KEY_H) - P(8), kw = P(72);
 	float ky = a.y + (h - k) / 2;
 
-	dl->AddRectFilled(a, ImVec2(right, a.y + h), NOTE_BG);
 	dl->PushClipRect(a, ImVec2(right - 2 * kw - P(16), a.y + h), true);
 	wrapped(dl, P(12), ImVec2(a.x + P(PAD), a.y + P(8)),
-		right - a.x - 2 * kw - P(16) - 2 * P(PAD), INK, S.ask_text);
+		right - a.x - 2 * kw - P(16) - 2 * P(PAD), MOD_TEXT,
+		S.ask_text);
 	dl->PopClipRect();
 	menu_list_body_key(&S.list_ui, dl, B_ASK * 10000 + 1, -1,
 			   ImVec2(right - kw - P(4), ky),
@@ -861,7 +850,7 @@ float ask_bar(ImDrawList *dl, ImVec2 a, float right)
 			   ImVec2(right - 2 * kw - P(8), ky),
 			   ImVec2(right - kw - P(8), ky + k), "No", false,
 			   false);
-	dl->AddLine(ImVec2(a.x, a.y + h), ImVec2(right, a.y + h), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, a.y + h), ImVec2(right, a.y + h));
 	return a.y + h;
 }
 
@@ -874,12 +863,12 @@ void rows(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 	if (d->kind == L_RANGED) {
 		wrapped(dl, P(13), ImVec2(a.x + P(PAD), a.y + P(PAD)),
-			b.x - a.x - 2 * P(PAD), DIM, d->help);
+			b.x - a.x - 2 * P(PAD), MOD_TEXT_DIM, d->help);
 		return;
 	}
 	if (!S.nrows) {
 		mod_text(dl, false, P(13), ImVec2(a.x + P(PAD), a.y + P(PAD)),
-			 b.x - a.x, DIM, "-");
+			 b.x - a.x, MOD_TEXT_DIM, "-");
 		return;
 	}
 	dl->PushClipRect(a, b, true);
@@ -894,9 +883,7 @@ void rows(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (rb.y < a.y || ra.y > b.y)
 			continue;
 		if (lit || menu_list_body_pressed(&S.list_ui, id, -1))
-			dl->AddRectFilled(ra, rb, lit ? LIT : MOD_KEY_BG_DOWN);
-		if (lit)
-			dl->AddRectFilled(ra, ImVec2(a.x + P(2), rb.y), WHITE);
+			mod_row(dl, ra, rb);
 		if (d->kind == L_SPELLS) {
 			if (r->el >= 0)
 				dl->AddCircleFilled(ImVec2(x + P(DOT) / 2,
@@ -914,26 +901,28 @@ void rows(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		else if (d->kind == L_SPELLS)
 			snprintf(right, sizeof(right), "%d", r->cost);
 		mod_text(dl, false, P(14), ImVec2(x, ty), b.x - x - P(80),
-			 off ? FAINT : WHITE, r->name);
+			 off ? MOD_TEXT_OFF : MOD_TEXT, r->name);
 		mod_text(dl, false, P(12),
 			 ImVec2(b.x - P(74), y + (P(ROW_H) - text_h(12)) / 2),
-			 P(64), r->recast > 0 ? AMBER : DIM, right);
-		dl->AddLine(ImVec2(a.x, rb.y - P(1)), ImVec2(b.x, rb.y - P(1)),
-			    ROW_LINE, P(1));
+			 P(64), r->recast > 0 ? MOD_TEXT_LIT : MOD_TEXT_DIM,
+			 right);
+		mod_rule(dl, ImVec2(a.x, rb.y - P(1)),
+			 ImVec2(b.x, rb.y - P(1)));
 		menu_list_body_spot(&S.list_ui, id, -1, ra, rb, MENU_AREA_ROWS);
 	}
 	dl->PopClipRect();
 	menu_list_body_scrollbar(&S.list_ui, dl, MENU_AREA_ROWS);
 }
 
-/* A label in small capitals and its value, as one line of the card. */
+/* A small label and its value, as one line of the card. */
 float field(ImDrawList *dl, float x, float y, float w, const char *label,
 	    const char *value)
 {
 	float lw = P(64), h;
 
-	menu_list_caps(&S.list_ui, dl, ImVec2(x, y + P(2)), lw, DIM, label);
-	h = wrapped(dl, P(12), ImVec2(x + lw, y), w - lw, INK, value);
+	menu_list_small(&S.list_ui, dl, ImVec2(x, y + P(2)), lw, MOD_TEXT_DIM,
+			label);
+	h = wrapped(dl, P(12), ImVec2(x + lw, y), w - lw, MOD_TEXT, value);
 	return SDL_max(h, text_h(12)) + P(5);
 }
 
@@ -947,27 +936,27 @@ void card(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	const char *key = "Use";
 	bool off;
 
-	dl->AddLine(ImVec2(a.x, a.y), ImVec2(a.x, b.y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, a.y), ImVec2(a.x, b.y));
 	if (d->kind == L_RANGED) {
-		mod_text(dl, true, P(15), ImVec2(x, y), w, WHITE, d->name);
+		mod_text(dl, true, P(15), ImVec2(x, y), w, MOD_TEXT, d->name);
 		y += text_h(15) + P(8);
-		wrapped(dl, P(12), ImVec2(x, y), w, INK, d->help);
+		wrapped(dl, P(12), ImVec2(x, y), w, MOD_TEXT, d->help);
 		menu_list_body_key(&S.list_ui, dl, B_KEY * 10000, -1,
 				   ImVec2(x, top), ImVec2(x + w, top + k),
 				   d->name, true, false);
 		return;
 	}
 	if (!r) {
-		mod_text(dl, false, P(13), ImVec2(x, y), w, DIM, "-");
+		mod_text(dl, false, P(13), ImVec2(x, y), w, MOD_TEXT_DIM, "-");
 		return;
 	}
 	if (d->kind == L_SPELLS && r->el >= 0) {
 		dl->AddCircleFilled(ImVec2(x + P(DOT) / 2, y + text_h(15) / 2),
 				    P(DOT) / 2, ELEMENT_INK[r->el]);
 		mod_text(dl, true, P(15), ImVec2(x + P(DOT) + P(8), y),
-			 w - P(DOT) - P(8), WHITE, r->name);
+			 w - P(DOT) - P(8), MOD_TEXT, r->name);
 	} else {
-		mod_text(dl, true, P(15), ImVec2(x, y), w, WHITE, r->name);
+		mod_text(dl, true, P(15), ImVec2(x, y), w, MOD_TEXT, r->name);
 	}
 	y += text_h(15) + P(10);
 	desc[0] = 0;
@@ -1011,11 +1000,11 @@ void card(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	why_of(r, why, sizeof(why));
 	if (why[0]) {
 		mod_text(dl, false, P(12), ImVec2(x, top - P(6) - text_h(12)),
-			 w, AMBER, why);
+			 w, MOD_TEXT_LIT, why);
 		top -= text_h(12) + P(6);
 	}
 	dl->PushClipRect(ImVec2(x, y), ImVec2(x + w, top - P(6)), true);
-	wrapped(dl, P(12), ImVec2(x, y), w, INK, desc);
+	wrapped(dl, P(12), ImVec2(x, y), w, MOD_TEXT, desc);
 	dl->PopClipRect();
 	if (d->kind == L_ABILITIES && list_type() == TRAITS)
 		return;

@@ -112,14 +112,6 @@ enum { NITEMS = 48, NMEM = 128, NHELP = 24, XI_NAME_MAX = 19 };
 const float PAD = 10, MEM_H = 44, KEY_H = 44, GAP = 6, FOOT_H = 56,
 	    LETTER_H = 40, SWATCH = 14;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    ROW_LINE = IM_COL32(30, 30, 30, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), FIELD = IM_COL32(16, 16, 16, 255),
-	    EDGE = IM_COL32(107, 107, 107, 255);
-
 /* Body spot ids: kind * 1000 + a number. */
 /* A question's keys have their own kind: a press on the key under them
  * must not answer it. */
@@ -936,16 +928,16 @@ float top_bar(ImDrawList *dl, ImVec2 a, ImVec2 b)
 			  rgb(it->rgb));
 	item_label(S.sel, label, sizeof(label));
 	mod_text(dl, true, P(15), ImVec2(x + P(SWATCH) + P(8), y),
-		 w - P(SWATCH) - P(8), WHITE, label);
+		 w - P(SWATCH) - P(8), MOD_TEXT, label);
 	y += text_h(15) + P(2);
 	snprintf(label, sizeof(label), "%s%s", kind_name(it),
 		 it->slot == 1 ? "  LS" :
 		 it->slot == 2 ? "  LS2" :
 				 "");
-	mod_text(dl, false, P(12), ImVec2(x, y), w, DIM, label);
+	mod_text(dl, false, P(12), ImVec2(x, y), w, MOD_TEXT_DIM, label);
 	y += text_h(12) + P(8);
 	if (!m.n) {
-		dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+		mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 		return y;
 	}
 	kw = SDL_min(P(150), (w - (float)(m.n - 1) * P(GAP)) / (float)m.n);
@@ -961,9 +953,9 @@ float top_bar(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	t = help(m.rows[SDL_clamp(S.row, 0, m.n - 1)].help);
 	if (c == C_NAME && S.nm_.on)
 		t = help(HELP_NAME);
-	dl->AddText(mod_font(0), P(12), ImVec2(x, y), DIM, t, NULL, w);
+	mod_put(dl, mod_font(0), P(12), ImVec2(x, y), MOD_TEXT_DIM, t, NULL, w);
 	y += mod_font(0)->CalcTextSizeA(P(12), FLT_MAX, w, t).y + P(8);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
 }
 
@@ -984,22 +976,22 @@ void member(ImDrawList *dl, int i, ImVec2 a, ImVec2 b)
 	char zone[64];
 
 	if (lit || menu_list_body_pressed(&S.list, B_MEM * 1000 + i, -1))
-		dl->AddRectFilled(a, b, lit ? LIT : MOD_KEY_BG_DOWN);
+		mod_row(dl, a, b);
 	if (lit)
 		dl->AddLine(ImVec2(a.x + P(1), a.y), ImVec2(a.x + P(1), b.y),
-			    WHITE, P(2));
-	dl->AddLine(ImVec2(a.x, b.y), ImVec2(b.x, b.y), ROW_LINE, P(1));
-	mod_text(dl, true, P(13), ImVec2(x, cy - text_h(13) / 2), nw, WHITE,
+			    MOD_TEXT, P(2));
+	mod_rule(dl, ImVec2(a.x, b.y), ImVec2(b.x, b.y));
+	mod_text(dl, true, P(13), ImVec2(x, cy - text_h(13) / 2), nw, MOD_TEXT,
 		 m->name);
 	x += nw + P(8);
-	mod_text(dl, false, P(12), ImVec2(x, cy - text_h(12) / 2), rw, INK,
+	mod_text(dl, false, P(12), ImVec2(x, cy - text_h(12) / 2), rw, MOD_TEXT,
 		 rank_name(m->rank));
 	x += rw + P(8);
 	/* the zone, for a member somewhere else, as the game's list shows */
 	if (m->zone && m->zone != S.zone) {
 		mod_zone_name((uint32_t)m->zone, zone, sizeof(zone));
 		mod_text(dl, false, P(11), ImVec2(x, cy - text_h(11) / 2), zw,
-			 DIM, zone);
+			 MOD_TEXT_DIM, zone);
 	}
 }
 
@@ -1011,8 +1003,8 @@ void members(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	if (S.asking) {
 		if (!game_question(9, Q_GETTING, NULL, t, sizeof(t)))
 			t[0] = 0;
-		dl->AddText(mod_font(0), P(12),
-			    ImVec2(a.x + P(PAD), a.y + P(PAD)), DIM, t);
+		mod_put(dl, mod_font(0), P(12),
+			ImVec2(a.x + P(PAD), a.y + P(PAD)), MOD_TEXT_DIM, t);
 		return;
 	}
 	scroll = menu_list_body_area(&S.list, MENU_AREA_ROWS, a, b,
@@ -1049,12 +1041,10 @@ void naming(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	snprintf(letters[L_CASE], sizeof(letters[0]), "%s",
 		 nm->upper ? "a" : "A");
 	snprintf(letters[L_DEL], sizeof(letters[0]), "Del");
-	dl->AddRectFilled(ImVec2(x, y), ImVec2(x + lw, y + P(KEY_H)), FIELD);
-	dl->AddRect(ImVec2(x, y), ImVec2(x + lw, y + P(KEY_H)), EDGE, 0, 0,
-		    P(1));
+	mod_field(dl, ImVec2(x, y), ImVec2(x + lw, y + P(KEY_H)));
 	mod_text(dl, true, P(15),
 		 ImVec2(x + P(10), y + (P(KEY_H) - text_h(15)) / 2), lw - P(20),
-		 WHITE, nm->name);
+		 MOD_TEXT, nm->name);
 	y += P(KEY_H) + P(GAP);
 	kw = (lw - (PER_ROW - 1) * P(GAP)) / PER_ROW;
 	for (int i = 0; i < NLETTER; ++i) {
@@ -1076,7 +1066,7 @@ void naming(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		mod_text(dl, true, P(13),
 			 ImVec2(cx, ry + (P(KEY_H) - text_h(13)) / 2), P(20),
-			 INK, RGB[i]);
+			 MOD_TEXT, RGB[i]);
 		menu_list_body_key(&S.list, dl, B_RGB * 1000 + i * 2, -1,
 				   ImVec2(kx, ry),
 				   ImVec2(kx + P(KEY_H), ry + P(KEY_H)), "-",
@@ -1085,7 +1075,7 @@ void naming(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		mod_text(dl, true, P(13),
 			 ImVec2(kx + P(KEY_H),
 				ry + (P(KEY_H) - text_h(13)) / 2),
-			 P(36), WHITE, v, true);
+			 P(36), MOD_TEXT, v, true);
 		menu_list_body_key(&S.list, dl, B_RGB * 1000 + i * 2 + 1, -1,
 				   ImVec2(kx + P(KEY_H) + P(36), ry),
 				   ImVec2(kx + 2 * P(KEY_H) + P(36),
@@ -1099,8 +1089,8 @@ void naming(ImDrawList *dl, ImVec2 a, ImVec2 b)
 			  ImVec2(cx + SDL_max(rw, P(40)), y + P(KEY_H)),
 			  rgb(c));
 	y += P(KEY_H) + P(GAP);
-	dl->AddText(mod_font(0), P(12), ImVec2(cx, y), DIM, help(HELP_COLOR),
-		    NULL, rw);
+	mod_put(dl, mod_font(0), P(12), ImVec2(cx, y), MOD_TEXT_DIM,
+		help(HELP_COLOR), NULL, rw);
 }
 
 /* The question or the picked member, then the keys. */
@@ -1111,7 +1101,7 @@ void footer(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float x = b.x - P(PAD), y = a.y + (P(FOOT_H) - P(KEY_H)) / 2;
 	const char *t = "";
 
-	dl->AddLine(ImVec2(a.x, a.y), ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, a.y), ImVec2(b.x, a.y));
 	for (int i = n - 1; i >= 0; --i) {
 		float w = SDL_max(P(88),
 				  mod_font(1)->CalcTextSizeA(P(12), FLT_MAX, 0,
@@ -1132,10 +1122,10 @@ void footer(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		t = S.m[S.pick].name;
 	else if (c == C_NAME && S.nm_.on)
 		t = help(HELP_NAME_OK);
-	dl->AddText(mod_font(S.ask.act != A_NONE), P(12),
-		    ImVec2(a.x + P(PAD), a.y + (P(FOOT_H) - text_h(12)) / 2),
-		    S.ask.act != A_NONE ? WHITE : INK, t, NULL,
-		    x - a.x - 2 * P(PAD));
+	mod_put(dl, mod_font(S.ask.act != A_NONE), P(12),
+		ImVec2(a.x + P(PAD), a.y + (P(FOOT_H) - text_h(12)) / 2),
+		S.ask.act != A_NONE ? MOD_TEXT_BAD : MOD_TEXT, t, NULL,
+		x - a.x - 2 * P(PAD));
 }
 
 /* The game's lines when there is nothing to list (link5). */
@@ -1153,8 +1143,8 @@ void empty(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (!game_question(LINES[i].cat, LINES[i].id, NULL, t,
 				   sizeof(t)))
 			continue;
-		dl->AddText(mod_font(i > 0), P(i ? 13 : 12), ImVec2(x, y),
-			    i ? INK : DIM, t, NULL, w);
+		mod_put(dl, mod_font(i > 0), P(i ? 13 : 12), ImVec2(x, y),
+			i ? MOD_TEXT : MOD_TEXT_DIM, t, NULL, w);
 		y += mod_font(i > 0)
 			     ->CalcTextSizeA(P(i ? 13 : 12), FLT_MAX, w, t)
 			     .y +

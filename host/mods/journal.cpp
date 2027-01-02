@@ -101,13 +101,7 @@ enum { NSIDE = 48, NLINES = 1024, NITEMS = 1536, NCATS = 16, TEXT = 96 };
 const float PAD = 14, SIDE_W = 170, INFO_W = 250, HEAD_H = 30, ROW_H = 44,
 	    SEG_H = 40, GAP = 6, INDENT = 12, DOT = 7, STAT_H = 22;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    ROW_LINE = IM_COL32(30, 30, 30, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    GREY = IM_COL32(119, 119, 119, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    DOT_CURRENT = IM_COL32(232, 160, 200, 255),
+const ImU32 DOT_CURRENT = IM_COL32(232, 160, 200, 255),
 	    DOT_DONE = IM_COL32(154, 154, 154, 255),
 	    DOT_KEY = IM_COL32(184, 208, 96, 255);
 
@@ -515,15 +509,16 @@ void draw_side(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		y += h;
 		if (s->head) {
-			menu_list_caps(
-				&S.list, dl,
-				ImVec2(ra.x + P(PAD), rb.y - text_h(11) - P(6)),
-				b.x - a.x - 2 * P(PAD), DIM, s->text, false);
+			menu_list_small(&S.list, dl,
+					ImVec2(ra.x + P(PAD),
+					       rb.y - text_h(11) - P(6)),
+					b.x - a.x - 2 * P(PAD), MOD_TEXT_DIM,
+					s->text, false);
 			continue;
 		}
 		if (lit ||
 		    menu_list_body_pressed(&S.list, B_SIDE * 10000 + i, -1))
-			dl->AddRectFilled(ra, rb, lit ? LIT : MOD_KEY_BG_DOWN);
+			mod_row(dl, ra, rb);
 		if (s->tag[0]) {
 			tw = mod_font(1)
 				     ->CalcTextSizeA(P(11), FLT_MAX, 0, s->tag)
@@ -531,15 +526,15 @@ void draw_side(ImDrawList *dl, ImVec2 a, ImVec2 b)
 			mod_text(dl, true, P(11),
 				 ImVec2(rb.x - P(PAD) - tw,
 					ra.y + (h - text_h(11)) / 2),
-				 tw + P(2), DIM, s->tag);
+				 tw + P(2), MOD_TEXT_DIM, s->tag);
 			tw += P(6);
 		}
-		mod_text(dl, lit, P(13),
+		mod_text(dl, false, P(13),
 			 ImVec2(ra.x + P(PAD), ra.y + (h - text_h(13)) / 2),
 			 b.x - a.x - 2 * P(PAD) - tw,
-			 s->grey ? GREY :
-			 lit	 ? WHITE :
-				   INK,
+			 s->grey ? MOD_TEXT_OFF :
+			 lit	 ? MOD_TEXT :
+				   MOD_TEXT,
 			 s->text);
 		menu_list_body_spot(&S.list, B_SIDE * 10000 + i, -1, ra, rb,
 				    MENU_AREA_SIDE);
@@ -563,7 +558,7 @@ float draw_segment(ImDrawList *dl, ImVec2 a, ImVec2 b)
 					  y + P(SEG_H)),
 				   t[i], S.done == (i == 1), false);
 	y += P(SEG_H) + P(8);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
 }
 
@@ -595,33 +590,33 @@ void draw_lines(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (rb.y < a.y || ra.y > b.y)
 			continue;
 		if (l->kind == L_HEAD) {
-			menu_list_caps(&S.list, dl,
-				       ImVec2(x, rb.y - text_h(11) - P(6)),
-				       b.x - x - P(PAD), DIM, l->text, false);
+			menu_list_small(&S.list, dl,
+					ImVec2(x, rb.y - text_h(11) - P(6)),
+					b.x - x - P(PAD), MOD_TEXT_DIM, l->text,
+					false);
 			continue;
 		}
 		if (l->kind == L_NOTE) {
 			mod_text(dl, false, P(13),
 				 ImVec2(x, ra.y + (h - text_h(13)) / 2),
-				 b.x - x - P(PAD), GREY, l->text);
+				 b.x - x - P(PAD), MOD_TEXT_OFF, l->text);
 			continue;
 		}
 		if (lit ||
 		    menu_list_body_pressed(&S.list, B_ROW * 10000 + i, -1))
-			dl->AddRectFilled(ra, rb, lit ? LIT : MOD_KEY_BG_DOWN);
-		dl->AddLine(ImVec2(a.x, rb.y), ImVec2(b.x, rb.y), ROW_LINE,
-			    P(1));
+			mod_row(dl, ra, rb);
+		mod_rule(dl, ImVec2(a.x, rb.y), ImVec2(b.x, rb.y));
 		/* a key item's dot is its unseen mark, as the game's list */
 		seen = l->kind == L_KEY && S.item[l->entry].seen;
 		if (!seen)
 			dl->AddCircleFilled(ImVec2(x + P(DOT) / 2,
 						   (ra.y + rb.y) / 2),
 					    P(DOT) / 2, dot_col(l->kind));
-		mod_text(dl, lit, P(13),
+		mod_text(dl, false, P(13),
 			 ImVec2(x + P(DOT) + P(10),
 				ra.y + (h - text_h(13)) / 2),
-			 b.x - x - P(DOT) - P(10) - P(PAD), lit ? WHITE : INK,
-			 l->text);
+			 b.x - x - P(DOT) - P(10) - P(PAD),
+			 lit ? MOD_TEXT_LIT : MOD_TEXT, l->text);
 		menu_list_body_spot(&S.list, B_ROW * 10000 + i, -1, ra, rb,
 				    MENU_AREA_ROWS);
 	}
@@ -642,16 +637,17 @@ float draw_stats(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 	if (!S.has_tot)
 		return b.y;
-	dl->AddLine(ImVec2(a.x, y - P(8)), ImVec2(b.x, y - P(8)), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y - P(8)), ImVec2(b.x, y - P(8)));
 	for (unsigned int i = 0; i < SDL_arraysize(LABELS); ++i) {
 		float nw;
 
 		game_text(CAT_MENU, LABELS[i], t, sizeof(t));
 		snprintf(n, sizeof(n), "%u", v[i]);
 		nw = mod_font(1)->CalcTextSizeA(P(12), FLT_MAX, 0, n).x;
-		mod_text(dl, false, P(12), ImVec2(x, y), w - nw - P(8), DIM, t);
+		mod_text(dl, false, P(12), ImVec2(x, y), w - nw - P(8),
+			 MOD_TEXT_DIM, t);
 		mod_text(dl, true, P(12), ImVec2(x + w - nw, y), nw + P(2),
-			 WHITE, n);
+			 MOD_TEXT, n);
 		y += P(STAT_H);
 	}
 	return b.y - P(PAD) - (float)SDL_arraysize(LABELS) * P(STAT_H) - P(16);
@@ -669,13 +665,13 @@ void draw_info(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	th = mod_font(0)->CalcTextSizeA(P(13), FLT_MAX, w, S.desc).y;
 	ta = ImVec2(a.x, a.y + P(PAD));
 	y = ta.y;
-	mod_text(dl, true, P(15), ImVec2(x, y), w, WHITE, S.dtitle);
+	mod_text(dl, true, P(15), ImVec2(x, y), w, MOD_TEXT, S.dtitle);
 	y += text_h(15) + P(10);
 	scroll = menu_list_body_area(&S.list, MENU_AREA_BODY2, ImVec2(a.x, y),
 				     b, th + P(PAD), false);
 	dl->PushClipRect(ImVec2(a.x, y), b, true);
-	dl->AddText(mod_font(0), P(13), ImVec2(x, y - scroll), INK, S.desc,
-		    NULL, w);
+	mod_put(dl, mod_font(0), P(13), ImVec2(x, y - scroll), MOD_TEXT, S.desc,
+		NULL, w);
 	dl->PopClipRect();
 	menu_list_body_scrollbar(&S.list, dl, MENU_AREA_BODY2);
 }
@@ -789,8 +785,8 @@ void journal_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	b = S.list.body_b;
 	sx = a.x + SDL_min(P(SIDE_W), (b.x - a.x) * 0.28f);
 	ix = b.x - SDL_min(P(INFO_W), (b.x - a.x) * 0.36f);
-	dl->AddLine(ImVec2(sx, a.y), ImVec2(sx, b.y), LINE, P(1));
-	dl->AddLine(ImVec2(ix, a.y), ImVec2(ix, b.y), LINE, P(1));
+	mod_rule(dl, ImVec2(sx, a.y), ImVec2(sx, b.y));
+	mod_rule(dl, ImVec2(ix, a.y), ImVec2(ix, b.y));
 	draw_side(dl, a, ImVec2(sx, b.y));
 	my = a.y;
 	if (S.page == JOURNAL_QUESTS && S.pick >= 0 && S.pick < JIO_QUEST_AREAS)

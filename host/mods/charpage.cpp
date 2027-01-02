@@ -65,12 +65,6 @@ enum { B_SLOT = 1 };
 /* points */
 const float PAD = 14, TILE = 64, ICON = 40, GAP = 6;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    LIT = IM_COL32(38, 38, 38, 255);
-
 struct St {
 	MenuList list;
 	struct char_view v;
@@ -262,11 +256,10 @@ void draw_tile(ImDrawList *dl, int s, ImVec2 ta)
 	ImTextureID t = id ? mod_item_icon(id) : 0;
 	int spot = B_SLOT * 1000 + s;
 
-	if (menu_list_body_pressed(&S.list, spot, -1))
-		dl->AddRectFilled(ta, tb, MOD_KEY_BG_DOWN);
-	else if (s == S.slot)
-		dl->AddRectFilled(ta, tb, LIT);
-	dl->AddRect(ta, tb, s == S.slot ? WHITE : LINE, 0, 0, P(1));
+	mod_tile(dl, ta, tb,
+		 (menu_list_body_pressed(&S.list, spot, -1) ? MOD_KEY_DOWN :
+							      0) |
+			 (s == S.slot ? MOD_KEY_ON : 0));
 	if (t)
 		dl->AddImage(ImTextureRef(t),
 			     ImVec2(ta.x + (P(TILE) - P(ICON)) / 2,
@@ -298,10 +291,11 @@ void draw_inspect(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	x = a.x + P(PAD);
 	y = a.y + P(10);
 	w = b.x - a.x - 2 * P(PAD);
-	mod_text(dl, true, P(15), ImVec2(x, y), w, WHITE, S.v.jobs);
+	mod_text(dl, true, P(15), ImVec2(x, y), w, MOD_TEXT, S.v.jobs);
 	y += text_h(15) + P(6);
 	if (S.v.ls[0]) {
-		mod_text(dl, false, P(13), ImVec2(x, y), w, DIM, S.v.ls);
+		mod_text(dl, false, P(13), ImVec2(x, y), w, MOD_TEXT_DIM,
+			 S.v.ls);
 		y += text_h(13) + P(6);
 	}
 	y += P(8);
@@ -316,7 +310,7 @@ void draw_inspect(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	if (S.slot >= 0 && S.v.equip[S.slot] != S.item_id)
 		pick_slot(S.slot);
 	if (S.item[0])
-		mod_text(dl, true, P(15), ImVec2(x, y), w, INK, S.item);
+		mod_text(dl, true, P(15), ImVec2(x, y), w, MOD_TEXT, S.item);
 }
 
 } // namespace

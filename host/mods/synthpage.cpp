@@ -69,14 +69,7 @@ enum { K_OK, K_CANCEL, K_FAVORITE, K_UNFAVORITE };
 const float PAD = 14, SIDE_W = 260, SEG_H = 40, GAP = 6, SLOT = 55, CELL = 60,
 	    ROW_H = 44, KEY_H = 44, HEAD_H = 26, ICON = 22, LABEL = 9;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    ROW_LINE = IM_COL32(30, 30, 30, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    SLOT_BG = IM_COL32(21, 21, 21, 255),
-	    SLOT_EDGE = IM_COL32(68, 68, 68, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    STAR = IM_COL32(232, 200, 96, 255);
+const ImU32 STAR = IM_COL32(232, 200, 96, 255);
 
 struct Inv {
 	int slot, id, count;
@@ -461,7 +454,7 @@ void tile(ImDrawList *dl, int id, ImVec2 a, ImVec2 b, bool dim)
 	char t[TEXT], first[TEXT];
 	float w = b.x - a.x - P(4), lh = text_h(LABEL);
 	const char *cut, *rest;
-	ImU32 col = dim ? DIM : WHITE;
+	ImU32 col = dim ? MOD_TEXT_DIM : MOD_TEXT;
 
 	icon(dl, id, ImVec2((a.x + b.x - P(ICON)) / 2, a.y + P(4)), P(ICON),
 	     dim);
@@ -492,18 +485,15 @@ void count_at(ImDrawList *dl, ImVec2 b, int n)
 	w = mod_font(1)->CalcTextSizeA(P(11), FLT_MAX, 0, t).x;
 	mod_text(dl, true, P(11),
 		 ImVec2(b.x - w - P(3), b.y - text_h(11) - P(2)), w + P(2),
-		 WHITE, t);
+		 MOD_TEXT, t);
 }
 
 void slot_box(ImDrawList *dl, int spot, ImVec2 a, int id, bool on)
 {
 	ImVec2 b(a.x + P(SLOT), a.y + P(SLOT));
 
-	dl->AddRectFilled(a, b,
-			  menu_list_body_pressed(&S.list, spot, -1) ?
-				  MOD_KEY_BG_DOWN :
-				  SLOT_BG);
-	dl->AddRect(a, b, SLOT_EDGE, 0, 0, P(1));
+	mod_tile(dl, a, b,
+		 menu_list_body_pressed(&S.list, spot, -1) ? MOD_KEY_DOWN : 0);
 	if (!id)
 		return;
 	tile(dl, id, a, b, false);
@@ -522,7 +512,7 @@ float draw_segment(ImDrawList *dl, ImVec2 a, ImVec2 b)
 					  y + P(SEG_H)),
 				   MODES[i], S.mode == i, false);
 	y += P(SEG_H) + P(8);
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), LINE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	return y;
 }
 
@@ -538,7 +528,7 @@ void help_line(ImDrawList *dl, ImVec2 a, float w, int id, const char *arg)
 			 at + 2);
 	else
 		snprintf(t, sizeof(t), "%s", fmt);
-	dl->AddText(mod_font(0), P(12), a, DIM, t, NULL, w);
+	mod_put(dl, mod_font(0), P(12), a, MOD_TEXT_DIM, t, NULL, w);
 }
 
 /* Crystal Synthesis, left: the crystal, the eight slots, OK and Cancel. */
@@ -547,11 +537,12 @@ float draw_slots(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float x = a.x + P(PAD), y = a.y + P(PAD), w = b.x - a.x - 2 * P(PAD);
 	int k = 0;
 
-	menu_list_caps(&S.list, dl, ImVec2(x, y), w, DIM, "Crystal");
+	menu_list_small(&S.list, dl, ImVec2(x, y), w, MOD_TEXT_DIM, "Crystal");
 	y += P(HEAD_H);
 	slot_box(dl, B_SLOT * 10000, ImVec2(x, y), S.crystal_id, true);
 	y += P(SLOT) + P(12);
-	menu_list_caps(&S.list, dl, ImVec2(x, y), w, DIM, "Ingredients");
+	menu_list_small(&S.list, dl, ImVec2(x, y), w, MOD_TEXT_DIM,
+			"Ingredients");
 	y += P(HEAD_H);
 	for (int i = 0; i < S.npick; ++i)
 		for (int n = 0; n < S.pick[i].count; ++n, ++k)
@@ -619,12 +610,11 @@ void draw_inventory(ImDrawList *dl, ImVec2 a, ImVec2 b)
 
 		if (cb.y < a.y || ca.y > b.y)
 			continue;
-		dl->AddRectFilled(ca, cb,
-				  menu_list_body_pressed(&S.list, spot, -1) ?
-					  MOD_KEY_BG_DOWN :
-				  lit ? LIT :
-					SLOT_BG);
-		dl->AddRect(ca, cb, lit ? WHITE : SLOT_EDGE, 0, 0, P(1));
+		mod_tile(dl, ca, cb,
+			 (menu_list_body_pressed(&S.list, spot, -1) ?
+				  MOD_KEY_DOWN :
+				  0) |
+				 (lit ? MOD_KEY_ON : 0));
 		tile(dl, v->id, ca, cb, !on);
 		/* the count sits in the top corner, clear of the name */
 		count_at(dl, ImVec2(cb.x, ca.y + text_h(11) + P(4)),
@@ -651,7 +641,7 @@ void draw_history_side(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		icon(dl, r->product, ImVec2(x, y), P(32), false);
 		mod_text(dl, true, P(14),
 			 ImVec2(x + P(40), y + (P(32) - text_h(14)) / 2),
-			 w - P(40), WHITE, name);
+			 w - P(40), MOD_TEXT, name);
 		y += P(44);
 		icon(dl, r->crystal, ImVec2(x, y), P(32), false);
 		for (int k = 0; k < SIO_ITEMS && r->items[k]; ++k)
@@ -690,17 +680,16 @@ void draw_history(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		int spot = B_ROW * 10000 + i;
 
 		if (lit || menu_list_body_pressed(&S.list, spot, -1))
-			dl->AddRectFilled(ra, rb, lit ? LIT : MOD_KEY_BG_DOWN);
-		dl->AddLine(ImVec2(a.x, rb.y), ImVec2(b.x, rb.y), ROW_LINE,
-			    P(1));
+			mod_row(dl, ra, rb);
+		mod_rule(dl, ImVec2(a.x, rb.y), ImVec2(b.x, rb.y));
 		icon(dl, r->product, ImVec2(a.x + P(PAD), y + P(6)), P(32),
 		     false);
 		item_name(r->product, name, sizeof(name));
-		mod_text(dl, lit, P(13),
+		mod_text(dl, false, P(13),
 			 ImVec2(a.x + P(PAD) + P(42),
 				y + (P(ROW_H) - text_h(13)) / 2),
-			 b.x - a.x - 2 * P(PAD) - P(64), lit ? WHITE : INK,
-			 name);
+			 b.x - a.x - 2 * P(PAD) - P(64),
+			 lit ? MOD_TEXT_LIT : MOD_TEXT, name);
 		if (r->favorite)
 			dl->AddCircleFilled(ImVec2(b.x - P(PAD) - P(6),
 						   y + P(ROW_H) / 2),
@@ -818,7 +807,7 @@ void synth_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	b = S.list.body_b;
 	my = draw_segment(dl, a, b);
 	sx = a.x + SDL_min(P(SIDE_W), (b.x - a.x) * 0.4f);
-	dl->AddLine(ImVec2(sx, my), ImVec2(sx, b.y), LINE, P(1));
+	mod_rule(dl, ImVec2(sx, my), ImVec2(sx, b.y));
 	if (S.mode == M_SYNTH) {
 		draw_synth_side(dl, ImVec2(a.x, my), ImVec2(sx, b.y));
 		draw_inventory(dl, ImVec2(sx + P(1), my), b);

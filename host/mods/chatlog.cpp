@@ -2,8 +2,8 @@
  * Chat: a touch replacement for the game's chat log. The game still takes
  * and sends every line; this mod only shows them, in two states:
  *
- *  - Peek: the newest three lines in the top left, over a fading shade.
- *    They fade after ten seconds. Pull down on it for the full log.
+ *  - Peek: a small window in the top left with the newest two lines, named
+ *    for where the next line goes. Pull down on it for the full log.
  *  - Full: a sheet over the left two thirds of the screen with tabs (All,
  *    Party, LS 1, LS 2, Tells, Battle), the log with times, phrase chips,
  *    and the input row: channel pill, the typed line and Send. The party
@@ -41,7 +41,6 @@
 #include "host.h"
 #include "mods.h"
 #include "../svc/res.h"
-#include "../touch.h"
 #include "ui.hpp"
 
 namespace
@@ -274,29 +273,19 @@ enum State { PEEK = 1, FULL = 2 };
 enum {
 	NLINES = 400,
 	XI_LINE_MAX = 320,
-	PEEK_LINES = 3,
+	PEEK_LINES = 2,
 	KEYS_LINES = 4, /* with the keyboard up */
 };
 
-const float TELL_NS = 15e9f, HOLD_NS = 0.5e9f, PEEK_NS = 10e9f;
+const float TELL_NS = 15e9f, HOLD_NS = 0.5e9f;
 
 /* in points */
-const float MARGIN = 12, PEEK_W = 300, PEEK_FONT = 13, FONT = 14,
-	    SPACING = 1.35f, PAD = 14, TAB_H = 34, CHIP_H = 30, INPUT_H = 40,
-	    LIST_W = 210, LIST_ROW = 34, CHIP_GAP = 6, SWIPE = 24, MENU_W = 240,
-	    MENU_ROW = 44, STILL = 10, SEND_W = 70;
+const float TELL_W = 300, PEEK_FONT = 12, FONT = 14, SPACING = 1.35f, PAD = 14,
+	    TAB_H = 34, CHIP_H = 30, INPUT_H = 40, LIST_W = 210, LIST_ROW = 34,
+	    CHIP_GAP = 6, SWIPE = 24, MENU_W = 240, MENU_ROW = 44, STILL = 10,
+	    SEND_W = 70;
 /* of the screen's width */
 const float SHEET_W = 0.66f;
-
-const ImU32 SHEET_BG = IM_COL32(10, 10, 10, 240),
-	    LIST_BG = IM_COL32(16, 16, 16, 255),
-	    RULE = IM_COL32(42, 42, 42, 255),
-	    STAMP = IM_COL32(107, 107, 107, 255),
-	    LABEL = IM_COL32(154, 154, 154, 255),
-	    CHIP_EDGE = IM_COL32(107, 107, 107, 255),
-	    SOFT = IM_COL32(207, 207, 207, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255),
-	    BLACK = IM_COL32(0, 0, 0, 255);
 
 struct Line {
 	Chan chan;
@@ -904,23 +893,10 @@ bool pressed(Kind k, int i)
 	return S.held >= 0 && S.press.kind == k && S.press.i == i;
 }
 
-/* A key: dark box, centred label. lit: chosen. */
 void key(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, const char *text,
-	 bool lit, ImU32 col = MOD_TEXT)
+	 int flags = 0)
 {
-	ImFont *f = mod_font(1);
-	float size = P(13);
-	ImVec2 ts = f->CalcTextSizeA(size, FLT_MAX, 0, text);
-
-	dl->AddRectFilled(a, b,
-			  lit		? MOD_KEY_LIT :
-			  pressed(k, i) ? MOD_KEY_BG_DOWN :
-					  MOD_KEY_BG);
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
-	dl->AddText(f, size,
-		    ImVec2(a.x + (b.x - a.x - ts.x) / 2,
-			   a.y + (b.y - a.y - ts.y) / 2),
-		    lit ? MOD_TEXT_DARK : col, text);
+	mod_key(dl, a, b, text, flags | (pressed(k, i) ? MOD_KEY_DOWN : 0));
 	spot(k, i, a, b);
 }
 
@@ -998,16 +974,6 @@ ImU32 fade(ImU32 col, float alpha)
 	return (col & ~IM_COL32_A_MASK) | (a << IM_COL32_A_SHIFT);
 }
 
-/* Label text in capitals, as the board's labels. */
-void caps(const char *in, char *out, size_t cap)
-{
-	size_t n = 0;
-
-	for (; *in && n + 1 < cap; ++in)
-		out[n++] = (char)SDL_toupper((unsigned char)*in);
-	out[n] = 0;
-}
-
 /* A line in three colours: [0, cut[0]), [cut[0], cut[1]), then the rest. */
 struct Rich {
 	const char *text;
@@ -1017,10 +983,10 @@ struct Rich {
 
 /*
  * Draws r wrapped to wrap, a run of one colour at a time. Returns its
- * height. draw false only measures; shadow puts a dark copy under it.
+ * height. draw false only measures.
  */
 float rich(ImDrawList *dl, ImFont *f, float size, ImVec2 at, float wrap,
-	   const Rich &r, bool draw, bool shadow = false, float alpha = 1)
+	   const Rich &r, bool draw)
 {
 	const char *s = r.text, *end = s + strlen(s);
 	float y = at.y, lh = size * SPACING;
@@ -1042,14 +1008,8 @@ float rich(ImDrawList *dl, ImFont *f, float size, ImVec2 at, float wrap,
 				  f->CalcTextSizeA(size, FLT_MAX, 0, s, q).x;
 
 			e = k < 2 ? SDL_min(brk, r.text + r.cut[k]) : brk;
-			if (shadow)
-				dl->AddText(f, size,
-					    ImVec2(x + P(1),
-						   y + P(1) + (lh - size) / 2),
-					    fade(IM_COL32(0, 0, 0, 200), alpha),
-					    q, e);
-			dl->AddText(f, size, ImVec2(x, y + (lh - size) / 2),
-				    fade(r.col[k], alpha), q, e);
+			mod_put(dl, f, size, ImVec2(x, y + (lh - size) / 2),
+				r.col[k], q, e);
 		}
 		y += lh;
 		s = brk;
@@ -1071,7 +1031,7 @@ Rich line_rich(const Line *l, bool with_stamp, char *buf, size_t cap)
 	} else {
 		snprintf(buf, cap, "%s", l->text);
 	}
-	return Rich{ buf, { at, at + l->who }, { STAMP, col, col } };
+	return Rich{ buf, { at, at + l->who }, { MOD_TEXT_DIM, col, col } };
 }
 
 /*
@@ -1100,93 +1060,75 @@ float draw_lines(ImDrawList *dl, ImVec2 a, ImVec2 b, int tab, int max,
 		if (record && S.nshown < (int)SDL_arraysize(S.shown))
 			S.shown[S.nshown++] = Shown{ l->seq, y, y + lh };
 		if (record && S.menu && l->seq == S.menu_seq)
-			dl->AddRectFilled(ImVec2(a.x - P(4), y),
-					  ImVec2(b.x + P(4), y + lh),
-					  IM_COL32(255, 255, 255, 40));
+			mod_row(dl, ImVec2(a.x - P(4), y),
+				ImVec2(b.x + P(4), y + lh));
 		rich(dl, f, size, ImVec2(a.x, y), wrap, r, true);
 	}
 	return y;
 }
 
-/* Under the floating log. */
+/* Under the peek. */
 void draw_tell_card(ImDrawList *dl, uint64_t now, float top)
 {
 	ImFont *f = mod_font(0);
-	float x = P(MARGIN), w = P(PEEK_W);
-	float y = top + P(10);
+	float x = mod_margin(), w = P(TELL_W);
+	float y = top + P(14);
 	float size = P(FONT);
 	ImVec2 ts = f->CalcTextSizeA(size, FLT_MAX, w - P(16), S.tell_text);
-	ImVec2 a(x, y), b(x + w, y + ts.y + P(52));
+	ImVec2 a(x, y), b(x + w, y + ts.y + P(60));
 	float alpha =
 		SDL_min(1.0f, (TELL_NS - (float)(now - S.tell_when)) / 1e9f);
 
-	dl->AddRectFilled(a, b, fade(IM_COL32(40, 16, 34, 220), alpha));
-	dl->AddRect(a, b, fade(chan_color(CH_TELL), alpha), 0, 0, P(1));
-	dl->AddText(f, size, ImVec2(a.x + P(8), a.y + P(6)),
-		    fade(chan_color(CH_TELL), alpha), S.tell_text, NULL,
-		    w - P(16));
-	float cy = b.y - P(40), cx = a.x + P(8);
+	mod_window(dl, a, b, "Tell", MOD_WIN_DENSE | MOD_WIN_TITLE_END);
+	mod_put(dl, f, size, ImVec2(a.x + P(8), a.y + P(8)),
+		fade(chan_color(CH_TELL), alpha), S.tell_text, NULL, w - P(16));
+	float cy = b.y - P(46), cx = a.x + P(8);
 	const int replies[] = { REPLY_YES, REPLY_BUSY };
 	for (int r : replies) {
-		ImFont *bf = mod_font(1);
-		ImVec2 cs =
-			bf->CalcTextSizeA(P(13), FLT_MAX, 0, PHRASES[r].label);
-		key(dl, K_REPLY, r, ImVec2(cx, cy),
-		    ImVec2(cx + cs.x + P(20), cy + P(32)), PHRASES[r].label,
-		    false);
-		cx += cs.x + P(20) + P(CHIP_GAP);
+		float kw = mod_key_w(PHRASES[r].label);
+
+		key(dl, K_REPLY, r, ImVec2(cx, cy), ImVec2(cx + kw, cy + P(44)),
+		    PHRASES[r].label);
+		cx += kw + P(CHIP_GAP);
 	}
 }
 
 /*
- * The peek: the newest lines in the top left, over a shade that fades out
- * to the right, so the world shows through. Returns its bottom.
+ * The peek: the newest lines in a small window in the top left. On a
+ * tablet it goes under the pad's own buttons. Returns its bottom.
  */
-float draw_peek(ImDrawList *dl, uint64_t now, float w)
+float draw_peek(ImDrawList *dl)
 {
-	const ImU32 SHADE = IM_COL32(0, 0, 0, 140),
-		    CLEAR = IM_COL32(0, 0, 0, 0);
-	const char *hint = "PULL DOWN FOR THE LOG";
-	ImFont *f = mod_font(0), *bf = mod_font(1);
-	float corner = touch_corner() * w; /* its buttons cover the text */
-	float size = P(PEEK_FONT), wrap = P(PEEK_W) - corner;
-	float x = P(MARGIN) + corner;
-	float y = P(MARGIN), h = 0, alpha[PEEK_LINES];
-	char buf[PEEK_LINES][XI_LINE_MAX + 8];
-	Rich r[PEEK_LINES];
-	int n = 0;
+	ImFont *f = mod_font(MOD_FONT_READ);
+	float size = P(PEEK_FONT), pad = P(8), lh = size * SPACING;
+	ImVec2 a(mod_margin(), P(mod_phone() ? 14 : 78));
+	ImVec2 b(a.x + P(mod_phone() ? 196 : 410), a.y + 2 * lh + 2 * pad);
+	ImVec2 in(a.x + pad, a.y + pad), end(b.x - pad, b.y - pad);
+	char buf[XI_LINE_MAX + 8];
+	float y = end.y;
 
-	/* the newest lines still in view, newest first */
-	for (int i = 0; i < S.count && n < PEEK_LINES; ++i) {
-		const Line *l = line_at(i);
-		float age = (float)(now - l->when);
+	mod_window(dl, a, b, SAY_NAME[S.say], MOD_WIN_TITLE_END);
+	dl->PushClipRect(ImVec2(a.x, in.y), ImVec2(b.x, end.y + P(2)), true);
+	for (int i = 0; i < SDL_min(S.count, (int)PEEK_LINES) && y > in.y;
+	     ++i) {
+		Rich r = line_rich(line_at(i), false, buf, sizeof(buf));
 
-		if (age >= PEEK_NS + 1e9f)
-			break;
-		alpha[n] = SDL_min(1.0f, (PEEK_NS + 1e9f - age) / 1e9f);
-		r[n] = line_rich(l, false, buf[n], sizeof(buf[n]));
-		h += rich(dl, f, size, ImVec2(x, 0), wrap, r[n], false);
-		++n;
+		y -= rich(dl, f, size, in, end.x - in.x, r, false);
+		/* a line too long for the window shows its start */
+		if (i == 0)
+			y = SDL_max(y, in.y);
+		rich(dl, f, size, ImVec2(in.x, y), end.x - in.x, r, true);
 	}
-	float hint_h = P(11) + P(6);
-	ImVec2 b(x + wrap, y + h + hint_h);
-
-	dl->AddRectFilledMultiColor(ImVec2(0, y - P(6)),
-				    ImVec2(b.x + P(40), b.y + P(6)), SHADE,
-				    CLEAR, CLEAR, SHADE);
-	for (int i = n - 1; i >= 0; --i)
-		y += rich(dl, f, size, ImVec2(x, y), wrap, r[i], true, true,
-			  alpha[i]);
-	dl->AddText(bf, P(11), ImVec2(x, y + P(4)), LABEL, hint);
-	/* the whole box takes taps and pulls, even when empty */
-	spot(K_PEEK, 0, ImVec2(0, 0), ImVec2(b.x, b.y + P(6)));
-	return b.y + P(6);
+	dl->PopClipRect();
+	/* the corner over it takes pulls too */
+	spot(K_PEEK, 0, ImVec2(0, mod_phone() ? 0 : a.y),
+	     ImVec2(b.x, b.y + P(6)));
+	return b.y;
 }
 
 /* The line menu, by the line held, inside (sa, sb). */
 void draw_menu(ImDrawList *dl, ImVec2 sa, ImVec2 sb)
 {
-	const ImU32 RED = IM_COL32(255, 143, 143, 255);
 	float w = P(MENU_W), head = P(40), rh = P(MENU_ROW), h, x, y;
 	int rows[LA_COUNT], n = 0;
 
@@ -1198,12 +1140,11 @@ void draw_menu(ImDrawList *dl, ImVec2 sa, ImVec2 sb)
 	y = SDL_clamp(S.menu_y - h / 2, sa.y + P(8), sb.y - h - P(8));
 	ImVec2 a(x, y), b(x + w, y + h);
 
-	dl->AddRectFilled(a, b, IM_COL32(14, 16, 20, 245));
-	dl->AddRect(a, b, MOD_KEY_EDGE, 0, 0, P(1));
+	mod_window(dl, a, b, NULL, MOD_WIN_DENSE);
 	mod_text(dl, true, P(15), ImVec2(a.x + P(12), a.y + P(11)), w - P(24),
 		 MOD_TEXT, S.name);
 	y = a.y + head;
-	dl->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), MOD_KEY_EDGE, P(1));
+	mod_rule(dl, ImVec2(a.x, y), ImVec2(b.x, y));
 	if (S.ask >= 0) {
 		float kw = (w - P(30)) / 2;
 
@@ -1211,9 +1152,9 @@ void draw_menu(ImDrawList *dl, ImVec2 sa, ImVec2 sb)
 			 w - P(24), MOD_TEXT, LA_ASK[S.ask]);
 		y += P(36);
 		key(dl, K_ASK_YES, 0, ImVec2(a.x + P(10), y),
-		    ImVec2(a.x + P(10) + kw, y + rh), "Yes", false);
+		    ImVec2(a.x + P(10) + kw, y + rh), "Yes");
 		key(dl, K_ASK_NO, 0, ImVec2(b.x - P(10) - kw, y),
-		    ImVec2(b.x - P(10), y + rh), "No", false);
+		    ImVec2(b.x - P(10), y + rh), "No");
 		return;
 	}
 	for (int k = 0; k < n; ++k, y += rh) {
@@ -1222,36 +1163,14 @@ void draw_menu(ImDrawList *dl, ImVec2 sa, ImVec2 sb)
 		bool warn = i == LA_WARN || i == LA_MUTE;
 
 		if (pressed(K_MENU, i))
-			dl->AddRectFilled(ra, rb, MOD_KEY_BG_DOWN);
+			mod_row(dl, ra, rb);
 		mod_text(dl, false, P(14),
 			 ImVec2(a.x + P(14), y + (rh - P(17)) / 2), w - P(28),
-			 warn ? RED : MOD_TEXT, LA_NAME[i]);
+			 warn ? MOD_TEXT_BAD : MOD_TEXT, LA_NAME[i]);
 		if (k + 1 < n)
-			dl->AddLine(ImVec2(a.x, rb.y), ImVec2(b.x, rb.y),
-				    IM_COL32(255, 255, 255, 24), P(1));
+			mod_rule(dl, ImVec2(a.x, rb.y), ImVec2(b.x, rb.y));
 		spot(K_MENU, i, ra, rb);
 	}
-}
-
-/* An outlined box, filled while pressed. */
-void box(ImDrawList *dl, Kind k, int i, ImVec2 a, ImVec2 b, ImU32 edge)
-{
-	if (pressed(k, i))
-		dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-	dl->AddRect(a, b, edge, 0, 0, P(1));
-	spot(k, i, a, b);
-}
-
-/* Text centred in (a, b). */
-void centred(ImDrawList *dl, ImFont *f, float size, ImVec2 a, ImVec2 b,
-	     ImU32 col, const char *text)
-{
-	ImVec2 ts = f->CalcTextSizeA(size, FLT_MAX, 0, text);
-
-	dl->AddText(f, size,
-		    ImVec2(a.x + (b.x - a.x - ts.x) / 2,
-			   a.y + (b.y - a.y - ts.y) / 2),
-		    col, text);
 }
 
 /*
@@ -1289,17 +1208,15 @@ void tab_name(int t, char *out, size_t cap)
 /* The tab row, with + and Close at its end. Returns its bottom. */
 float draw_tabs(ImDrawList *dl, float l, float r, float y)
 {
-	ImFont *bf = mod_font(1);
+	ImFont *bf = mod_font(MOD_FONT_LABEL);
 	float size = P(13), x = l, ty = y + (P(TAB_H) - size) / 2;
-	float close_w = bf->CalcTextSizeA(size, FLT_MAX, 0, "CLOSE").x + P(16);
-	float plus_w = bf->CalcTextSizeA(size, FLT_MAX, 0, "+").x + P(16);
-	char text[64], name[64], count[16];
+	float close_w = mod_key_w("Close"), plus_w = P(36);
+	char name[64], count[16];
 
 	for (int t = 0; t < T_COUNT + g_ncustom; ++t) {
 		bool on = t == S.tab;
 
-		tab_name(t, text, sizeof(text));
-		caps(text, name, sizeof(name));
+		tab_name(t, name, sizeof(name));
 		count[0] = 0;
 		if (S.unread[t] && !on)
 			snprintf(count, sizeof(count), " \xc2\xb7 %d",
@@ -1311,49 +1228,31 @@ float draw_tabs(ImDrawList *dl, float l, float r, float y)
 		if (b.x > r - close_w - plus_w)
 			break;
 
-		if (pressed(K_TAB, t))
-			dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-		dl->AddText(bf, size, ImVec2(x + P(8), ty), on ? WHITE : LABEL,
-			    name);
-		dl->AddText(bf, size, ImVec2(x + P(8) + nw, ty), WHITE, count);
-		if (on)
-			dl->AddRectFilled(ImVec2(a.x, b.y - P(1.5f)), b, WHITE);
+		if (on || pressed(K_TAB, t))
+			mod_row(dl, a, b);
+		mod_put(dl, bf, size, ImVec2(x + P(8), ty),
+			on ? MOD_TEXT_LIT : MOD_TEXT, name);
+		mod_put(dl, bf, size, ImVec2(x + P(8) + nw, ty), MOD_TEXT_LIT,
+			count);
 		spot(K_TAB, t, a, b);
 		x = b.x + P(2);
 	}
-	if (g_ncustom < MAX_CUSTOM) {
-		ImVec2 a(x, y), b(x + plus_w, y + P(TAB_H));
-
-		if (pressed(K_PLUS, 0))
-			dl->AddRectFilled(a, b, MOD_KEY_BG_DOWN);
-		centred(dl, bf, size, a, b, LABEL, "+");
-		spot(K_PLUS, 0, a, b);
-	}
-	ImVec2 ca(r - close_w, y), cb(r, y + P(TAB_H));
-	if (pressed(K_CLOSE, 0))
-		dl->AddRectFilled(ca, cb, MOD_KEY_BG_DOWN);
-	centred(dl, bf, size, ca, cb, LABEL, "CLOSE");
-	spot(K_CLOSE, 0, ca, cb);
-	dl->AddLine(ImVec2(l, y + P(TAB_H)), ImVec2(r, y + P(TAB_H)), RULE,
-		    P(1));
+	if (g_ncustom < MAX_CUSTOM)
+		key(dl, K_PLUS, 0, ImVec2(x, y),
+		    ImVec2(x + plus_w, y + P(TAB_H)), "+");
+	key(dl, K_CLOSE, 0, ImVec2(r - close_w, y), ImVec2(r, y + P(TAB_H)),
+	    "Close");
+	mod_rule(dl, ImVec2(l, y + P(TAB_H)), ImVec2(r, y + P(TAB_H)));
 	return y + P(TAB_H);
 }
 
-/* An outlined chip; returns its right edge. */
+/* A key as wide as its words; returns its right edge. */
 float chip(ImDrawList *dl, Kind k, int i, float x, float y, const char *text)
 {
-	ImFont *bf = mod_font(1);
-	float w = bf->CalcTextSizeA(P(12), FLT_MAX, 0, text).x + P(16);
-	ImVec2 a(x, y), b(x + w, y + P(CHIP_H));
+	float w = mod_key_w(text);
 
-	box(dl, k, i, a, b, CHIP_EDGE);
-	centred(dl, bf, P(12), a, b, SOFT, text);
-	return b.x;
-}
-
-float chip_w(const char *text)
-{
-	return mod_font(1)->CalcTextSizeA(P(12), FLT_MAX, 0, text).x + P(16);
+	key(dl, k, i, ImVec2(x, y), ImVec2(x + w, y + P(CHIP_H)), text);
+	return x + w;
 }
 
 /*
@@ -1362,21 +1261,20 @@ float chip_w(const char *text)
  */
 void draw_chips(ImDrawList *dl, float l, float r, float y, bool keys)
 {
-	char label[48], text[48];
-	float end = r - chip_w("/ COMMANDS") - P(CHIP_GAP), x = l;
+	char label[48];
+	float end = r - mod_key_w("/ Commands") - P(CHIP_GAP), x = l;
 
 	if (keys)
-		end -= chip_w("CLOSE") + P(CHIP_GAP);
+		end -= mod_key_w("Close") + P(CHIP_GAP);
 	for (int i = 0; i < NPHRASES; ++i) {
-		caps(PHRASES[i].label, text, sizeof(text));
-		snprintf(label, sizeof(label), "{ %s }", text);
-		if (x + chip_w(label) > end)
+		snprintf(label, sizeof(label), "{ %s }", PHRASES[i].label);
+		if (x + mod_key_w(label) > end)
 			break;
 		x = chip(dl, K_CHIP, i, x, y, label) + P(CHIP_GAP);
 	}
-	chip(dl, K_COMMANDS, 0, x, y, "/ COMMANDS");
+	chip(dl, K_COMMANDS, 0, x, y, "/ Commands");
 	if (keys)
-		chip(dl, K_CLOSE, 0, r - chip_w("CLOSE"), y, "CLOSE");
+		chip(dl, K_CLOSE, 0, r - mod_key_w("Close"), y, "Close");
 }
 
 /*
@@ -1427,7 +1325,7 @@ void draw_input(ImDrawList *dl, float l, float r, float y, bool typing)
 {
 	ImFont *bf = mod_font(1);
 	float size = P(13), h = P(INPUT_H);
-	char pill[48], typed[XI_LINE_MAX], shown[XI_LINE_MAX];
+	char typed[XI_LINE_MAX], shown[XI_LINE_MAX];
 	const char *rest = "";
 
 	if (typing) {
@@ -1438,28 +1336,28 @@ void draw_input(ImDrawList *dl, float l, float r, float y, bool typing)
 		typed_say(shown, to, sizeof(to), &rest);
 	}
 	ImU32 col = chan_color(SAY_CHAN[S.say]);
-	caps(SAY_NAME[S.say], pill, sizeof(pill));
+	const char *pill = SAY_NAME[S.say];
 	float pw = bf->CalcTextSizeA(size, FLT_MAX, 0, pill).x + P(34);
 	ImVec2 pa(l, y), pb(l + pw, y + h);
-	box(dl, K_PILL, 0, pa, pb, col);
-	dl->AddText(bf, size, ImVec2(pa.x + P(10), y + (h - size) / 2), col,
-		    pill);
+	mod_key_ground(dl, pa, pb, pressed(K_PILL, 0) ? MOD_KEY_DOWN : 0);
+	spot(K_PILL, 0, pa, pb);
+	mod_put(dl, bf, size, ImVec2(pa.x + P(10), y + (h - size) / 2), col,
+		pill);
 	caret(dl, pb.x - P(18), y + h / 2 - P(2), col);
 
 	ImVec2 sa(r - P(SEND_W), y), sb(r, y + h);
-	dl->AddRectFilled(sa, sb, pressed(K_SEND, 0) ? SOFT : WHITE);
-	centred(dl, bf, size, sa, sb, BLACK, "SEND");
-	spot(K_SEND, 0, sa, sb);
+	key(dl, K_SEND, 0, sa, sb, "Send");
 
 	ImVec2 fa(pb.x + P(CHIP_GAP), y), fb(sa.x - P(CHIP_GAP), y + h);
-	box(dl, K_FIELD, 0, fa, fb, SOFT);
+	mod_field(dl, ImVec2(fa.x, fa.y + P(4)), ImVec2(fb.x, fb.y - P(4)));
+	spot(K_FIELD, 0, fa, fb);
 	dl->PushClipRect(fa, fb, true);
 	if (typing) {
 		/* a bar for the caret, after the text */
 		snprintf(typed, sizeof(typed), "%s|", rest);
 		mod_text(dl, false, P(FONT),
 			 ImVec2(fa.x + P(10), y + (h - P(FONT)) / 2), FLT_MAX,
-			 WHITE, typed);
+			 MOD_TEXT, typed);
 	} else {
 		mod_text(dl, false, P(FONT),
 			 ImVec2(fa.x + P(10), y + (h - P(FONT)) / 2), FLT_MAX,
@@ -1480,28 +1378,27 @@ void draw_list(ImDrawList *dl, float l, float y)
 		if (i != S_TELL || S.tell_to[0])
 			rows[n++] = i;
 	ImVec2 a(l, y - (float)n * rh), b(l + P(LIST_W), y);
-	dl->AddRectFilled(a, b, LIST_BG);
+	mod_window(dl, a, b, NULL, MOD_WIN_DENSE);
 	for (int k = 0; k < n; ++k) {
 		int i = rows[k];
 		ImVec2 ra(a.x, a.y + (float)k * rh), rb(b.x, ra.y + rh);
 		float ty = ra.y + (rh - size) / 2;
 
 		if (i == S.say || pressed(K_LIST, i))
-			dl->AddRectFilled(ra, rb, RULE);
+			mod_row(dl, ra, rb);
 		if (i == S_TELL)
 			snprintf(name, sizeof(name), "Tell %s", S.tell_to);
 		else
 			snprintf(name, sizeof(name), "%s", SAY_LONG[i]);
-		dl->AddText(f, size, ImVec2(ra.x + P(10), ty),
-			    chan_color(SAY_CHAN[i]), name);
+		mod_put(dl, f, size, ImVec2(ra.x + P(10), ty),
+			chan_color(SAY_CHAN[i]), name);
 		float cw = f->CalcTextSizeA(P(12), FLT_MAX, 0, SAY_CMD[i]).x;
-		dl->AddText(f, P(12), ImVec2(rb.x - P(10) - cw, ty + P(1)),
-			    LABEL, SAY_CMD[i]);
+		mod_put(dl, f, P(12), ImVec2(rb.x - P(10) - cw, ty + P(1)),
+			MOD_TEXT_DIM, SAY_CMD[i]);
 		if (k + 1 < n)
-			dl->AddLine(ImVec2(ra.x, rb.y), rb, RULE, P(1));
+			mod_rule(dl, ImVec2(ra.x, rb.y), rb);
 		spot(K_LIST, i, ra, rb);
 	}
-	dl->AddRect(a, b, SOFT, 0, 0, P(1));
 }
 
 void open_pick(int tab)
@@ -1552,15 +1449,13 @@ void draw_pick(ImDrawList *dl, ImVec2 la, ImVec2 lb)
 	float x = la.x + (lb.x - la.x - w) / 2;
 	float y = SDL_max(la.y, lb.y - h);
 	ImVec2 a(x, y), b(x + w, y + h);
-	const char *ok = S.pick_tab < 0 ? "ADD" : "SAVE";
+	const char *ok = S.pick_tab < 0 ? "Add" : "Save";
 
-	dl->AddRectFilled(a, b, LIST_BG);
-	dl->AddRect(a, b, SOFT, 0, 0, P(1));
+	mod_window(dl, a, b, NULL, MOD_WIN_DENSE);
 	spot(K_PICK_BOX, 0, a, b);
-	dl->AddText(bf, P(13), ImVec2(a.x + P(12), a.y + (head - P(13)) / 2),
-		    WHITE, S.pick_tab < 0 ? "NEW TAB" : "EDIT TAB");
-	dl->AddLine(ImVec2(a.x, a.y + head), ImVec2(b.x, a.y + head), RULE,
-		    P(1));
+	mod_put(dl, bf, P(13), ImVec2(a.x + P(12), a.y + (head - P(13)) / 2),
+		MOD_TEXT, S.pick_tab < 0 ? "New Tab" : "Edit Tab");
+	mod_rule(dl, ImVec2(a.x, a.y + head), ImVec2(b.x, a.y + head));
 	for (int c = 0; c < CH_COUNT; ++c) {
 		float cx = a.x + (c < ROWS ? 0 : w / 2);
 		float cy = a.y + head + (float)(c % ROWS) * rh;
@@ -1570,29 +1465,24 @@ void draw_pick(ImDrawList *dl, ImVec2 la, ImVec2 lb)
 		ImU32 col = chan_color(c);
 
 		if (pressed(K_PICK, c))
-			dl->AddRectFilled(ra, rb, RULE);
+			mod_row(dl, ra, rb);
 		if (S.pick_mask >> c & 1)
 			dl->AddRectFilled(ka, kb, col);
 		dl->AddRect(ka, kb, col, 0, 0, P(1));
-		dl->AddText(f, P(FONT),
-			    ImVec2(kb.x + P(10), cy + (rh - P(FONT)) / 2), col,
-			    CHAN_NAME[c]);
+		mod_put(dl, f, P(FONT),
+			ImVec2(kb.x + P(10), cy + (rh - P(FONT)) / 2), col,
+			CHAN_NAME[c]);
 		spot(K_PICK, c, ra, rb);
 	}
 	float by = b.y - P(12) - P(CHIP_H);
-	float okw = chip_w(ok), rx = b.x - P(12) - okw;
-	ImVec2 oa(rx, by), ob(b.x - P(12), by + P(CHIP_H));
-
-	dl->AddRectFilled(oa, ob,
-			  !S.pick_mask		? RULE :
-			  pressed(K_PICK_OK, 0) ? SOFT :
-						  WHITE);
-	centred(dl, bf, P(12), oa, ob, BLACK, ok);
-	spot(K_PICK_OK, 0, oa, ob);
-	chip(dl, K_PICK_CANCEL, 0, a.x + P(12), by, "CANCEL");
+	float okw = mod_key_w(ok), rx = b.x - P(12) - okw;
+	key(dl, K_PICK_OK, 0, ImVec2(rx, by),
+	    ImVec2(b.x - P(12), by + P(CHIP_H)), ok,
+	    S.pick_mask ? 0 : MOD_KEY_OFF);
+	chip(dl, K_PICK_CANCEL, 0, a.x + P(12), by, "Cancel");
 	if (S.pick_tab >= 0)
-		chip(dl, K_PICK_REMOVE, 0, rx - P(CHIP_GAP) - chip_w("REMOVE"),
-		     by, "REMOVE");
+		chip(dl, K_PICK_REMOVE, 0,
+		     rx - P(CHIP_GAP) - mod_key_w("Remove"), by, "Remove");
 }
 
 /*
@@ -1611,7 +1501,7 @@ void draw_full(ImDrawList *dl, float w, float h)
 	ImVec2 a(0, 0), b(SDL_floorf(w * SHEET_W), keys ? SDL_min(tall, h) : h);
 	float l = a.x + P(PAD), r = b.x - P(PAD), y = a.y + P(6);
 
-	dl->AddRectFilled(a, b, SHEET_BG);
+	mod_window(dl, a, b, NULL, MOD_WIN_DENSE);
 	spot(K_SHEET, 0, a, b);
 	if (!keys)
 		y = draw_tabs(dl, l, r, y);
@@ -1674,7 +1564,7 @@ void draw(float w, float h)
 	if (S.state == FULL || chat_typing()) {
 		draw_full(dl, w, h);
 	} else {
-		float bottom = draw_peek(dl, now, w);
+		float bottom = draw_peek(dl);
 
 		if (S.tell_when && now - S.tell_when < (uint64_t)TELL_NS)
 			draw_tell_card(dl, now, bottom);

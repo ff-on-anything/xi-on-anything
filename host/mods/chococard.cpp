@@ -51,10 +51,6 @@ enum {
 const float PANEL_W = 470, PAD = 14, LINE_H = 30, CELL_H = 30, HEAD_W = 34,
 	    KEY_H = 48, TEXT = 15, TOP = 12, NAME_H = 40;
 
-const ImU32 CARD = IM_COL32(16, 18, 22, 235),
-	    EDGE = IM_COL32(255, 255, 255, 70),
-	    LINE = IM_COL32(255, 255, 255, 30);
-
 /* The game's odds colours (0x1033c424), at full brightness. */
 const ImU32 GRADE[4] = {
 	IM_COL32(160, 255, 160, 255),
@@ -237,7 +233,7 @@ float draw_board(ImDrawList *dl, float x, float y, float pw)
 	for (int b = 1; b < CHOCO_RUNNERS; ++b) {
 		float cy = y + (P(CELL_H) - P(TEXT)) / 2;
 
-		dl->AddLine(ImVec2(in, y), ImVec2(in + iw, y), LINE, P(1));
+		mod_rule(dl, ImVec2(in, y), ImVec2(in + iw, y));
 		snprintf(n, sizeof(n), "%d", b + 1);
 		mod_text(dl, true, P(TEXT), ImVec2(in, cy), P(HEAD_W),
 			 MOD_TEXT_DIM, n, true);
@@ -265,8 +261,7 @@ float draw_card(ImDrawList *dl, float x, float y, float pw)
 		float cy = y + (P(NAME_H) - P(TEXT)) / 2;
 
 		if (i)
-			dl->AddLine(ImVec2(in, y), ImVec2(in + iw, y), LINE,
-				    P(1));
+			mod_rule(dl, ImVec2(in, y), ImVec2(in + iw, y));
 		snprintf(n, sizeof(n), "%d", i + 1);
 		mod_text(dl, true, P(TEXT), ImVec2(in, cy), P(HEAD_W),
 			 MOD_TEXT_DIM, n);
@@ -298,19 +293,12 @@ void draw(float w, float h)
 					      draw_card(dl, x, y, pw);
 		S.key_a = ImVec2(x + P(PAD), y + P(PAD) / 2);
 		S.key_b = ImVec2(x + pw - P(PAD), S.key_a.y + P(KEY_H));
-		dl->AddRectFilled(S.key_a, S.key_b,
-				  down ? MOD_KEY_BG_DOWN : MOD_KEY_BG);
-		dl->AddRect(S.key_a, S.key_b, MOD_KEY_EDGE, 0, 0, P(1));
-		mod_text(dl, true, P(TEXT),
-			 ImVec2(S.key_a.x,
-				S.key_a.y + (P(KEY_H) - P(TEXT)) / 2),
-			 S.key_b.x - S.key_a.x, MOD_TEXT, S.back, true);
+		mod_key(dl, S.key_a, S.key_b, S.back, down ? MOD_KEY_DOWN : 0);
 		S.key_up = true;
 		end = SDL_min(S.key_b.y + P(PAD) / 2, h);
 		dl->ChannelsSetCurrent(0);
-		dl->AddRectFilled(ImVec2(x, y0), ImVec2(x + pw, end), CARD);
-		dl->AddRect(ImVec2(x, y0), ImVec2(x + pw, end), EDGE, 0, 0,
-			    P(1));
+		mod_window(dl, ImVec2(x, y0), ImVec2(x + pw, end), nullptr,
+			   MOD_WIN_DENSE);
 		dl->ChannelsMerge();
 		S.hits[S.nhits++] = mod_rect{ x, y0, pw, end - y0 };
 	}

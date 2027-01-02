@@ -12,17 +12,8 @@ void touch_init(void);
 void touch_frame(int in_game);
 /* Lets the player drag the controls around, until Done. Any thread. */
 void touch_arrange(void);
-/*
- * How far the corner buttons reach into the game's picture from its left
- * edge, 0 to 1. 0 when they sit in the strip by a phone's cutout.
- */
-float touch_corner(void);
 #else
 #define XI_TOUCH 0
-static inline float touch_corner(void)
-{
-	return 0;
-}
 static inline void touch_arrange(void)
 {
 }

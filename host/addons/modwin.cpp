@@ -57,11 +57,7 @@ const Rgba PILL_ON = { 255, 160, 64, 224 }; /* under the cursor */
 const Rgba FAINT = { 255, 255, 255, 64 };
 const Rgba FILL = { 192, 192, 255, 255 };
 
-struct Art {
-	char name[16];
-	uint32_t id;
-	int w, h;
-};
+typedef ModwinArt Art;
 
 Art g_theme[4], g_menu[3];
 DatSheet g_frame;
@@ -148,8 +144,10 @@ void load_theme(void)
 	memset(&g_frame_file, 0, sizeof(g_frame_file));
 	if (!read_dat(THEME_DAT + type, &g_frame_file))
 		return;
-	for (int i = 0; i < 4; ++i)
+	for (int i = 0; i < 4; ++i) {
 		load(&g_frame_file, "menu", NAMES[i], &g_theme[i]);
+		g_theme[i].type = type;
+	}
 	dat_sheet(&g_frame_file, "win00", &g_frame);
 }
 
@@ -542,6 +540,18 @@ void window(int mod)
 }
 
 } /* namespace */
+
+const ModwinArt *modwin_wallpaper(void)
+{
+	load_theme();
+	return &g_theme[0];
+}
+
+const ModwinArt *modwin_gauge(void)
+{
+	load_menu();
+	return &g_menu[0];
+}
 
 void modwin_draw(void)
 {

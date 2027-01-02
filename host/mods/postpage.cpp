@@ -95,13 +95,6 @@ enum { MAX_ITEMS = 80, OPEN_WAIT = 120 };
 const float PAD = 14, CELL_H = 52, GAP = 6, KEY_H = 44, HELP_H = 40,
 	    FOOT_H = 64, ICON = 28;
 
-const ImU32 LINE = IM_COL32(42, 42, 42, 255),
-	    CELL_BG = IM_COL32(21, 21, 21, 255),
-	    CELL_EDGE = IM_COL32(68, 68, 68, 255),
-	    LIT = IM_COL32(38, 38, 38, 255), INK = IM_COL32(207, 207, 207, 255),
-	    DIM = IM_COL32(154, 154, 154, 255),
-	    WHITE = IM_COL32(255, 255, 255, 255);
-
 struct Slot {
 	struct postio_slot s;
 	char name[NAME], sub[NAME + 32];
@@ -206,12 +199,10 @@ void draw_cell(ImDrawList *dl, int i, ImVec2 ca, ImVec2 cb, int spot)
 	char n[24] = "";
 	bool on = i == S.sel;
 
-	dl->AddRectFilled(ca, cb,
-			  menu_list_body_pressed(&S.list, spot, -1) ?
-				  MOD_KEY_BG_DOWN :
-			  on ? LIT :
-			       CELL_BG);
-	dl->AddRect(ca, cb, on ? WHITE : CELL_EDGE, 0, 0, P(1));
+	mod_tile(dl, ca, cb,
+		 (menu_list_body_pressed(&S.list, spot, -1) ? MOD_KEY_DOWN :
+							      0) |
+			 (on ? MOD_KEY_ON : 0));
 	if (t)
 		dl->AddImage(ImTextureRef(t),
 			     ImVec2(x, ca.y + (P(CELL_H) - P(ICON)) / 2),
@@ -225,14 +216,14 @@ void draw_cell(ImDrawList *dl, int i, ImVec2 ca, ImVec2 cb, int spot)
 		snprintf(n, sizeof(n), "%u", (unsigned)s->s.count);
 		tw = mod_font(0)->CalcTextSizeA(P(13), FLT_MAX, 0, n).x;
 		w -= tw + P(6);
-		dl->AddText(mod_font(0), P(13),
-			    ImVec2(cb.x - P(8) - tw, ca.y + P(8)), DIM, n);
+		mod_put(dl, mod_font(0), P(13),
+			ImVec2(cb.x - P(8) - tw, ca.y + P(8)), MOD_TEXT_DIM, n);
 	}
-	mod_text(dl, on, P(13), ImVec2(x, ca.y + P(8)), w, on ? WHITE : INK,
-		 s->name);
+	mod_text(dl, false, P(13), ImVec2(x, ca.y + P(8)), w,
+		 on ? MOD_TEXT_LIT : MOD_TEXT, s->name);
 	if (s->sub[0])
 		mod_text(dl, false, P(11), ImVec2(x, cb.y - text_h(11) - P(8)),
-			 cb.x - P(8) - x, DIM, s->sub);
+			 cb.x - P(8) - x, MOD_TEXT_DIM, s->sub);
 }
 
 void draw_slots(ImDrawList *dl, ImVec2 a, ImVec2 b)
@@ -271,7 +262,7 @@ void draw_foot(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	float y = a.y + (P(FOOT_H) - P(KEY_H)) / 2;
 	bool idle = postio_idle() != 0;
 
-	dl->AddLine(a, ImVec2(b.x, a.y), LINE, P(1));
+	mod_rule(dl, a, ImVec2(b.x, a.y));
 	if (S.side == SIDE_SEND) {
 		bool on = !postio_game_window();
 
@@ -505,11 +496,11 @@ void send_list(ImDrawList *dl, ImVec2 a, ImVec2 b)
 		if (rb.y < a.y || ra.y > b.y)
 			continue;
 		if (menu_list_body_pressed(&S.list, id, -1))
-			dl->AddRectFilled(ra, rb, MOD_KEY_BG_DOWN);
-		dl->AddLine(ImVec2(ra.x, rb.y), rb, LINE, P(1));
+			mod_row(dl, ra, rb);
+		mod_rule(dl, ImVec2(ra.x, rb.y), rb);
 		mod_text(dl, false, P(14),
 			 ImVec2(ra.x + P(8), ra.y + (h - text_h(14)) / 2),
-			 rb.x - ra.x - P(16), dim ? DIM : INK,
+			 rb.x - ra.x - P(16), dim ? MOD_TEXT_DIM : MOD_TEXT,
 			 d->item_names[i]);
 		if (!dim)
 			menu_list_body_spot(&S.list, id, -1, ra, rb,
@@ -526,14 +517,12 @@ void send_field(ImDrawList *dl, ImVec2 a, ImVec2 b, int k, const char *t,
 	ImVec2 fa(a.x + P(PAD), a.y + P(PAD)), fb(b.x - P(PAD), fa.y + P(44));
 	int id = B_SEND * 10000 + k;
 
-	dl->AddRectFilled(fa, fb,
-			  menu_list_body_pressed(&S.list, id, -1) ?
-				  MOD_KEY_BG_DOWN :
-				  CELL_BG);
-	dl->AddRect(fa, fb, S.snd.typing ? WHITE : CELL_EDGE, 0, 0, P(1));
+	mod_tile(dl, fa, fb,
+		 (menu_list_body_pressed(&S.list, id, -1) ? MOD_KEY_DOWN : 0) |
+			 (S.snd.typing ? MOD_KEY_ON : 0));
 	mod_text(dl, false, P(15),
 		 ImVec2(fa.x + P(10), fa.y + (P(44) - text_h(15)) / 2),
-		 fb.x - fa.x - P(20), set ? WHITE : DIM, t);
+		 fb.x - fa.x - P(20), set ? MOD_TEXT : MOD_TEXT_DIM, t);
 	menu_list_body_spot(&S.list, id, -1, fa, fb, -1);
 }
 
@@ -565,7 +554,7 @@ void send_count(ImDrawList *dl, ImVec2 a)
 			   ImVec2(x, y), ImVec2(x + k, y + k), "-", false,
 			   d->n <= 1);
 	mod_text(dl, true, P(14), ImVec2(x + k, y + (k - text_h(14)) / 2),
-		 P(90), WHITE, t, true);
+		 P(90), MOD_TEXT, t, true);
 	x += k + P(90);
 	menu_list_body_key(&S.list, dl, B_SEND * 10000 + K_MORE, -1,
 			   ImVec2(x, y), ImVec2(x + k, y + k), "+", false,
@@ -579,7 +568,7 @@ void send_draw(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	int step = d->io.step;
 	bool slots = step == SENDIO_SLOTS;
 
-	dl->AddLine(fa, ImVec2(b.x, fa.y), LINE, P(1));
+	mod_rule(dl, fa, ImVec2(b.x, fa.y));
 	switch (step) {
 	case SENDIO_NAME:
 		send_name(dl, a, body_b);
@@ -790,13 +779,13 @@ void post_draw(ImDrawList *dl, ImVec2 a, ImVec2 b, float pt)
 	menu_list_draw(&S.list, dl, a, b, pt, &v);
 	a = S.list.body_a;
 	b = S.list.body_b;
-	dl->AddText(mod_font(0), P(13),
-		    ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
-		    INK,
-		    S.snd.on && S.side == SIDE_SEND ? send_help() : help_line(),
-		    NULL, b.x - a.x - 2 * P(PAD));
-	dl->AddLine(ImVec2(a.x, a.y + P(HELP_H)), ImVec2(b.x, a.y + P(HELP_H)),
-		    LINE, P(1));
+	mod_put(dl, mod_font(0), P(13),
+		ImVec2(a.x + P(PAD), a.y + (P(HELP_H) - text_h(13)) / 2),
+		MOD_TEXT,
+		S.snd.on && S.side == SIDE_SEND ? send_help() : help_line(),
+		NULL, b.x - a.x - 2 * P(PAD));
+	mod_rule(dl, ImVec2(a.x, a.y + P(HELP_H)),
+		 ImVec2(b.x, a.y + P(HELP_H)));
 	if (S.snd.on && S.side == SIDE_SEND) {
 		send_draw(dl, ImVec2(a.x, a.y + P(HELP_H) + P(1)), b);
 		return;

@@ -63,7 +63,7 @@ The log and settings are in `/sdcard/Android/data/com.rubymatrix.xionanything/fi
 | --- | --- |
 | `host64.log` | The log |
 | `settings.reg` | Your settings |
-| `USER/` | The game's `USER` folder |
+| `USER/` | Macros and character settings. Files missing here are copied from the game folder's `USER` |
 | `cache/` | Shader and effect files |
 | `gamepads.txt` | Controller mappings from Config > Gamepad |
 
