@@ -11,6 +11,12 @@
 
 #include "input.h"
 #include "runtime.h"
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#endif
+#ifdef XI_VR
+#include "../../../host/vr/vr_state.h"
+#endif
 
 #define RING 1024
 
@@ -659,55 +665,130 @@ static void stick_run(int16_t *x, int16_t *y)
 int input_xpad(int index, XPad *x)
 {
 	SDL_Gamepad *p = pad(index);
+#ifdef XI_VR
+	int vr_pad = (index == 0 && xi_vr_state()->pad.active);
+#else
+	int vr_pad = 0;
+#endif
 
 	if (p)
 		zoom_tick(p);
 	memset(x, 0, sizeof *x);
-	if (!p)
+	if (!p && !vr_pad)
 		return 0;
-	static const struct {
-		SDL_GamepadButton b;
-		uint16_t bit;
-	} MAP[] = {
-		{ SDL_GAMEPAD_BUTTON_DPAD_UP, 0x0001 },
-		{ SDL_GAMEPAD_BUTTON_DPAD_DOWN, 0x0002 },
-		{ SDL_GAMEPAD_BUTTON_DPAD_LEFT, 0x0004 },
-		{ SDL_GAMEPAD_BUTTON_DPAD_RIGHT, 0x0008 },
-		{ SDL_GAMEPAD_BUTTON_START, 0x0010 },
-		{ SDL_GAMEPAD_BUTTON_BACK, 0x0020 },
-		{ SDL_GAMEPAD_BUTTON_LEFT_STICK, 0x0040 },
-		{ SDL_GAMEPAD_BUTTON_RIGHT_STICK, 0x0080 },
-		{ SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 0x0100 },
-		{ SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, 0x0200 },
-		{ SDL_GAMEPAD_BUTTON_SOUTH, 0x1000 },
-		{ SDL_GAMEPAD_BUTTON_EAST, 0x2000 },
-		{ SDL_GAMEPAD_BUTTON_WEST, 0x4000 },
-		{ SDL_GAMEPAD_BUTTON_NORTH, 0x8000 },
-	};
-	for (size_t i = 0; i < sizeof MAP / sizeof MAP[0]; ++i)
-		if (pad_button(p, MAP[i].b))
-			x->buttons |= MAP[i].bit;
-	x->lt = (uint8_t)(pad_axis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) >> 7);
-	x->rt = (uint8_t)(pad_axis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >> 7);
-	x->lx = pad_axis(p, SDL_GAMEPAD_AXIS_LEFTX);
-	x->ly = flip(pad_axis(
-		p, SDL_GAMEPAD_AXIS_LEFTY)); /* SDL: down is positive */
+	if (p) {
+		static const struct {
+			SDL_GamepadButton b;
+			uint16_t bit;
+		} MAP[] = {
+			{ SDL_GAMEPAD_BUTTON_DPAD_UP, 0x0001 },
+			{ SDL_GAMEPAD_BUTTON_DPAD_DOWN, 0x0002 },
+			{ SDL_GAMEPAD_BUTTON_DPAD_LEFT, 0x0004 },
+			{ SDL_GAMEPAD_BUTTON_DPAD_RIGHT, 0x0008 },
+			{ SDL_GAMEPAD_BUTTON_START, 0x0010 },
+			{ SDL_GAMEPAD_BUTTON_BACK, 0x0020 },
+			{ SDL_GAMEPAD_BUTTON_LEFT_STICK, 0x0040 },
+			{ SDL_GAMEPAD_BUTTON_RIGHT_STICK, 0x0080 },
+			{ SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 0x0100 },
+			{ SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, 0x0200 },
+			{ SDL_GAMEPAD_BUTTON_SOUTH, 0x1000 },
+			{ SDL_GAMEPAD_BUTTON_EAST, 0x2000 },
+			{ SDL_GAMEPAD_BUTTON_WEST, 0x4000 },
+			{ SDL_GAMEPAD_BUTTON_NORTH, 0x8000 },
+		};
+		for (size_t i = 0; i < ARRAY_SIZE(MAP); ++i)
+			if (pad_button(p, MAP[i].b))
+				x->buttons |= MAP[i].bit;
+		x->lt = (uint8_t)(pad_axis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) >>
+				  7);
+		x->rt = (uint8_t)(pad_axis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >>
+				  7);
+		x->lx = pad_axis(p, SDL_GAMEPAD_AXIS_LEFTX);
+		x->ly = flip(pad_axis(
+			p, SDL_GAMEPAD_AXIS_LEFTY)); /* SDL: down is positive */
+		x->rx = pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTX);
+		x->ry = flip(pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTY));
+	}
+#ifdef XI_VR
+	if (vr_pad) {
+		const struct xi_vr_pad_state *vp = &xi_vr_state()->pad;
+
+		x->buttons |= vp->buttons;
+		if (vp->lt > x->lt)
+			x->lt = vp->lt;
+		if (vp->rt > x->rt)
+			x->rt = vp->rt;
+		if (abs(vp->lx) > abs(x->lx))
+			x->lx = vp->lx;
+		if (abs(vp->ly) > abs(x->ly))
+			x->ly = vp->ly;
+		if (abs(vp->rx) > abs(x->rx))
+			x->rx = vp->rx;
+		if (abs(vp->ry) > abs(x->ry))
+			x->ry = vp->ry;
+	}
+#endif
 	stick_run(&x->lx, &x->ly);
-	x->rx = pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTX);
-	x->ry = flip(pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTY));
 	return 1;
 }
 
 int input_pad_dinput(int index, uint8_t state[80], uint32_t xbits[32])
 {
 	SDL_Gamepad *p = pad(index);
+#ifdef XI_VR
+	int vr_pad = (index == 0 && xi_vr_state()->pad.active);
+#else
+	int vr_pad = 0;
+#endif
 
 	if (p)
 		zoom_tick(p);
 	memset(state, 0, 80);
 	memset(xbits, 0, 32 * sizeof *xbits);
-	if (!p)
+	if (!p && !vr_pad)
 		return 0;
+	if (!p) {
+#ifdef XI_VR
+		const struct xi_vr_pad_state *vp = &xi_vr_state()->pad;
+		static const uint32_t XBOX_BITS[10] = {
+			0x1000, 0x2000, 0x4000, 0x8000, 0x0100,
+			0x0200, 0x0020, 0x0010, 0x0040, 0x0080,
+		};
+		int32_t lt = (int32_t)vp->lt * 128;
+		int32_t rt = (int32_t)vp->rt * 128;
+		int32_t lx = (int32_t)vp->lx + 32768;
+		int32_t ly = (int32_t)(-vp->ly) + 32768;
+		int32_t rx = (int32_t)vp->rx + 32768;
+		int32_t ry = (int32_t)(-vp->ry) + 32768;
+		int32_t axes[6] = {
+			lx, ly, 32768 + (lt - rt) / 2, rx, ry, 32768
+		};
+		uint32_t pov = 0xFFFFFFFFu;
+		int up = (vp->buttons & 0x0001) != 0;
+		int down = (vp->buttons & 0x0002) != 0;
+		int left = (vp->buttons & 0x0004) != 0;
+		int right = (vp->buttons & 0x0008) != 0;
+		int dx = right - left, dy = down - up;
+
+		if (dx || dy) {
+			static const uint32_t angle[3][3] = {
+				{ 31500, 0, 4500 },
+				{ 27000, 0xFFFFFFFFu, 9000 },
+				{ 22500, 18000, 13500 }
+			};
+			pov = angle[dy + 1][dx + 1];
+		}
+		for (int i = 0; i < 10; ++i) {
+			state[48 + i] = (vp->buttons & XBOX_BITS[i]) ? 0x80 : 0;
+			xbits[i] = XBOX_BITS[i];
+		}
+		memcpy(state, axes, sizeof(axes));
+		memcpy(state + 32, &pov, 4);
+		memset(state + 36, 0xFF, 12);
+		return 1;
+#endif
+		return 0;
+	}
 #define B(name) SDL_GAMEPAD_BUTTON_##name
 	enum { LT = B(COUNT), RT, NONE };
 	/* each pad's buttons in its own DirectInput order (XIUI's device schemes, after tCrossBar) */
@@ -808,6 +889,55 @@ int input_pad_dinput(int index, uint8_t state[80], uint32_t xbits[32])
 	memcpy(state, axes, sizeof axes);
 	uint32_t pov = pad_pov(p);
 
+#ifdef XI_VR
+	if (vr_pad) {
+		const struct xi_vr_pad_state *vp = &xi_vr_state()->pad;
+		static const uint32_t XBOX_BITS[10] = {
+			0x1000, 0x2000, 0x4000, 0x8000, 0x0100,
+			0x0200, 0x0020, 0x0010, 0x0040, 0x0080,
+		};
+		int32_t vlt = (int32_t)vp->lt * 128;
+		int32_t vrt = (int32_t)vp->rt * 128;
+
+		if (abs(vp->lx) > abs(axes[0] - 32768))
+			axes[0] = (int32_t)vp->lx + 32768;
+		if (abs(-vp->ly) > abs(axes[1] - 32768))
+			axes[1] = (int32_t)(-vp->ly) + 32768;
+		if (order == XBOX) {
+			if ((vp->lt || vp->rt) && axes[2] == 32768)
+				axes[2] = 32768 + (vlt - vrt) / 2;
+			if (abs(vp->rx) > abs(axes[3] - 32768))
+				axes[3] = (int32_t)vp->rx + 32768;
+			if (abs(-vp->ry) > abs(axes[4] - 32768))
+				axes[4] = (int32_t)(-vp->ry) + 32768;
+		}
+		memcpy(state, axes, sizeof(axes));
+		if (order == XBOX) {
+			for (int i = 0; i < 10; ++i) {
+				if (vp->buttons & XBOX_BITS[i]) {
+					state[48 + i] = 0x80;
+					xbits[i] = XBOX_BITS[i];
+				}
+			}
+		}
+		if (pov == 0xFFFFFFFFu) {
+			int up = (vp->buttons & 0x0001) != 0;
+			int down = (vp->buttons & 0x0002) != 0;
+			int left = (vp->buttons & 0x0004) != 0;
+			int right = (vp->buttons & 0x0008) != 0;
+			int dx = right - left, dy = down - up;
+
+			if (dx || dy) {
+				static const uint32_t angle[3][3] = {
+					{ 31500, 0, 4500 },
+					{ 27000, 0xFFFFFFFFu, 9000 },
+					{ 22500, 18000, 13500 }
+				};
+				pov = angle[dy + 1][dx + 1];
+			}
+		}
+	}
+#endif
 	memcpy(state + 32, &pov, 4);
 	memset(state + 36, 0xFF, 12); /* the other three POVs: centred */
 	return 1;
@@ -824,36 +954,95 @@ void input_rumble(int index, uint16_t low, uint16_t high)
 int input_pad_state(int index, PadState *s)
 {
 	SDL_Gamepad *p = pad(index);
+#ifdef XI_VR
+	int vr_pad = (index == 0 && xi_vr_state()->pad.active);
+#else
+	int vr_pad = 0;
+#endif
 
 	if (p)
 		zoom_tick(p);
 	memset(s, 0, sizeof *s);
 	s->pov = 0xFFFFFFFFu;
-	if (!p)
+	if (!p && !vr_pad)
 		return 0;
-	s->x = pad_axis(p, SDL_GAMEPAD_AXIS_LEFTX);
-	s->y = pad_axis(p, SDL_GAMEPAD_AXIS_LEFTY);
-	s->rx = pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTX);
-	s->ry = pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTY);
-	/* triggers 0..32767 each: one axis, as XInput devices show in DirectInput */
-	s->z = (pad_axis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) -
-		pad_axis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) /
-	       2;
-	static const SDL_GamepadButton order[11] = {
-		SDL_GAMEPAD_BUTTON_SOUTH,
-		SDL_GAMEPAD_BUTTON_EAST,
-		SDL_GAMEPAD_BUTTON_WEST,
-		SDL_GAMEPAD_BUTTON_NORTH,
-		SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
-		SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
-		SDL_GAMEPAD_BUTTON_BACK,
-		SDL_GAMEPAD_BUTTON_START,
-		SDL_GAMEPAD_BUTTON_LEFT_STICK,
-		SDL_GAMEPAD_BUTTON_RIGHT_STICK,
-		SDL_GAMEPAD_BUTTON_GUIDE
-	};
-	for (int i = 0; i < 11; ++i)
-		s->buttons[i] = pad_button(p, order[i]) ? 0x80 : 0;
-	s->pov = pad_pov(p);
+	if (p) {
+		s->x = pad_axis(p, SDL_GAMEPAD_AXIS_LEFTX);
+		s->y = pad_axis(p, SDL_GAMEPAD_AXIS_LEFTY);
+		s->rx = pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTX);
+		s->ry = pad_axis(p, SDL_GAMEPAD_AXIS_RIGHTY);
+		/* triggers 0..32767 each: one axis, as in DirectInput */
+		s->z = (pad_axis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) -
+			pad_axis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) /
+		       2;
+		static const SDL_GamepadButton order[11] = {
+			SDL_GAMEPAD_BUTTON_SOUTH,
+			SDL_GAMEPAD_BUTTON_EAST,
+			SDL_GAMEPAD_BUTTON_WEST,
+			SDL_GAMEPAD_BUTTON_NORTH,
+			SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+			SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+			SDL_GAMEPAD_BUTTON_BACK,
+			SDL_GAMEPAD_BUTTON_START,
+			SDL_GAMEPAD_BUTTON_LEFT_STICK,
+			SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+			SDL_GAMEPAD_BUTTON_GUIDE
+		};
+		for (int i = 0; i < 11; ++i)
+			s->buttons[i] = pad_button(p, order[i]) ? 0x80 : 0;
+		s->pov = pad_pov(p);
+	}
+#ifdef XI_VR
+	if (vr_pad) {
+		const struct xi_vr_pad_state *vp = &xi_vr_state()->pad;
+
+		if (abs(vp->lx) > abs(s->x))
+			s->x = vp->lx;
+		if (abs(vp->ly) > abs(s->y))
+			s->y = (int16_t)-vp->ly;
+		if (abs(vp->rx) > abs(s->rx))
+			s->rx = vp->rx;
+		if (abs(vp->ry) > abs(s->ry))
+			s->ry = (int16_t)-vp->ry;
+		if ((vp->lt || vp->rt) && s->z == 0)
+			s->z = ((int32_t)vp->lt - (int32_t)vp->rt) * 64;
+		if (vp->buttons & 0x1000)
+			s->buttons[0] = 0x80; /* A */
+		if (vp->buttons & 0x2000)
+			s->buttons[1] = 0x80; /* B */
+		if (vp->buttons & 0x4000)
+			s->buttons[2] = 0x80; /* X */
+		if (vp->buttons & 0x8000)
+			s->buttons[3] = 0x80; /* Y */
+		if (vp->buttons & 0x0100)
+			s->buttons[4] = 0x80; /* LB */
+		if (vp->buttons & 0x0200)
+			s->buttons[5] = 0x80; /* RB */
+		if (vp->buttons & 0x0020)
+			s->buttons[6] = 0x80; /* Back */
+		if (vp->buttons & 0x0010)
+			s->buttons[7] = 0x80; /* Start */
+		if (vp->buttons & 0x0040)
+			s->buttons[8] = 0x80; /* LS */
+		if (vp->buttons & 0x0080)
+			s->buttons[9] = 0x80; /* RS */
+		if (s->pov == 0xFFFFFFFFu) {
+			int up = (vp->buttons & 0x0001) != 0;
+			int down = (vp->buttons & 0x0002) != 0;
+			int left = (vp->buttons & 0x0004) != 0;
+			int right = (vp->buttons & 0x0008) != 0;
+			int dx = right - left, dy = down - up;
+
+			if (dx || dy) {
+				static const uint32_t angle[3][3] = {
+					{ 31500, 0, 4500 },
+					{ 27000, 0xFFFFFFFFu, 9000 },
+					{ 22500, 18000, 13500 }
+				};
+				s->pov = angle[dy + 1][dx + 1];
+			}
+		}
+	}
+#endif
 	return 1;
 }

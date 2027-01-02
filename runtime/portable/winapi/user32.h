@@ -169,3 +169,11 @@ void user32_box_input(struct user32_box_input *in);
  * Escape for it.
  */
 extern int (*user32_box_closer)(int scancode, int mods);
+/*
+ * Frame-paced SteamVR virtual keyboard injection (vr_openxr.c drains
+ * /tmp/xifo-vr-kb.shm on the main thread). Each key press is held for one
+ * frame so DirectInput polling sees it down, then released on the next step.
+ */
+void user32_vr_kb_push_char(uint32_t codepoint);
+void user32_vr_kb_push_vkey(uint32_t vk, uint32_t flags);
+void user32_vr_kb_step(void);

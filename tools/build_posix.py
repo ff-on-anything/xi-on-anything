@@ -182,6 +182,12 @@ GFX_CFLAGS = (['-DXI_GFX_METAL', '-DXI_WALL'] if sys.platform == 'darwin' and
               not VK_ON_MAC else ['-DXI_GFX_VULKAN'])
 if GFX_QUEUE:
     GFX_CFLAGS.append('-DGFX_QUEUE')
+# Optional in-process OpenXR + Vulkan VR backend (Steam Frame).
+VR_ENABLED = (sys.platform == 'linux' and
+              os.environ.get('XI_VR', '0').lower() in
+              ('1', 'on', 'true', 'yes'))
+if VR_ENABLED:
+    GFX_CFLAGS.append('-DXI_VR')
 if sys.platform == 'darwin' and not VK_ON_MAC:
     GFX_SOURCES = ['runtime/portable/gfx/gfx_fx.c', 'runtime/portable/gfx/gfx_scene.c', 'runtime/portable/gfx/gfx_msl.c', 'runtime/portable/gfx/gfx_msl_shaders.c',
                    'runtime/portable/gfx/gfx_pbr_pack.c',
@@ -214,6 +220,8 @@ else:
         GFX_LIBS = (['-Wl,--start-group'] + GLSLANG +
                     ['-Wl,--end-group', '-lstdc++', '-lpthread', '-ldl',
                      '-lm'])
+        if VR_ENABLED:
+            GFX_LIBS.append('-lopenxr_loader')
     VK_INC = ['-I', 'third_party/vma', '-I', 'third_party/volk']
     if VK_ON_MAC:
         GFX_CFLAGS.extend(VK_INC)
@@ -243,6 +251,7 @@ else:
             GFX_LIBS.append('-lOGLCompiler')
 HOST_SOURCES = ['runtime/portable/winapi/user32.c', 'runtime/portable/winapi/d3d8.c', 'runtime/portable/winapi/dsound.c',
                 'runtime/portable/winapi/input.c', 'runtime/portable/winapi/dinput.c', 'runtime/portable/winapi/ws2.c', 'host/host64.c',
+                'host/vr/vr_settings.c', 'host/vr/vr_openxr.c',
                 'host/signin/lsb_login.c', 'host/ui/datui.c', 'host/ui/uidraw.c', 'host/modern.c', 'host/padmap.c', 'host/cexi.c', 'host/discord.c', 'host/frame.c', 'host/scene.c', 'host/ps2fix.c', 'host/texload.c', 'host/texcache.c', 'host/signin/signin.c', 'host/sewave.c', 'host/ui/ui_art.c', 'host/ui/vicons.c', 'host/signin/keychain.c', 'host/appdefaults.c',
                 'runtime/portable/geometry/geometry_hooks.c',
                 'host/frametrace.c', 'host/pace.c', 'host/group_clock.c',

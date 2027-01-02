@@ -3428,7 +3428,14 @@
         "auc_bid_result": "0x101d90a0",
         "auc_bid_send": "0x100dfcd0",
         "coll_ray": "0x1016dc90",
-        "coll_place": "0x1016d4b0"
+        "coll_place": "0x1016d4b0",
+        "vr_cam_view": "0x10021b70",
+        "vr_cam_proj": "0x10015270",
+        "vr_cursor_project": "0x100d0830",
+        "vr_cursor_object": "0x100ac480",
+        "vr_names_pass": "0x100818e0",
+        "vr_labels_project": "0x100830a0",
+        "vr_labels_damage": "0x10041af0"
       },
       "modern": {
         "mgr": "0x106229f0",

@@ -58,6 +58,9 @@ static int g_paired_matrix;
 #endif
 #include "thunk.h"
 #include "user32.h"
+#ifdef XI_VR
+#include "../../../host/vr/vr_state.h"
+#endif
 #if defined(FFXI_ANDROID_VULKAN)
 #include "build.h" /* FFXI_WRAP_PROBE_CTOR/DTOR, when the Android translation wraps them */
 #elif defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
@@ -9328,6 +9331,24 @@ static int build_draw(GfxDraw *d)
 	d->cull = (uint8_t)rs[22];
 	d->fill = (uint8_t)rs[8];
 	d->zbias = (int32_t)rs[47];
+#ifdef XI_VR
+	d->vr_target_arrow = 0;
+	d->vr_cursor_valid = 0;
+	d->vr_is_sky = 0;
+	d->vr_label = 0;
+	d->vr_label_damage = 0;
+	d->vr_cursor_rt_h = 0.0f;
+	if (!lay->rhw) {
+		const float *v = s->xf[2];
+
+		if (fabsf(v[12]) < 1e-4f && fabsf(v[13]) < 1e-4f &&
+		    fabsf(v[14]) < 1e-4f && fabsf(v[15] - 1.0f) < 1e-4f &&
+		    !(fabsf(v[0] - 1.0f) < 1e-4f &&
+		      fabsf(v[5] - 1.0f) < 1e-4f &&
+		      fabsf(v[10] - 1.0f) < 1e-4f))
+			d->vr_is_sky = 1;
+	}
+#endif
 	if (!d->vs.rhw && s->stream[0]) {
 		Obj *vb = cur_stream(0);
 
@@ -10659,6 +10680,96 @@ static void edge_note_draw(const GfxDraw *d)
  * may join or start FFXI_PARTICLE_BATCH (pb_join/pb_begin); anything else
  * flushes first.
  */
+static int ui_is_world_pointer(uint32_t first, uint32_t n, uint32_t up_data,
+			       uint32_t up_stride);
+
+#ifdef XI_VR
+static int vr_cursor_match_box(float min_x, float max_x, float min_y,
+			       float max_y, float vp_w, float vp_h,
+			       float *out_sx, float *out_sy, float *out_rt_h)
+{
+	const struct xi_vr_runtime_state *st = xi_vr_state();
+	float bw = max_x - min_x, bh = max_y - min_y;
+	float cx = 0.5f * (min_x + max_x), cy = 0.5f * (min_y + max_y);
+	float sx = st->cursor_screen[0], sy = st->cursor_screen[1];
+	Obj *rt = cur_rt();
+
+	if (!st->cursor_valid || bw > 160.0f || bh > 160.0f || bw < 4.0f ||
+	    bh < 4.0f)
+		return 0;
+	if (fabsf(cx - sx) <= 96.0f && fabsf(cy - sy) <= 128.0f) {
+		if (out_sx)
+			*out_sx = sx;
+		if (out_sy)
+			*out_sy = sy;
+		if (out_rt_h)
+			*out_rt_h = g_dev.pp[1] ? (float)g_dev.pp[1] : vp_h;
+		return 1;
+	}
+	if (rt && rt->width && rt->height && g_dev.pp[0] && g_dev.pp[1] &&
+	    (rt->width != g_dev.pp[0] || rt->height != g_dev.pp[1])) {
+		float sxs = sx * ((float)rt->width / (float)g_dev.pp[0]);
+		float sys = sy * ((float)rt->height / (float)g_dev.pp[1]);
+
+		if (fabsf(cx - sxs) <= 96.0f && fabsf(cy - sys) <= 128.0f) {
+			if (out_sx)
+				*out_sx = sxs;
+			if (out_sy)
+				*out_sy = sys;
+			if (out_rt_h)
+				*out_rt_h = (float)rt->height;
+			return 1;
+		}
+	}
+	if (vp_w > 1.0f && vp_h > 1.0f && g_dev.pp[0] && g_dev.pp[1] &&
+	    (fabsf(vp_w - (float)g_dev.pp[0]) > 1.0f ||
+	     fabsf(vp_h - (float)g_dev.pp[1]) > 1.0f)) {
+		float sxs = sx * (vp_w / (float)g_dev.pp[0]);
+		float sys = sy * (vp_h / (float)g_dev.pp[1]);
+
+		if (fabsf(cx - sxs) <= 96.0f && fabsf(cy - sys) <= 128.0f) {
+			if (out_sx)
+				*out_sx = sxs;
+			if (out_sy)
+				*out_sy = sys;
+			if (out_rt_h)
+				*out_rt_h = vp_h;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int vr_cursor_matches_up(uint32_t up_data, uint32_t up_stride,
+				uint32_t n)
+{
+	const struct xi_vr_runtime_state *st = xi_vr_state();
+	float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
+
+	if (!st->cursor_valid || !up_data || up_stride < 16 || n < 3 || n > 64)
+		return 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		uint32_t off = up_data + i * up_stride;
+		float x = u2f(rd32(off));
+		float y = u2f(rd32(off + 4));
+
+		if (!isfinite(x) || !isfinite(y))
+			return 0;
+		if (x < min_x)
+			min_x = x;
+		if (x > max_x)
+			max_x = x;
+		if (y < min_y)
+			min_y = y;
+		if (y > max_y)
+			max_y = y;
+	}
+	return vr_cursor_match_box(min_x, max_x, min_y, max_y,
+				   (float)g_dev.cur.vp[2],
+				   (float)g_dev.cur.vp[3], NULL, NULL, NULL);
+}
+#endif
+
 static void draw(uint32_t prim, uint32_t count, uint32_t start,
 		 uint32_t indices, uint32_t index_size, uint32_t up_data,
 		 uint32_t up_stride)
@@ -10678,9 +10789,25 @@ static void draw(uint32_t prim, uint32_t count, uint32_t start,
 
 	if (!indices) {
 		if (up_data) {
-			if (ub_on())
+			int skip_ub = 0;
+#ifdef XI_VR
+			{
+				const struct xi_vr_runtime_state *vst =
+					xi_vr_state();
+
+				if (vst->active &&
+				    (vst->in_names || vst->in_damage ||
+				     vst->in_cursor_draw || vst->label_active ||
+				     ui_is_world_pointer(0, n, up_data,
+							 up_stride) ||
+				     vr_cursor_matches_up(up_data, up_stride,
+							  n)))
+					skip_ub = 1;
+			}
+#endif
+			if (ub_on() && !skip_ub)
 				half = ub_quad(prim, count, up_data, up_stride);
-			if (half < 0 && pb_on())
+			if (!skip_ub && half < 0 && pb_on())
 				pb = pb_cand(prim, count, up_stride);
 		} else if (pb_on() && !g_draw_zone) {
 			pb = pb_cand_dp(prim, start, count, &pb_data,
@@ -10876,6 +11003,56 @@ static int ui_is_world_pointer(uint32_t first, uint32_t n, uint32_t up_data,
 	return fabsf(x1 - x0) < 0.5f && fabsf(y1 - y0) >= 1.0f &&
 	       fabsf(u1 - u0) > 1e-4f;
 }
+
+#ifdef XI_VR
+static int vr_cursor_matches(const GfxDraw *d, uint32_t first, uint32_t n,
+			     uint32_t up_data, uint32_t up_stride,
+			     float *out_sx, float *out_sy, float *out_rt_h)
+{
+	const struct xi_vr_runtime_state *st = xi_vr_state();
+	uint32_t base, stride, size;
+	float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
+
+	if (!st->cursor_valid || n < 3 || n > 64)
+		return 0;
+	if (up_data) {
+		base = up_data;
+		stride = up_stride;
+		size = 0xFFFFFFFFu;
+	} else {
+		Obj *b = cur_stream(0);
+
+		if (!b || !b->mem)
+			return 0;
+		base = b->mem;
+		stride = g_dev.cur.stride[0];
+		size = b->size;
+	}
+	if (stride < 16)
+		return 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		uint32_t off = (first + i) * stride;
+		float x, y;
+
+		if (off + 8 > size)
+			return 0;
+		x = u2f(rd32(base + off));
+		y = u2f(rd32(base + off + 4));
+		if (!isfinite(x) || !isfinite(y))
+			return 0;
+		if (x < min_x)
+			min_x = x;
+		if (x > max_x)
+			max_x = x;
+		if (y < min_y)
+			min_y = y;
+		if (y > max_y)
+			max_y = y;
+	}
+	return vr_cursor_match_box(min_x, max_x, min_y, max_y, d->u.vp[2],
+				   d->u.vp[3], out_sx, out_sy, out_rt_h);
+}
+#endif
 
 /* A surface of FFXI's menu target: a render-target texture smaller than the screen of the interface
  * box's shape under --ui-aspect (1280x720 for 16:9), which the game stretches over the whole screen */
@@ -11364,6 +11541,61 @@ static void draw_packet_now(uint32_t prim, uint32_t count, uint32_t start,
 	    (!ui_clip_axis(d, 0, g_ui_clip_box[0], g_ui_clip_box[2]) ||
 	     !ui_clip_axis(d, 1, g_ui_clip_box[1], g_ui_clip_box[3])))
 		return; /* wholly outside the clip */
+#ifdef XI_VR
+	if (d->vs.rhw && xi_vr_state()->active) {
+		const struct xi_vr_runtime_state *st = xi_vr_state();
+		float msx = st->cursor_screen[0], msy = st->cursor_screen[1];
+		float mrh = d->u.vp[3];
+		int cur_hit = vr_cursor_matches(d, first, nverts, up_data,
+						up_stride, &msx, &msy, &mrh);
+		int ptr_hit =
+			!cur_hit &&
+			ui_is_world_pointer(first, nverts, up_data, up_stride);
+		int tag_hit = !cur_hit && !ptr_hit && st->in_cursor_draw;
+
+		if (cur_hit || ptr_hit || tag_hit) {
+			d->vr_target_arrow = 1;
+			if (st->cursor_valid) {
+				if (ptr_hit || tag_hit) {
+					Obj *rt = cur_rt();
+					Obj *rtt = rt ? rt->container_obj :
+							NULL;
+					if (rt && rt->width && rt->height &&
+					    g_dev.pp[0] && g_dev.pp[1] &&
+					    (rtt && rtt->pw)) {
+						msx = st->cursor_screen[0] *
+						      ((float)rt->width /
+						       (float)g_dev.pp[0]);
+						msy = st->cursor_screen[1] *
+						      ((float)rt->height /
+						       (float)g_dev.pp[1]);
+						mrh = (float)rt->height;
+					} else {
+						msx = st->cursor_screen[0];
+						msy = st->cursor_screen[1];
+						mrh = g_dev.pp[1] ?
+							      (float)g_dev
+								      .pp[1] :
+							      d->u.vp[3];
+					}
+				}
+				d->vr_cursor_valid = 1;
+				memcpy(d->vr_cursor_world, st->cursor_world,
+				       12);
+				d->vr_cursor_screen[0] = msx;
+				d->vr_cursor_screen[1] = msy;
+				d->vr_cursor_rt_h = mrh;
+			}
+		} else if (st->label_active) {
+			d->vr_label = 1;
+			d->vr_label_damage = (uint8_t)st->label_damage;
+			memcpy(d->vr_label_world, st->label_world, 12);
+			d->vr_label_proj_z = st->label_proj[2];
+		} else if (st->cursor_valid) {
+			/* Unmatched cursor draw near anchor; ignored. */
+		}
+	}
+#endif
 	if (d->vs.rhw && (g_ui_mute || g_dev.rt == g_dev.backbuffer ||
 			  menu_target(cur_rt()))) {
 		if (g_ui_squeezed || d3d8_hide_cursor || g_ui_mute ||

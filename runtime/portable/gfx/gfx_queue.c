@@ -9,6 +9,9 @@
 
 #include "../plat.h"
 #include "runtime.h"
+#ifdef XI_VR
+#include "../../../host/vr/vr_state.h"
+#endif
 #if defined(__SWITCH__)
 #include "gthread.h"
 #include "sampler.h"
@@ -974,7 +977,14 @@ int gfxq_init(void *sdl_window, int vsync)
 	 */
 	if (!g_threaded) {
 		const char *e = getenv("FFXI_RENDER_THREAD");
-		if (!(e && *e == '0') &&
+		int want_thread = !(e && *e == '0');
+#ifdef XI_VR
+		if (xi_vr_state()->enabled && !(e && *e == '1')) {
+			want_thread = 0;
+			rt_log("[recomp] gfx: render thread off in VR mode (synchronous 0-latency OpenXR frame sync)\n");
+		}
+#endif
+		if (want_thread &&
 		    plat_thread_start_render(render_thread, NULL)) {
 			g_threaded = 1;
 			rt_log("[recomp] gfx: render thread on, the device's (FFXI_RENDER_THREAD=0 draws on the game's threads)\n");
@@ -989,7 +999,14 @@ int gfxq_init(void *sdl_window, int vsync)
 		return 0;
 	if (!g_threaded) {
 		const char *e = getenv("FFXI_RENDER_THREAD");
-		if (!(e && *e == '0') &&
+		int want_thread = !(e && *e == '0');
+#ifdef XI_VR
+		if (xi_vr_state()->enabled && !(e && *e == '1')) {
+			want_thread = 0;
+			rt_log("[recomp] gfx: render thread off in VR mode (synchronous 0-latency OpenXR frame sync)\n");
+		}
+#endif
+		if (want_thread &&
 		    plat_thread_start_render(render_thread, NULL)) {
 			g_threaded = 1;
 			rt_log("[recomp] gfx: render thread on (FFXI_RENDER_THREAD=0 turns it off)\n");
@@ -1254,6 +1271,10 @@ static int batch_on(void)
  */
 static int batchable(const GfxDraw *d)
 {
+#ifdef XI_VR
+	if (d->vr_target_arrow || d->vr_label)
+		return 0;
+#endif
 	if (!d->data[0] || d->buf[0] || d->indices || d->ibuf ||
 	    d->vertex_start || d->u.stride[0] <= 0)
 		return 0;
@@ -1274,6 +1295,10 @@ static int batchable(const GfxDraw *d)
  */
 static int same_state(const GfxDraw *a, const GfxDraw *b, size_t need)
 {
+#ifdef XI_VR
+	if (a->vr_is_sky != b->vr_is_sky)
+		return 0;
+#endif
 	if (memcmp(a, b, offsetof(GfxDraw, u)) ||
 	    memcmp(&a->tex, &b->tex,
 		   offsetof(GfxDraw, data) - offsetof(GfxDraw, tex)))
