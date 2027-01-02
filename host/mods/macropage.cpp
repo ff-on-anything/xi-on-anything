@@ -291,6 +291,9 @@ void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
 	/* down to the keys under the grid */
 	float room = b.y - a.y - 2 * P(PAD) - P(KEY_H);
 	float ch = SDL_min(P(CELL_H), room / ROWS - P(GAP));
+	/* too low for two lines: the name goes beside the key's */
+	bool flat = ch < text_h(10) + text_h(13) + P(10);
+	float side = flat ? P(32) : 0;
 	char key[16];
 
 	for (int n = 0; n < MCIO_MACROS; ++n) {
@@ -306,12 +309,17 @@ void draw_grid(ImDrawList *dl, ImVec2 a, ImVec2 b)
 				  0) |
 				 (on ? MOD_KEY_ON : 0));
 		key_name(n, key, sizeof(key));
-		mod_text(dl, true, P(10), ImVec2(ca.x + P(6), ca.y + P(5)),
+		mod_text(dl, true, P(10),
+			 ImVec2(ca.x + P(6),
+				flat ? (ca.y + cb.y - text_h(10)) / 2 :
+				       ca.y + P(5)),
 			 cw - P(12), MOD_TEXT_DIM, key);
 		mod_text(dl, false, P(13),
-			 ImVec2(ca.x + P(6), cb.y - text_h(13) - P(5)),
-			 cw - P(12), S.names[n][0] ? MOD_TEXT : MOD_TEXT_OFF,
-			 S.names[n]);
+			 ImVec2(ca.x + P(6) + side,
+				flat ? (ca.y + cb.y - text_h(13)) / 2 :
+				       cb.y - text_h(13) - P(5)),
+			 cw - P(12) - side,
+			 S.names[n][0] ? MOD_TEXT : MOD_TEXT_OFF, S.names[n]);
 		menu_list_body_spot(&S.list, spot, -1, ca, cb, -1);
 	}
 }

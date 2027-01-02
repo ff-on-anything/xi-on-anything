@@ -14,29 +14,31 @@ float mod_points(float w);
 /*
  * Where the on-screen keys go, in the lower right of the screen:
  *
- *                           [Tab   ] [Menu ]
- *                           [NPC   ] [Trust]
- *                           [Cancel] [Equip]
- *   [ macros, 5 x 2 ]                [Ctrl ]
- *   [               ]                [Alt  ]
- *   [ the target's commands                ]
+ *             (tab) (npc) (cancel) (trust) (equip) (menu)
+ *   [ macros, 5 x 2 ]                            [Ctrl ]
+ *   [               ]                            [Alt  ]
+ *   [ the target's commands                            ]
  *
- * actions.cpp draws most of them. The Menu, Trust and Equip keys belong
- * to the mods that own the sheets.
+ * The top row is icons, in one line so the party list above it can keep to
+ * the screen's edge. actions.cpp draws most of them. The Menu, Trust and
+ * Equip keys belong to the mods that own the sheets.
  */
 enum {
 	MOD_SIDE_TAB,
-	MOD_SIDE_MENU,
 	MOD_SIDE_NPC,
-	MOD_SIDE_TRUST,
 	MOD_SIDE_CANCEL,
+	MOD_SIDE_TRUST,
 	MOD_SIDE_EQUIP,
+	MOD_SIDE_MENU,
+	MOD_SIDE_COUNT,
 };
 struct ModBox {
 	ImVec2 a, b;
 };
 /* A key's box, which takes its taps. The key is drawn in its middle. */
 ModBox mod_side_key(float w, float h, int slot);
+/* Draws the slot's icon key in its box. Flags as for mod_key. */
+void mod_side_draw(ImDrawList *dl, ModBox k, int slot, int flags);
 /* The macros and commands: the box all their keys are in. */
 ModBox mod_command_block(float w, float h);
 /* The edge the windows at the sides of the screen keep to. */

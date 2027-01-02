@@ -153,6 +153,7 @@ ImFont *mod_font(int font)
 		"font/XIOALabel-BoldItalic",
 		"font/XIOAButton-SemiBoldItalic",
 		"font/Arvo-BoldItalic",
+		"font/fa-solid-900",
 	};
 	static ImFont *fonts[MOD_FONT_COUNT];
 	ImFont **f = &fonts[font];

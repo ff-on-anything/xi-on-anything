@@ -28,6 +28,7 @@ enum ModFont {
 	MOD_FONT_LABEL, /* names and numbers */
 	MOD_FONT_BUTTON,
 	MOD_FONT_TITLE, /* window titles */
+	MOD_FONT_ICON, /* Font Awesome's solid icons */
 	MOD_FONT_COUNT,
 };
 ImFont *mod_font(int font);

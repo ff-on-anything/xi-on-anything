@@ -361,28 +361,22 @@ void draw_party(ImDrawList *dl, int party, ImVec2 at, float width, float u)
 }
 
 /*
- * A phone's windows, side by side. Yours is in the corner while it ends
- * above the keys there (mod_side_key). A taller one goes left of the keys,
- * and the other parties get the corner, shrunk to fit if they must.
+ * A phone's windows, side by side: yours in the corner, its rows shrunk to
+ * end above the keys (mod_side_key), and the other parties to its left.
  * Returns the bottom right corner of yours.
  */
 ImVec2 draw_phone(ImDrawList *dl, float right, ModBox keys)
 {
-	float u = P(150) / 112, far_u = u, top = P(TOP), x = right, far = right;
-	float tall = SDL_max(party_h(1, u), party_h(2, u));
-	float step = P(NARROW_W + GAP);
+	float u = P(150) / 112, far_u = u, top = P(TOP);
+	float room = keys.a.y - top, far = right - P(150 + GAP);
 
-	if (top + party_h(0, u) > keys.a.y) {
-		x = SDL_min(keys.a.x - P(GAP), right - 2 * step);
-		if (top + tall > keys.a.y)
-			far_u = u * (keys.a.y - top) / tall;
-	} else {
-		far -= P(150 + GAP);
-	}
-	draw_party(dl, 1, ImVec2(far - step, top), P(NARROW_W), far_u);
+	if (party_h(0, u) > room)
+		u *= room / party_h(0, u);
+	draw_party(dl, 1, ImVec2(far - P(NARROW_W + GAP), top), P(NARROW_W),
+		   far_u);
 	draw_party(dl, 2, ImVec2(far, top), P(NARROW_W), far_u);
-	draw_party(dl, 0, ImVec2(x, top), P(150), u);
-	return ImVec2(x, top + party_h(0, u));
+	draw_party(dl, 0, ImVec2(right, top), P(150), u);
+	return ImVec2(right, top + party_h(0, u));
 }
 
 /*

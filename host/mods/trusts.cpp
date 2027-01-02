@@ -926,7 +926,9 @@ void draw(float w, float h)
 	if (!mods_sheet_up()) {
 		ModBox k = mod_side_key(w, h, MOD_SIDE_TRUST);
 
-		key(dl, K_KEY, 0, k.a, k.b, "Trust");
+		mod_side_draw(dl, k, MOD_SIDE_TRUST,
+			      pressed(K_KEY, 0) ? MOD_KEY_DOWN : 0);
+		spot(K_KEY, 0, k.a, k.b);
 		hits[n++] =
 			mod_rect{ k.a.x, k.a.y, k.b.x - k.a.x, k.b.y - k.a.y };
 	}

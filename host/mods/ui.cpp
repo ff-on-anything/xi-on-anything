@@ -16,12 +16,13 @@
 /* points: the keys' sizes on a phone, and on a tablet */
 struct Sizes {
 	float right, foot; /* from the screen's edges */
-	float key_w, block_w;
+	float key_w, key_tap; /* an icon key, and how tall its taps are */
+	float block_w;
 	float tile_w, tile_h;
 };
-static const Sizes PHONE = { 4, 14, 56, 324, 48, 42 };
-static const Sizes TABLET = { 12, 24, 78, 388, 60, 53 };
-static const float TAP = 44, TILE_GAP = 4, ROW_GAP = 10;
+static const Sizes PHONE = { 4, 14, 36, 34, 324, 48, 42 };
+static const Sizes TABLET = { 12, 24, 44, 44, 388, 60, 53 };
+static const float TILE_GAP = 4, ROW_GAP = 10, KEY_GAP = 6;
 
 static const Sizes *sizes(void)
 {
@@ -49,12 +50,35 @@ ModBox mod_side_key(float w, float h, int slot)
 {
 	const Sizes *z = sizes();
 	ModBox block = mod_command_block(w, h);
-	float pt = mod_points(w), kw = z->key_w * pt, tap = TAP * pt;
-	float left = (float)(1 - slot % 2), up = (float)(2 - slot / 2);
-	float x = block.b.x - kw - left * (kw + 8 * pt);
-	float cy = block.a.y - ROW_GAP * pt - mod_key_h() / 2 - up * tap;
+	float pt = mod_points(w), pitch = (z->key_w + KEY_GAP) * pt;
+	float right = block.b.x + KEY_GAP / 2 * pt -
+		      (float)(MOD_SIDE_COUNT - 1 - slot) * pitch;
+	float cy = block.a.y - KEY_GAP * pt - mod_key_h() / 2;
+	float tap = z->key_tap / 2 * pt;
 
-	return { ImVec2(x, cy - tap / 2), ImVec2(x + kw, cy + tap / 2) };
+	return { ImVec2(right - pitch, cy - tap), ImVec2(right, cy + tap) };
+}
+
+void mod_side_draw(ImDrawList *dl, ModBox k, int slot, int flags)
+{
+	static const char *const ICONS[MOD_SIDE_COUNT] = {
+		"\xef\x81\x9b", /* crosshairs */
+		"\xef\x86\x83", /* person */
+		"\xef\x80\x8d", /* xmark */
+		"\xef\x83\x80", /* users */
+		"\xef\x95\x93", /* shirt */
+		"\xef\x83\x89", /* bars */
+	};
+	ImFont *f = mod_font(MOD_FONT_ICON);
+	float inset = KEY_GAP / 2 * mod_unit(), size = mod_key_h() * 0.62f;
+	ImVec2 a(k.a.x + inset, k.a.y), b(k.b.x - inset, k.b.y);
+	ImU32 ink = mod_key_ground(dl, a, b, flags);
+	ImVec2 sz = f->CalcTextSizeA(size, FLT_MAX, 0, ICONS[slot]);
+	ImVec2 at((a.x + b.x - sz.x) / 2, (a.y + b.y - sz.y) / 2);
+
+	dl->AddText(f, size, ImVec2(at.x, at.y + mod_unit()),
+		    IM_COL32(0, 0, 0, 140), ICONS[slot]);
+	dl->AddText(f, size, at, ink, ICONS[slot]);
 }
 
 float mod_points(float w)

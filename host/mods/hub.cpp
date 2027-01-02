@@ -1669,9 +1669,11 @@ void draw(float w, float h)
 	if (!S.open && !mods_sheet_up()) {
 		ModBox k = mod_side_key(w, h, MOD_SIDE_MENU);
 
-		key(dl, K_KEY, 0, k.a, k.b, "Menu");
+		mod_side_draw(dl, k, MOD_SIDE_MENU,
+			      pressed(K_KEY, 0) ? MOD_KEY_DOWN : 0);
+		spot(K_KEY, 0, k.a, k.b);
 		if (S.tells > 0)
-			badge(dl, k.b.x + P(4), k.a.y, S.tells);
+			badge(dl, k.b.x, k.a.y, S.tells);
 		hits[n++] =
 			mod_rect{ k.a.x, k.a.y, k.b.x - k.a.x, k.b.y - k.a.y };
 	}

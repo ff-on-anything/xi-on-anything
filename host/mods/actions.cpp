@@ -37,6 +37,7 @@
 
 #include "../svc/game.h"
 #include "host.h"
+#include "macroio.h"
 #include "macros.h"
 #include "mods.h"
 #include "ui.hpp"
@@ -156,12 +157,13 @@ const Row ROWS[CTX_COUNT] = {
 };
 
 /* The same for any target. */
-const Entry FIXED[] = {
-	{ "Tab", 0, NULL, SDL_SCANCODE_TAB },
-	{ "NPC", 0, NULL, SDL_SCANCODE_F8 },
-	{ "Cancel", 0, NULL, SDL_SCANCODE_ESCAPE },
+const struct {
+	int slot, key;
+} FIXED[] = {
+	{ MOD_SIDE_TAB, SDL_SCANCODE_TAB },
+	{ MOD_SIDE_NPC, SDL_SCANCODE_F8 },
+	{ MOD_SIDE_CANCEL, SDL_SCANCODE_ESCAPE },
 };
-const int FIXED_SLOT[] = { MOD_SIDE_TAB, MOD_SIDE_NPC, MOD_SIDE_CANCEL };
 enum { NFIXED = SDL_arraysize(FIXED) };
 
 /* points */
@@ -183,7 +185,8 @@ struct State {
 	int book = 0, set = 0;
 	struct macro_set macros;
 	int loaded = 0;
-	int synced = 0; /* book and set taken from the game once logged in */
+	int game_set = -1; /* the game's book * 10 + set, -1 before login */
+	int sheet = 0; /* a sheet was up in the last frame */
 	Ctx ctx = CTX_NONE;
 	char target_name[32] = "";
 	/* the held pointer */
@@ -218,9 +221,34 @@ void save_cfg(void)
 		fprintf(f, "book=%d set=%d\n", S.book, S.set), fclose(f);
 }
 
+/*
+ * The set the game is using comes from its memory: a new character's has the
+ * game's own macros, and no file until the first save.
+ */
+int load_from_game(void)
+{
+	int book, set;
+
+	if (!mcio_ready() || !mcio_where(&book, &set) || book != S.book ||
+	    set != S.set)
+		return 0;
+	for (int n = 0; n < MCIO_MACROS; ++n) {
+		struct macro *m = &S.macros.m[n];
+		struct mcio_macro from;
+
+		if (!mcio_read(n, &from))
+			return 0;
+		snprintf(m->name, sizeof(m->name), "%s", from.name);
+		for (int k = 0; k < MCIO_LINES; ++k)
+			snprintf(m->line[k], sizeof(m->line[k]), "%s",
+				 from.lines[k]);
+	}
+	return 1;
+}
+
 void load_set(void)
 {
-	S.loaded = macros_load(S.book, S.set, &S.macros);
+	S.loaded = load_from_game() || macros_load(S.book, S.set, &S.macros);
 }
 
 /* --- the target ---------------------------------------------------------- */
@@ -355,8 +383,7 @@ void layout(float w, float h)
 	float pt = S.pt = mod_points(w), gap = TILE_GAP * pt;
 	ModBox block = mod_command_block(w, h);
 	float cy = block.b.y - mod_key_h() / 2;
-	ModBox side = mod_side_key(w, h, MOD_SIDE_MENU);
-	float sw = mod_phone() ? side.b.x - side.a.x : 62 * pt;
+	float sw = (mod_phone() ? 56 : 62) * pt;
 	float tw = (mod_phone() ? 48 : 60) * pt,
 	      th = (mod_phone() ? 42 : 53) * pt;
 	float col = block.b.x - sw, most = block.b.x - block.a.x;
@@ -383,7 +410,7 @@ void layout(float w, float h)
 					    most,
 			most);
 	for (int i = 0; i < NFIXED && !mods_sheet_up(); ++i) {
-		ModBox k = mod_side_key(w, h, FIXED_SLOT[i]);
+		ModBox k = mod_side_key(w, h, FIXED[i].slot);
 
 		add(K_FIXED, i, k.a, k.b);
 	}
@@ -466,7 +493,8 @@ void draw(float w, float h)
 			mod_key(dl, k->a, k->b, row->e[k->i].label, down);
 			break;
 		case K_FIXED:
-			mod_key(dl, k->a, k->b, FIXED[k->i].label, down);
+			mod_side_draw(dl, ModBox{ k->a, k->b },
+				      FIXED[k->i].slot, down);
 			break;
 		default:
 			break;
@@ -552,6 +580,21 @@ void on(int on)
 	}
 }
 
+/* Shows the set the game changes to, and what the Macros screen wrote. */
+void follow_game(void)
+{
+	int book, set, sheet = mods_sheet_up();
+
+	if (mods_macro_now(&book, &set) && book * 10 + set != S.game_set) {
+		S.game_set = book * 10 + set;
+		S.book = book, S.set = set;
+		load_set();
+	} else if (S.sheet && !sheet) {
+		load_set();
+	}
+	S.sheet = sheet;
+}
+
 void frame(void)
 {
 	uint64_t now = SDL_GetTicksNS();
@@ -559,16 +602,9 @@ void frame(void)
 	S.last_ns = now;
 	macros_frame(dt);
 	if (!xi_game_char())
-		S.synced = 0;
-	else if (!S.synced) {
-		/* start where the game's own palettes were */
-		int book, set;
-
-		S.synced = 1;
-		if (mods_macro_now(&book, &set) &&
-		    (book != S.book || set != S.set))
-			S.book = book, S.set = set, load_set();
-	}
+		S.game_set = -1;
+	else
+		follow_game();
 	Ctx c = xi_game_char() ? read_ctx() : CTX_NONE;
 	if (c != S.ctx && S.held >= 0 && S.press.kind == K_ACTION)
 		S.held = -1,
