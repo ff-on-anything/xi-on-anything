@@ -3267,3 +3267,416 @@ void user32_desktop_mode(uint32_t *w, uint32_t *h, uint32_t *hz)
 			*hz = (uint32_t)(dm->refresh_rate + 0.5f);
 	}
 }
+
+/* --- SteamVR virtual keyboard frame-paced injection --- */
+#define VR_KB_Q_CAP 256u
+struct vr_kb_queued {
+	uint8_t kind; /* 1=char, 2=vkey */
+	uint32_t code;
+	uint32_t flags;
+};
+
+static struct {
+	struct vr_kb_queued q[VR_KB_Q_CAP];
+	uint32_t head;
+	uint32_t tail;
+	int held_active;
+	SDL_Scancode held_sc;
+	uint32_t held_vk;
+	int held_ext;
+	int held_shift;
+} g_vr_kb;
+
+static Wnd *vr_kb_target_wnd(void)
+{
+	Wnd *w = g_focus ? wnd(g_focus) : NULL;
+
+	if (w && w->used)
+		return w;
+	for (int i = 0; i < MAX_WINDOWS; ++i) {
+		if (g_wnds[i].used && g_wnds[i].visible)
+			return &g_wnds[i];
+	}
+	for (int i = 0; i < MAX_WINDOWS; ++i) {
+		if (g_wnds[i].used)
+			return &g_wnds[i];
+	}
+	return NULL;
+}
+
+static SDL_Scancode vr_vk_to_scancode(uint32_t vk)
+{
+	switch (vk) {
+	case 0x08:
+		return SDL_SCANCODE_BACKSPACE;
+	case 0x09:
+		return SDL_SCANCODE_TAB;
+	case 0x0D:
+		return SDL_SCANCODE_RETURN;
+	case 0x1B:
+		return SDL_SCANCODE_ESCAPE;
+	case 0x20:
+		return SDL_SCANCODE_SPACE;
+	case 0x23:
+		return SDL_SCANCODE_END;
+	case 0x24:
+		return SDL_SCANCODE_HOME;
+	case 0x25:
+		return SDL_SCANCODE_LEFT;
+	case 0x26:
+		return SDL_SCANCODE_UP;
+	case 0x27:
+		return SDL_SCANCODE_RIGHT;
+	case 0x28:
+		return SDL_SCANCODE_DOWN;
+	case 0x2E:
+		return SDL_SCANCODE_DELETE;
+	default:
+		return SDL_SCANCODE_UNKNOWN;
+	}
+}
+
+static int vr_ascii_to_scancode_vk(uint32_t cp, SDL_Scancode *out_sc,
+				   uint32_t *out_vk, int *out_shift)
+{
+	int shift = 0;
+	SDL_Scancode sc = SDL_SCANCODE_UNKNOWN;
+	uint32_t vk = 0;
+
+	if (cp >= 'a' && cp <= 'z') {
+		sc = (SDL_Scancode)(SDL_SCANCODE_A + (cp - 'a'));
+		vk = (uint32_t)('A' + (cp - 'a'));
+	} else if (cp >= 'A' && cp <= 'Z') {
+		sc = (SDL_Scancode)(SDL_SCANCODE_A + (cp - 'A'));
+		vk = cp;
+		shift = 1;
+	} else if (cp >= '1' && cp <= '9') {
+		sc = (SDL_Scancode)(SDL_SCANCODE_1 + (cp - '1'));
+		vk = cp;
+	} else if (cp == '0') {
+		sc = SDL_SCANCODE_0;
+		vk = '0';
+	} else {
+		switch (cp) {
+		case ' ':
+			sc = SDL_SCANCODE_SPACE;
+			vk = 0x20;
+			break;
+		case '-':
+			sc = SDL_SCANCODE_MINUS;
+			vk = 0xBD;
+			break;
+		case '_':
+			sc = SDL_SCANCODE_MINUS;
+			vk = 0xBD;
+			shift = 1;
+			break;
+		case '=':
+			sc = SDL_SCANCODE_EQUALS;
+			vk = 0xBB;
+			break;
+		case '+':
+			sc = SDL_SCANCODE_EQUALS;
+			vk = 0xBB;
+			shift = 1;
+			break;
+		case '[':
+			sc = SDL_SCANCODE_LEFTBRACKET;
+			vk = 0xDB;
+			break;
+		case '{':
+			sc = SDL_SCANCODE_LEFTBRACKET;
+			vk = 0xDB;
+			shift = 1;
+			break;
+		case ']':
+			sc = SDL_SCANCODE_RIGHTBRACKET;
+			vk = 0xDD;
+			break;
+		case '}':
+			sc = SDL_SCANCODE_RIGHTBRACKET;
+			vk = 0xDD;
+			shift = 1;
+			break;
+		case '\\':
+			sc = SDL_SCANCODE_BACKSLASH;
+			vk = 0xDC;
+			break;
+		case '|':
+			sc = SDL_SCANCODE_BACKSLASH;
+			vk = 0xDC;
+			shift = 1;
+			break;
+		case ';':
+			sc = SDL_SCANCODE_SEMICOLON;
+			vk = 0xBA;
+			break;
+		case ':':
+			sc = SDL_SCANCODE_SEMICOLON;
+			vk = 0xBA;
+			shift = 1;
+			break;
+		case '\'':
+			sc = SDL_SCANCODE_APOSTROPHE;
+			vk = 0xDE;
+			break;
+		case '"':
+			sc = SDL_SCANCODE_APOSTROPHE;
+			vk = 0xDE;
+			shift = 1;
+			break;
+		case '`':
+			sc = SDL_SCANCODE_GRAVE;
+			vk = 0xC0;
+			break;
+		case '~':
+			sc = SDL_SCANCODE_GRAVE;
+			vk = 0xC0;
+			shift = 1;
+			break;
+		case ',':
+			sc = SDL_SCANCODE_COMMA;
+			vk = 0xBC;
+			break;
+		case '<':
+			sc = SDL_SCANCODE_COMMA;
+			vk = 0xBC;
+			shift = 1;
+			break;
+		case '.':
+			sc = SDL_SCANCODE_PERIOD;
+			vk = 0xBE;
+			break;
+		case '>':
+			sc = SDL_SCANCODE_PERIOD;
+			vk = 0xBE;
+			shift = 1;
+			break;
+		case '/':
+			sc = SDL_SCANCODE_SLASH;
+			vk = 0xBF;
+			break;
+		case '?':
+			sc = SDL_SCANCODE_SLASH;
+			vk = 0xBF;
+			shift = 1;
+			break;
+		case '!':
+			sc = SDL_SCANCODE_1;
+			vk = '1';
+			shift = 1;
+			break;
+		case '@':
+			sc = SDL_SCANCODE_2;
+			vk = '2';
+			shift = 1;
+			break;
+		case '#':
+			sc = SDL_SCANCODE_3;
+			vk = '3';
+			shift = 1;
+			break;
+		case '$':
+			sc = SDL_SCANCODE_4;
+			vk = '4';
+			shift = 1;
+			break;
+		case '%':
+			sc = SDL_SCANCODE_5;
+			vk = '5';
+			shift = 1;
+			break;
+		case '^':
+			sc = SDL_SCANCODE_6;
+			vk = '6';
+			shift = 1;
+			break;
+		case '&':
+			sc = SDL_SCANCODE_7;
+			vk = '7';
+			shift = 1;
+			break;
+		case '*':
+			sc = SDL_SCANCODE_8;
+			vk = '8';
+			shift = 1;
+			break;
+		case '(':
+			sc = SDL_SCANCODE_9;
+			vk = '9';
+			shift = 1;
+			break;
+		case ')':
+			sc = SDL_SCANCODE_0;
+			vk = '0';
+			shift = 1;
+			break;
+		default:
+			return 0;
+		}
+	}
+	*out_sc = sc;
+	*out_vk = vk;
+	*out_shift = shift;
+	return 1;
+}
+
+static void vr_dispatch_key(Wnd *w, SDL_Scancode sc, uint32_t vk, int extended,
+			    int down)
+{
+	SDL_Event e;
+	int ww = 0, wh = 0;
+	int taken = 0;
+	uint32_t scan, lp;
+	SDL_Keymod mod = g_keys[0x10] ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE;
+
+	memset(&e, 0, sizeof(e));
+	e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+	e.key.windowID = (w && w->sdl) ? SDL_GetWindowID(w->sdl) : 0;
+	e.key.scancode = sc;
+	e.key.key = SDL_GetKeyFromScancode(sc, mod, false);
+	e.key.mod = mod;
+	e.key.down = down != 0;
+	e.key.repeat = false;
+	if (w && w->sdl)
+		SDL_GetWindowSize(w->sdl, &ww, &wh);
+	if (user32_event_hook)
+		taken = user32_event_hook(&e, ww, wh);
+	if (taken && down)
+		return;
+	input_sdl_event(&e);
+	if (!w || !vk)
+		return;
+	scan = scan_of_vk(vk);
+	if (extended)
+		scan |= 0x100u;
+	lp = 1u | ((scan & 0xFFu) << 16) | ((scan & 0x100u) << 16) |
+	     (down ? 0u : 0xC0000000u);
+	g_keys[vk & 0xFFu] = down ? 0x80 : 0;
+	post(w->tid, w->hwnd, down ? WM_KEYDOWN : WM_KEYUP, vk & 0xFFu, lp);
+}
+
+static void vr_dispatch_text(Wnd *w, uint32_t cp)
+{
+	char utf8[5];
+	int len = 0;
+	SDL_Event te;
+	int ww = 0, wh = 0;
+	int taken = 0;
+
+	if (cp < 0x80u) {
+		utf8[len++] = (char)cp;
+	} else if (cp < 0x800u) {
+		utf8[len++] = (char)(0xC0u | (cp >> 6));
+		utf8[len++] = (char)(0x80u | (cp & 0x3Fu));
+	} else if (cp <= 0xFFFFu) {
+		utf8[len++] = (char)(0xE0u | (cp >> 12));
+		utf8[len++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+		utf8[len++] = (char)(0x80u | (cp & 0x3Fu));
+	} else {
+		return;
+	}
+	utf8[len] = '\0';
+
+	memset(&te, 0, sizeof(te));
+	te.type = SDL_EVENT_TEXT_INPUT;
+	te.text.windowID = (w && w->sdl) ? SDL_GetWindowID(w->sdl) : 0;
+	te.text.text = utf8;
+	if (w && w->sdl)
+		SDL_GetWindowSize(w->sdl, &ww, &wh);
+	if (user32_event_hook)
+		taken = user32_event_hook(&te, ww, wh);
+	if (taken || !w)
+		return;
+	if (user32_sjis_hook && cp >= 0x80u) {
+		ime_commit(w, utf8);
+		return;
+	}
+	if (cp == 0x2018 || cp == 0x2019)
+		cp = '\'';
+	else if (cp == 0x201C || cp == 0x201D)
+		cp = '"';
+	else if (cp == 0x2013 || cp == 0x2014)
+		cp = '-';
+	post(w->tid, w->hwnd, WM_CHAR, cp <= 0xFFu ? cp : '?', 1);
+}
+
+void user32_vr_kb_push_char(uint32_t codepoint)
+{
+	if ((uint32_t)(g_vr_kb.head - g_vr_kb.tail) >= VR_KB_Q_CAP)
+		return;
+	g_vr_kb.q[g_vr_kb.head % VR_KB_Q_CAP].kind = 1;
+	g_vr_kb.q[g_vr_kb.head % VR_KB_Q_CAP].code = codepoint;
+	g_vr_kb.q[g_vr_kb.head % VR_KB_Q_CAP].flags = 0;
+	g_vr_kb.head++;
+}
+
+void user32_vr_kb_push_vkey(uint32_t vk, uint32_t flags)
+{
+	if ((uint32_t)(g_vr_kb.head - g_vr_kb.tail) >= VR_KB_Q_CAP)
+		return;
+	g_vr_kb.q[g_vr_kb.head % VR_KB_Q_CAP].kind = 2;
+	g_vr_kb.q[g_vr_kb.head % VR_KB_Q_CAP].code = vk;
+	g_vr_kb.q[g_vr_kb.head % VR_KB_Q_CAP].flags = flags;
+	g_vr_kb.head++;
+}
+
+void user32_vr_kb_step(void)
+{
+	Wnd *w = vr_kb_target_wnd();
+
+	if (g_vr_kb.held_active) {
+		vr_dispatch_key(w, g_vr_kb.held_sc, g_vr_kb.held_vk,
+				g_vr_kb.held_ext, 0);
+		if (g_vr_kb.held_shift)
+			vr_dispatch_key(w, SDL_SCANCODE_LSHIFT, 0x10, 0, 0);
+		g_vr_kb.held_active = 0;
+		g_vr_kb.held_shift = 0;
+		return;
+	}
+	if (g_vr_kb.tail == g_vr_kb.head)
+		return;
+
+	struct vr_kb_queued ev = g_vr_kb.q[g_vr_kb.tail % VR_KB_Q_CAP];
+
+	g_vr_kb.tail++;
+	if (!w)
+		return;
+
+	if (ev.kind == 2) {
+		uint32_t vk = ev.code & 0xFFu;
+		SDL_Scancode sc = vr_vk_to_scancode(vk);
+		int ext = (ev.flags & 1u) != 0;
+		int shift = (ev.flags & 2u) != 0;
+
+		if (sc == SDL_SCANCODE_UNKNOWN)
+			return;
+		if (shift)
+			vr_dispatch_key(w, SDL_SCANCODE_LSHIFT, 0x10, 0, 1);
+		vr_dispatch_key(w, sc, vk, ext, 1);
+		g_vr_kb.held_active = 1;
+		g_vr_kb.held_sc = sc;
+		g_vr_kb.held_vk = vk;
+		g_vr_kb.held_ext = ext;
+		g_vr_kb.held_shift = shift;
+	} else if (ev.kind == 1) {
+		uint32_t cp = ev.code;
+		SDL_Scancode sc = SDL_SCANCODE_UNKNOWN;
+		uint32_t vk = 0;
+		int shift = 0;
+
+		if (cp >= 0x20u && cp <= 0x7Eu &&
+		    vr_ascii_to_scancode_vk(cp, &sc, &vk, &shift)) {
+			if (shift)
+				vr_dispatch_key(w, SDL_SCANCODE_LSHIFT, 0x10, 0,
+						1);
+			vr_dispatch_key(w, sc, vk, 0, 1);
+			g_vr_kb.held_active = 1;
+			g_vr_kb.held_sc = sc;
+			g_vr_kb.held_vk = vk;
+			g_vr_kb.held_ext = 0;
+			g_vr_kb.held_shift = shift;
+		}
+		vr_dispatch_text(w, cp);
+	}
+}

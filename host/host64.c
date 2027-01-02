@@ -142,6 +142,10 @@
 #include "signin/signin_pol.h"
 #endif
 #include "appdefaults.h"
+#include "vr/vr_state.h"
+#ifdef XI_VR
+#include "vr/vr_hooks.h"
+#endif
 #include "pol_req.h"
 #include "prefpath.h"
 #include "modern.h"
@@ -2389,8 +2393,483 @@ static void host_frame_add(void)
 			 g_host_frame[i].name, g_host_frame[i].fn);
 }
 
+#ifdef XI_VR
+#ifdef FFXI_WRAP_VR_CAM_VIEW
+extern GuestFn rt_wrap_vr_cam_view;
+static void vr_cam_view_wrap(Guest *g)
+{
+	uint32_t ret = rd32(g->esp) - RD;
+	uint32_t ctrl = g->ecx;
+	struct xi_vr_runtime_state *st = xi_vr_state();
+	int match = (ret == 0x1001555Eu);
+
+#ifdef FFXI_HOOK_FRAME_VIEW1
+	if (ret == (uint32_t)FFXI_HOOK_FRAME_VIEW1)
+		match = 1;
+#endif
+	if (match && st->active && st->session_running && st->cfg.follow)
+		gfx_vr_begin_frame();
+
+	rt_orig_vr_cam_view(g);
+	if (match && st->active && st->session_running && g->eax) {
+		float orig_v[16], work_v[16], r2ref[16], ref2r[16], new_v[16];
+		uint32_t seq, slot;
+		static int logged;
+
+		for (int i = 0; i < 16; ++i)
+			orig_v[i] = rdf32(g->eax + 4u * (uint32_t)i);
+		memcpy(st->base_view, orig_v, 64);
+		st->base_view_valid = 1;
+
+		if (!st->cfg.follow || !st->head_pose_valid)
+			return;
+
+		do {
+			seq = __atomic_load_n(&st->head_pose_seq,
+					      __ATOMIC_ACQUIRE);
+			memcpy(r2ref, st->room_to_ref, 64);
+			memcpy(ref2r, st->ref_to_room, 64);
+		} while ((seq & 1u) ||
+			 seq != __atomic_load_n(&st->head_pose_seq,
+						__ATOMIC_ACQUIRE));
+
+		memcpy(work_v, orig_v, 64);
+		if (st->cfg.level) {
+			float sign = orig_v[5] < 0.0f ? -1.0f : 1.0f;
+			float pitch =
+				atan2f(-orig_v[6] * sign, fabsf(orig_v[5]));
+			float cp = cosf(pitch), sp = sinf(pitch);
+			float lv[16] = {
+				1.0f, 0.0f, 0.0f, 0.0f, 0.0f, cp,   sp,	  0.0f,
+				0.0f, -sp,  cp,	  0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+			};
+			float tmp[16];
+
+			for (int r = 0; r < 4; ++r) {
+				for (int c = 0; c < 4; ++c) {
+					tmp[r * 4 + c] = work_v[r * 4 + 0] *
+								 lv[0 * 4 + c] +
+							 work_v[r * 4 + 1] *
+								 lv[1 * 4 + c] +
+							 work_v[r * 4 + 2] *
+								 lv[2 * 4 + c] +
+							 work_v[r * 4 + 3] *
+								 lv[3 * 4 + c];
+				}
+			}
+			memcpy(work_v, tmp, 64);
+		}
+		for (int r = 0; r < 4; ++r) {
+			for (int c = 0; c < 4; ++c) {
+				new_v[r * 4 + c] =
+					work_v[r * 4 + 0] * r2ref[0 * 4 + c] +
+					work_v[r * 4 + 1] * r2ref[1 * 4 + c] +
+					work_v[r * 4 + 2] * r2ref[2 * 4 + c] +
+					work_v[r * 4 + 3] * r2ref[3 * 4 + c];
+			}
+		}
+		for (int i = 0; i < 16; ++i)
+			wrf32(g->eax + 4u * (uint32_t)i, new_v[i]);
+
+		slot = (__atomic_load_n(&st->cam_ring_head, __ATOMIC_RELAXED) +
+			1u) &
+		       7u;
+		memcpy(st->cam_ring[slot].view, new_v, 64);
+		memcpy(st->cam_ring[slot].base_view, orig_v, 64);
+		memcpy(st->cam_ring[slot].ref_to_room, ref2r, 64);
+		st->cam_ring[slot].valid = 1u;
+		__atomic_store_n(&st->cam_ring_head, slot, __ATOMIC_RELEASE);
+
+		if (ctrl)
+			wr8(ctrl + 0xf4u, 1);
+		if (!logged) {
+			logged = 1;
+			rt_log("[recomp] vr: head-following camera active (VrCamera wrap, ret=0x%x level=%d base_up=(%.3f,%.3f,%.3f))\n",
+			       ret, st->cfg.level, orig_v[4], orig_v[5],
+			       orig_v[6]);
+		}
+	}
+}
+#endif
+
+#ifdef FFXI_WRAP_VR_CAM_PROJ
+static void vr_proj_eval_frustum_corners(const float e2ref[16],
+					 const float tx[2], const float ty[2],
+					 float near_z, float *horizontal,
+					 float *vertical, float *closest)
+{
+	for (int ix = 0; ix < 2; ++ix) {
+		for (int iy = 0; iy < 2; ++iy) {
+			for (int at_near = 0; at_near < 2; ++at_near) {
+				float rx = tx[ix];
+				float ry = ty[iy];
+				float rz = -1.0f;
+				float px, py, pz, z;
+
+				if (at_near) {
+					rx *= near_z;
+					ry *= near_z;
+					rz *= near_z;
+					px = rx * e2ref[0] + ry * e2ref[4] +
+					     rz * e2ref[8] + e2ref[12];
+					py = rx * e2ref[1] + ry * e2ref[5] +
+					     rz * e2ref[9] + e2ref[13];
+					pz = rx * e2ref[2] + ry * e2ref[6] +
+					     rz * e2ref[10] + e2ref[14];
+				} else {
+					px = rx * e2ref[0] + ry * e2ref[4] +
+					     rz * e2ref[8];
+					py = rx * e2ref[1] + ry * e2ref[5] +
+					     rz * e2ref[9];
+					pz = rx * e2ref[2] + ry * e2ref[6] +
+					     rz * e2ref[10];
+				}
+				z = -pz;
+				if (z <= 0.0f)
+					continue;
+				if (fabsf(px) / z > *horizontal)
+					*horizontal = fabsf(px) / z;
+				if (fabsf(py) / z > *vertical)
+					*vertical = fabsf(py) / z;
+				if (at_near && z < *closest)
+					*closest = z;
+			}
+		}
+	}
+}
+
+extern GuestFn rt_wrap_vr_cam_proj;
+static void vr_cam_proj_wrap(Guest *g)
+{
+	uint32_t ret = rd32(g->esp) - RD;
+	struct xi_vr_runtime_state *st = xi_vr_state();
+	static float last_wr_p0, last_wr_p5;
+
+	rt_orig_vr_cam_proj(g);
+	if (ret == 0x100155A1u && st->active && st->session_running && g->eax) {
+		const float near_z = 0.1f;
+		float orig_p[16], r2ref[16];
+		float horizontal = 0.0f, vertical = 0.0f, closest = near_z;
+		float p0, p5, new_p0, new_p5;
+		uint32_t seq;
+
+		for (int i = 0; i < 16; ++i)
+			orig_p[i] = rdf32(g->eax + 4u * (uint32_t)i);
+		p0 = orig_p[0];
+		p5 = orig_p[5];
+		if (!st->cfg.follow ||
+		    (p5 > 0.9f && fabsf(p5 - last_wr_p5) > 0.01f)) {
+			memcpy(st->flat_proj, orig_p, 64);
+			st->flat_proj_valid = 1;
+			st->flat_proj_11 = p0;
+			st->flat_proj_22 = p5;
+		}
+		if (!st->cfg.follow || !st->head_pose_valid)
+			return;
+
+		do {
+			seq = __atomic_load_n(&st->head_pose_seq,
+					      __ATOMIC_ACQUIRE);
+			memcpy(r2ref, st->room_to_ref, 64);
+		} while ((seq & 1u) ||
+			 seq != __atomic_load_n(&st->head_pose_seq,
+						__ATOMIC_ACQUIRE));
+		for (int e = 0; e < 2; ++e) {
+			float qx = st->eye[e].quat[0], qy = st->eye[e].quat[1];
+			float qz = st->eye[e].quat[2], qw = st->eye[e].quat[3];
+			float len2 = qx * qx + qy * qy + qz * qz + qw * qw;
+			float er[16], e2ref[16];
+			float tx[2] = { tanf(st->eye[e].fov[0]),
+					tanf(st->eye[e].fov[1]) };
+			float ty[2] = { tanf(st->eye[e].fov[3]),
+					tanf(st->eye[e].fov[2]) };
+
+			memset(er, 0, sizeof(er));
+			if (len2 < 1e-6f) {
+				er[0] = er[5] = er[10] = 1.0f;
+			} else {
+				float s = 1.0f / sqrtf(len2);
+				float x = qx * s, y = qy * s, z = qz * s,
+				      w = qw * s;
+				float xx = x * x, yy = y * y, zz = z * z;
+				float xy = x * y, xz = x * z, yz = y * z;
+				float wx = w * x, wy = w * y, wz = w * z;
+
+				er[0] = 1.0f - 2.0f * (yy + zz);
+				er[1] = 2.0f * (xy + wz);
+				er[2] = 2.0f * (xz - wy);
+				er[4] = 2.0f * (xy - wz);
+				er[5] = 1.0f - 2.0f * (xx + zz);
+				er[6] = 2.0f * (yz + wx);
+				er[8] = 2.0f * (xz + wy);
+				er[9] = 2.0f * (yz - wx);
+				er[10] = 1.0f - 2.0f * (xx + yy);
+			}
+			er[12] = st->eye[e].pos[0];
+			er[13] = st->eye[e].pos[1];
+			er[14] = st->eye[e].pos[2];
+			er[15] = 1.0f;
+			for (int r = 0; r < 4; ++r) {
+				for (int c = 0; c < 4; ++c) {
+					e2ref[r * 4 + c] =
+						er[r * 4 + 0] *
+							r2ref[0 * 4 + c] +
+						er[r * 4 + 1] *
+							r2ref[1 * 4 + c] +
+						er[r * 4 + 2] *
+							r2ref[2 * 4 + c] +
+						er[r * 4 + 3] *
+							r2ref[3 * 4 + c];
+				}
+			}
+			vr_proj_eval_frustum_corners(e2ref, tx, ty, near_z,
+						     &horizontal, &vertical,
+						     &closest);
+		}
+		new_p0 = (horizontal > 0.1f && p0 > 1.0f / horizontal) ?
+				 (1.0f / horizontal) :
+				 p0;
+		new_p5 = (vertical > 0.1f && p5 > 1.0f / vertical) ?
+				 (1.0f / vertical) :
+				 p5;
+		wrf32(g->eax, new_p0);
+		wrf32(g->eax + 20u, new_p5);
+		wrf32(g->eax + 32u, 0.0f);
+		wrf32(g->eax + 36u, 0.0f);
+		{
+			float p33 = rdf32(g->eax + 40u);
+			float p34 = rdf32(g->eax + 44u);
+			float p43 = rdf32(g->eax + 56u);
+			float slope = (fabsf(p34) > 1e-6f) ? (p33 / p34) : 0.0f;
+			float far_z =
+				(slope > 1.0f) ?
+					(-p43 / (fabsf(p34) * (slope - 1.0f))) :
+					0.0f;
+			float near_ref = closest * 0.99f;
+			float depth = (far_z > near_ref) ?
+					      (far_z / (far_z - near_ref)) :
+					      1.0f;
+			wrf32(g->eax + 40u, p34 * depth);
+			wrf32(g->eax + 56u, -fabsf(p34) * near_ref * depth);
+		}
+		last_wr_p0 = new_p0;
+		last_wr_p5 = new_p5;
+	}
+}
+#endif
+
+#ifdef FFXI_WRAP_VR_CURSOR_PROJECT
+extern GuestFn rt_wrap_vr_cursor_project;
+static void vr_cursor_project_wrap(Guest *g)
+{
+	uint32_t vptr = rd32(g->esp + 4u);
+	float w[3] = { 0.0f, 0.0f, 0.0f };
+
+	if (vptr) {
+		w[0] = rdf32(vptr);
+		w[1] = rdf32(vptr + 4u);
+		w[2] = rdf32(vptr + 8u);
+	}
+	rt_orig_vr_cursor_project(g);
+	if (vptr && (g->eax & 0xFFu) != 0) {
+		float sx = rdf32(vptr), sy = rdf32(vptr + 4u);
+
+		if (isfinite(w[0]) && isfinite(w[1]) && isfinite(w[2]) &&
+		    isfinite(sx) && isfinite(sy)) {
+			struct xi_vr_runtime_state *st = xi_vr_state();
+
+			memcpy(st->cursor_world, w, 12);
+			st->cursor_screen[0] = sx;
+			st->cursor_screen[1] = sy;
+			st->cursor_valid = 1;
+			{
+				static int logged;
+
+				if (logged < 4) {
+					logged++;
+					rt_log("[recomp] vr: cursor anchor (actor) world=(%.2f,%.2f,%.2f) screen=(%.1f,%.1f)\n",
+					       w[0], w[1], w[2], sx, sy);
+				}
+			}
+		}
+	}
+}
+#endif
+
+#ifdef FFXI_WRAP_VR_CURSOR_OBJECT
+extern GuestFn rt_wrap_vr_cursor_object;
+static void vr_cursor_object_wrap(Guest *g)
+{
+	uint32_t actor = g->ecx;
+	uint32_t vptr = rd32(g->esp + 4u);
+	float w[3] = { 0.0f, 0.0f, 0.0f };
+
+	if (actor) {
+		w[0] = rdf32(actor + 0x5c4u);
+		w[1] = rdf32(actor + 0x5c8u);
+		w[2] = rdf32(actor + 0x5ccu);
+	}
+	rt_orig_vr_cursor_object(g);
+	if (actor && vptr && (g->eax & 0xFFu) != 0) {
+		float sx = rdf32(vptr), sy = rdf32(vptr + 4u);
+
+		if (isfinite(w[0]) && isfinite(w[1]) && isfinite(w[2]) &&
+		    isfinite(sx) && isfinite(sy)) {
+			struct xi_vr_runtime_state *st = xi_vr_state();
+
+			memcpy(st->cursor_world, w, 12);
+			st->cursor_screen[0] = sx;
+			st->cursor_screen[1] = sy;
+			st->cursor_valid = 1;
+			{
+				static int logged;
+
+				if (logged < 4) {
+					logged++;
+					rt_log("[recomp] vr: cursor anchor (object) world=(%.2f,%.2f,%.2f) screen=(%.1f,%.1f)\n",
+					       w[0], w[1], w[2], sx, sy);
+				}
+			}
+		}
+	}
+}
+#endif
+
+#ifdef FFXI_WRAP_VR_NAMES_PASS
+extern GuestFn rt_wrap_vr_names_pass;
+static void vr_names_pass_wrap(Guest *g)
+{
+	struct xi_vr_runtime_state *st = xi_vr_state();
+
+	if (st->active && st->session_running)
+		st->in_names = 1;
+	rt_orig_vr_names_pass(g);
+	st->in_names = 0;
+	st->label_active = 0;
+}
+#endif
+
+#ifdef FFXI_WRAP_VR_LABELS_PROJECT
+extern GuestFn rt_wrap_vr_labels_project;
+static void vr_labels_project_wrap(Guest *g)
+{
+	uint32_t ret = rd32(g->esp) - RD;
+	uint32_t world_ptr = rd32(g->esp + 4u);
+	uint32_t screen_ptr = rd32(g->esp + 8u);
+	struct xi_vr_runtime_state *st = xi_vr_state();
+
+	rt_orig_vr_labels_project(g);
+	if (ret == 0x100831D2u && st->active && st->session_running &&
+	    world_ptr && screen_ptr) {
+		int visible = (g->eax & 0xFFu) != 0;
+
+		st->label_active = visible && (st->in_names || st->in_damage);
+		st->label_damage = st->in_damage;
+		if (visible) {
+			st->label_world[0] = rdf32(world_ptr);
+			st->label_world[1] = rdf32(world_ptr + 4u);
+			st->label_world[2] = rdf32(world_ptr + 8u);
+			st->label_proj[0] = (int32_t)rd32(screen_ptr);
+			st->label_proj[1] = (int32_t)rd32(screen_ptr + 4u);
+			st->label_proj[2] = (int32_t)rd32(screen_ptr + 8u);
+			if (st->label_active) {
+				static int logged_name, logged_dmg;
+
+				st->label_scopes++;
+				if (!st->label_damage && !logged_name) {
+					logged_name = 1;
+					rt_log("[recomp] vr: first name anchor world=(%.2f,%.2f,%.2f) proj=(%d,%d,%d)\n",
+					       st->label_world[0],
+					       st->label_world[1],
+					       st->label_world[2],
+					       st->label_proj[0],
+					       st->label_proj[1],
+					       st->label_proj[2]);
+				} else if (st->label_damage && !logged_dmg) {
+					logged_dmg = 1;
+					rt_log("[recomp] vr: first damage anchor world=(%.2f,%.2f,%.2f) proj=(%d,%d,%d)\n",
+					       st->label_world[0],
+					       st->label_world[1],
+					       st->label_world[2],
+					       st->label_proj[0],
+					       st->label_proj[1],
+					       st->label_proj[2]);
+				}
+			}
+		}
+	}
+}
+#endif
+
+#ifdef FFXI_WRAP_VR_LABELS_DAMAGE
+extern GuestFn rt_wrap_vr_labels_damage;
+static void vr_labels_damage_wrap(Guest *g)
+{
+	struct xi_vr_runtime_state *st = xi_vr_state();
+
+	if (st->active && st->session_running)
+		st->in_damage = 1;
+	rt_orig_vr_labels_damage(g);
+	st->in_damage = 0;
+	st->label_active = 0;
+	st->label_damage = 0;
+}
+#endif
+
+static void setup_vr_hooks(void)
+{
+	int n = 0;
+#ifdef FFXI_WRAP_VR_CAM_VIEW
+	RT_WRAP(vr_cam_view, RT_ORDER_NORMAL, vr_cam_view_wrap);
+	n++;
+#endif
+#ifdef FFXI_WRAP_VR_CAM_PROJ
+	RT_WRAP(vr_cam_proj, RT_ORDER_NORMAL, vr_cam_proj_wrap);
+	n++;
+#endif
+#ifdef FFXI_WRAP_VR_CURSOR_PROJECT
+	RT_WRAP(vr_cursor_project, RT_ORDER_NORMAL, vr_cursor_project_wrap);
+	n++;
+#endif
+#ifdef FFXI_WRAP_VR_CURSOR_OBJECT
+	RT_WRAP(vr_cursor_object, RT_ORDER_NORMAL, vr_cursor_object_wrap);
+	n++;
+#endif
+#ifdef FFXI_WRAP_VR_NAMES_PASS
+	RT_WRAP(vr_names_pass, RT_ORDER_NORMAL, vr_names_pass_wrap);
+	n++;
+#endif
+#ifdef FFXI_WRAP_VR_LABELS_PROJECT
+	RT_WRAP(vr_labels_project, RT_ORDER_NORMAL, vr_labels_project_wrap);
+	n++;
+#endif
+#ifdef FFXI_WRAP_VR_LABELS_DAMAGE
+	RT_WRAP(vr_labels_damage, RT_ORDER_NORMAL, vr_labels_damage_wrap);
+	n++;
+#endif
+	rt_log("[recomp] vr: installed %d guest VR wrap(s)\n", n);
+}
+#endif
+
 static void present_hook(void)
 {
+#ifdef XI_VR
+	{
+		struct xi_vr_runtime_state *st = xi_vr_state();
+
+		st->cursor_valid = 0;
+		if (st->active && st->session_running && st->cfg.follow) {
+			uint32_t cam = rd32(0x10457aacu + RD);
+
+			if (cam) {
+				uint32_t ctrl = rd32(cam + 0x50u);
+
+				if (ctrl)
+					wr8(ctrl + 0xf4u, 1);
+			}
+		}
+	}
+#endif
 	frametrace_hook_begin();
 	life_run(LIFE_FRAME);
 	frame60_frame();
@@ -2425,10 +2904,28 @@ static void present_hook(void)
 		want = 0, limit = 30;
 #endif
 	/* uncapped behind another app: held lower, so it costs less */
+#ifdef XI_VR
+	if (!(xi_vr_state()->active && xi_vr_state()->session_running) &&
+	    bg_fps() && !user32_focused() && (!limit || limit > bg_fps()))
+		limit = bg_fps();
+#else
 	if (bg_fps() && !user32_focused() && (!limit || limit > bg_fps()))
 		limit = bg_fps();
-	int world = xi_game_login_status() == 2;
+#endif
+	int login_st = xi_game_login_status();
+	int world = login_st == 2;
+#ifdef XI_VR
+	xi_vr_state()->game_login_status = login_st;
+#endif
 	int sim = world && frame_sim.fps;
+#ifdef XI_VR
+	int vr_paced = xi_vr_state()->active && xi_vr_state()->session_running;
+
+	if (vr_paced) {
+		want = 0;
+		limit = 0;
+	}
+#endif
 
 	if (sim)
 		want = 0;
@@ -2442,7 +2939,12 @@ static void present_hook(void)
 	 * wall-clock pace (frame_net_wait).
 	 */
 	int uncapped = object && (sim || g_fps_addon < 0) && want == 0;
+#ifdef XI_VR
+	int menus30 = !vr_paced && object && g_fps_addon < 0 && want < 2 &&
+		      !world;
+#else
 	int menus30 = object && g_fps_addon < 0 && want < 2 && !world;
+#endif
 
 	frame_present(uncapped, menus30, limit, want == 0, world);
 	frametrace_hook_end(want, limit,
@@ -2868,8 +3370,21 @@ int main(int argc, char **argv)
 	int nameplates_given = 0, nameplate_scale_given = 0,
 	    ui_aspect_given = 0, draw_given = 0, fps_given = 0, lod_given = 0;
 	int cexi = CEXI_OFF, cexi_given = 0, language_given = 0;
+	int vr_flag = (getenv("FFXI_VR") && atoi(getenv("FFXI_VR")) != 0);
+	int vr_fake =
+		(getenv("FFXI_VR_FAKE") && atoi(getenv("FFXI_VR_FAKE")) != 0);
 	float ui_aspect = 0.0f;
 	for (int i = 1; i + 1 < argc; i += 2) {
+		if (!strcmp(argv[i], "--vr")) {
+			vr_flag = 1;
+			--i;
+			continue;
+		} else if (!strcmp(argv[i], "--vr-fake")) {
+			vr_flag = 1;
+			vr_fake = 1;
+			--i;
+			continue;
+		}
 		if (!strcmp(argv[i], "--game"))
 			game = argv[i + 1];
 		else if (!strcmp(argv[i], "--gfx")) {
@@ -3426,6 +3941,25 @@ int main(int argc, char **argv)
 	wide_registry();
 	pad_registry();
 #endif
+#ifdef XI_VR
+	if (vr_flag) {
+		struct xi_vr_runtime_state *vst;
+
+		xi_vr_settings_init(data_dir, vr_fake);
+		vst = xi_vr_state();
+		if (vst->cfg.menu_width >= 640 && vst->cfg.menu_height >= 480) {
+			static const char KEY[] =
+				"HKEY_LOCAL_MACHINE\\SOFTWARE\\PlayOnlineUS\\SquareEnix\\FinalFantasyXI";
+			reg_override_dword(KEY, "0001", vst->cfg.menu_width);
+			reg_override_dword(KEY, "0002", vst->cfg.menu_height);
+			reg_override_dword(KEY, "0037", vst->cfg.menu_width);
+			reg_override_dword(KEY, "0038", vst->cfg.menu_height);
+			rt_log("[recomp] vr: 2D overlay resolution %ux%u (eye %ux%u, scale %.2f)\n",
+			       vst->cfg.menu_width, vst->cfg.menu_height,
+			       vst->eye_w, vst->eye_h, vst->cfg.scale);
+		}
+	}
+#endif
 #if defined(FFXI_WII) || defined(FFXI_FLAT_GUEST)
 	reg_env_overrides();
 #endif
@@ -3498,6 +4032,18 @@ int main(int argc, char **argv)
 #endif
 #if !defined(FFXI_WII) && !defined(__SWITCH__)
 	world_size(); /* after display_fit_start, which sizes a phone */
+#endif
+#ifdef XI_VR
+	if (vr_flag) {
+		const struct xi_vr_runtime_state *vst = xi_vr_state();
+
+		if (vst->cfg.menu_width >= 640 && vst->cfg.menu_height >= 480) {
+			static const char KEY[] =
+				"HKEY_LOCAL_MACHINE\\SOFTWARE\\PlayOnlineUS\\SquareEnix\\FinalFantasyXI";
+			reg_override_dword(KEY, "0003", vst->cfg.menu_width);
+			reg_override_dword(KEY, "0004", vst->cfg.menu_height);
+		}
+	}
 #endif
 	{
 		/*
@@ -3630,6 +4176,14 @@ int main(int argc, char **argv)
 	occl_setup();
 #endif
 	d3d8_setup();
+	if (vr_flag) {
+		xi_vr_settings_init(data_dir, vr_fake);
+		xi_vr_state()->enabled = 1;
+		xi_vr_xr_init();
+#ifdef XI_VR
+		setup_vr_hooks();
+#endif
+	}
 	host_frame_add();
 	d3d8_set_present_hook(present_hook);
 	ModernSetup ms = { game,

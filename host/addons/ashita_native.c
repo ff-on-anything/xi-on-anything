@@ -325,43 +325,111 @@ static int n_clipboard_set(lua_State *L)
 	return 1;
 }
 
+struct cached_wav {
+	char path[512];
+	SDL_AudioSpec spec;
+	Uint8 *data;
+	Uint32 len;
+};
+
+static SDL_AudioDeviceID g_sound_dev;
+static SDL_AudioSpec g_sound_dev_spec;
 static SDL_AudioStream *g_sounds[16];
+static unsigned int g_sound_evict;
+static struct cached_wav g_wav_cache[16];
+static unsigned int g_wav_evict;
 
 static int n_play_sound(lua_State *L)
 {
 	char host[1200];
-	xi_host_path(luaL_checkstring(L, 1), host, sizeof host);
+	struct cached_wav *w = NULL;
+	unsigned int slot = 0;
+	SDL_AudioStream *s;
+
+	xi_host_path(luaL_checkstring(L, 1), host, sizeof(host));
 	if (xi_headless)
-		return lua_pushboolean(L, 0), 1;
-	/* Free streams that finished playing. */
-	for (unsigned i = 0; i < sizeof g_sounds / sizeof *g_sounds; ++i)
-		if (g_sounds[i] && SDL_GetAudioStreamQueued(g_sounds[i]) <= 0)
-			SDL_DestroyAudioStream(g_sounds[i]), g_sounds[i] = NULL;
-	unsigned slot = 0;
-	while (slot < sizeof g_sounds / sizeof *g_sounds && g_sounds[slot])
-		++slot;
-	if (slot == sizeof g_sounds / sizeof *g_sounds)
 		return lua_pushboolean(L, 0), 1;
 	if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO))
 		return lua_pushboolean(L, 0), 1;
-	SDL_AudioSpec spec;
-	Uint8 *data = NULL;
-	Uint32 len = 0;
-	if (!SDL_LoadWAV(host, &spec, &data, &len)) {
-		xi_log_once(host, "play_sound: cannot load %s: %s", host,
-			    SDL_GetError());
-		return lua_pushboolean(L, 0), 1;
+	if (!g_sound_dev) {
+		g_sound_dev = SDL_OpenAudioDevice(
+			SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, NULL);
+		if (!g_sound_dev) {
+			xi_log_once(
+				"play_sound:open_dev",
+				"play_sound: SDL_OpenAudioDevice failed: %s",
+				SDL_GetError());
+			return lua_pushboolean(L, 0), 1;
+		}
+		SDL_GetAudioDeviceFormat(g_sound_dev, &g_sound_dev_spec, NULL);
+		SDL_ResumeAudioDevice(g_sound_dev);
 	}
-	SDL_AudioStream *s = SDL_OpenAudioDeviceStream(
-		SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+	/* Free streams that finished playing. */
+	for (unsigned int i = 0; i < sizeof(g_sounds) / sizeof(*g_sounds); ++i)
+		if (g_sounds[i] && SDL_GetAudioStreamQueued(g_sounds[i]) <= 0) {
+			SDL_UnbindAudioStream(g_sounds[i]);
+			SDL_DestroyAudioStream(g_sounds[i]);
+			g_sounds[i] = NULL;
+		}
+	while (slot < sizeof(g_sounds) / sizeof(*g_sounds) && g_sounds[slot])
+		++slot;
+	if (slot == sizeof(g_sounds) / sizeof(*g_sounds)) {
+		slot = g_sound_evict++ % (sizeof(g_sounds) / sizeof(*g_sounds));
+		SDL_UnbindAudioStream(g_sounds[slot]);
+		SDL_DestroyAudioStream(g_sounds[slot]);
+		g_sounds[slot] = NULL;
+	}
+	for (unsigned int i = 0; i < sizeof(g_wav_cache) / sizeof(*g_wav_cache);
+	     ++i) {
+		if (g_wav_cache[i].data &&
+		    strcmp(g_wav_cache[i].path, host) == 0) {
+			w = &g_wav_cache[i];
+			break;
+		}
+	}
+	if (!w) {
+		unsigned int cidx = sizeof(g_wav_cache) / sizeof(*g_wav_cache);
+
+		for (unsigned int i = 0;
+		     i < sizeof(g_wav_cache) / sizeof(*g_wav_cache); ++i) {
+			if (!g_wav_cache[i].data) {
+				cidx = i;
+				break;
+			}
+		}
+		if (cidx == sizeof(g_wav_cache) / sizeof(*g_wav_cache)) {
+			cidx = g_wav_evict++ %
+			       (sizeof(g_wav_cache) / sizeof(*g_wav_cache));
+			SDL_free(g_wav_cache[cidx].data);
+			g_wav_cache[cidx].data = NULL;
+			g_wav_cache[cidx].path[0] = '\0';
+		}
+		if (!SDL_LoadWAV(host, &g_wav_cache[cidx].spec,
+				 &g_wav_cache[cidx].data,
+				 &g_wav_cache[cidx].len)) {
+			xi_log_once(host, "play_sound: cannot load %s: %s",
+				    host, SDL_GetError());
+			return lua_pushboolean(L, 0), 1;
+		}
+		snprintf(g_wav_cache[cidx].path, sizeof(g_wav_cache[cidx].path),
+			 "%s", host);
+		w = &g_wav_cache[cidx];
+	}
+	s = SDL_CreateAudioStream(&w->spec, &g_sound_dev_spec);
 	if (s) {
 		SDL_SetAudioStreamGain(s, dsound_muted() ? 0.0f : 1.0f);
-		SDL_PutAudioStreamData(s, data, (int)len);
+		if (!SDL_BindAudioStream(g_sound_dev, s)) {
+			xi_log_once(
+				"play_sound:bind",
+				"play_sound: SDL_BindAudioStream failed: %s",
+				SDL_GetError());
+			SDL_DestroyAudioStream(s);
+			return lua_pushboolean(L, 0), 1;
+		}
+		SDL_PutAudioStreamData(s, w->data, (int)w->len);
 		SDL_FlushAudioStream(s);
-		SDL_ResumeAudioStreamDevice(s);
 		g_sounds[slot] = s;
 	}
-	SDL_free(data);
 	lua_pushboolean(L, s != NULL);
 	return 1;
 }

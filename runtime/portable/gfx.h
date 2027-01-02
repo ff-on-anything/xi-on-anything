@@ -376,6 +376,18 @@ typedef struct GfxDraw {
 	uint8_t caster; /* an opaque draw of the frame's 3D scene: it casts the sun's shadow */
 	uint8_t water; /* a draw of the game's water: its vertices came from a water model (d3d8.c) */
 	uint8_t fill; /* D3DFILLMODE */
+#ifdef XI_VR
+	uint8_t vr_target_arrow;
+	uint8_t vr_cursor_valid;
+	uint8_t vr_is_sky;
+	uint8_t vr_label;
+	uint8_t vr_label_damage;
+	float vr_cursor_world[3];
+	float vr_cursor_screen[2];
+	float vr_cursor_rt_h;
+	float vr_label_world[3];
+	int32_t vr_label_proj_z;
+#endif
 #if defined(FFXI_WII) || defined(XI_WII_HOST_TEST)
 	/*
 	 * Drawn inside a character mesh (d3d8_chars_scope): the back end may
@@ -716,6 +728,7 @@ typedef struct GfxCharItem {
 	GfxSampler env_samp;
 	uint64_t mesh_hash; /* FNV-1a of Os2 bone-space vertices (0 unknown) */
 	uint32_t nbones; /* actor bone count in palette */
+	uint32_t actor_key; /* guest model address for actor motion vectors */
 } GfxCharItem;
 /* An environment-mapped material's stage 1, as the game sets it: the camera-space normal (kind 1) or reflection
  * vector (kind 2) through D3DTS_TEXTURE1 (three coordinates), MODULATEALPHA_ADDCOLOR over stage 0 (the colour plus
@@ -857,6 +870,9 @@ int gfx_rt_supported(void);
 
 /* The frame is done: the back buffer goes to the window. */
 void gfx_present(GfxTex *backbuffer);
+#ifdef XI_VR
+void gfx_vr_begin_frame(void);
+#endif
 #if defined(__SWITCH__)
 void gfx_nx_swap_interval(
 	int n); /* gfx_gl.c: vblanks per frame, 1 or 2 (the render thread's) */

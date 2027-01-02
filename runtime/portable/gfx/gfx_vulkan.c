@@ -91,6 +91,64 @@
 #include "gfx_pbr_glsl.h"
 #include "gfx_pbr_pack.h"
 #include "gfx_scene.h"
+#include "gfx_vr_taa.inc"
+#define VR_IMG_XFER_DST VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+#define VR_IMG_XFER_SRC VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+#define VR_IMG_SHADER_RO VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+#define VR_IMG_DS_RO VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+#define VR_IMG_DS_ATT VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+#define VR_STAGE_EARLY_FT VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+#define VR_STAGE_LATE_FT VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+#define VR_ACC_DS_R VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+#define VR_ACC_DS_W VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+#include "gfx_vr_shadows.inc"
+#ifdef XI_VR
+#include "gfx_vr_mips.inc"
+#include "../../../host/vr/vr_state.h"
+#define VR_IMG_FSR_OPT \
+	VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR
+#define VR_ST_FSR_ATT \
+	VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR
+#define VR_ST_FSR_PIPE \
+	VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR
+#define VR_ST_FSR_PROPS \
+	VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR
+#define VR_ST_FSR_FEAT \
+	VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR
+#define VR_PIPE_FSR_BIT \
+	VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR
+
+static uint64_t vr_world_sort_key(int at, float dist, uint64_t c, uint64_t stp,
+				  uint64_t vbh, uint64_t tid)
+{
+	uint64_t db;
+
+	if (at) {
+		db = (uint64_t)(dist * 2.0f);
+		if (db > 255ull)
+			db = 255ull;
+		return (1ull << 62) | (db << 54) | (c << 52) | (stp << 51) |
+		       ((vbh & 0x7fffffffull) << 20) | (tid & 0xfffffull);
+	}
+	db = (uint64_t)(dist * 0.125f);
+	if (db > 15ull)
+		db = 15ull;
+	return (db << 56) | (c << 54) | (stp << 53) |
+	       ((vbh & 0x1fffffffull) << 20) | (tid & 0xfffffull);
+}
+
+static float vr_world_aniso(int at)
+{
+	int va;
+	float an;
+
+	if (at)
+		return 1.0f;
+	va = xi_vr_state()->cfg.vr_max_aniso;
+	an = (va > 1) ? (float)va : 1.0f;
+	return an > 16.0f ? 16.0f : an;
+}
+#endif
 
 #define FRAMES 3
 #define GFX_PROBES \
@@ -209,6 +267,7 @@ struct GfxTex {
 	struct GfxTex *pbr_albedo, *pbr_normal, *pbr_orm;
 	struct GfxTex *zone_next;
 	uint8_t pbr_checked, pbr_dumped;
+	uint8_t auto_mips;
 };
 
 struct GfxBuf {
@@ -233,6 +292,9 @@ struct GfxBuf {
 	uint32_t pbr_cpu_size;
 	float first_pos[3];
 	uint8_t has_first_pos;
+#ifdef XI_VR
+	uint64_t vr_e1_serial;
+#endif
 };
 
 typedef struct Chunk {
@@ -377,6 +439,12 @@ static GfxTex *g_scratch_depth;
 static uint32_t g_pending_clear; /* D3DCLEAR flags for the next load ops */
 static float g_clear_color[4], g_clear_z;
 static uint32_t g_clear_stencil;
+#ifdef XI_VR
+static VkRect2D g_vr_pass_area;
+static int g_vr_depth_readonly;
+static int g_has_fsr;
+static uint32_t g_fsr_tx = 8, g_fsr_ty = 8;
+#endif
 static VkPipeline g_bound;
 /*
  * The dynamic state draw_encode last set in this command buffer, so unchanged
@@ -1134,17 +1202,40 @@ static void gt_collect(void)
 
 static void gi_nl_read(uint32_t slot);
 static void gi_trace_read(uint32_t slot);
+#ifdef XI_VR
+static void vr_vk_flush_3d_batch(void);
+static void vr_vk_flush_overlays(void);
+static void vr_vk_buf_flush(const GfxBuf *b);
+static void vr_vk_gpu_wait_add(uint64_t ns);
+static void vr_vk_note_pass(const GfxTex *rt);
+static int vr_vk_is_ui_or_ov_rt(const GfxTex *rt);
+static int vr_vk_is_eye_rt(const GfxTex *rt);
+static int vr_vk_has_overlay_this_frame(void);
+static void vr_vk_note_world_cull(int culled);
+static void vr_vk_ts_mark_pre_shd(void);
+static VkImageView vr_vk_vrs_view_for_rt(const GfxTex *rt, uint32_t *out_tx,
+					 uint32_t *out_ty);
+static void vr_vk_draw_vismask_if_needed(VkCommandBuffer cb, const GfxTex *rt,
+					 int cleared_depth);
+#endif
 
 static void frame_begin(void)
 {
 	if (g_frame_open)
 		return;
 	Frame *f = &g_frames[g_frame];
+#ifdef XI_VR
+	uint64_t vr_wt0 = xi_vr_state()->active ? gfx_now_ns() : 0;
+#endif
 	uint64_t t0 = gfx_profiling || tracing_on() ? gfx_now_ns() : 0;
 
 	gfx_cpu_enter(GFX_CPU_GPU_WAIT);
 	wait_value(f->value);
 	gfx_cpu_leave(GFX_CPU_GPU_WAIT);
+#ifdef XI_VR
+	if (vr_wt0)
+		vr_vk_gpu_wait_add(gfx_now_ns() - vr_wt0);
+#endif
 	if (gfx_profiling && t0)
 		g_prof.sem_ns += gfx_now_ns() - t0;
 	if (tracing_on() && t0)
@@ -2061,6 +2152,9 @@ void gfx_buf_destroy(GfxBuf *b)
 {
 	if (!b)
 		return;
+#ifdef XI_VR
+	vr_vk_buf_flush(b);
+#endif
 	sun_cache_forget(b->b);
 	trash(2, (uint64_t)(uintptr_t)b->b, b->mem);
 	free(b->pbr_cpu);
@@ -2071,6 +2165,9 @@ void gfx_buf_upload(GfxBuf *b, const void *data, uint32_t size)
 {
 	if (!b)
 		return;
+#ifdef XI_VR
+	vr_vk_buf_flush(b);
+#endif
 	if (size > b->size)
 		size = b->size;
 	sun_cache_forget(
@@ -2219,6 +2316,46 @@ static GfxTex *tex_make(int type, uint32_t fmt, uint32_t w, uint32_t h,
 		t->vf = VK_FORMAT_B8G8R8A8_UNORM; /* TODO: decode on the CPU */
 	}
 	t->mips = t->levels;
+#ifdef XI_VR
+	if (xi_vr_state()->active && use == GFX_USE_SAMPLE &&
+	    type == GFX_TEX_2D && array == 0 && t->levels == 1 && t->w >= 16 &&
+	    t->h >= 16 && (t->w & (t->w - 1)) == 0 &&
+	    (t->h & (t->h - 1)) == 0) {
+		int is_32 = (fmt == F_A8R8G8B8 || fmt == F_X8R8G8B8 ||
+			     fmt == F_R5G6B5 || fmt == F_X1R5G5B5 ||
+			     fmt == F_A1R5G5B5 || fmt == F_A4R4G4B4) &&
+			    t->vf == VK_FORMAT_B8G8R8A8_UNORM && t->texel == 4;
+		int is_dxt = g_has_bc && (fmt == FOURCC('D', 'X', 'T', '1') ||
+					  fmt == FOURCC('D', 'X', 'T', '2') ||
+					  fmt == FOURCC('D', 'X', 'T', '3'));
+		if (is_32 || is_dxt) {
+			uint32_t gl = 1, m = t->w > t->h ? t->w : t->h;
+			static uint32_t s_auto_rgba, s_auto_dxt1, s_auto_dxt3;
+			uint32_t tot;
+
+			while (m > 1 && gl < 12) {
+				m >>= 1;
+				gl++;
+			}
+			t->auto_mips = 1;
+			t->levels = gl;
+			t->mips = gl;
+			if (fmt == FOURCC('D', 'X', 'T', '1'))
+				s_auto_dxt1++;
+			else if (fmt == FOURCC('D', 'X', 'T', '2') ||
+				 fmt == FOURCC('D', 'X', 'T', '3'))
+				s_auto_dxt3++;
+			else
+				s_auto_rgba++;
+			tot = s_auto_rgba + s_auto_dxt1 + s_auto_dxt3;
+			if (tot == 1 || tot == 25 || tot == 100 || tot == 300 ||
+			    tot == 600)
+				fprintf(stderr,
+					"[recomp] vr: auto_mips textures created: rgba=%u dxt1=%u dxt3=%u\n",
+					s_auto_rgba, s_auto_dxt1, s_auto_dxt3);
+		}
+	}
+#endif
 	/*
 	 * A large color target (FFXI's background) gets a whole mip chain. The
 	 * finished scene is shrunk through it, not with one bilinear sample per
@@ -2497,6 +2634,10 @@ void gfx_tex_destroy(GfxTex *t)
 {
 	if (!t)
 		return;
+#ifdef XI_VR
+	vr_vk_flush_3d_batch();
+	vr_vk_flush_overlays();
+#endif
 	/* PBR maps are owned by g_pbr.mats and freed on LRU eviction. */
 	t->pbr_albedo = NULL;
 	t->pbr_normal = NULL;
@@ -2608,6 +2749,84 @@ void gfx_tex_upload_rect(GfxTex *t, uint32_t face, uint32_t level, uint32_t x,
 				       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
 				       &c);
 		trace_inc32(&gfx_trace.blits, 1);
+#ifdef XI_VR
+		if (t->auto_mips && face == 0 && level == 0 && x == 0 &&
+		    y == 0 && w == t->w && h == t->h && t->levels > 1) {
+			int is_dxt = (t->block != 0);
+			int is_dxt3 = (t->fmt == FOURCC('D', 'X', 'T', '2') ||
+				       t->fmt == FOURCC('D', 'X', 'T', '3'));
+			int opaque = (t->fmt == F_X8R8G8B8 ||
+				      t->fmt == F_R5G6B5 ||
+				      t->fmt == F_X1R5G5B5);
+			uint8_t *cur = (uint8_t *)malloc((size_t)w * h * 4u);
+			uint32_t nw0 = w > 1u ? (w >> 1) : 1u;
+			uint32_t nh0 = h > 1u ? (h >> 1) : 1u;
+			uint8_t *next =
+				(uint8_t *)malloc((size_t)nw0 * nh0 * 4u);
+			if (cur && next) {
+				uint32_t cw = w, ch = h;
+
+				if (is_dxt)
+					vr_mips_decode_dxt_to_bgra(
+						dst, w, h, is_dxt3, cur);
+				else
+					memcpy(cur, dst, (size_t)w * h * 4u);
+				for (uint32_t mip = 1; mip < t->levels; ++mip) {
+					uint32_t nw = cw > 1u ? (cw >> 1) : 1u;
+					uint32_t nh = ch > 1u ? (ch >> 1) : 1u;
+					uint32_t mrows =
+						is_dxt ? (nh + 3u) / 4u : nh;
+					uint32_t mrow_bytes =
+						is_dxt ? ((nw + 3u) / 4u) *
+								 t->block :
+							 nw * 4u;
+					VkBuffer mbuf;
+					VkDeviceSize moff;
+					uint8_t *mdst;
+					VkBufferImageCopy mc = { 0 };
+					uint8_t *tmp;
+
+					vr_mips_downsample_bgra_2x2(cur, cw, ch,
+								    next, nw,
+								    nh, opaque,
+								    !opaque);
+					mdst = (uint8_t *)ring(
+						(size_t)mrow_bytes * mrows, 16,
+						&mbuf, &moff);
+					if (is_dxt)
+						vr_mips_encode_bgra_to_dxt(
+							next, nw, nh, is_dxt3,
+							mdst);
+					else
+						memcpy(mdst, next,
+						       (size_t)nw * nh * 4u);
+					VkImageSubresourceLayers msub = {
+						t->aspect, mip, face, 1
+					};
+					VkOffset3D moff0 = { 0, 0, 0 };
+					VkExtent3D mext = { nw, nh, 1 };
+
+					mc.bufferOffset = moff;
+					mc.imageSubresource = msub;
+					mc.imageOffset = moff0;
+					mc.imageExtent = mext;
+					vkCmdCopyBufferToImage(cb, mbuf, t->img,
+							       VR_IMG_XFER_DST,
+							       1, &mc);
+					trace_inc32(&gfx_trace.blits, 1);
+					if (mip < 32)
+						t->filled |= 1u << mip;
+					tmp = cur;
+					cur = next;
+					next = tmp;
+					cw = nw;
+					ch = nh;
+				}
+			}
+			free(cur);
+			free(next);
+		}
+#endif
 		tex_transition(cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
 				       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
@@ -2941,33 +3160,54 @@ static int begin_pass(void)
 	       sizeof(g_clear_color));
 	depth = depth_attachment();
 	ri.renderArea.extent = (VkExtent2D){ w, h };
+#ifdef XI_VR
+	if (g_vr_pass_area.extent.width > 0 && g_vr_pass_area.extent.height > 0)
+		ri.renderArea = g_vr_pass_area;
+#endif
 	ri.layerCount = 1;
 	ri.colorAttachmentCount = 1;
 	ri.pColorAttachments = &ca;
 	if (depth) {
-		tex_transition(
-			cb, depth,
-			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-			VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-				VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-			VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-				VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
-		da.imageView = attachment_view(depth, 0, 0);
-		da.imageLayout =
-			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-		da.loadOp = (g_pending_clear & 2) ?
-				    VK_ATTACHMENT_LOAD_OP_CLEAR :
-				    VK_ATTACHMENT_LOAD_OP_LOAD;
-		da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-		da.clearValue.depthStencil.depth = g_clear_z;
-		ri.pDepthAttachment = &da;
-		if (depth->has_stencil) {
-			sa = da;
-			sa.loadOp = (g_pending_clear & 4) ?
+#ifdef XI_VR
+		if (g_vr_depth_readonly) {
+			tex_transition(cb, depth, VR_IMG_DS_RO,
+				       VR_STAGE_EARLY_FT | VR_STAGE_LATE_FT,
+				       VR_ACC_DS_R);
+			da.imageView = attachment_view(depth, 0, 0);
+			da.imageLayout = VR_IMG_DS_RO;
+			da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			da.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+			ri.pDepthAttachment = &da;
+			if (depth->has_stencil) {
+				sa = da;
+				sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+				sa.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+				ri.pStencilAttachment = &sa;
+			}
+		} else
+#endif
+		{
+			tex_transition(cb, depth, VR_IMG_DS_ATT,
+				       VR_STAGE_EARLY_FT | VR_STAGE_LATE_FT,
+				       VR_ACC_DS_R | VR_ACC_DS_W);
+			da.imageView = attachment_view(depth, 0, 0);
+			da.imageLayout = VR_IMG_DS_ATT;
+			da.loadOp = (g_pending_clear & 2) ?
 					    VK_ATTACHMENT_LOAD_OP_CLEAR :
 					    VK_ATTACHMENT_LOAD_OP_LOAD;
-			sa.clearValue.depthStencil.stencil = g_clear_stencil;
-			ri.pStencilAttachment = &sa;
+			da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+			da.clearValue.depthStencil.depth = g_clear_z;
+			ri.pDepthAttachment = &da;
+			if (depth->has_stencil) {
+				sa = da;
+				sa.loadOp =
+					(g_pending_clear & 4) ?
+						VK_ATTACHMENT_LOAD_OP_CLEAR :
+						VK_ATTACHMENT_LOAD_OP_LOAD;
+				sa.clearValue.depthStencil.stencil =
+					g_clear_stencil;
+				ri.pStencilAttachment = &sa;
+			}
 		}
 		depth->used = g_serial, depth->rec = g_cb_index;
 		if (!g_rt_face && !g_rt_level)
@@ -2980,8 +3220,35 @@ static int begin_pass(void)
 	} else if (tracing_on() && gfx_pass_timing_on()) {
 		g_pass_ts = ts_begin(g_cb, game_pass());
 	}
+#ifdef XI_VR
+	int vr_cleared_z =
+		(depth && !g_vr_depth_readonly && ri.pDepthAttachment &&
+		 ri.pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ?
+			1 :
+			0;
+	VkRenderingFragmentShadingRateAttachmentInfoKHR vr_fsr_ai = {
+		VR_ST_FSR_ATT
+	};
+	if (g_has_fsr) {
+		uint32_t ftx = g_fsr_tx, fty = g_fsr_ty;
+		VkImageView fv = vr_vk_vrs_view_for_rt(g_rt, &ftx, &fty);
+
+		if (fv) {
+			vr_fsr_ai.imageView = fv;
+			vr_fsr_ai.imageLayout = VR_IMG_FSR_OPT;
+			vr_fsr_ai.shadingRateAttachmentTexelSize.width = ftx;
+			vr_fsr_ai.shadingRateAttachmentTexelSize.height = fty;
+			vr_fsr_ai.pNext = ri.pNext;
+			ri.pNext = &vr_fsr_ai;
+		}
+	}
+#endif
 	vkCmdBeginRendering(g_cb, &ri);
 	trace_inc32(&gfx_trace.passes, 1);
+#ifdef XI_VR
+	vr_vk_note_pass(g_rt);
+	vr_vk_draw_vismask_if_needed(g_cb, g_rt, vr_cleared_z);
+#endif
 	g_in_pass = 1;
 	g_bound = VK_NULL_HANDLE, g_dyn.valid = 0;
 	g_rt->used = g_serial, g_rt->rec = g_cb_index;
@@ -3286,6 +3553,22 @@ make_pipeline_n(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout,
 		VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO
 	};
 	pi.pNext = &ri;
+#ifdef XI_VR
+	VkPipelineFragmentShadingRateStateCreateInfoKHR fsr_st = {
+		VR_ST_FSR_PIPE
+	};
+	if (g_has_fsr && ncolor > 0) {
+		pi.flags |= VR_PIPE_FSR_BIT;
+		fsr_st.fragmentSize.width = 1;
+		fsr_st.fragmentSize.height = 1;
+		fsr_st.combinerOps[0] =
+			VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+		fsr_st.combinerOps[1] =
+			VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR;
+		fsr_st.pNext = pi.pNext;
+		pi.pNext = &fsr_st;
+	}
+#endif
 	pi.stageCount = fs ? 2 : 1;
 	pi.pStages = st;
 	pi.pVertexInputState = &vi;
@@ -3413,6 +3696,13 @@ static VkPipeline build_pipeline(const PipeKey *k, const uint32_t *vs,
 				blend_factor(sf, k->x8);
 			b.dstColorBlendFactor = b.dstAlphaBlendFactor =
 				blend_factor(df, k->x8);
+#ifdef XI_VR
+			if (k->pad && sf == 5 && (df == 6 || df == 2)) {
+				b.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+				b.dstAlphaBlendFactor =
+					VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+			}
+#endif
 			/*
 			 * SRC_ALPHA_SATURATE is not allowed for alpha. There it
 			 * is ONE.
@@ -3819,6 +4109,7 @@ static VkPipeline pipeline(const GfxDraw *d, GfxTex *depth, int *water)
 	uint8_t fill = (uint8_t)(d->fill == 2 && topo == 2 && g_has_lines);
 	uint8_t pixel = 0;
 	uint8_t wmode = (uint8_t)*water;
+	uint8_t vr_over = 0;
 	uint32_t flags;
 	struct pipe_gen_ent *set = NULL;
 	PipeKey k;
@@ -3828,9 +4119,18 @@ static VkPipeline pipeline(const GfxDraw *d, GfxTex *depth, int *water)
 	if (g_fxs.fx != 0.0f && g_fxs.light != 0.0f && d->vs.lighting &&
 	    !d->vs.rhw && !d->vs.prog && !d->vs.flat)
 		pixel = g_fxs.light >= 2.0f ? 2 : 1;
+#ifdef XI_VR
+	{
+		const struct xi_vr_runtime_state *vst = xi_vr_state();
+
+		if (vst->active && vst->session_running && d->vs.rhw &&
+		    d->pipe.blend && vr_vk_is_ui_or_ov_rt(g_rt))
+			vr_over = 1;
+	}
+#endif
 	flags = (uint32_t)has_st | ((uint32_t)x8 << 1) | ((uint32_t)topo << 2) |
 		((uint32_t)fill << 4) | ((uint32_t)wmode << 5) |
-		((uint32_t)pixel << 8);
+		((uint32_t)pixel << 8) | ((uint32_t)vr_over << 10);
 	if (d->pipe_gen) {
 		uint64_t h = d->pipe_gen ^ ((uint64_t)color << 11) ^
 			     ((uint64_t)dfmt << 22) ^ ((uint64_t)flags << 33);
@@ -3862,6 +4162,7 @@ static VkPipeline pipeline(const GfxDraw *d, GfxTex *depth, int *water)
 	k.x8 = x8;
 	k.topo = topo;
 	k.fill = fill;
+	k.pad = vr_over;
 	p = pipeline_for(&k, d->vs_tokens, d->ps_tokens);
 	if (p) {
 		if (set) {
@@ -3919,6 +4220,59 @@ struct samp_entry {
 enum { SAMP_DM_SIZE = 64 };
 static struct samp_entry g_samp_dm[SAMP_DM_SIZE];
 
+#ifdef XI_VR
+#define VR_SAMP_NO_NEG_BIAS 1u
+#define VR_SAMP_NO_ANISO 2u
+
+static float vr_draw_aniso_override(int alpha_func, uint8_t *pad0)
+{
+	int va = xi_vr_state()->cfg.vr_max_aniso;
+	float an = (va > 1) ? (float)va : 1.0f;
+
+	if (alpha_func && alpha_func != 8) {
+		*pad0 |= VR_SAMP_NO_NEG_BIAS | VR_SAMP_NO_ANISO;
+		return 1.0f;
+	}
+	return an;
+}
+
+static void vr_apply_sampler_overrides(const GfxSampler *k,
+				       VkSamplerCreateInfo *si)
+{
+	const struct xi_vr_runtime_state *vst = xi_vr_state();
+	int q;
+
+	if (!vst->active || !vst->session_running || k->min < 2 || k->mip <= 0)
+		return;
+	if (g_has_aniso) {
+		if (vst->cfg.vr_max_aniso <= 1 ||
+		    (k->pad[0] & VR_SAMP_NO_ANISO)) {
+			si->anisotropyEnable = VK_FALSE;
+			si->maxAnisotropy = 1.0f;
+		} else {
+			int mx = vst->cfg.vr_max_aniso;
+			float va = (float)(mx > 16 ? 16 : mx);
+
+			if (va > g_max_aniso)
+				va = g_max_aniso;
+			if (!si->anisotropyEnable || va > si->maxAnisotropy) {
+				si->anisotropyEnable = VK_TRUE;
+				si->maxAnisotropy = va;
+			}
+		}
+	}
+	q = vst->cfg.vr_mip_bias_pct / 10;
+	if (q < -20)
+		q = -20;
+	else if (q > 20)
+		q = 20;
+	/* Never undersample alpha-tested foliage below mip 0. */
+	if ((k->pad[0] & VR_SAMP_NO_NEG_BIAS) && q < 0)
+		q = 0;
+	si->mipLodBias = (float)q * 0.10f;
+}
+#endif
+
 static uint64_t sampler_pack_key(const GfxSampler *k)
 {
 	uint64_t au = k->addr_u >= 2 && k->addr_u <= 5 ? k->addr_u : 1;
@@ -3935,10 +4289,44 @@ static uint64_t sampler_pack_key(const GfxSampler *k)
 	uint64_t lc = mip ? k->lod_cap : 0;
 	uint32_t a = k->border >> 24, rgb = k->border & 0xFFFFFFu;
 	uint64_t bc = a < 128 ? 0 : rgb >= 0x808080u ? 2 : 1;
+	uint64_t mb = 8ull;
+#ifdef XI_VR
+	{
+		const struct xi_vr_runtime_state *vst = xi_vr_state();
+
+		if (vst->active && vst->session_running && k->min >= 2 &&
+		    k->mip > 0) {
+			if (g_has_aniso) {
+				if (vst->cfg.vr_max_aniso <= 1 ||
+				    (k->pad[0] & VR_SAMP_NO_ANISO)) {
+					aniso = 0;
+				} else {
+					uint64_t va =
+						vst->cfg.vr_max_aniso > 16 ?
+							16ull :
+							(uint64_t)vst->cfg
+								.vr_max_aniso;
+					if (va > aniso)
+						aniso = va;
+				}
+			}
+			int q = vst->cfg.vr_mip_bias_pct / 10;
+
+			if (q < -20)
+				q = -20;
+			else if (q > 20)
+				q = 20;
+			/* Keep alpha-tested foliage at mip 0 or above. */
+			if ((k->pad[0] & VR_SAMP_NO_NEG_BIAS) && q < 0)
+				q = 0;
+			mb = (uint64_t)(q + 24);
+		}
+	}
+#endif
 
 	return 1ull | (au << 1) | (av << 4) | (aw << 7) | (mag << 10) |
 	       (min << 12) | (mip << 14) | (bc << 16) | (aniso << 18) |
-	       (ml << 24) | (lc << 32);
+	       (ml << 24) | (lc << 32) | (mb << 40);
 }
 
 static VkSampler sampler_by_key(const GfxSampler *k, uint64_t pk,
@@ -3977,6 +4365,9 @@ static VkSampler sampler_by_key(const GfxSampler *k, uint64_t pk,
 						   g_max_aniso :
 						   (float)k->max_aniso;
 		}
+#ifdef XI_VR
+		vr_apply_sampler_overrides(k, &si);
+#endif
 		if (k->mip == 0) /* not mipmapped: the first level alone */
 			si.minLod = 0.0f, si.maxLod = 0.25f;
 		else {
@@ -4799,7 +5190,11 @@ static void draw_encode(const GfxDraw *d)
 			view = fsr[i], t->used = g_serial, t->rec = g_cb_index;
 		else {
 			view = t->view;
-			if (g_fxs.fx != 0.0f) {
+			if (g_fxs.fx != 0.0f
+#ifdef XI_VR
+			    || xi_vr_state()->active
+#endif
+			) {
 				/*
 				 * The world's solid textures with every mip
 				 * present: trilinear and anisotropic
@@ -4807,20 +5202,36 @@ static void draw_encode(const GfxDraw *d)
 				 */
 				if (!d->vs.rhw && d->depth.zwrite &&
 				    !d->fs.st[i].projected &&
-				    g_fxs.aniso > 1.0f && t->levels > 1 &&
-				    t->levels < 32 &&
+				    (g_fxs.aniso > 1.0f
+#ifdef XI_VR
+				     || (xi_vr_state()->active &&
+					 xi_vr_state()->cfg.vr_max_aniso > 1)
+#endif
+					     ) &&
+				    t->levels > 1 && t->levels < 32 &&
 				    t->filled == (1u << t->levels) - 1 &&
-				    sk.min >= 2)
-					sk.min = 3, sk.mip = 2,
-					sk.max_aniso =
-						(uint8_t)(g_fxs.aniso > 16.0f ?
-								  16.0f :
-								  g_fxs.aniso);
+				    sk.min >= 2) {
+					float an = g_fxs.aniso > 1.0f ?
+							   g_fxs.aniso :
+							   1.0f;
+#ifdef XI_VR
+					if (xi_vr_state()->active)
+						an = vr_draw_aniso_override(
+							d->fs.alpha_func,
+							&sk.pad[0]);
+#endif
+					sk.min = an > 1.0f ? 3 : 2;
+					sk.mip = 2;
+					sk.max_aniso = (uint8_t)(an > 16.0f ?
+									 16.0f :
+									 an);
+				}
 				/*
 				 * The finished scene drawn smaller: sample
 				 * through its mips.
 				 */
-				else if (t->scene && t->mipview)
+				else if (g_fxs.fx != 0.0f && t->scene &&
+					 t->mipview)
 					sk.min = 3, sk.mag = 2, sk.mip = 2,
 					sk.max_aniso = 16, sk.max_level = 0,
 					view = t->mipview;
@@ -4998,10 +5409,31 @@ static void draw_encode(const GfxDraw *d)
 		vkCmdDraw(cb, n, 1, d->vertex_start, 0);
 }
 
+#ifdef XI_VR
+static int vr_vk_intercept_world_blit(const GfxDraw *d);
+static int vr_vk_draw_3d_stereo(const GfxDraw *d);
+static int vr_vk_draw_rhw_stereo(const GfxDraw *d);
+static int vr_vk_intercept_screen_fade(const GfxDraw *d);
+static int vr_vk_note_clear(uint32_t flags, const float c[4], float z);
+static int vr_vk_world_draw(const GfxWorldFrame *f);
+static int vr_vk_chars_draw(const GfxCharFrame *f);
+static void vr_vk_forget_tex(const GfxTex *t);
+#endif
+
 void gfx_draw(const GfxDraw *d)
 {
 	if (!g_dev || !d->count)
 		return;
+#ifdef XI_VR
+	if (vr_vk_intercept_world_blit(d))
+		return;
+	if (vr_vk_draw_3d_stereo(d))
+		return;
+	if (vr_vk_draw_rhw_stereo(d))
+		return;
+	if (vr_vk_intercept_screen_fade(d))
+		return;
+#endif
 	uint64_t t0 = gfx_profiling ? gfx_now_ns() : 0;
 
 	gfx_cpu_enter(GFX_CPU_ENCODE);
@@ -5030,6 +5462,10 @@ void gfx_clear(uint32_t nrects, const int32_t *rects, uint32_t flags,
 	float c[4] = { ((color >> 16) & 255) / 255.0f,
 		       ((color >> 8) & 255) / 255.0f, (color & 255) / 255.0f,
 		       (color >> 24) / 255.0f };
+#ifdef XI_VR
+	if (vr_vk_note_clear(flags, c, z))
+		c[0] = c[1] = c[2] = c[3] = 0.0f;
+#endif
 	uint32_t w, h;
 	color_size(&w, &h);
 	int whole = !nrects && vp[0] == 0 && vp[1] == 0 && vp[2] >= w &&
@@ -8167,8 +8603,7 @@ int gfx_rt_supported(void)
 	"}\n"                                                                                                                                                            \
 	"#endif\n"                                                                                                                                                       \
 	"#if W_CHARSH\n"                                                                                                                                                 \
-	"float sh_char(uint c, vec3 wp, vec3 n, float nl, bool soft) {\n"                                                                                                \
-	"  float off = 1.0 + 4.0 * sqrt(1.0 - nl * nl);\n"                                                                                                               \
+	"float sh_char(uint c, vec3 wp, vec3 n, float off, float nl, bool soft) {\n"                                                                                     \
 	"  float t = S.ctx.x;\n" /* the fitted layer, when there is one and the point is in it */                                                                        \
 	"  if (t > 0.0) {\n"                                                                                                                                             \
 	"    vec4 h = S.cm[0] * vec4(wp + n * (t * off) + S.sdirc[0].xyz * t, 1.0);\n"                                                                                   \
@@ -8203,12 +8638,22 @@ int gfx_rt_supported(void)
 	"float sh_at(uint c, vec3 wp, vec3 n, bool soft) {\n"                                                                                                            \
 	"  vec3 sd = S.sdirc[c].xyz;\n"                                                                                                                                  \
 	"  float nl = sat(dot(n, sd)), t = S.cas[c].y;\n" /* more the more the surface turns from it */                                                                  \
-	"  vec4 h = S.m[c] * vec4(wp + n * (t * (1.0 + 4.0 * sqrt(1.0 - nl * nl))) + sd * t, 1.0);\n"                                                                    \
+	"  float off = 1.0 + 4.0 * sqrt(1.0 - nl * nl);\n"                                                                                                               \
+	"  vec4 h = S.m[c] * vec4(wp + n * (t * off) + sd * t, 1.0);\n"                                                                                                  \
 	"  if (abs(h.x) > 0.995 || abs(h.y) > 0.995) return -1.0;\n"                                                                                                     \
 	"  vec2 uv = vec2(h.x * 0.5 + 0.5, 0.5 - h.y * 0.5);\n"                                                                                                          \
 	"  float v;\n"                                                                                                                                                   \
 	"#if W_SOFT == 0\n"                                                                                                                                              \
+	"#if W_VR\n"                                                                                                                                                     \
+	"  if (c == 0u) {\n"                                                                                                                                             \
+	"    vec2 d = vec2(0.5 * S.info.w, 0.35 * S.info.w);\n"                                                                                                          \
+	"    v = 0.5 * (sh_cmp(zm, uv + d, c, h.z) + sh_cmp(zm, uv - d, c, h.z));\n"                                                                                     \
+	"  } else {\n"                                                                                                                                                   \
+	"    v = sh_cmp(zm, uv, c, h.z);\n"                                                                                                                              \
+	"  }\n"                                                                                                                                                          \
+	"#else\n"                                                                                                                                                        \
 	"  v = sh_cmp(zm, uv, c, h.z);\n"                                                                                                                                \
+	"#endif\n"                                                                                                                                                       \
 	"#else\n"                                                                                                                                                        \
 	"#if W_SOFT == 2\n"                                                                                                                                              \
 	"  if (soft && S.pk.x > 0.0) {\n" /* soft: all the taps in the nearest cascade, half in the next, a quarter beyond */                                            \
@@ -8224,8 +8669,21 @@ int gfx_rt_supported(void)
 	"                      sh_cmp(zm, uv + e.yx, c, h.z) + sh_cmp(zm, uv + e.yy, c, h.z));\n"                                                                        \
 	"    v = mix(v, 1.0, (1.0 - nl / 0.15) * (1.0 - abs(2.0 * w - 1.0)));\n"                                                                                         \
 	"  }\n"                                                                                                                                                          \
-	"#if W_CHARSH\n"                                                                                                                                                 \
-	"  if (v > 0.0 && S.info.y > 0.0) v = min(v, sh_char(c, wp, n, nl, soft));\n"                                                                                    \
+	"#if W_VR\n"                                                                                                                                                     \
+	"  if (c < 2u && S.cas[2u + c].w > 0.001) {\n"                                                                                                                   \
+	"    vec3 psd = S.sdirc[2u + c].xyz;\n"                                                                                                                          \
+	"    float pnl = sat(dot(n, psd)), pt = S.cas[2u + c].y;\n"                                                                                                      \
+	"    float poff = 1.0 + 4.0 * sqrt(1.0 - pnl * pnl);\n"                                                                                                          \
+	"    vec4 ph = S.m[2u + c] * vec4(wp + n * (pt * poff) + psd * pt, 1.0);\n"                                                                                      \
+	"    if (abs(ph.x) <= 0.995 && abs(ph.y) <= 0.995) {\n"                                                                                                          \
+	"      vec2 puv = vec2(ph.x * 0.5 + 0.5, 0.5 - ph.y * 0.5);\n"                                                                                                   \
+	"      float pv = sh_cmp(zm, puv, 2u + c, ph.z);\n"                                                                                                              \
+	"      v = mix(v, pv, S.cas[2u + c].w);\n"                                                                                                                       \
+	"    }\n"                                                                                                                                                        \
+	"  }\n"                                                                                                                                                          \
+	"#endif\n"                                                                                                                                                       \
+	"#if W_CHARSH && !(W_VR && W_ATEST)\n"                                                                                                                           \
+	"  if (v > 0.0 && (S.info.y > 0.0 || S.ctx.x > 0.0)) v = min(v, sh_char(c, wp, n, off, nl, soft));\n"                                                            \
 	"#endif\n"                                                                                                                                                       \
 	"  return v;\n"                                                                                                                                                  \
 	"}\n"                                                                                                                                                            \
@@ -8254,6 +8712,32 @@ int gfx_rt_supported(void)
 	"  }\n"                                                                                                                                                          \
 	"  return 1.0;\n"                                                                                                                                                \
 	"}\n"                                                                                                                                                            \
+	"#if W_VR && W_ATEST\n"                                                                                                                                          \
+	"float sh_leaf(vec3 wp) {\n"                                                                                                                                     \
+	"  vec3 dv = wp - S.cam.xyz;\n"                                                                                                                                  \
+	"  float d2 = dot(dv, dv);\n"                                                                                                                                    \
+	"  uint nc = uint(S.info.x);\n"                                                                                                                                  \
+	"  for (uint c = 0u; c < nc; ++c) {\n"                                                                                                                           \
+	"    float r = S.cas[c].x;\n"                                                                                                                                    \
+	"    if (S.cas[c].w == 0.0 || d2 > r * r) continue;\n"                                                                                                           \
+	"    vec4 h = S.m[c] * vec4(wp + S.sdirc[c].xyz * (2.5 * S.cas[c].y), 1.0);\n"                                                                                   \
+	"    if (abs(h.x) > 0.995 || abs(h.y) > 0.995) continue;\n"                                                                                                      \
+	"    vec2 uv = vec2(h.x * 0.5 + 0.5, 0.5 - h.y * 0.5);\n"                                                                                                        \
+	"    vec2 d = vec2(0.5 * S.info.w, 0.35 * S.info.w);\n"                                                                                                          \
+	"    float v = 0.5 * (sh_cmp(zm, uv + d, c, h.z) + sh_cmp(zm, uv - d, c, h.z));\n"                                                                               \
+	"    if (c < 2u && S.cas[2u + c].w > 0.001) {\n"                                                                                                                 \
+	"      vec4 ph = S.m[2u + c] * vec4(wp + S.sdirc[2u + c].xyz * (2.5 * S.cas[2u + c].y), 1.0);\n"                                                                 \
+	"      if (abs(ph.x) <= 0.995 && abs(ph.y) <= 0.995) {\n"                                                                                                        \
+	"        vec2 puv = vec2(ph.x * 0.5 + 0.5, 0.5 - ph.y * 0.5);\n"                                                                                                 \
+	"        v = mix(v, sh_cmp(zm, puv, 2u + c, ph.z), S.cas[2u + c].w);\n"                                                                                          \
+	"      }\n"                                                                                                                                                      \
+	"    }\n"                                                                                                                                                        \
+	"    if (c + 1u >= nc) v = mix(v, 1.0, sat((d2 - 0.72 * r * r) / (0.28 * r * r)));\n"                                                                            \
+	"    return mix(1.0, v, S.info.z);\n"                                                                                                                            \
+	"  }\n"                                                                                                                                                          \
+	"  return 1.0;\n"                                                                                                                                                \
+	"}\n"                                                                                                                                                            \
+	"#endif\n"                                                                                                                                                       \
 	"#endif\n"
 
 /*
@@ -8684,7 +9168,7 @@ static const char WORLD_GLSL[] =
 	"layout(location = 9) in vec4 i_gi;\n"
 	"#endif\n" PBR_WORLD_HELPERS_GLSL "layout(location = 0) out vec4 oc;\n"
 	"void main() {\n"
-	"#if W_PIXEL || W_SHADOW\n"
+	"#if (W_PIXEL || W_SHADOW) && (W_PBR && W_PIXEL && W_BINDLESS)\n"
 	"  vec3 N = (D.flags & 32u) != 0u ? normalize(i_nrm) : i_nrm;\n"
 	"  vec3 Ng = normalize(N);\n"
 	"#endif\n"
@@ -8745,6 +9229,10 @@ static const char WORLD_GLSL[] =
 	"  float oa = sat(4.0 * tx.a * i_col.a);\n"
 	"#if W_ATEST\n"
 	"  if (!(oa * 255.0 > F.params.x)) discard;\n"
+	"#endif\n"
+	"#if (W_PIXEL || W_SHADOW) && !(W_PBR && W_PIXEL && W_BINDLESS) && !(W_VR && W_ATEST && !W_PIXEL && !W_SHDEBUG && !W_SPEC)\n"
+	"  vec3 N = (D.flags & 32u) != 0u ? normalize(i_nrm) : i_nrm;\n"
+	"  vec3 Ng = normalize(N);\n"
 	"#endif\n"
 	"  vec3 c = i_col.rgb;\n"
 	"#if W_PIXEL || W_SHADOW || W_AO\n"
@@ -8822,7 +9310,11 @@ static const char WORLD_GLSL[] =
 	"  }\n"
 	"#endif\n"
 	"  if (any(greaterThan(sun, vec3(0.0)))) {\n"
+	"#if W_VR && W_ATEST\n"
+	"    shv = sh_leaf(i_wpos);\n"
+	"#else\n"
 	"    shv = shadow(i_wpos, Ng, true);\n"
+	"#endif\n"
 	"    vec3 Y = vec3(0.2126, 0.7152, 0.0722);\n" /* where the lamps outshine the sun or moon, its shadow fades out */
 	"    shv = mix(shv, 1.0, sat(S.ctx.w * dot(lmp, Y) / max(dot(sun, Y), 1e-4)));\n"
 	"    sun *= shv;\n"
@@ -9636,10 +10128,13 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 				   int fragment)
 {
 	uint32_t mk;
-	int bl, pbr_rt;
-	char d[576];
+	int bl, pbr_rt, vr_fast = 0;
+	char d[608];
 	VkShaderModule m;
 
+#ifdef XI_VR
+	vr_fast = (xi_vr_state()->active != 0);
+#endif
 	if (chars)
 		k &= ~(uint32_t)(WK_PIXEL | WK_ATEST | WK_PBR_RT);
 	else
@@ -9649,7 +10144,7 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 	pbr_rt = fragment && !chars && g_pbr.on && (k & WK_PBR_RT) != 0;
 	mk = (uint32_t)fragment | ((uint32_t)chars << 1) | ((k & 255u) << 2) |
 	     ((sv & 127u) << 10) | ((uint32_t)pbr_rt << 17) |
-	     ((uint32_t)(g_pbr.on != 0) << 18);
+	     ((uint32_t)(g_pbr.on != 0) << 18) | ((uint32_t)vr_fast << 19);
 	m = VK_NULL_HANDLE;
 	pthread_mutex_lock(&g_world_mod_lock);
 	for (uint32_t i = 0; i < g_world.nmod; ++i)
@@ -9668,7 +10163,7 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 		"#define W_CHARSH %d\n#define W_BAND %d\n#define W_SHDEBUG %d\n"
 		"#define W_AO %d\n#define W_SPEC %d\n#define W_LAMPS %d\n"
 		"#define W_GI %d\n#define W_ENV %d\n"
-		"#define W_PBR %d\n#define W_PBR_RT %d\n",
+		"#define W_PBR %d\n#define W_PBR_RT %d\n#define W_VR %d\n",
 		pbr_rt ? "#extension GL_EXT_ray_query : require\n" : "",
 		bl && fragment ?
 			"#extension GL_EXT_nonuniform_qualifier : require\n" :
@@ -9677,7 +10172,7 @@ static VkShaderModule world_module(int chars, uint32_t k, uint32_t sv,
 		sv & 3u, (sv >> 2) & 3u, !!(sv & SV_CHARSH), !!(sv & SV_BAND),
 		!!(sv & SV_DEBUG), !!(k & WK_AO), !!(k & WK_SPEC),
 		!!(k & WK_LAMPS), !!(k & WK_GI), !!(k & WK_ENV), g_pbr.on != 0,
-		pbr_rt);
+		pbr_rt, vr_fast);
 	m = compile_with(d, chars ? CHARS_GLSL : WORLD_GLSL, fragment);
 	if (!m) {
 		fprintf(stderr,
@@ -10323,6 +10818,16 @@ static struct {
 		float (*at)[3];
 		uint32_t cap;
 	} lag;
+#ifdef XI_VR
+	/* Double-buffered static shadow crossfade (zmap layers 2..3). */
+	float vr_prev_m[2][16];
+	float vr_prev_cas[2][4];
+	float vr_prev_sdir[2][4];
+	float vr_fade_t[2];
+	uint64_t vr_fade_ns;
+	uint64_t vr_fade_serial;
+	uint8_t vr_prev_valid[2];
+#endif
 } g_shd;
 static uint32_t g_shd_drawn[2]; /* character draws into layers since last log */
 
@@ -10616,11 +11121,16 @@ static int shadow_init(uint32_t size)
 	    !g_shd.cmap || !g_shd.cmt) {
 		end_pass(); /* (a pass of the game's may hold them) */
 		/* the zone's layers are kept: only a new size redraws them */
-		if (g_shd.size != size || !g_shd.zmap)
+		if (g_shd.size != size || !g_shd.zmap) {
 			gfx_tex_destroy(g_shd.zmap),
 				g_shd.zmap = tex_array(VK_FORMAT_D32_SFLOAT,
 						       size,
 						       GFX_SHADOW_CASCADES);
+#ifdef XI_VR
+			g_shd.vr_prev_valid[0] = g_shd.vr_prev_valid[1] = 0;
+			g_shd.vr_fade_t[0] = g_shd.vr_fade_t[1] = 1.0f;
+#endif
+		}
 		gfx_tex_destroy(g_shd.cmap), gfx_tex_destroy(g_shd.cmt);
 		g_shd.cmap = tex_array(VK_FORMAT_D16_UNORM, size / 2,
 				       GFX_SHADOW_CASCADES);
@@ -11176,6 +11686,69 @@ static void shadow_frame_reset(void)
  * before any character is known. So do its characters beyond the near ones, a
  * frame late.
  */
+#ifdef XI_VR
+static void vr_fit_actor_shadow_frustum(const GfxShadowFrame *f)
+{
+	/*
+	 * VR: fixed-world-size (18m x 18m) texel-snapped actor shadow frustum
+	 * anchored on the nearest character within 16m of the camera.
+	 */
+	const float *M = f->c[0].lmat;
+	float scale0 = sqrtf(M[0] * M[0] + M[4] * M[4] + M[8] * M[8]);
+	float anchor[3] = { f->cam[0], f->cam[1], f->cam[2] };
+	float best_d2 = 16.0f * 16.0f;
+	float half0, hs, minhs, ax, ay, tq, cx, cy;
+	static float vr_cx, vr_cy, vr_tq;
+	static int vr_has_c;
+
+	if (scale0 <= 1e-5f)
+		return;
+	for (uint32_t i = 0; i < g_shd.nitems; ++i) {
+		const float *p = g_shd.items[i].at;
+		float dx = p[0] - f->cam[0];
+		float dy = p[1] - f->cam[1];
+		float dz = p[2] - f->cam[2];
+		float d2 = dx * dx + dy * dy + dz * dz;
+
+		if (d2 <= best_d2) {
+			best_d2 = d2;
+			anchor[0] = p[0];
+			anchor[1] = p[1];
+			anchor[2] = p[2];
+		}
+	}
+	half0 = 1.0f / scale0;
+	hs = 9.0f / half0;
+	minhs = 2.0f / half0;
+	hs = hs > 1.0f ? 1.0f : hs < minhs ? minhs : hs;
+	ax = anchor[0] * M[0] + anchor[1] * M[4] + anchor[2] * M[8] + M[12];
+	ay = anchor[0] * M[1] + anchor[1] * M[5] + anchor[2] * M[9] + M[13];
+	tq = 2.0f * hs / (float)g_shd.fsize;
+	if (!vr_has_c || fabsf(tq - vr_tq) > 1e-6f ||
+	    fabsf(ax - vr_cx) > 4.0f * tq || fabsf(ay - vr_cy) > 4.0f * tq) {
+		vr_cx = roundf(ax / tq) * tq;
+		vr_cy = roundf(ay / tq) * tq;
+		vr_tq = tq;
+		vr_has_c = 1;
+	} else {
+		if (fabsf(ax - vr_cx) > 0.75f * tq)
+			vr_cx = roundf(ax / tq) * tq;
+		if (fabsf(ay - vr_cy) > 0.75f * tq)
+			vr_cy = roundf(ay / tq) * tq;
+	}
+	cx = vr_cx;
+	cy = vr_cy;
+	memcpy(g_shd.lag.tm, M, 64);
+	for (int r = 0; r < 4; ++r) {
+		g_shd.lag.tm[4 * r] = M[4 * r] / hs;
+		g_shd.lag.tm[4 * r + 1] = M[4 * r + 1] / hs;
+	}
+	g_shd.lag.tm[12] = (M[12] - cx) / hs;
+	g_shd.lag.tm[13] = (M[13] - cy) / hs;
+	g_shd.lag.ttx = 2.0f * hs * half0 / (float)g_shd.fsize;
+}
+#endif
+
 static void shadow_frame_end(void)
 {
 	int have_ring = g_shd.lc_serial == g_serial && g_shd.lc_pal_bi.buffer &&
@@ -11217,10 +11790,16 @@ static void shadow_frame_end(void)
 		}
 		g_shd.lag.n = n;
 		g_shd.lag.ttx = 0.0f;
-		if (g_fxs.scene_shadow_fit > 0.0f)
-			shadow_fit(f->c[0].lmat, g_shd.near_lo, g_shd.near_hi,
-				   &g_shd.lag.chs, g_shd.lag.tm,
-				   &g_shd.lag.ttx);
+		if (g_fxs.scene_shadow_fit > 0.0f) {
+#ifdef XI_VR
+			if (xi_vr_state()->active && g_shd.fsize > 0)
+				vr_fit_actor_shadow_frustum(f);
+			else
+#endif
+				shadow_fit(f->c[0].lmat, g_shd.near_lo,
+					   g_shd.near_hi, &g_shd.lag.chs,
+					   g_shd.lag.tm, &g_shd.lag.ttx);
+		}
 	} else {
 		g_shd.lag.n = 0;
 		g_shd.lag.ttx = 0.0f;
@@ -11307,14 +11886,28 @@ static void shadow_frame_end(void)
 						 (VkDescriptorBufferInfo){ 0 };
 
 	if (has_sun_chars) {
-		shadow_chars_pass(cf, pal, st, f->cam, g_shd.cmap,
-				  &g_shd.cmap_dirty,
-				  (const float (*)[16])g_shd.lag.cm, n, reach);
-		if (g_shd.lag.ttx > 0.0f)
+#ifdef XI_VR
+		if (xi_vr_state()->active && g_shd.lag.ttx > 0.0f) {
+			/* VR: single fitted near-character shadow pass. */
+			g_shd.lag.n = 0;
 			shadow_chars_pass(cf, pal, st, f->cam, g_shd.cmt,
 					  &g_shd.cmt_dirty,
 					  (const float (*)[16])g_shd.lag.tm, 1,
 					  NULL);
+		} else
+#endif
+		{
+			shadow_chars_pass(cf, pal, st, f->cam, g_shd.cmap,
+					  &g_shd.cmap_dirty,
+					  (const float (*)[16])g_shd.lag.cm, n,
+					  reach);
+			if (g_shd.lag.ttx > 0.0f)
+				shadow_chars_pass(
+					cf, pal, st, f->cam, g_shd.cmt,
+					&g_shd.cmt_dirty,
+					(const float (*)[16])g_shd.lag.tm, 1,
+					NULL);
+		}
 	}
 	if (has_lamps) {
 		lamp_shadows_draw(has_lamp_chars ? cf : NULL, pal, st);
@@ -11324,6 +11917,76 @@ static void shadow_frame_end(void)
 	g_shd.nitems =
 		0; /* (the handles were the frame's: the next takes its own) */
 }
+
+#ifdef XI_VR
+static void vr_copy_shadow_cascade_prev(uint32_t c, const float old_m[16],
+					const float old_cas[4],
+					const float old_sdir[4])
+{
+	VkCommandBuffer cb;
+	VkImageMemoryBarrier2 b[2] = {
+		{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 },
+		{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 },
+	};
+	VkDependencyInfo di = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+	VkImageCopy ic = { 0 };
+	VkImageSubresourceRange srr = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, c, 1 };
+	VkImageSubresourceLayers src_s = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, c, 1 };
+	VkImageSubresourceLayers dst_s = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 2u + c,
+					   1 };
+	VkExtent3D cext = { g_shd.zmap->w, g_shd.zmap->h, 1 };
+
+	end_pass();
+	cb = cmd();
+	b[0].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+	b[0].srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+			     VK_ACCESS_2_MEMORY_WRITE_BIT;
+	b[0].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+	b[0].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+	b[0].oldLayout = g_shd.zmap->layout;
+	b[0].newLayout = VR_IMG_XFER_SRC;
+	b[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b[0].image = g_shd.zmap->img;
+	b[0].subresourceRange = srr;
+	b[1] = b[0];
+	b[1].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	b[1].newLayout = VR_IMG_XFER_DST;
+	b[1].subresourceRange.baseArrayLayer = 2u + c;
+	di.imageMemoryBarrierCount = 2;
+	di.pImageMemoryBarriers = b;
+	vkCmdPipelineBarrier2(cb, &di);
+
+	ic.srcSubresource = src_s;
+	ic.dstSubresource = dst_s;
+	ic.extent = cext;
+	vkCmdCopyImage(cb, g_shd.zmap->img, VR_IMG_XFER_SRC, g_shd.zmap->img,
+		       VR_IMG_XFER_DST, 1, &ic);
+
+	b[0].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+	b[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+	b[0].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+			    VR_STAGE_EARLY_FT;
+	b[0].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VR_ACC_DS_W;
+	b[0].oldLayout = VR_IMG_XFER_SRC;
+	b[0].newLayout = VR_IMG_SHADER_RO;
+	b[1].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+	b[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	b[1].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	b[1].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+	b[1].oldLayout = VR_IMG_XFER_DST;
+	b[1].newLayout = VR_IMG_SHADER_RO;
+	vkCmdPipelineBarrier2(cb, &di);
+	g_shd.zmap->layout = VR_IMG_SHADER_RO;
+
+	memcpy(g_shd.vr_prev_m[c], old_m, 64u);
+	memcpy(g_shd.vr_prev_cas[c], old_cas, 16u);
+	memcpy(g_shd.vr_prev_sdir[c], old_sdir, 16u);
+	g_shd.vr_prev_valid[c] = 1;
+	g_shd.vr_fade_t[c] = 0.0f;
+}
+#endif
 
 static void shadow_begin(const GfxShadowFrame *f);
 
@@ -11375,6 +12038,15 @@ static void shadow_begin(const GfxShadowFrame *f)
 	if (!shadow_init(f->size))
 		return;
 	ShU *u = &g_shd.u;
+#ifdef XI_VR
+	float vr_old_m[2][16];
+	float vr_old_cas[2][4];
+	float vr_old_sdir[2][4];
+
+	memcpy(vr_old_m, u->m, sizeof(vr_old_m));
+	memcpy(vr_old_cas, u->cas, sizeof(vr_old_cas));
+	memcpy(vr_old_sdir, u->sdirc, sizeof(vr_old_sdir));
+#endif
 	memset(u, 0, sizeof *u);
 	uint32_t nc = f->ncascades < GFX_SHADOW_CASCADES ? f->ncascades :
 							   GFX_SHADOW_CASCADES;
@@ -11550,12 +12222,86 @@ static void shadow_begin(const GfxShadowFrame *f)
 		for (uint32_t c = 0; c < nc; ++c) {
 			if (!(mask >> c & 1))
 				continue;
-			shadow_zone(f, c, several ? f->item_at[c] : 0,
-				    several ? f->item_n[c] : f->nitem, wb,
-				    next);
+#ifdef XI_VR
+			if (xi_vr_state()->active && nc <= 2 && c < 2) {
+				if (xi_vr_state()->cfg.vr_shadow_mode == 3 &&
+				    vr_old_cas[c][3] > 0.5f) {
+					float sdot = vr_old_sdir[c][0] *
+							     u->sdirc[c][0] +
+						     vr_old_sdir[c][1] *
+							     u->sdirc[c][1] +
+						     vr_old_sdir[c][2] *
+							     u->sdirc[c][2];
+					if (sdot < 0.99999f) {
+						vr_copy_shadow_cascade_prev(
+							c, vr_old_m[c],
+							vr_old_cas[c],
+							vr_old_sdir[c]);
+						next = 0;
+					} else {
+						g_shd.vr_prev_valid[c] = 0;
+						g_shd.vr_fade_t[c] = 1.0f;
+					}
+				} else {
+					g_shd.vr_prev_valid[c] = 0;
+					g_shd.vr_fade_t[c] = 1.0f;
+				}
+			}
+			if (xi_vr_state()->active &&
+			    xi_vr_state()->cfg.vr_shadow_mode == 2) {
+				/* Actor SM: clear zmap only. */
+				shadow_zone(f, c, 0, 0, wb, next);
+			} else
+#endif
+				shadow_zone(f, c, several ? f->item_at[c] : 0,
+					    several ? f->item_n[c] : f->nitem,
+					    wb, next);
 			next = 1;
 		}
 	}
+#ifdef XI_VR
+	if (xi_vr_state()->active && nc <= 2) {
+		uint64_t now = gfx_now_ns();
+		float dt = 0.0f;
+
+		if (g_shd.vr_fade_serial != g_serial) {
+			if (g_shd.vr_fade_ns > 0 && now > g_shd.vr_fade_ns) {
+				dt = (float)((double)(now - g_shd.vr_fade_ns) *
+					     1e-9);
+				if (dt > 0.1f)
+					dt = 0.1f;
+			}
+			g_shd.vr_fade_ns = now;
+			g_shd.vr_fade_serial = g_serial;
+			for (uint32_t c = 0; c < 2; ++c) {
+				if (g_shd.vr_prev_valid[c] &&
+				    g_shd.vr_fade_t[c] < 1.0f) {
+					g_shd.vr_fade_t[c] += dt / 2.5f;
+					if (g_shd.vr_fade_t[c] >= 1.0f) {
+						g_shd.vr_fade_t[c] = 1.0f;
+						g_shd.vr_prev_valid[c] = 0;
+					}
+				}
+			}
+		}
+		for (uint32_t c = 0; c < 2; ++c) {
+			if (g_shd.vr_prev_valid[c] &&
+			    g_shd.vr_fade_t[c] < 0.999f) {
+				float t = g_shd.vr_fade_t[c];
+				float s = t * t * (3.0f - 2.0f * t);
+
+				memcpy(u->m[2u + c], g_shd.vr_prev_m[c], 64u);
+				memcpy(u->sdirc[2u + c], g_shd.vr_prev_sdir[c],
+				       16u);
+				memcpy(u->cas[2u + c], g_shd.vr_prev_cas[c],
+				       16u);
+				u->cas[2u + c][3] = 1.0f - s;
+			} else {
+				u->cas[2u + c][3] = 0.0f;
+			}
+		}
+	}
+#endif
 	/* The characters' layers they read: last frame's, if it drew them */
 	if (g_shd.lag.serial && g_shd.lag.serial + 1 == g_serial) {
 		memcpy(u->cm[0], g_shd.lag.tm, 64);
@@ -13243,11 +13989,50 @@ static void pbr_prepare_tex(GfxTex *t)
 		tex_sample_fast(t->pbr_orm);
 }
 
+#ifdef XI_VR
+static int vr_world_aabb_outside_frustum(const float planes[6][4],
+					 const GfxWorldItem *it,
+					 const GfxWorldInst *inst)
+{
+	if (it->extent[0] <= 0.0f && it->extent[1] <= 0.0f &&
+	    it->extent[2] <= 0.0f)
+		return 0;
+	const float *W = inst->world;
+	float cx = W[12] + it->center[0] * W[0] + it->center[1] * W[4] +
+		   it->center[2] * W[8];
+	float cy = W[13] + it->center[0] * W[1] + it->center[1] * W[5] +
+		   it->center[2] * W[9];
+	float cz = W[14] + it->center[0] * W[2] + it->center[1] * W[6] +
+		   it->center[2] * W[10];
+	float ex = fabsf(W[0]) * it->extent[0] + fabsf(W[4]) * it->extent[1] +
+		   fabsf(W[8]) * it->extent[2] + 0.5f;
+	float ey = fabsf(W[1]) * it->extent[0] + fabsf(W[5]) * it->extent[1] +
+		   fabsf(W[9]) * it->extent[2] + 0.5f;
+	float ez = fabsf(W[2]) * it->extent[0] + fabsf(W[6]) * it->extent[1] +
+		   fabsf(W[10]) * it->extent[2] + 0.5f;
+	for (int k = 0; k < 6; ++k) {
+		const float *p = planes[k];
+		float dist = p[0] * cx + p[1] * cy + p[2] * cz + p[3];
+		float rad =
+			fabsf(p[0]) * ex + fabsf(p[1]) * ey + fabsf(p[2]) * ez;
+		if (dist + rad < 0.0f)
+			return 1;
+	}
+	return 0;
+}
+#endif
+
 static int world_draw(const GfxWorldFrame *f);
 
 int gfx_world_draw(const GfxWorldFrame *f)
 {
 	gfx_cpu_enter(GFX_CPU_WORLD);
+#ifdef XI_VR
+	if (vr_vk_world_draw(f)) {
+		gfx_cpu_leave(GFX_CPU_WORLD);
+		return 1;
+	}
+#endif
 	int r = world_draw(f);
 
 	gfx_cpu_leave(GFX_CPU_WORLD);
@@ -13536,13 +14321,54 @@ static int world_draw(const GfxWorldFrame *f)
 		}
 		bi[1] = (VkDescriptorBufferInfo){ ibuf, ioff, tot };
 	} else {
+#ifdef XI_VR
+		static uint64_t s_inst_serial;
+		static const GfxWorldInst *s_inst_ptr;
+		static uint32_t s_inst_n;
+		static VkDescriptorBufferInfo s_inst_bi;
+
+		if (s_inst_serial == g_serial && s_inst_ptr == f->inst &&
+		    s_inst_n == f->ninst) {
+			bi[1] = s_inst_bi;
+		} else {
+			bi[1] = ring_put(f->inst, isz);
+			s_inst_serial = g_serial;
+			s_inst_ptr = f->inst;
+			s_inst_n = f->ninst;
+			s_inst_bi = bi[1];
+		}
+#else
 		bi[1] = ring_put(f->inst, isz);
+#endif
 	}
 	GfxWorldLight none;
 	memset(&none, 0, sizeof none);
 	uint32_t nl = f->nlight ? f->nlight : 1;
+#ifdef XI_VR
+	{
+		static uint64_t s_lgt_serial;
+		static const GfxWorldLight *s_lgt_ptr;
+		static uint32_t s_lgt_n;
+		static VkDescriptorBufferInfo s_lgt_bi;
+
+		if (f->nlight && s_lgt_serial == g_serial &&
+		    s_lgt_ptr == f->light && s_lgt_n == f->nlight) {
+			bi[2] = s_lgt_bi;
+		} else {
+			bi[2] = ring_put(f->nlight ? f->light : &none,
+					 (size_t)nl * sizeof(none));
+			if (f->nlight) {
+				s_lgt_serial = g_serial;
+				s_lgt_ptr = f->light;
+				s_lgt_n = f->nlight;
+				s_lgt_bi = bi[2];
+			}
+		}
+	}
+#else
 	bi[2] = ring_put(f->nlight ? f->light : &none,
 			 (size_t)nl * sizeof none);
+#endif
 	world_state(depth);
 	/*
 	 * Batch-invariant Set 0 bindings pushed once; Set 1 bindless table
@@ -13589,6 +14415,42 @@ static int world_draw(const GfxWorldFrame *f)
 			ord = (struct sort_key *)realloc(ord,
 							 ocap * sizeof(*ord));
 		}
+#ifdef XI_VR
+		int vr_cull = 0;
+		float vr_planes[6][4];
+
+		if (xi_vr_state()->active &&
+		    xi_vr_state()->cfg.vr_frustum_cull &&
+		    vr_vk_is_eye_rt(g_rt)) {
+			const float *M = f->view_proj;
+
+			vr_planes[0][0] = M[3] + M[0];
+			vr_planes[0][1] = M[7] + M[4];
+			vr_planes[0][2] = M[11] + M[8];
+			vr_planes[0][3] = M[15] + M[12];
+			vr_planes[1][0] = M[3] - M[0];
+			vr_planes[1][1] = M[7] - M[4];
+			vr_planes[1][2] = M[11] - M[8];
+			vr_planes[1][3] = M[15] - M[12];
+			vr_planes[2][0] = M[3] + M[1];
+			vr_planes[2][1] = M[7] + M[5];
+			vr_planes[2][2] = M[11] + M[9];
+			vr_planes[2][3] = M[15] + M[13];
+			vr_planes[3][0] = M[3] - M[1];
+			vr_planes[3][1] = M[7] - M[5];
+			vr_planes[3][2] = M[11] - M[9];
+			vr_planes[3][3] = M[15] - M[13];
+			vr_planes[4][0] = M[2];
+			vr_planes[4][1] = M[6];
+			vr_planes[4][2] = M[10];
+			vr_planes[4][3] = M[14];
+			vr_planes[5][0] = M[3] - M[2];
+			vr_planes[5][1] = M[7] - M[6];
+			vr_planes[5][2] = M[11] - M[10];
+			vr_planes[5][3] = M[15] - M[14];
+			vr_cull = 1;
+		}
+#endif
 		for (uint32_t i = 0; i < f->nitem; ++i) {
 			const GfxWorldItem *it = &f->item[i];
 			GfxTex *tex = it->tex ? it->tex : g_white2d;
@@ -13601,6 +14463,17 @@ static int world_draw(const GfxWorldFrame *f)
 			    g_wov.replaced[i])
 				continue;
 			if (it->flags & GFX_WORLD_BLEND) {
+#ifdef XI_VR
+				if (vr_cull && it->inst < f->ninst) {
+					int culled =
+						vr_world_aabb_outside_frustum(
+							vr_planes, it,
+							&f->inst[it->inst]);
+					vr_vk_note_world_cull(culled);
+					if (culled)
+						continue;
+				}
+#endif
 				ord[no].key = 0;
 				ord[no++].idx = i;
 				continue;
@@ -13622,6 +14495,19 @@ static int world_draw(const GfxWorldFrame *f)
 					--i;
 					break;
 				}
+#ifdef XI_VR
+				if (vr_cull && q->inst < f->ninst) {
+					int culled =
+						vr_world_aabb_outside_frustum(
+							vr_planes, q,
+							&f->inst[q->inst]);
+					vr_vk_note_world_cull(culled);
+					if (culled) {
+						++i;
+						continue;
+					}
+				}
+#endif
 				at = (q->flags & GFX_WORLD_ATEST) != 0;
 				c = (q->flags & GFX_WORLD_TWOSIDED) ? 0 :
 				    (q->flags & GFX_WORLD_MIRRORED) ? 1 :
@@ -13636,6 +14522,28 @@ static int world_draw(const GfxWorldFrame *f)
 				ord[no].key = (at << 62) | (c << 60) |
 					      (stp << 59) | (vbh << 20) |
 					      (tid & 0xfffffull);
+#ifdef XI_VR
+				if (xi_vr_state()->active &&
+				    q->inst < f->ninst) {
+					const float *W = f->inst[q->inst].world;
+					float wx = W[12] + q->center[0] * W[0] +
+						   q->center[1] * W[4] +
+						   q->center[2] * W[8];
+					float wy = W[13] + q->center[0] * W[1] +
+						   q->center[1] * W[5] +
+						   q->center[2] * W[9];
+					float wz = W[14] + q->center[0] * W[2] +
+						   q->center[1] * W[6] +
+						   q->center[2] * W[10];
+					float dx = wx - fu.pbr_cam[0];
+					float dy = wy - fu.pbr_cam[1];
+					float dz = wz - fu.pbr_cam[2];
+					float dist = sqrtf(dx * dx + dy * dy +
+							   dz * dz);
+					ord[no].key = vr_world_sort_key(
+						at, dist, c, stp, vbh, tid);
+				}
+#endif
 				ord[no++].idx = i++;
 			}
 			if (no - run_start > 1)
@@ -13716,15 +14624,39 @@ static int world_draw(const GfxWorldFrame *f)
 				(it->flags & GFX_WORLD_CLAMP) ? 3 : 1;
 			if (g_pbr.on && (tex->pbr_flags & PBR_ANTITILE))
 				sk.addr_u = sk.addr_v = 1;
-			if ((g_fxs.fx != 0.0f || g_pbr.on) &&
-			    (g_fxs.aniso > 1.0f || g_pbr.on) &&
+#ifdef XI_VR
+			if (xi_vr_state()->active && at)
+				sk.pad[0] |= VR_SAMP_NO_NEG_BIAS |
+					     VR_SAMP_NO_ANISO;
+#endif
+			if ((g_fxs.fx != 0.0f || g_pbr.on
+#ifdef XI_VR
+			     || xi_vr_state()->active
+#endif
+			     ) &&
+			    (g_fxs.aniso > 1.0f || g_pbr.on
+#ifdef XI_VR
+			     || xi_vr_state()->active
+#endif
+			     ) &&
 			    draw_tex->levels > 1 && draw_tex->levels < 32 &&
-			    sk.min >= 2 &&
+			    (sk.min >= 2
+#ifdef XI_VR
+			     || xi_vr_state()->active
+#endif
+			     ) &&
 			    draw_tex->filled == (1u << draw_tex->levels) - 1) {
 				float an = g_fxs.aniso > 1.0f ? g_fxs.aniso :
 								16.0f;
+#ifdef XI_VR
+				if (xi_vr_state()->active) {
+					if (sk.mag < 2)
+						sk.mag = 2;
+					an = vr_world_aniso(at);
+				}
+#endif
 
-				sk.min = 3;
+				sk.min = an > 1.0f ? 3 : 2;
 				sk.mip = 2;
 				sk.max_aniso =
 					(uint8_t)(an > 16.0f ? 16.0f : an);
@@ -14002,6 +14934,12 @@ static int chars_draw(const GfxCharFrame *f);
 int gfx_chars_draw(const GfxCharFrame *f)
 {
 	gfx_cpu_enter(GFX_CPU_WORLD);
+#ifdef XI_VR
+	if (vr_vk_chars_draw(f)) {
+		gfx_cpu_leave(GFX_CPU_WORLD);
+		return 1;
+	}
+#endif
 	int r = chars_draw(f);
 
 	gfx_cpu_leave(GFX_CPU_WORLD);
@@ -14415,15 +15353,38 @@ static int chars_draw(const GfxCharFrame *f)
 			tid = bindless_tex_fast(ctex);
 			GfxSampler csk = it->samp;
 
-			if ((g_fxs.fx != 0.0f || g_pbr.on) &&
-			    (g_fxs.aniso > 1.0f || g_pbr.on) &&
+			if ((g_fxs.fx != 0.0f || g_pbr.on
+#ifdef XI_VR
+			     || xi_vr_state()->active
+#endif
+			     ) &&
+			    (g_fxs.aniso > 1.0f || g_pbr.on
+#ifdef XI_VR
+			     || xi_vr_state()->active
+#endif
+			     ) &&
 			    ctex->levels > 1 && ctex->levels < 32 &&
-			    csk.min >= 2 &&
+			    (csk.min >= 2
+#ifdef XI_VR
+			     || xi_vr_state()->active
+#endif
+			     ) &&
 			    ctex->filled == (1u << ctex->levels) - 1) {
 				float an = g_fxs.aniso > 1.0f ? g_fxs.aniso :
 								16.0f;
+#ifdef XI_VR
+				if (xi_vr_state()->active) {
+					if (csk.mag < 2)
+						csk.mag = 2;
+					int va =
+						xi_vr_state()->cfg.vr_max_aniso;
+					an = (va > 1) ? (float)va : 1.0f;
+					if (an > 16.0f)
+						an = 16.0f;
+				}
+#endif
 
-				csk.min = 3;
+				csk.min = an > 1.0f ? 3 : 2;
 				csk.mip = 2;
 				csk.max_aniso =
 					(uint8_t)(an > 16.0f ? 16.0f : an);
@@ -19185,6 +20146,9 @@ static struct {
 
 static void fsr_forget(const GfxTex *t)
 {
+#ifdef XI_VR
+	vr_vk_forget_tex(t);
+#endif
 	if (g_fsr.world == t) {
 		g_fsr.world = NULL;
 		g_fsr.vw = g_fsr.vh = 0;
@@ -19330,11 +20294,26 @@ static void scene_veil(GfxTex *color, const GfxScene *s)
 	color->scene = 0;
 }
 
+#ifdef XI_VR
+#include "gfx_vr_vk.inc"
+void gfx_vr_begin_frame(void)
+{
+	vr_vk_begin_frame_if_needed();
+}
+#endif
+
 void gfx_scene_done(GfxTex *color, const GfxScene *s)
 {
 	if (!g_dev || !color || color->type != GFX_TEX_2D ||
 	    color->use != GFX_USE_RT)
 		return;
+#ifdef XI_VR
+	if (xi_vr_state()->active && xi_vr_state()->session_running) {
+		g_scene_done_serial = g_serial + 1;
+		vr_vk_capture_scene(color, s);
+		return;
+	}
+#endif
 	g_fsr.world = color;
 	g_fsr.vw = s->vp[0] == 0 && s->vp[1] == 0 && s->vp[2] &&
 				   s->vp[2] <= color->w ?
@@ -19367,6 +20346,9 @@ void gfx_scene_done(GfxTex *color, const GfxScene *s)
 		g_fx.grade_on = 0;
 	}
 	g_scene_done_serial = g_serial + 1;
+#ifdef XI_VR
+	vr_vk_capture_scene(color, s);
+#endif
 }
 
 /*
@@ -21085,12 +22067,26 @@ void gfx_present(GfxTex *bb)
 	 * the swapchain image so the GPU executes while vkAcquireNextImageKHR
 	 * runs.
 	 */
+#ifdef XI_VR
+	vr_vk_ts_mark_pre_shd();
+#endif
 	shadow_frame_end();
 	if (g_pbr.dumping)
 		pbr_flush_manifest();
 	if (g_gt_on > 0)
 		gt_mark(GT_PRESENT);
+#ifdef XI_VR
+	int skip_flat = 0;
+
+	if (xi_vr_state()->active) {
+		vr_vk_present(bb);
+		skip_flat = xi_vr_state()->session_running;
+	}
+	if (!skip_flat && (g_surface || g_surface_lost) && bb &&
+	    bb->use != GFX_USE_DEPTH) {
+#else
 	if ((g_surface || g_surface_lost) && bb && bb->use != GFX_USE_DEPTH) {
+#endif
 		int pw = atomic_load_explicit(&g_win_pw, memory_order_relaxed);
 		int ph = atomic_load_explicit(&g_win_ph, memory_order_relaxed);
 
@@ -21467,10 +22463,15 @@ int gfx_init(void *window, int vsync)
 	uint32_t nsdl = 0;
 	const char *const *sdl_ext =
 		g_window ? SDL_Vulkan_GetInstanceExtensions(&nsdl) : NULL;
-	const char *ext[16];
+	const char *ext[64];
 	uint32_t next = 0;
-	for (uint32_t i = 0; i < nsdl && next < 15; ++i)
+
+	for (uint32_t i = 0; i < nsdl && next < 63; ++i)
 		ext[next++] = sdl_ext[i];
+#ifdef XI_VR
+	if (xi_vr_state()->enabled)
+		xi_vr_xr_append_inst_exts(ext, &next, 63);
+#endif
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
 	app.pApplicationName = "FINAL FANTASY XI";
 	app.pEngineName = "XI on Anything";
@@ -21505,7 +22506,48 @@ int gfx_init(void *window, int vsync)
 			SDL_GetError());
 		g_surface = VK_NULL_HANDLE;
 	}
-	if (!pick_device()) {
+#ifdef XI_VR
+	{
+		void *xr_phys = NULL;
+
+		if (xi_vr_state()->enabled &&
+		    xi_vr_xr_select_physical_device(g_inst, &xr_phys) &&
+		    xr_phys) {
+			uint32_t nq = 0;
+
+			vkGetPhysicalDeviceQueueFamilyProperties(
+				(VkPhysicalDevice)xr_phys, &nq, NULL);
+			VkQueueFamilyProperties *qs =
+				(VkQueueFamilyProperties *)calloc(nq ? nq : 1,
+								  sizeof(*qs));
+			vkGetPhysicalDeviceQueueFamilyProperties(
+				(VkPhysicalDevice)xr_phys, &nq, qs);
+			int q = -1;
+
+			for (uint32_t j = 0; j < nq && q < 0; ++j) {
+				VkBool32 present = VK_TRUE;
+
+				if (g_surface)
+					vkGetPhysicalDeviceSurfaceSupportKHR(
+						(VkPhysicalDevice)xr_phys, j,
+						g_surface, &present);
+				if ((qs[j].queueFlags &
+				     VK_QUEUE_GRAPHICS_BIT) &&
+				    present)
+					q = (int)j;
+			}
+			free(qs);
+			if (q >= 0) {
+				g_phys = (VkPhysicalDevice)xr_phys;
+				g_qfam = (uint32_t)q;
+				fprintf(stderr,
+					"[recomp] vr: selected OpenXR VkPhysicalDevice (qfam=%u)\n",
+					g_qfam);
+			}
+		}
+	}
+#endif
+	if (!g_phys && !pick_device()) {
 		fprintf(stderr,
 			"[recomp] gfx: no Vulkan 1.3 device with push descriptors%s\n",
 			g_surface ? " that can present" : "");
@@ -21524,6 +22566,11 @@ int gfx_init(void *window, int vsync)
 	VkPhysicalDevicePushDescriptorPropertiesKHR pdp = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR
 	};
+#ifdef XI_VR
+	VkPhysicalDeviceFragmentShadingRatePropertiesKHR fsr_props = {
+		VR_ST_FSR_PROPS
+	};
+#endif
 	{
 		VkPhysicalDeviceProperties2 p2 = {
 			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
@@ -21531,6 +22578,9 @@ int gfx_init(void *window, int vsync)
 
 		p2.pNext = &p12;
 		p12.pNext = &pdp;
+#ifdef XI_VR
+		pdp.pNext = &fsr_props;
+#endif
 		vkGetPhysicalDeviceProperties2(g_phys, &p2);
 		g_max_push_desc =
 			pdp.maxPushDescriptors ? pdp.maxPushDescriptors : 32;
@@ -21558,6 +22608,11 @@ int gfx_init(void *window, int vsync)
 	VkPhysicalDeviceRayQueryFeaturesKHR have_rq = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR
 	};
+#ifdef XI_VR
+	VkPhysicalDeviceFragmentShadingRateFeaturesKHR have_fsr = {
+		VR_ST_FSR_FEAT
+	};
+#endif
 	VkPhysicalDeviceFeatures2 have2 = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
 	};
@@ -21569,8 +22624,14 @@ int gfx_init(void *window, int vsync)
 
 	have2.pNext = &have12;
 	have12.pNext = &have_as, have_as.pNext = &have_rq;
+#ifdef XI_VR
+	have_rq.pNext = &have_fsr;
+	if (subset)
+		have_fsr.pNext = &have_port;
+#else
 	if (subset)
 		have_rq.pNext = &have_port;
+#endif
 	vkGetPhysicalDeviceFeatures2(g_phys, &have2);
 	/*
 	 * Ray tracing (rt_capture): ray queries over acceleration structures,
@@ -21713,8 +22774,12 @@ int gfx_init(void *window, int vsync)
 	qi.queueFamilyIndex = g_qfam;
 	qi.queueCount = 1;
 	qi.pQueuePriorities = &prio;
-	const char *dext[8] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
+	const char *dext[64] = { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
 	uint32_t ndext = 1;
+#ifdef XI_VR
+	if (xi_vr_state()->enabled)
+		xi_vr_xr_append_dev_exts(dext, &ndext, 63);
+#endif
 	struct portability_features en_port = { PORTABILITY_FEATURES_KHR };
 
 	if (subset) {
@@ -21735,6 +22800,39 @@ int gfx_init(void *window, int vsync)
 		dext[ndext++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
 		dext[ndext++] = VK_KHR_RAY_QUERY_EXTENSION_NAME,
 		dext[ndext++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+	VkPhysicalDeviceVulkan11Features en11 = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
+	};
+#ifdef XI_VR
+	VkPhysicalDeviceFragmentShadingRateFeaturesKHR en_fsr = {
+		VR_ST_FSR_FEAT
+	};
+	if (xi_vr_state()->enabled) {
+		VkExtent2D fmin =
+			fsr_props.minFragmentShadingRateAttachmentTexelSize;
+
+		en11.multiview = VK_TRUE;
+		en11.pNext = en2.pNext;
+		en2.pNext = &en11;
+		if (dev_has(g_phys,
+			    VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) &&
+		    have_fsr.attachmentFragmentShadingRate && fmin.width >= 4 &&
+		    fmin.width <= 32 && fmin.height >= 4 && fmin.height <= 32) {
+			dext[ndext++] =
+				VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME;
+			en_fsr.attachmentFragmentShadingRate = VK_TRUE;
+			en_fsr.pNext = en2.pNext;
+			en2.pNext = &en_fsr;
+			g_has_fsr = 1;
+			g_fsr_tx = fmin.width;
+			g_fsr_ty = fmin.height;
+			xi_vr_state()->has_vrs = 1;
+			fprintf(stderr,
+				"[recomp] vr: VK_KHR_fragment_shading_rate enabled (tile=%ux%u)\n",
+				g_fsr_tx, g_fsr_ty);
+		}
+	}
+#endif
 	VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	dci.pNext = &en2;
 	dci.queueCreateInfoCount = 1;
@@ -21752,6 +22850,10 @@ int gfx_init(void *window, int vsync)
 	g_has_timing = g_has_timing &&
 		       vkGetPastPresentationTimingGOOGLE != NULL;
 	vkGetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
+#ifdef XI_VR
+	if (xi_vr_state()->enabled)
+		xi_vr_xr_create_swapchains(g_inst, g_phys, g_dev, g_qfam, 0);
+#endif
 	p_push = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(
 		g_dev, "vkCmdPushDescriptorSetKHR");
 

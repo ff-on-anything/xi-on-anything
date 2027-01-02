@@ -1,0 +1,9 @@
+{
+  "name": "vr_controls",
+  "title": "VR Controls",
+  "description": "In-game Steam Frame VR controls for TAA, sharpening, shadow maps, and curved UI panel.",
+  "version": "1.0",
+  "platforms": [
+    "linux"
+  ]
+}

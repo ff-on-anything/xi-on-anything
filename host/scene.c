@@ -50,6 +50,9 @@
 #if defined(XI_GFX_NULL) && defined(FFXI_WRAP_ACTOR_NAME_DRAW)
 #include "uifast_core.h"
 #endif
+#ifdef XI_VR
+#include "vr/vr_state.h"
+#endif
 
 #if defined(FFXI_SCENE_MGR) && defined(FFXI_SCENE_DEV) &&                 \
 	defined(FFXI_SCENE_LIGHT_FACTOR) && defined(FFXI_SCENE_FOG) &&    \
@@ -1304,6 +1307,22 @@ static void env_light(EnvLight *e, uint32_t env, uint32_t mgr)
 		gfx_fx_get("fog_modern") > 0.0f ?
 			0.0f :
 			1.0f; /* modern fog instead (gfx_metal.m scene_fog) */
+#ifdef XI_VR
+	if (xi_vr_state()->active) {
+		const struct xi_vr_settings *vc = &xi_vr_state()->cfg;
+
+		if (!vc->vr_fog_enabled) {
+			e->fog[2] = 0.0f;
+		} else if (vc->vr_fog_scale_pct != 100) {
+			float fs = (float)vc->vr_fog_scale_pct * 0.01f;
+			float s0 = fstart * fs;
+			float e0 = fend * fs;
+
+			e->fog[0] = s0;
+			e->fog[1] = e0 > s0 ? e0 : s0 + 1.0f;
+		}
+	}
+#endif
 }
 
 /* Adds a pool light (its D3DLIGHT8 at entry + 8) to the frame's list once. */
@@ -2990,6 +3009,22 @@ static uint32_t char_state(const float *W, const float *WVP, uint32_t amb,
 		modern_at = g_frame_no, modern = gfx_fx_get("fog_modern");
 	s->fog[0] = fsf, s->fog[1] = fef > fsf ? fef : fsf + 1.0f,
 	s->fog[2] = fog_on && modern <= 0.0f ? 1.0f : 0.0f;
+#ifdef XI_VR
+	if (xi_vr_state()->active) {
+		const struct xi_vr_settings *vc = &xi_vr_state()->cfg;
+
+		if (!vc->vr_fog_enabled) {
+			s->fog[2] = 0.0f;
+		} else if (vc->vr_fog_scale_pct != 100) {
+			float fsc = (float)vc->vr_fog_scale_pct * 0.01f;
+			float s0 = fsf * fsc;
+			float e0 = fef * fsc;
+
+			s->fog[0] = s0;
+			s->fog[1] = e0 > s0 ? e0 : s0 + 1.0f;
+		}
+	}
+#endif
 	s->fog_col[0] = (float)((fog_col >> 16) & 255) / 255.0f,
 	s->fog_col[1] = (float)((fog_col >> 8) & 255) / 255.0f;
 	s->fog_col[2] = (float)(fog_col & 255) / 255.0f;
@@ -3529,6 +3564,7 @@ static int chars_take(Guest *g, uint32_t res, uint32_t model)
 					it->env_samp = env_samp;
 				it->mesh_hash = mesh->mesh_hash;
 				it->nbones = nb;
+				it->actor_key = model;
 				++g_ccount.items;
 			}
 		}
@@ -3637,6 +3673,7 @@ static void self_shadow(uint32_t model)
 			*it = g_self_items[i];
 			it->palette = g_npal, it->state = g_ncstates,
 			it->env = 0, it->env_tex = NULL;
+			it->actor_key = 0;
 		}
 		g_npal += g_self_nb, ++g_ncstates;
 		g_cmask = 1;
@@ -4388,8 +4425,9 @@ void scene_setup(void)
 	g_log = log && log[0] && log[0] != '0';
 #ifdef HAVE_SCENE
 	const char *cull = getenv("FFXI_SCENE_CULL");
+	const char *vr_env = getenv("FFXI_VR");
 
-	g_cull = !(cull && cull[0] == '0');
+	g_cull = !(cull && cull[0] == '0') && !(vr_env && vr_env[0] == '1');
 #endif
 #ifdef HAVE_CHARS
 	const char *ch = getenv("FFXI_SCENE_CHARS");

@@ -28,6 +28,7 @@
 #include <SDL3/SDL.h>
 
 #include "build.h"
+#include "../vr/vr_state.h"
 #include "../../runtime/portable/winapi/d3d8.h"
 #include "gthread.h"
 #include "gwin.h"
@@ -1343,6 +1344,228 @@ static int x_embedded(lua_State *L)
 	return 1;
 }
 
+/* ---- vr ---- */
+
+static int v_get(lua_State *L)
+{
+	const struct xi_vr_runtime_state *st = xi_vr_state();
+	const struct xi_vr_settings *c = &st->cfg;
+
+	lua_newtable(L);
+	lua_pushboolean(L, st->enabled != 0);
+	lua_setfield(L, -2, "enabled");
+	lua_pushboolean(L, st->active != 0);
+	lua_setfield(L, -2, "active");
+	lua_pushboolean(L, st->session_running != 0);
+	lua_setfield(L, -2, "running");
+	lua_pushinteger(L, (lua_Integer)st->eye_w);
+	lua_setfield(L, -2, "eye_w");
+	lua_pushinteger(L, (lua_Integer)st->eye_h);
+	lua_setfield(L, -2, "eye_h");
+	lua_pushinteger(L, (lua_Integer)st->ui_w);
+	lua_setfield(L, -2, "ui_w");
+	lua_pushinteger(L, (lua_Integer)st->ui_h);
+	lua_setfield(L, -2, "ui_h");
+	lua_pushboolean(L, st->pointer_mode != 0);
+	lua_setfield(L, -2, "pointer_mode");
+	lua_pushboolean(L, st->pointer_active != 0);
+	lua_setfield(L, -2, "pointer_active");
+	lua_pushnumber(L, st->pointer_u);
+	lua_setfield(L, -2, "pointer_u");
+	lua_pushnumber(L, st->pointer_v);
+	lua_setfield(L, -2, "pointer_v");
+	lua_pushboolean(L, st->pointer_lmb != 0);
+	lua_setfield(L, -2, "pointer_lmb");
+	lua_pushboolean(L, st->pointer_rmb != 0);
+	lua_setfield(L, -2, "pointer_rmb");
+	lua_pushnumber(L, st->pointer_wheel);
+	lua_setfield(L, -2, "pointer_wheel");
+	lua_pushboolean(L, st->dock_open != 0);
+	lua_setfield(L, -2, "dock_open");
+	lua_pushinteger(L, st->hover_zone);
+	lua_setfield(L, -2, "hover_zone");
+	lua_pushinteger(L, st->drag_mode);
+	lua_setfield(L, -2, "drag_mode");
+	lua_pushinteger(L, (lua_Integer)st->menu_toggle_seq);
+	lua_setfield(L, -2, "menu_toggle_seq");
+	lua_pushboolean(L, st->kb_visible != 0);
+	lua_setfield(L, -2, "kb_visible");
+	lua_pushnumber(L, st->vr_fps);
+	lua_setfield(L, -2, "vr_fps");
+	lua_pushnumber(L, st->vr_frame_ms);
+	lua_setfield(L, -2, "vr_frame_ms");
+	lua_pushnumber(L, st->xr_wait_ms);
+	lua_setfield(L, -2, "xr_wait_ms");
+	lua_pushnumber(L, st->vr_cpu_ms);
+	lua_setfield(L, -2, "vr_cpu_ms");
+	lua_pushnumber(L, st->vr_sub_ms);
+	lua_setfield(L, -2, "vr_sub_ms");
+	lua_pushnumber(L, st->vr_gpu_wait_ms);
+	lua_setfield(L, -2, "vr_gpu_wait_ms");
+	lua_pushnumber(L, st->vr_gpu_ms);
+	lua_setfield(L, -2, "vr_gpu_ms");
+	lua_pushnumber(L, st->vr_gpu_scene_ms);
+	lua_setfield(L, -2, "vr_gpu_scene_ms");
+	lua_pushnumber(L, st->vr_gpu_post_ms);
+	lua_setfield(L, -2, "vr_gpu_post_ms");
+	lua_pushnumber(L, st->vr_gpu_taa_ms);
+	lua_setfield(L, -2, "vr_gpu_taa_ms");
+	lua_pushnumber(L, st->vr_gpu_rcas_ms);
+	lua_setfield(L, -2, "vr_gpu_rcas_ms");
+	lua_pushinteger(L, (lua_Integer)st->vr_passes);
+	lua_setfield(L, -2, "vr_passes");
+	lua_pushnumber(L, st->xr_period_ms);
+	lua_setfield(L, -2, "xr_period_ms");
+	lua_pushnumber(L, c->ui_dist);
+	lua_setfield(L, -2, "ui_dist");
+	lua_pushnumber(L, c->ui_size);
+	lua_setfield(L, -2, "ui_size");
+	lua_pushnumber(L, c->ui_down);
+	lua_setfield(L, -2, "ui_down");
+	lua_pushnumber(L, c->ui_yaw);
+	lua_setfield(L, -2, "ui_yaw");
+	lua_pushboolean(L, c->lying != 0);
+	lua_setfield(L, -2, "lying");
+	lua_pushnumber(L, c->labelscale);
+	lua_setfield(L, -2, "labelscale");
+	lua_pushnumber(L, c->cursorscale);
+	lua_setfield(L, -2, "cursorscale");
+	lua_pushboolean(L, c->level != 0);
+	lua_setfield(L, -2, "level");
+	lua_pushboolean(L, c->follow != 0);
+	lua_setfield(L, -2, "follow");
+	lua_pushnumber(L, c->scale);
+	lua_setfield(L, -2, "scale");
+	lua_pushinteger(L, (lua_Integer)c->menu_width);
+	lua_setfield(L, -2, "menu_width");
+	lua_pushinteger(L, (lua_Integer)c->menu_height);
+	lua_setfield(L, -2, "menu_height");
+	lua_pushnumber(L, c->zoom);
+	lua_setfield(L, -2, "zoom");
+	lua_pushinteger(L, c->vr_taa);
+	lua_setfield(L, -2, "aa_mode");
+	lua_pushinteger(L, c->vr_taa_sharp_pct);
+	lua_setfield(L, -2, "taa_sharp");
+	lua_pushinteger(L, c->vr_mip_bias_pct);
+	lua_setfield(L, -2, "mip_bias");
+	lua_pushinteger(L, c->vr_shadow_mode);
+	lua_setfield(L, -2, "shadow_mode");
+	lua_pushinteger(L, c->vr_shadow_alpha_pct);
+	lua_setfield(L, -2, "shadow_alpha");
+	lua_pushinteger(L, c->vr_shadow_radius_pct);
+	lua_setfield(L, -2, "shadow_radius");
+	lua_pushinteger(L, c->vr_shadow_dist_m);
+	lua_setfield(L, -2, "shadow_dist");
+	lua_pushinteger(L, c->vr_actor_shadow_size);
+	lua_setfield(L, -2, "actor_shadow_size");
+	lua_pushinteger(L, c->vr_static_shadow_size);
+	lua_setfield(L, -2, "static_shadow_size");
+	lua_pushinteger(L, c->vr_max_aniso);
+	lua_setfield(L, -2, "max_aniso");
+	lua_pushinteger(L, c->vr_draw_world_pct);
+	lua_setfield(L, -2, "draw_world");
+	lua_pushinteger(L, c->vr_draw_entities_pct);
+	lua_setfield(L, -2, "draw_entities");
+	lua_pushboolean(L, c->vr_fog_enabled != 0);
+	lua_setfield(L, -2, "fog_enabled");
+	lua_pushinteger(L, c->vr_fog_scale_pct);
+	lua_setfield(L, -2, "fog_scale");
+	lua_pushinteger(L, c->vr_shadow_soft);
+	lua_setfield(L, -2, "shadow_soft");
+	lua_pushinteger(L, c->vr_night_bright_pct);
+	lua_setfield(L, -2, "night_bright");
+	lua_pushinteger(L, c->vr_vismask);
+	lua_setfield(L, -2, "vr_vismask");
+	lua_pushinteger(L, c->vr_foveation);
+	lua_setfield(L, -2, "vr_foveation");
+	lua_pushinteger(L, st->vr_foveation_eff);
+	lua_setfield(L, -2, "vr_foveation_eff");
+	lua_pushinteger(L, c->vr_depth_submit);
+	lua_setfield(L, -2, "vr_depth_submit");
+	lua_pushboolean(L, st->has_depth_submit != 0);
+	lua_setfield(L, -2, "has_depth_submit");
+	lua_pushinteger(L, c->vr_eye_track);
+	lua_setfield(L, -2, "vr_eye_track");
+	lua_pushboolean(L, st->has_vis_mask != 0);
+	lua_setfield(L, -2, "has_vis_mask");
+	lua_pushboolean(L, st->has_eye_gaze != 0);
+	lua_setfield(L, -2, "has_eye_gaze");
+	lua_pushboolean(L, st->gaze_valid != 0);
+	lua_setfield(L, -2, "gaze_valid");
+	lua_pushboolean(L, st->has_vrs != 0);
+	lua_setfield(L, -2, "has_vrs");
+	lua_pushinteger(L, c->vr_foveated_taa);
+	lua_setfield(L, -2, "vr_foveated_taa");
+	lua_pushinteger(L, c->vr_frustum_cull);
+	lua_setfield(L, -2, "vr_frustum_cull");
+	lua_pushboolean(L, st->has_refresh_rate != 0);
+	lua_setfield(L, -2, "has_refresh_rate");
+	lua_pushnumber(L, st->cur_refresh_hz);
+	lua_setfield(L, -2, "cur_refresh_hz");
+	lua_pushnumber(L, c->vr_refresh_hz);
+	lua_setfield(L, -2, "vr_refresh_hz");
+	lua_newtable(L);
+	for (uint32_t i = 0; i < st->num_refresh_rates && i < 8u; ++i) {
+		lua_pushnumber(L, st->refresh_rates[i]);
+		lua_rawseti(L, -2, (int)i + 1);
+	}
+	lua_setfield(L, -2, "refresh_rates");
+	return 1;
+}
+
+static int v_cmd(lua_State *L)
+{
+	const char *line = luaL_checkstring(L, 1);
+
+	lua_pushboolean(L, xi_vr_exec_command(line) != 0);
+	return 1;
+}
+
+static int v_mouse(lua_State *L)
+{
+	static int prev_active, prev_lmb, prev_rmb;
+	int active = lua_toboolean(L, 1);
+	int x = (int)luaL_optnumber(L, 2, 0.0);
+	int y = (int)luaL_optnumber(L, 3, 0.0);
+	int lmb = lua_toboolean(L, 4);
+	int rmb = lua_toboolean(L, 5);
+	double wheel = luaL_optnumber(L, 6, 0.0);
+
+	if (active) {
+		xi_gui_mouse(0x200, x, y, 0);
+		if (lmb != prev_lmb) {
+			xi_gui_mouse(lmb ? 0x201 : 0x202, x, y, 0);
+			prev_lmb = lmb;
+		}
+		if (rmb != prev_rmb) {
+			xi_gui_mouse(rmb ? 0x204 : 0x205, x, y, 0);
+			prev_rmb = rmb;
+		}
+		if (wheel >= 0.05 || wheel <= -0.05)
+			xi_gui_mouse(0x20A, x, y, (int)(wheel * 120.0));
+		prev_active = 1;
+	} else if (prev_active) {
+		if (prev_lmb) {
+			xi_gui_mouse(0x202, x, y, 0);
+			prev_lmb = 0;
+		}
+		if (prev_rmb) {
+			xi_gui_mouse(0x205, x, y, 0);
+			prev_rmb = 0;
+		}
+		xi_gui_mouse_leave();
+		prev_active = 0;
+	}
+	return 0;
+}
+
+static const luaL_Reg VR_FNS[] = {
+	{ "get", v_get },
+	{ "cmd", v_cmd },
+	{ "mouse", v_mouse },
+	{ NULL, NULL },
+};
+
 static const luaL_Reg MISC[] = { { "log", x_log },
 				 { "embedded", x_embedded },
 				 { "error", x_error },
@@ -1396,6 +1619,7 @@ void xi_lua_open(lua_State *L, Addon *a)
 	sub(L, "input", INPUT_FNS);
 	sub(L, "addons", ADDONS);
 	sub(L, "fs", FS);
+	sub(L, "vr", VR_FNS);
 	ffi_dlls(L);
 	lua_setfield(L, -2, "ffi_dlls");
 	xi_windower_open(L), lua_setfield(L, -2, "windower_native");
